@@ -56,7 +56,9 @@ def write_checks(wb, db, eid, stage, art, version):
         return checks+[check("本阶段稿件",False,"尚无可检查的版本")]
     gate = wb.adoption_gate(version["id"],db)
     checks += checks_for_errors(FORMATS[stage],gate["formatErrors"],"该版通过工作台的结构校验")
-    if stage == "story":
+    if gate.get('revisionAcceptance'):
+        checks.append(check("专家返修验收",True,gate['revisionAcceptance']['reason']))
+    elif stage == "story":
         review = gate["review"]
         checks.append(check("本版独立审查（可选）",bool(review) or not gate.get("reviewRequired"),
                             f"已登记第 {review['passNo']} 遍审查" if review else "未执行补充独审；不作为采用必需条件"))
@@ -88,6 +90,9 @@ def review_checks(wb, db, eid, version):
     if not version:
         return [check("分镜版本",False,"先保存分镜稿")]
     gate=wb.adoption_gate(version['id'],db)
+    if gate.get('revisionAcceptance'):
+        receipt=gate['revisionAcceptance']
+        return [check('08 分镜返修验收',True,'本轮核对 '+'、'.join(receipt['checked'])+'。'+receipt['reason'])]
     if not gate['review']:
         if version.get('base_id') and wb._latest_review(db,version['base_id']):
             return [dict(label='08分镜独审',status='已修订，未另审',reason='审稿记录保留在上一版；本版已修订，不再追加整体独审')]

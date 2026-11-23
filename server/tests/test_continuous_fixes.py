@@ -65,7 +65,14 @@ def test_K_T1_K_T3_prompt_change_preserves_other_segments_scoped_decision_and_ol
         content['segments']['G01']['txt']+='\n不应保留的改写。'
         with env.db() as db:code=db.execute('SELECT code FROM director_decision WHERE episode_id=? ORDER BY rowid DESC',(eid,)).fetchone()[0]
         return draft(req,segments=json.dumps(content['segments']),decisionNotes=json.dumps([dict(decision=code,status='applied',where='G07',quote='阿福冷淡地看了一眼。')]))
-    env.codex.script=[reply(dict(kind='change',earliestStage='prompts',instruction=text,segments=['G07'],reason='结尾反应')),reply([task]),rewrite,reply(dict(needsRevision=False,reason='本次只改反应，发布与配乐仍适用',quote='First Night Shift'))]
+    def correct(req):
+        assert '仅提交本段 G07' in req.prompt
+        quote='The dog gives a cold glance.'
+        with env.db() as db:
+            code=db.execute('SELECT code FROM director_decision WHERE episode_id=? ORDER BY rowid DESC',(eid,)).fetchone()[0]
+        return draft(req,segments=json.dumps({'G07':dict(txt='Shot 1: '+quote)}),
+                     decisionNotes=json.dumps([dict(decision=code,status='applied',where='G07',quote=quote)]))
+    env.codex.script=[reply(dict(kind='change',earliestStage='prompts',instruction=text,segments=['G07'],reason='结尾反应')),reply([task]),rewrite,correct,reply(dict(needsRevision=False,reason='本次只改反应，发布与配乐仍适用',quote='First Night Shift'))]
     result=wb.fix_after_delivery(eid,text,'change')
     assert result['state']=='done',result['reason']
     assert result['mode']=='fix' and result['choice'] is None

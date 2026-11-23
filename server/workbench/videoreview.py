@@ -169,6 +169,25 @@ def frame_sheets(video, directory, *, whole_movie=False):
     return info, times, paths
 
 
+def _same_review_brief(previous, current):
+    prev = dict(previous)
+    curr = dict(current)
+    prev.pop("future", None)
+    curr.pop("future", None)
+    prev.pop("pictureSets", None)
+    curr.pop("pictureSets", None)
+    if prev == curr:
+        return True
+    # Older cached receipts did not include storyboard focus metadata (purpose/omit/attention).
+    for key in ("purpose", "omit"):
+        if key not in prev and key in curr:
+            curr.pop(key)
+    if isinstance(prev.get("shots"), list) and isinstance(curr.get("shots"), list):
+        if len(prev["shots"]) == len(curr["shots"]) and all("attention" not in s for s in prev["shots"]):
+            curr["shots"] = [{k: v for k, v in s.items() if k != "attention"} for s in curr["shots"]]
+    return prev == curr
+
+
 def visual_review(
     video: Path, directory: Path, executor, slot, connection, brief, source_images=(), receipt_name="visual-review.json"
 ):
@@ -180,12 +199,11 @@ def visual_review(
     if receipt.exists():
         saved = json.loads(receipt.read_bytes())
         previous = dict(saved["evidence"])
-        previous["brief"] = dict(previous["brief"])
-        if "future" in brief:
-            previous["brief"]["future"] = brief["future"]
-        else:
-            previous["brief"].pop("future", None)
-        if previous == evidence:
+        if (
+            previous.get("sha256") == digest
+            and previous.get("expert") == slot
+            and _same_review_brief(previous.get("brief", {}), brief)
+        ):
             return saved
         raise ValueError("已有评审对应其他输入，请使用新的试审目录")
     work = directory / "work"
@@ -230,9 +248,12 @@ def visual_review(
     }
     prompt = (
         "请作为本集独立评审审这一段真实素材，中文回答。图片按原片实际时间排列，时间印在帧下。"
-        "先描述看到的动作与转折和时间区间，核对节奏与核心剧情。能通过调整入点、出点保住必需动作就采用并附剪点。"
+        "先描述看到的动作与转折和时间区间，对照本段目的（purpose）、各镜观看重点（attention）核对节奏与核心剧情。"
+        "分镜已标明可省略的过程（omit）及不影响主因果和剪接的次要细节差异，仅记入观察或剪辑备注，不作为局部返工理由。"
+        "能通过调整入点、出点保住必需动作就采用并附剪点。"
         "判返工前，先按观察到的时间尝试提前收尾或剪掉中间多余动作。若足以保留关键反应和剧情，"
-        "给出可用区间与剪法；若仍须返工，在 reason 里说明哪项必需动作或状态无法通过剪辑保住。"
+        "给出可用区间与剪法；若仍须返工，在 reason 里说清观众会看错哪件核心事件，或哪项必需动作/跨段接点无法通过剪辑保住，"
+        "不要把不影响成片理解的细节差异打包进 localChange。"
         "只能判断画面，这次没有向你发送声音。不得通过嘴型推断台词说完或推荐截短剧本对白。没有实测的对白起止时，有对白分段建议保留整段连续原速原声。区分剧本要求和实拍观察。"
         "逐段按采用剧本核对，剪点必须保住约定的关键动作、对白、反应与先后关系。可压缩与剧本无关的重复画面。核对整集所需节奏、实际可用秒数和跨段因果。如必须返工，仅指出局部需要替换的一句话。"
         "usableStart/End 为相对原片秒数，完全无可用范围填 0、0。"
@@ -245,7 +266,7 @@ def visual_review(
         prompt += (
             "对照 future 里的后段要求，看本段真实画面是否产生必须继承的道具状态。"
             "有明确需要才填 carryForward，给目标段、目标图片位、可见该状态的准确原帧秒数、局部参考指令。"
-            "planned 是已绑定的来源和图位。只补尚未覆盖的状态，避开已占用图位和受保护的图。追加从首个空位连续编号，最多九张。无需补图填空列表。"
+            "pictureSet 为 pictureSets 从 1 起的组号，组内顺序即图片位。planned 是已绑定的来源和图位。只补尚未覆盖的状态，避开已占用图位和受保护的图。追加从首个空位连续编号，最多九张。无需补图填空列表。"
         )
     if source_images:
         prompt += (
@@ -263,7 +284,7 @@ def visual_review(
         work,
         slot.get("model"),
         slot.get("effort"),
-        images=[*source_images, *images],
+        images=[*source_images, *images], independent_review=True,
         connection=connection,
     )
     step("独立评审正在审本版视频")
@@ -338,7 +359,7 @@ def media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=
     if purpose in labels:
         step(labels[purpose])
     result = executor.start(ExecRequest(purpose+"-"+basis[:16], purpose, "review" if role=="review" else "draft",
-        prompt, schema, "ephemeral", folder, slot.get("model"), slot.get("effort"), images=list(images), connection=connection))
+        prompt, schema, "ephemeral", folder, slot.get("model"), slot.get("effort"), images=list(images), connection=connection, independent_review=role=="review"))
     if not result.ok:
         raise MediaCallError(purpose+" 调用失败："+str(result.diagnostic))
     from jsonschema import ValidationError
@@ -359,7 +380,7 @@ def decision_schema(options):
     return dict(type="object",properties=fields,required=list(fields),additionalProperties=False)
 
 
-def verify_movie(data, delivery, movie, folder, context):
+def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
     evidence = folder / "frames.json"
@@ -369,15 +390,45 @@ def verify_movie(data, delivery, movie, folder, context):
         frames = dict(video=digest, media=media, times=times, images=[p.name for p in paths])
         write_atomic(evidence, canonical(frames))
     material = dict(video=digest, duration=frames["media"]["format"]["duration"], context=context, audio="未试听音频")
+    protected = context.get("protectedDialogue") or context.get("dialogue") or []
+    dialogue_note = (
+        f"注意：以下分段含剧本对白且无实测台词起止，必须保留整段原速原声，不得要求按视觉剪点裁切或截短：{'、'.join(protected)}。"
+        if protected
+        else ""
+    )
     reviewer = media_verdict(data, delivery, "review", "finecut_review", folder,
-        "独立返看成片采样画面。对照采用剧本核对动作顺序、跨段衔接、穿帮与节奏。reason 指明实际观察和秒数；画面需要修改则选 revise。音频未试听。"+json.dumps(material,ensure_ascii=False),
+        "独立返看成片采样画面。对照采用剧本核对动作顺序、跨段衔接、穿帮与节奏。"
+        + dialogue_note
+        + "reason 指明实际观察和秒数；画面需要修改则选 revise。音频未试听。"+json.dumps(material,ensure_ascii=False),
         decision_schema(["pass","revise"]), [folder/p for p in frames["images"]])
+    from .videosegment import episode_expert
+    expert_exec, _, _, _ = episode_expert(data, delivery, "expert", "finecut")
+    expert_images = [folder/p for p in frames["images"]] if getattr(expert_exec, "reads_images", False) else []
+    final_note = (
+        "当前已是本轮自动精剪的最后一次复核（已无额外自动重剪轮次）。如成片已可观看、核心剧情成立，请选 adopt 交片并把余留可优化点写入 reason 供导演参考。"
+        if final_round
+        else ""
+    )
     decision = media_verdict(data, delivery, "expert", "finecut_decision", folder,
-        "决定是否交片。结合独立评审的可见证据与剧本，采用或返回具体剪辑修改意见。"+json.dumps([material,reviewer["result"]],ensure_ascii=False),
-        decision_schema(["adopt","revise"]))
+        "你是本集精剪交片的最终拍板专家。请结合剧本、独立评审意见"
+        + ("与附带的成片采样画面" if expert_images else "")
+        + "，独立评定采用交片（adopt）或返修剪辑（revise）。独立评审仅作参考，不得盲目全盘接受："
+        "你有权直接否定独立评审的返修建议，只要核心剧情因果、动作次序、对白完整度和整体节奏成立，独审挑出的属于次要瑕疵、受对白保护无法裁切的段落或剪辑层面难以进一步改善的细节，应拒绝返修选 adopt 并说明理由；"
+        "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见。"
+        + dialogue_note + final_note
+        + json.dumps([material,reviewer["result"]],ensure_ascii=False),
+        decision_schema(["adopt","revise"]), expert_images)
     if decision["result"]["action"] == "revise":
-        from .bundledfinecut import FeedbackMismatch
-        raise FeedbackMismatch(decision["result"]["reason"]+"；独审："+reviewer["result"]["reason"])
+        if not final_round:
+            from .bundledfinecut import FeedbackMismatch
+            raise FeedbackMismatch(decision["result"]["reason"]+"；独审："+reviewer["result"]["reason"])
+        delivered = dict(
+            decision["result"],
+            action="adopt",
+            limitAdopted=True,
+            reason="已达自动精剪返修上限，交付当前成片供导演审看与按需微调。" + decision["result"]["reason"],
+        )
+        return dict(video=digest, review=reviewer["result"], decision=delivered, audio="未试听音频")
     return dict(video=digest,review=reviewer["result"],decision=decision["result"],audio="未试听音频")
 
 

@@ -161,3 +161,16 @@ def test_finecut_chat_inherits_frozen_script_and_video_discussion(tmp_path):
     assert not wb.film_chat_context(other,'finecut')['其他阶段讨论']
     with pytest.raises(NotFound):
         wb.film_chat_context(other,'finecut',d)
+
+
+def test_episode_chat_uses_expert_selected_after_queueing(tmp_path):
+    env = Env(tmp_path)
+    wb = env.wb
+    pid, eid = env.new_episode()
+    wb.save_episode_expert(eid, 'codex', 'earlier')
+    turn = wb.send_free_chat(pid, '视频进度？', 'codex', episode_id=eid, stage='package')
+    wb.save_episode_expert(eid, 'antigravity', 'selected-later')
+    wb.execute_free_chat(turn['turnId'], turn['attemptId'])
+    saved, = wb.free_chat(pid, episode_id=eid, stage='package')['turns']
+    assert (saved['provider'], saved['model'], saved['status']) == ('antigravity', 'selected-later', 'succeeded')
+    assert env.ag.calls[-1].model == 'selected-later'

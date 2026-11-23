@@ -95,7 +95,7 @@ export function ProductionChat({project,episode,stage,delivery,view,reload}:{
             onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setModelOpen(current=>current===role?null:current);}}
             onKeyDown={e=>{if(e.key==="Escape"){setModelOpen(null);e.currentTarget.querySelector("button")?.focus();}}}>
             <button className="model-trigger" aria-expanded={modelOpen===role} disabled={!catalog.data}
-              onClick={()=>setModelOpen(modelOpen===role?null:role)} title={(role==="expert"?"本集":name)+" · "+label+" · "+modelName}>
+              onClick={()=>setModelOpen(modelOpen===role?null:role)} title={"本集生效 · "+label+" · "+modelName}>
               <small>{label}</small><span>{modelName}</span><i aria-hidden="true">⌄</i>
             </button>
             {modelOpen===role && catalog.data && <div className="executor-panel">

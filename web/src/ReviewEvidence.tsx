@@ -53,7 +53,7 @@ export function ChatReviewIssue({issue,version,children}:{issue:any;version:any;
   const show=()=>locate?.({versionId:version.id,passages});
   return <div className="chat-issue" onMouseEnter={()=>{if(passages.length && !focusChat)show();}} onMouseLeave={()=>locate?.(null)}
     onFocus={()=>{if(passages.length && !focusChat)show();}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))locate?.(null);}}>
-    <strong>{issue.blocking?"必须修正":"普通意见"}</strong><p>{issue.reason}</p>
+    <strong>{issue.waiver_reason?"已放行":issue.blocking?"独审建议必改":"普通意见"}</strong><p>{issue.reason}</p>
     <ReviewEvidence issue={issue}/>
     {locate && passages.length>0 && <button className="locate-passage" onClick={()=>{setFocusChat(false);show();}}>在正文中定位</button>}
     {children}

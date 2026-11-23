@@ -97,7 +97,7 @@ class StressRepairMixin:
         db.execute("""INSERT INTO stress_resolution VALUES(?,?,?,?,?,?,?) ON CONFLICT(report_version_id,issue_id)
             DO UPDATE SET disposition=excluded.disposition,note=excluded.note,scope=excluded.scope,basis=excluded.basis,created_at=excluded.created_at""",
             (report,key,disposition,note,scope,dumps(basis),self.clock()))
-        if disposition=='verified':
+        if disposition in ('verified','expert_accepted'):
             self._settle_verified_report_impacts(db,report,basis)
 
     def _settle_verified_report_impacts(self,db,report,basis):
@@ -106,10 +106,15 @@ class StressRepairMixin:
         eid=art['episode_id']
         if basis!=upstream_basis(db,eid):return
         if any(i['type']=='issue' for i in self._stress_blockers(db,eid)):return
-        verified=db.execute("SELECT 1 FROM stress_resolution WHERE report_version_id=? AND disposition='verified' AND basis=?",(report,dumps(basis))).fetchone()
-        if not verified:return
+        verified_at=db.execute("SELECT MAX(created_at) FROM stress_resolution WHERE report_version_id=? AND disposition IN ('verified','expert_accepted') AND basis=?",(report,dumps(basis))).fetchone()[0]
+        if verified_at is None:return
         for stage,vid in basis.items():
-            db.execute("UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='workflow_change' AND target_ref='workflow:stress' AND source_ref=? AND state='pending'",(eid,stage+':'+vid))
+            # Verification on the current adopted sources also settles notices from superseded adoptions.
+            db.execute("""UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='workflow_change'
+                AND target_ref='workflow:stress' AND state='pending' AND (source_ref=? OR
+                (created_at<=? AND source_ref IN (SELECT a.stage || ':' || h.version_id FROM adoption h
+                 JOIN artifact a ON a.id=h.artifact_id WHERE a.episode_id=? AND a.stage=? AND h.created_at<=?)))""",
+                (eid,stage+':'+vid,verified_at,eid,stage,verified_at))
         return True
 
     def start_repair_plan(self,episode_id,mode,command_id,report_version_id=None,choices=None,confirm_new_round=False,max_rounds=3):

@@ -73,7 +73,7 @@ def test_expert_runs_from_story_to_registered_film_without_opening_pages(tmp_pat
             retry_final.pop()
             return ExecOutcome(ok=False,error_class="timeout",diagnostic="隔离测试模拟临时超时")
         if req.purpose=="video_review":
-            assert req.model==video_reader and req.images and req.images[0].is_file()
+            assert req.model==cut_reader and req.images and req.images[0].is_file()
             return ExecOutcome(ok=True,structured=dict(decision="采用",reason="首尾均有画面",observations=["0–1秒为测试色板"],
                 usableStart=0,usableEnd=1,localChange="",stateSecond=None,affectedShots=[]))
         return native(req)

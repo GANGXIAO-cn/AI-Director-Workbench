@@ -123,6 +123,8 @@ def router(queue, external, wb=None):
     @api.post("/{delivery}/bgm/retry")
     def retry_music(delivery: str):
         call(safe_id, delivery)
+        if queue.is_ended(delivery):
+            raise Rejected("本集制作已结束，无法恢复配乐任务")
         with queue.db() as db:
             row = db.execute(
                 "SELECT * FROM soundtrack WHERE delivery=?", (delivery,)
@@ -140,11 +142,19 @@ def router(queue, external, wb=None):
             if row["attempted"] and not row["task"]:
                 raise Rejected("上次提交结果未明，请先核对云端原任务")
             if row["state"] == "云端失败":
-                raise Rejected("本集配乐已提交过，云端失败后停止生成")
-            db.execute(
-                "UPDATE soundtrack SET state=CASE WHEN task IS NULL THEN '排队中' ELSE '生成中' END,error='' WHERE delivery=?",
-                (delivery,),
-            )
+                import secrets
+                from .productionmusic import _archive_failed_music
+                _archive_failed_music(queue, delivery, row["task"], row["error"] or "云端确认本次配乐生成失败")
+                db.execute(
+                    "UPDATE soundtrack SET state='排队中',account=NULL,task=NULL,attempted=0,"
+                    "brief=json_set(brief,'$.seed',?),error='' WHERE delivery=?",
+                    (secrets.randbelow(2**31), delivery),
+                )
+            else:
+                db.execute(
+                    "UPDATE soundtrack SET state=CASE WHEN task IS NULL THEN '排队中' ELSE '生成中' END,error='' WHERE delivery=?",
+                    (delivery,),
+                )
         queue.wake.set()
         return call(queue.view, delivery)
 
@@ -178,6 +188,28 @@ def router(queue, external, wb=None):
     def pause(delivery: str, value: bool):
         call(queue.pause, delivery, value)
         return status(delivery)
+
+    @api.post("/{delivery}/end")
+    def end_production(delivery: str):
+        did = call(safe_id, delivery)
+        call(queue.end, did)
+        if wb:
+            from .db import transaction
+            with transaction(wb.db_path) as db:
+                row = db.execute("SELECT episode_id FROM delivery WHERE id=?", (did,)).fetchone()
+                if row:
+                    eid = row["episode_id"]
+                    db.execute(
+                        "UPDATE continuous_run SET state='cancelled',pause_requested=1,"
+                        "reason='已结束制作，已有稿件与素材保留',updated_at=? "
+                        "WHERE episode_id=? AND state IN ('running','paused','waiting_external')",
+                        (wb.clock(), eid),
+                    )
+                    db.execute(
+                        "UPDATE film_start SET state='已结束',error='' WHERE episode_id=? AND (delivery=? OR delivery IS NULL)",
+                        (eid, did),
+                    )
+        return status(did)
 
     @api.post("/{delivery}/{segment}/retry")
     def retry(delivery: str, segment: str):

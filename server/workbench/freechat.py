@@ -6,7 +6,7 @@ from io import BytesIO
 from PIL import Image
 
 from .baselineview import block_by_key
-from .storage import sha256_bytes
+from .storage import canonical, sha256_bytes, write_atomic
 from .custommethods import edition
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, NotFound, Rejected, row
@@ -68,6 +68,10 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     if digest != t["input_hash"]:
                         raise Rejected("自由对话输入清单指纹不符")
                     connection = manifest.get("executorConnection") or manifest.get("creator") or {}
+                    if episode_id:
+                        sent = self.store.run_dir(t["attempt"]) / "dispatch.json"
+                        if sent.is_file():
+                            connection = json.loads(sent.read_bytes())
                     t["model"], t["effort"] = connection.get("model"), connection.get("effort")
                     t["methods"] = manifest["methodVersions"]
                     if stage == "finecut":
@@ -114,7 +118,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                                 错误=jobs.get(s,{}).get("error"),承接=jobs.get(s,{}).get("deps"))
                                 for s in json.loads(d["segments"])],
                            配乐=(status["music"] or {}).get("action"),精剪动作=status["cut"].get("action") or status["cut"].get("state"),精剪已接收=bool((status["music"] or {}).get("handoff")),
-                           额度=status["budget"],暂停=status["paused"])
+                           额度=status["budget"],暂停=status["paused"],已结束=status.get("ended", False))
         versions = json.loads(d["versions"]) if d else dict(db.execute(
             "SELECT stage,adopted_version_id FROM artifact WHERE episode_id=?", (eid,)))
         def content(stage):
@@ -371,10 +375,27 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 entries, citations = topicresearch.research_inputs(entries)
             prompt = prompt_from(entries, guidance, purpose)
             choice = manifest.get("executorConnection",manifest.get("creator",{}))
+            provider = t["provider"]
+            if manifest.get("episodeId"):
+                from .filmroles import saved_roles
+                role = "expert" if manifest.get("stage") in ("package", "finecut") else "create"
+                with transaction(self.db_path) as db:
+                    slot = saved_roles(db, manifest["episodeId"]).get(role)
+                    if slot:
+                        slot = self.active_selection(slot)
+                        provider = slot["provider"]
+                        choice = self.run_connection(provider, slot.get("model"), slot.get("effort"))
+                    if not db.execute("UPDATE free_turn SET provider=? WHERE id=? AND attempt=? AND status='running'",
+                                      (provider, turn_id, attempt)).rowcount:
+                        return
+                if images and not self.executors[provider].reads_images:
+                    raise ValueError("当前选择的模型无法读取本次对话所需图片")
+                write_atomic(work.parent / "dispatch.json", canonical(dict(provider=provider, model=choice.get("model"),
+                                                                          effort=choice.get("effort"))))
             request = ExecRequest(attempt,purpose,purpose,prompt,schema,"new",work,
                                   model=choice.get("model"), effort=choice.get("effort"),connection=choice,
                                   timeout=int(self.get_setting("executor_timeout",600)),images=images)
-            out = self.executors[t["provider"]].start(request)
+            out = self.executors[provider].start(request)
             if research and out.ok and isinstance(out.structured,dict):
                 cards = out.structured.get("candidates")
                 if isinstance(cards,list) and len(cards) <= count:

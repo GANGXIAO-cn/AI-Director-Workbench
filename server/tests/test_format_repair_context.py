@@ -80,3 +80,106 @@ def test_saved_reproduction_reply_is_not_truncated():
     reply=path.read_text()
     prompt=Workbench._format_repair_prompt(None,'original frozen input',reply,['seg03：时间句缺少 4–8 秒'])
     assert json.loads(prompt.split('\n')[-1])['previousResponse']==reply
+
+
+def test_cross_stage_format_retry_uses_failed_run_stage_not_stale_cursor(tmp_path):
+    from workbench.continuous import Halt
+    from workbench.db import dumps, transaction
+
+    env, eid = setup_plan(tmp_path)
+    wb = env.wb
+    treatment_art = wb._continuous_art(eid, 'treatment')
+    treatment_vid = treatment_art['adopted_version_id']
+    treatment_count = len(treatment_art['versions'])
+    script_vid = wb._continuous_art(eid, 'script')['adopted_version_id']
+
+    # Create a failed format-switch retry run under 05 script while cursor['stage'] is still stale at 'treatment'.
+    task = wb.create_task(eid, 'script', '核对05剧本', base_version_id=script_vid, command_id='t-script')
+    first_rid = task['runId']
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET status='failed',reason='格式校验失败',diagnostic='缺少字段' WHERE id=?", (first_rid,))
+        db.execute(
+            "INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,choice,pause_requested,created_at,updated_at) "
+            "VALUES('c-bug',?,'delivery','running',?,NULL,NULL,0,1,1)",
+            (eid, dumps(dict(stage='treatment', phase='repair', formatRound=0, queue=[first_rid], ownedRuns=[first_rid]))),
+        )
+    retried_rid = wb.retry_run(first_rid, command_id=f'c-bug:format-switch:0:{first_rid}')['runId']
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET status='failed',reason='格式校验失败',diagnostic='第二次仍缺字段' WHERE id=?", (retried_rid,))
+        run = dict(db.execute("SELECT * FROM run WHERE id=?", (retried_rid,)).fetchone())
+
+    cursor = wb._continuous_record('c-bug')['cursor']
+    with pytest.raises(Halt):
+        wb._format_retry('c-bug', run, cursor)
+
+    updated = wb._continuous_record('c-bug')['cursor']
+    assert updated['stage'] == 'script'
+    assert not updated.get('nextRepair')
+    assert updated['blocks'][0]['scope'] == 'run:script:create:format'
+    # 04 treatment must stay completely untouched.
+    assert wb._continuous_art(eid, 'treatment')['adopted_version_id'] == treatment_vid
+    assert len(wb._continuous_art(eid, 'treatment')['versions']) == treatment_count
+
+
+def test_internal_version_mismatch_rejected_never_triggers_content_rewrite(tmp_path, monkeypatch):
+    from workbench.db import dumps, transaction
+    from workbench.errors import Rejected
+
+    env, eid = setup_plan(tmp_path)
+    wb = env.wb
+    treatment_art = wb._continuous_art(eid, 'treatment')
+    treatment_vid = treatment_art['adopted_version_id']
+    treatment_count = len(treatment_art['versions'])
+    with transaction(wb.db_path) as db:
+        db.execute(
+            "INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,choice,pause_requested,created_at,updated_at) "
+            "VALUES('c-rej',?,'delivery','running',?,NULL,NULL,0,1,1)",
+            (eid, dumps(dict(stage='treatment', phase='repair', queue=[], ownedRuns=[], base={'treatment': treatment_vid}, userStamp=[]))),
+        )
+
+    def boom(*a, **kw):
+        raise Rejected("版本不属于该成果")
+
+    monkeypatch.setattr(wb, '_continuous_settle_report_impacts', boom)
+    res = wb._advance_continuous('c-rej')
+    assert res['state'] == 'failed'
+    assert '未派发改稿' in (res['reason'] or '')
+    assert res['cursor'].get('nextRepair') is None
+    # Must NOT have sent any rewrite to 04 treatment.
+    assert len(wb._continuous_art(eid, 'treatment')['versions']) == treatment_count
+    assert wb._continuous_art(eid, 'treatment')['adopted_version_id'] == treatment_vid
+
+
+def test_continuous_repair_syncs_cursor_stage_for_each_step(tmp_path, monkeypatch):
+    from helpers import Env
+    from workbench.db import dumps, transaction
+
+    env = Env(tmp_path)
+    wb = env.wb
+    _, eid = env.new_episode()
+    steps = [
+        {'stage': 'treatment', 'action': 'check', 'state': 'done', 'versionId': None, 'note': ''},
+        {'stage': 'script', 'action': 'check', 'state': 'pending', 'versionId': None, 'note': ''},
+    ]
+    with transaction(wb.db_path) as db:
+        db.execute(
+            "INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,choice,pause_requested,created_at,updated_at) "
+            "VALUES('c-sync',?,'delivery','running',?,NULL,NULL,0,1,1)",
+            (eid, dumps(dict(stage='treatment', phase='repair', queue=[], ownedRuns=[]))),
+        )
+        db.execute(
+            "INSERT INTO repair_plan VALUES('p-sync',?,NULL,'[]',?,'open',1)",
+            (eid, dumps(steps)),
+        )
+
+    observed = []
+    def fake_advance(pid, command_id):
+        observed.append(wb._continuous_record('c-sync')['cursor']['stage'])
+        with transaction(wb.db_path) as db:
+            db.execute("UPDATE repair_plan SET state='done' WHERE id=?", (pid,))
+        return {}
+
+    monkeypatch.setattr(wb, 'advance_repair_plan', fake_advance)
+    assert wb._continuous_repair('c-sync', 'p-sync') == 'done'
+    assert observed == ['script']
+    assert wb._continuous_record('c-sync')['cursor']['stage'] == 'script'

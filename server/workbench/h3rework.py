@@ -123,7 +123,7 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
         replacements.append((pos, pos + len(old), new))
     for slot in slots:
         if not any(f"<Picture {slot}>" in edit["after"] for edit in edits):
-            raise ValueError(f"镜头没有落实第 {slot} 张承接图的画面")
+            raise ValueError(f"修改后的镜头正文缺少承接图引用 <Picture {slot}>，请在对应镜头的 after 中写出该图号和实际画面状态")
     if not replacements:
         raise ValueError("没有落实修改的镜头")
     last = len(text)
@@ -179,7 +179,7 @@ def revision_inputs(source, changes, bindings):
     )
 
 
-def compile_revision(data, delivery, source, changes, bindings, directory, *, assignment=None):
+def compile_revision(data, delivery, source, changes, bindings, directory, *, assignment=None, frame_paths=None):
     from .videosegment import episode_expert
 
     materials = revision_inputs(source, changes, bindings)
@@ -208,7 +208,6 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
     if record.is_file():
         edits = json.loads(record.read_bytes())["edits"]
         return checked(edits)
-    executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
     work = folder / "work"
     work.mkdir(parents=True, exist_ok=True)
     protected = {number: words for number, (a, b) in shot_ranges(source).items()
@@ -221,25 +220,33 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         "每镜须逐字保留的对白和画面文字见下表。改到包含它们的句子时，在同镜保留原文、引号和出现次数。\n"
         + json.dumps(protected, ensure_ascii=False) + "\n以下为原稿及工作台记录。\n" + canonical(materials).decode()
     )
-    req = ExecRequest(
+    if slots:
+        request += "\n新绑定的承接图必须在对应镜头的 after 中逐字写出这些 H3 图号：" + "、".join(f"<Picture {n}>" for n in slots)
+    from .production_steps import step
+    correction = ""
+    for attempt in range(2):
+        executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
+        attachments = sorted((frame_paths or {}).items()) if getattr(executor, "reads_images", False) else []
+        legend = "\n".join(f"附件 {i} 对应 H3 图号 <Picture {n}>" for i,(n,_) in enumerate(attachments, 1))
+        if frame_paths and not attachments:
+            legend = "本次连接仅支持文字，按所附承接帧说明写作。"
+        req = ExecRequest(
             "h3-edit-" + key[:16],
             "revise",
             "draft",
-            request,
+            request + "\n" + legend + correction,
             SCHEMA,
             "ephemeral",
             work,
             slot.get("model"),
             slot.get("effort"),
-            connection=connection,
+            images=[path for _,path in attachments], connection=connection, attempt=attempt+1,
         )
-    from .production_steps import step
-    for attempt in range(2):
         step("写稿 AI 正在局部修改镜头提示词")
         result = executor.start(req)
         if not result.ok:
             from .videoreview import MediaCallError
-            raise MediaCallError("本段提示词改写未完成：" + str(result.error_class))
+            raise MediaCallError("本段提示词改写未完成：" + str(result.error_class) + " " + str(result.diagnostic or "")[:300])
         try:
             validate(result.structured, SCHEMA)
             edits = result.structured["edits"]
@@ -248,9 +255,7 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         except (ValueError, ValidationError) as exc:
             if attempt:
                 raise WriterRevisionError("写稿人补修后仍未通过：" + str(exc)) from exc
-            from dataclasses import replace
-            req = replace(req, prompt=request + "\n上次答复：" + json.dumps(result.structured, ensure_ascii=False)
-                          + "\n仅纠正以下校验问题：" + str(exc))
+            correction = "\n上次答复：" + json.dumps(result.structured, ensure_ascii=False) + "\n仅纠正以下校验问题：" + str(exc)
     write_atomic(record, canonical(dict(edits=edits, writer=slot)))
     return revised
 
@@ -263,7 +268,7 @@ def submitted_prompt(receipt):
     return texts[0]
 
 
-def confirmed_rework(data, delivery, segment, out, change, bindings):
+def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_paths=None):
     from .videosegment import frozen_delivery
     from .videoreview import decision_schema, media_verdict, MediaCallError
     from .storage import file_sha256
@@ -289,7 +294,7 @@ def confirmed_rework(data, delivery, segment, out, change, bindings):
     work = dict(segment=segment, round=number, board=windows, expertReason=decision.get("reason",""))
     if not review_prefix.match(change):
         # Older decisions can contain a local instruction without a numbered prefix.
-        indices = (review.get("independentReview") or decision).get("affectedShots")
+        indices = decision.get("affectedShots") or (review.get("independentReview") or {}).get("affectedShots")
         if not indices:
             shot = dict(type="integer", enum=list(range(1, len(windows)+1)))
             schema = dict(type="object", additionalProperties=False, required=["shots"],
@@ -311,7 +316,7 @@ def confirmed_rework(data, delivery, segment, out, change, bindings):
         attempt = last["attempt"] + 1
         work.update(previousCandidate=last["candidate"], expertFeedback=last["reason"])
     work["attempt"] = attempt
-    candidate = compile_revision(data, delivery, source, instructions, bindings, out.parent, assignment=work)
+    candidate = compile_revision(data, delivery, source, instructions, bindings, out.parent, assignment=work, frame_paths=frame_paths)
     prompt = ("你是本集专家。提交 H3 前，对照上一版实际提交稿、本轮点名窗口和你的返工决定，"
               "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。仅决定确认提交或退回写稿人；"
               "退回时给出本轮范围内具体补修意见。\n" +

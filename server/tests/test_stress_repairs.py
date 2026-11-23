@@ -43,6 +43,11 @@ def test_report_repair_followthrough(tmp_path, stage_names):
     assert [s["stage"] for s in plan["steps"]]==["world","treatment","script","stress"]
     assert plan["steps"][0]["state"]=="adopt"
     world=env.art(eid,"world")
+    # A notice left by an earlier adoption is superseded once this same report verifies the new basis.
+    from workbench.db import transaction
+    with transaction(wb.db_path) as db:
+        wb._record_impacts(db,world,[dict(target='workflow:stress',reason='上一版世界规则的待核对记录')],
+                           'workflow_change','world:'+world['adopted_version_id'])
     counts=[len(env.art(eid,s)["versions"]) for s in ("treatment","script","stress")]
     progress=wb.adopt(world["id"],plan["steps"][0]["versionId"],world["adopted_version_id"],"apply")
     def compare(quote):
@@ -108,3 +113,29 @@ def test_upstream_plan_preserves_issues_in_own_stages(tmp_path):
     env.drain(job['runId'])
     assert scopes==[('world','I01'),('treatment','I02')]
     assert wb.stress_worklist(eid)['plans'][0]['state']=='done'
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_repair_check_receives_bare_manuscript(tmp_path, retry):
+    env, eid, report = fixture(tmp_path, stage_names=("script", "script"))
+    env.ag.strict_schema = False
+    art = env.art(eid, "script")
+    env.wb.save_stage_executor(art["id"], "create", "antigravity", "test-model")
+    manuscript = dict(scenes=[dict(id="场01", heading="夜", action="巡店员接过钥匙，检查门锁。")])
+
+    def first(req):
+        assert "adopted_world" in req.prompt
+        return {"misplacedManuscript": manuscript} if retry else manuscript
+
+    def format_only(req):
+        assert "adopted_world" not in req.prompt
+        assert "巡店员接过钥匙" in req.prompt and "I01" in req.prompt
+        return manuscript
+
+    env.ag.script = [first, format_only] if retry else [first]
+    job = env.wb.start_repair_plan(eid, "upstream", "check-manuscript", report, {"I01": True})
+    env.drain(job["runId"])
+    step = env.wb.stress_worklist(eid)["plans"][0]["steps"][0]
+    assert step["stage"] == "script" and step["state"] == "adopt", step
+    assert env.art(eid, "script")["adopted_version_id"] == art["adopted_version_id"]
+    assert len(env.ag.calls) == 1 + int(retry)

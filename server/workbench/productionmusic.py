@@ -87,6 +87,42 @@ def nodes(graph, spec):
     ]
 
 
+CLOUD_RETRY_LIMIT = 2
+
+
+def _archive_failed_music(queue, delivery, task, error):
+    if not task:
+        return
+    folder = queue.root / delivery / "music"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"failed-submission-{task}.json"
+    if not path.exists():
+        write_atomic(path, canonical(dict(task=str(task), error=error, archivedAt=time.time())))
+
+
+def _auto_retry_cloud_failure(queue, db, delivery, task, error):
+    if "400 字符" in (error or "") or "description length must be <= 400" in (error or ""):
+        return False
+    for attempt in range(1, CLOUD_RETRY_LIMIT + 1):
+        phase = f"配乐云端失败重试-{attempt}"
+        if db.execute(
+            "INSERT OR IGNORE INTO recovery VALUES(?,?,?,?)",
+            (delivery, "", 0, phase),
+        ).rowcount:
+            _archive_failed_music(queue, delivery, task, error)
+            db.execute(
+                "UPDATE soundtrack SET state='排队中',account=NULL,task=NULL,attempted=0,"
+                "brief=json_set(brief,'$.seed',?),error=? WHERE delivery=?",
+                (
+                    secrets.randbelow(2**31),
+                    f"{error} · 正在自动重试（第 {attempt}/{CLOUD_RETRY_LIMIT} 次）",
+                    delivery,
+                ),
+            )
+            return True
+    return False
+
+
 def generate(queue, job, account):
     delivery = job["delivery"]
 
@@ -128,6 +164,12 @@ def generate(queue, job, account):
                     code = str(resp.get("code"))
                     if code in ("415", "421"):
                         with queue.db() as db:
+                            if queue._ended_in(db, delivery):
+                                db.execute(
+                                    "UPDATE soundtrack SET state='已结束',attempted=0,error='导演已结束制作' WHERE delivery=?",
+                                    (delivery,),
+                                )
+                                return
                             db.execute(
                                 "UPDATE soundtrack SET state='排队中',attempted=0 WHERE delivery=?",
                                 (delivery,),
@@ -143,7 +185,7 @@ def generate(queue, job, account):
                 save(task=str(task))
             folder = queue.root / delivery / "music"
             temp = folder / "soundtrack.partial"
-            result = fetch_output(hub, task, temp, "49", submitted_at=time.time() if new_task else None, stop=queue.stop)
+            result = fetch_output(hub, task, temp, "49", submitted_at=time.time() if new_task else None, stop=queue.stop_signal(delivery))
             code = str(result.get("code"))
             if code == "805":
                 failed = (result.get("data") or {}).get("failedReason",{}) if isinstance(result.get("data"),dict) else {}
@@ -153,7 +195,18 @@ def generate(queue, job, account):
                 error = ("Suno 要求配乐描述最多 400 字符，未生成音乐" if "description length must be <= 400" in message
                          else f"云端确认本次配乐生成失败：{message[:220]}" if message
                          else "云端确认本次配乐生成失败")
-                save(state="云端失败", error=error)
+                with queue.db() as db:
+                    if queue._ended_in(db, delivery):
+                        db.execute(
+                            "UPDATE soundtrack SET state='已结束',error='导演已结束制作' WHERE delivery=?",
+                            (delivery,),
+                        )
+                        return
+                    if not _auto_retry_cloud_failure(queue, db, delivery, task, error):
+                        db.execute(
+                            "UPDATE soundtrack SET state='云端失败',error=? WHERE delivery=?",
+                            (error, delivery),
+                        )
                 return
             if code != "0":
                 raise ValueError("Suno 查询返回 " + code)
@@ -196,12 +249,34 @@ def generate(queue, job, account):
                 raise ValueError("配乐返回了未知音频格式")
             path = folder / ("soundtrack." + ext)
             temp.replace(path)
-            save(audio=str(path.relative_to(queue.data)), state="已就绪", error="")
+            with queue.db() as db:
+                if queue._ended_in(db, delivery):
+                    db.execute(
+                        "UPDATE soundtrack SET audio=?,state='已结束',error='导演已结束制作' WHERE delivery=?",
+                        (str(path.relative_to(queue.data)), delivery),
+                    )
+                    return
+                db.execute(
+                    "UPDATE soundtrack SET audio=?,state='已就绪',error='' WHERE delivery=?",
+                    (str(path.relative_to(queue.data)), delivery),
+                )
             return
     except PollInterrupted:
+        with queue.db() as db:
+            if queue._ended_in(db, delivery):
+                db.execute(
+                    "UPDATE soundtrack SET state='已结束',error='导演已结束制作' WHERE delivery=? AND state<>'已就绪'",
+                    (delivery,),
+                )
         return
     except Exception as exc:
         with queue.db() as db:
+            if queue._ended_in(db, delivery):
+                db.execute(
+                    "UPDATE soundtrack SET state='已结束',error='导演已结束制作' WHERE delivery=? AND state<>'已就绪'",
+                    (delivery,),
+                )
+                return
             r = db.execute(
                 "SELECT attempted,task FROM soundtrack WHERE delivery=?", (delivery,)
             ).fetchone()
@@ -223,9 +298,15 @@ def generate(queue, job, account):
 
 
 def advance(queue, db):
+    failed_rows = db.execute(
+        "SELECT * FROM soundtrack s WHERE state='云端失败' AND audio IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1))"
+    ).fetchall()
+    for row in failed_rows:
+        _auto_retry_cloud_failure(queue, db, row["delivery"], row["task"], row["error"] or "云端确认本次配乐生成失败")
     rows = db.execute(
         "SELECT * FROM soundtrack s WHERE state IN ('已就绪','精剪交接待恢复') AND handoff IS NULL AND NOT EXISTS "
-        "(SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND c.paused=1) AND NOT EXISTS "
+        "(SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1)) AND NOT EXISTS "
         "(SELECT 1 FROM media_retry r WHERE r.delivery=s.delivery AND r.segment='' AND r.until>?)", (time.time(),)
     ).fetchall()
     for row in rows:
@@ -242,6 +323,8 @@ def advance(queue, db):
 
 
 def prepare_handoff(queue, db, row):
+    if queue._ended_in(db, row["delivery"]):
+        return
     spec = json.loads(row["brief"])
     jobs = {
         r["segment"]: r["adopted"]

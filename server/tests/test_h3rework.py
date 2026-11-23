@@ -165,7 +165,7 @@ def test_second_append_uses_first_free_port_when_first_frame_missing(tmp_path, m
     monkeypatch.setattr(videosegment, "load_segment", lambda *_: (seg, {"grid": dict(kind="image")}, {}))
     monkeypatch.setattr(videoreview, "pick_source_time", lambda *_: None)
     monkeypatch.setattr(videoreview, "state_frame", lambda *_: dict(file="state.png", imageHash="B", sourceHash="B", seconds=1))
-    monkeypatch.setattr(h3rework, "compile_revision", lambda data, delivery, prompt, changes, bindings, directory:
+    monkeypatch.setattr(h3rework, "compile_revision", lambda data, delivery, prompt, changes, bindings, directory, **kwargs:
                         h3rework.apply_shot_edits(prompt, [dict(EDIT, after="The scooter passes <Picture 2>.")],
                                                  slots=[b["slot"] for b in bindings]))
     deps = [dict(source="A", slot=2, seconds=None, note="地面"), dict(source="B", slot=3, seconds=1, note="餐盘")]
@@ -453,3 +453,25 @@ def test_pending_expert_confirmation_resumes_without_rewriting_or_resubmitting(t
     assert roles==["create","expert","expert"]
     feed=messages(q,"d","package",dict(jobs=[dict(segment="SEG01",round=1)]))
     assert any(m["role"]=="专家" and "提示词确认 · 确认提交" in m["title"] for m in feed)
+
+
+def test_first_binding_attaches_exact_frame_and_h3_slot_on_both_attempts(tmp_path, monkeypatch):
+    from workbench.executors.base import ExecOutcome
+    from workbench.images import png_bytes
+    frame=tmp_path/'state.png'
+    frame.write_bytes(png_bytes(2,2,(30,50,70)))
+    seen=[]
+    class Writer:
+        reads_images=True
+        def start(self,req):
+            assert req.images==[frame] and req.images[0].read_bytes()==frame.read_bytes()
+            assert '附件 1 对应 H3 图号 <Picture 3>' in req.prompt
+            seen.append(req.attempt)
+            if req.attempt==1:
+                return ExecOutcome(True,structured=dict(edits=[EDIT]))
+            assert '缺少承接图引用 <Picture 3>' in req.prompt
+            return ExecOutcome(True,structured=dict(edits=[dict(EDIT,after='The scooter rolls toward the ramp in <Picture 3>.')]))
+    monkeypatch.setattr(videosegment,'episode_expert',lambda *_:(Writer(),{}, {},None))
+    result=h3rework.compile_revision(tmp_path,'d',ORIGINAL,[],[dict(slot=3,imageHash='fixture',note='沿斜坡继续')],
+                                     tmp_path,frame_paths={3:frame})
+    assert seen==[1,2] and 'ramp in <Picture 3>' in result

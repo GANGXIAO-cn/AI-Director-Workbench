@@ -195,3 +195,65 @@ def test_legacy_unlabelled_notes_use_an_exact_replacement(tmp_path):
     env.drain(job['runId'])
     revised=env.art(case['eid'],'prompts')['versions'][-1]
     assert revised['content']==dict(wb._continuous_version(base),notes='开场杯子见图5。第二段保留木门。')
+
+
+def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path):
+    env, case, _, _ = finishing_fixture(tmp_path)
+    wb, eid = env.wb, case['eid']
+    initial = wb.create_task(eid, 'prompts', '写两段', rebuild=True, prompt_images=False)
+    def create(req):
+        sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
+        return draft(req, segments=json.dumps({sid: {'txt': 'Shot 1: The dog pauses at '+sid+'.'}}))
+    env.codex.script = [create, create]
+    env.drain(initial['runId'])
+    base = env.art(eid, 'prompts')['versions'][-1]
+    job = wb.create_task(eid, 'prompts', '修改最后一个动作', base_version_id=base['id'], prompt_images=False)
+    def locate(req):
+        packet = sections(req.prompt)
+        assert set(json.loads(packet['segment_index'])) == {'G01', 'G02'}
+        assert not req.images and 'The dog pauses' not in req.prompt
+        return draft(req, segments='["G02"]')
+    env.codex.script = [locate, lambda req: ExecOutcome(False, error_class='timeout')]
+    env.drain(job['runId'])
+    retry = wb.retry_run(job['runId'])
+    def amend(req):
+        packet = sections(req.prompt)
+        assert set(json.loads(packet['base_version'])['segments']) == {'G02'}
+        assert set(json.loads(packet['prompt_scaffold'])) == {'G02'}
+        return draft(req, segments=json.dumps({'G02': {'txt':'Shot 1: The dog turns around.'}}))
+    env.codex.script = [amend]
+    env.drain(retry['runId'])
+    revised = env.art(eid, 'prompts')['versions'][-1]
+    assert revised['content']['segments']['G01'] == base['content']['segments']['G01']
+    assert 'The dog turns around.' in revised['content']['segments']['G02']['txt']
+
+
+def test_top_level_notes_reject_body_and_keep_legacy_segments(tmp_path):
+    env, case, _, vid = finishing_fixture(tmp_path)
+    wb = env.wb
+    original = wb._continuous_version(vid)
+    job = wb.create_task(case['eid'], 'prompts', '修正管理备注', base_version_id=vid, prompt_notes_only=True)
+    def wrong(req):
+        p = sections(req.prompt)
+        assert set(json.loads(p['base_version'])) == {'notes'}
+        assert not req.images and 'prompt_scaffold' not in p and 'segment_index' not in p
+        return draft(req, segments='{"G02":{"txt":"overwrite"}}', notes='错误回包')
+    env.codex.script = [wrong, lambda req: draft(req, notes='新备注')]
+    env.drain(job['runId'])
+    saved = env.art(case['eid'], 'prompts')['versions'][-1]
+    assert saved['content'] == dict(original, notes='新备注')
+
+
+def test_locator_can_keep_all_segments(tmp_path, monkeypatch):
+    env, case, cid, vid = finishing_fixture(tmp_path)
+    wb = env.wb
+    def locate(cid, kind, vid, instruction, material, validate, **kw):
+        assert validate({'segments':[]}) == [] and validate({'segments':['不存在']})
+        assert set(material['segments']) == {'G01', 'G02'}
+        return {'segments':[]}, None
+    monkeypatch.setattr(wb, '_continuous_bounded_json', locate)
+    assert wb._prompt_problem_segments(cid, vid, '没有具体内容问题') == set()
+    assert wb._prompt_problem_segments(cid, vid, 'G01：回复不是可解析的 JSON：Expecting value') == set()
+    assert wb._prompt_problem_segments(cid, vid, 'G01 回包 JSON 格式错误') == set()
+    assert wb._prompt_problem_segments(cid, vid, "G01：Expecting ',' delimiter: line 4") == set()
+    assert wb._prompt_problem_segments(cid, vid, 'G02 镜头方向写反') == {'G02'}

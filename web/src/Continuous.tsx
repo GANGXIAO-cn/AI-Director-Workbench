@@ -21,7 +21,12 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
   const channelNames:Record<string,string>={"openai-image-api":"OpenAI 图片 API"};
   const requestStates:Record<string,string>={succeeded:"已出图",submitted:"生成中",pending:"排队中",failed:"失败",unknown:"结果待核实",confirmed_not_executed:"确认未执行"};
   const switched=run?.cursor?.queue?.includes(run?.cursor?.runId)?run?.cursor?.formatSwitches?.[run?.cursor?.runId]:null;
-  const action=run?.cursor?.phase==="verify"?"核对并写入正式图文包":run?.cursor?.phase==="plan_review"?"分镜定稿独审":run?.cursor?.phase==="image_review"?"整集图片统一审核":run?.cursor?.phase==="image_fix"?"按整集审核意见修图":switched?(switched.from===switched.to?"原模型正在修正回包":`换 ${PROVIDER_LABEL[switched.to]??switched.to} 重试 · 正在生成`):run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind || "正在判断"):run?.cursor?.waitingRun?"正在生成，完成后自动继续":run?.cursor?.phase==="images"?`素材已采用 ${data.imageProgress?.adopted??progress?.current??0}/${data.imageProgress?.total??progress?.total??0} 项`:run?.cursor?.phase==="review"?`${stage}独立评审`:run?.cursor?.phase==="repair"?"返修":run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind==="素材用途匹配"?"正在匹配素材用途":run.cursor.judgmentKind || "正在判断"):"起草与检查";
+  const segProg=data.execution?.segmentProgress;
+  const segReview=data.execution?.purpose==="review";
+  const segAction=segProg && run?.state==="running" && ["draft","repair","review","plan_review"].includes(run?.cursor?.phase)
+    ? `${segReview?"分段独审":"分段进度"} ${segProg.done}/${segProg.total} 段 · ${segProg.done>=segProg.total?"正在汇总":(segReview?"正在审 ":"正在写 ")+segProg.current}`
+    : null;
+  const action=segAction || (run?.cursor?.phase==="verify"?"核对并写入正式图文包":run?.cursor?.phase==="plan_review"?"分镜定稿独审":run?.cursor?.phase==="image_review"?"整集图片统一审核":run?.cursor?.phase==="image_fix"?"按整集审核意见修图":switched?(switched.from===switched.to?"原模型正在修正回包":`换 ${PROVIDER_LABEL[switched.to]??switched.to} 重试 · 正在生成`):run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind || "正在判断"):run?.cursor?.waitingRun?"正在生成，完成后自动继续":run?.cursor?.phase==="images"?`素材已采用 ${data.imageProgress?.adopted??progress?.current??0}/${data.imageProgress?.total??progress?.total??0} 项`:run?.cursor?.phase==="review"?`${stage}独立评审`:run?.cursor?.phase==="repair"?"返修":run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind==="素材用途匹配"?"正在匹配素材用途":run.cursor.judgmentKind || "正在判断"):"起草与检查");
   // 实测 124：显示本步已用时间（阶段开始或最近一次恢复运行起算），不是从创建起的总时长。
   const since=run?Math.max(run.cursor?.stageStartedAt ?? 0, run.cursor?.resumedAt ?? 0) || run.created_at:0;
   const elapsed=run?Math.max(0,Math.floor(Date.now()/1000-since)):0;

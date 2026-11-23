@@ -46,7 +46,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
   const {go, active} = useProjectRoute();
   const continuous=useQuery<any>("continuous_view",{episode_id:view.episode.id});
   usePoll(active,()=>continuous.reload(),continuous.data?.run && !["done","cancelled"].includes(continuous.data.run.state)?1500:10000);
-  useEffect(()=>{if(continuous.data?.run)reload();},[continuous.data?.run?.updated_at]);
+  useEffect(()=>{if(continuous.data?.run)reload();},[continuous.data?.run?.updated_at, continuous.data?.execution?.segmentProgress?.done, continuous.data?.execution?.segmentProgress?.current]);
   // 实测 119：连续制作进行中，AI 从导演正在看的阶段推进到下一阶段时，页面跟着跳到新阶段；导演主动打开别的阶段则不打扰。
   const aiStage=continuous.data?.run?.state==="running"?continuous.data.run.cursor?.stage:undefined;
   const lastAiStage=useRef<string|undefined>(undefined);
@@ -89,7 +89,8 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
   const [impact, setImpact] = useState<any>(null);
   const act = useAction();
   useEffect(() => { try { sessionStorage.setItem(`draft:${view.episode.id}:${chatStage}`, text); } catch { /* ignore */ } }, [text]);
-  const draftV = focused ? (focused.id!==art.adopted_version_id ? focused : null) : art?.versions?.filter((v: any) => v.id !== art.adopted_version_id).slice(-1)[0];
+  const adoptedV = art?.versions?.find((v: any) => v.id === art.adopted_version_id);
+  const draftV = focused ? (focused.id!==art.adopted_version_id ? focused : null) : art?.versions?.filter((v: any) => v.id !== art.adopted_version_id && (!adoptedV || v.display_no > adoptedV.display_no)).slice(-1)[0];
   const focusV = focused ?? draftV;
   const basis = sel?.data.versionId ?? focused?.id ?? art?.adopted_version_id ?? focusV?.id;
   const baseVersion = art?.versions.find((v:any)=>v.id===basis);
@@ -197,7 +198,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
           <div key={r.id} className="mcard" data-chat-kind="progress">
             <ModelReply provider={r.provider} model={r.reported_model} requestedModel={r.requested_model} effort={r.reported_effort || r.requested_effort}><span className="tiny muted">任务进度</span></ModelReply>
             {/* 实测 118：进度卡固定为三行（说明+状态 / 计时 / 停止与提示），计时位数变化不再引起换行跳动。 */}
-            <div className="small run-progress-line"><span className="run-progress-text">{r.segmentProgress ? `已完成 ${Object.keys(r.segmentProgress.saved).length}/${r.segmentProgress.total} 段 · ${Object.keys(r.segmentProgress.saved).length===r.segmentProgress.total ? "正在汇总" : "正在写 "+r.segmentProgress.current}` : <>{PROVIDER_LABEL[r.provider] ?? r.provider} {r.status==="queued"?"等待执行：":"正在"}{r.purpose === "review" ? "独立审查（另开会话）" : r.purpose === "cold_read" ? "冷读" : r.purpose === "comparison" ? "对照审查" : "处理你的消息"}…</>}</span> <Tag tone="blue">{r.status==="queued"?"已排队":"执行中"}</Tag></div>
+            <div className="small run-progress-line"><span className="run-progress-text">{r.segmentProgress ? `已完成 ${Object.keys(r.segmentProgress.saved).length}/${r.segmentProgress.total} 段 · ${Object.keys(r.segmentProgress.saved).length===r.segmentProgress.total ? "正在汇总" : (r.purpose==="review" ? "正在审 " : "正在写 ")+r.segmentProgress.current}` : <>{PROVIDER_LABEL[r.provider] ?? r.provider} {r.status==="queued"?"等待执行：":"正在"}{r.purpose === "review" ? "独立审查（另开会话）" : r.purpose === "cold_read" ? "冷读" : r.purpose === "comparison" ? "对照审查" : "处理你的消息"}…</>}</span> <Tag tone="blue">{r.status==="queued"?"已排队":"执行中"}</Tag></div>
             <div className="small run-progress-timer"><RunTimer run={r}/></div>
             <div className="run-progress-stop"><button className="btn" onClick={() => act.run(async () => { await cmd("stop_run", { run_id: r.id }); reload(); })}>停止</button><span className="muted tiny">停止后保留已保存的部分；未返回的请求按任务状态恢复</span></div>
           </div>))}
@@ -286,7 +287,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
             return <div key={role} className="composer-model"
               onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setModelMenu(old=>old===role?null:old);}}
               onKeyDown={e=>{if(e.key==="Escape"){setModelMenu(null);e.currentTarget.querySelector("button")?.focus();}}}>
-              <button className="model-trigger" aria-expanded={modelMenu===role} title={[label,name,receiptHint].filter(Boolean).join(" · ")} onClick={()=>setModelMenu(modelMenu===role?null:role)}>
+              <button className="model-trigger" aria-expanded={modelMenu===role} title={["本集生效",label,name,receiptHint].filter(Boolean).join(" · ")} onClick={()=>setModelMenu(modelMenu===role?null:role)}>
                 <small>{label}</small><span>{name}</span><i aria-hidden="true">⌄</i>
               </button>
               {modelMenu===role && <div className="executor-panel">

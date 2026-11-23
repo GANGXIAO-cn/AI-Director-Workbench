@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS ai_decision(
   reverted_at REAL,
   created_at REAL NOT NULL);
 
+CREATE INDEX IF NOT EXISTS expert_ruling_version ON ai_decision(ref) WHERE kind='expert_judgment' AND reverted_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS import_extraction(
   import_id TEXT PRIMARY KEY REFERENCES import_record(id), method TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_provider(

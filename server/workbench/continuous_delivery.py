@@ -87,8 +87,13 @@ class ContinuousDelivery:
             self._continuous_adopt(cid,'prompts',final)
             return True
         if stage=='plan':
+            from .planwriting import mentioned_plan_segments
             art=self._continuous_art(eid,'plan')
-            self._continuous_create(cid,'plan','修复已有交付核验指出的问题，保留无关镜头及剧情：'+reason,base=art['adopted_version_id'])
+            cur_plan=self._continuous_version(art['adopted_version_id']) if art and art.get('adopted_version_id') else None
+            scoped=mentioned_plan_segments(cur_plan,reason)
+            total_segs=len(cur_plan.get('segments',[])) if isinstance(cur_plan,dict) else 0
+            self._continuous_create(cid,'plan','修复已有交付核验指出的问题，保留无关镜头及剧情：'+reason,base=art['adopted_version_id'],
+                                    plan_segments=scoped if scoped and total_segs and len(scoped)<total_segs else None)
             self._continuous_adopt(cid,'plan',self._continuous_art(eid,'plan')['versions'][-1]['id'])
             self._continuous_cursor(cid,promptCandidate=None,finishingReceipt=None)
             return self._continuous_finish_stages(cid)
@@ -158,11 +163,20 @@ class ContinuousDelivery:
                     if not owned:continue
                     stage=rec['stage']
                     review_needed=needs_manuscript_review(stage,skips_diagnosis=not any(r['stage']=='stress' for r in receipts))
-                    if (stage!='prompts' and not rec['ruling']) or (review_needed and not rec['review']):
-                        missing.append(stage)
+                    missing_review=review_needed and not (rec['review'] or rec.get('revisionAcceptance'))
+                    if (stage!='prompts' and not rec['ruling']) or missing_review:
+                        missing.append((stage,rec['version'],missing_review))
+            for stage,vid,needs_review in missing:
+                if needs_review:
+                    self._continuous_submit_review(cid,vid,f'{cid}:handoff-review:{vid}')
+                art=self._continuous_art(eid,stage)
+                if art['adopted_version_id']!=vid:
+                    from .continuous import UserChange
+                    raise UserChange()
+                version=next(v for v in art['versions'] if v['id']==vid)
+                self._stage_ruling(cid,stage,version,self.adoption_gate(vid))
             if missing:
-                self._continuous_update(cid,state='failed',reason='交付核验未通过，本版缺少独审或专家决定：'+'、'.join(missing))
-                return False
+                self._continuous_checkpoint(cid)
         result=self.deliver(eid,'full',f'{cid}:deliver:{cursor.get("deliveryRound",0)}')
         delivery=self.delivery_view(result['deliveryId'])
         # A resumed episode may already have its adopted publication copy from an older workbench.
@@ -171,6 +185,26 @@ class ContinuousDelivery:
         self._continuous_cursor(cid,stage='publish',phase='done',deliveryId=delivery['id'])
         self._continuous_update(cid,state='done',reason='发布文案与图文交付已完成，视频和配乐由后台接续，专家将自动选材精剪',choice=None)
         return True
+
+    def _publication_prompt_changes(self,eid,vid):
+        with connect(self.db_path) as db:
+            frozen=db.execute('SELECT basis FROM version_publish_basis WHERE version_id=?',(vid,)).fetchone()
+            current=self._publish_basis(db,eid)
+        prior=json.loads(frozen[0]) if frozen else {}
+        old_id=prior.get('versions',{}).get('prompts')
+        new_id=current['versions'].get('prompts')
+        if not old_id or not new_id:return None
+        before=self._continuous_version(old_id);after=self._continuous_version(new_id)
+        changed={}
+        for sid in sorted(before['segments'].keys() | after['segments'].keys()):
+            old=before['segments'].get(sid,{});new=after['segments'].get(sid,{})
+            fields={key:dict(before=old.get(key),after=new.get(key)) for key in sorted(old.keys() | new.keys())
+                    if old.get(key)!=new.get(key)}
+            if fields:changed[sid]=fields
+        other={key:dict(before=before.get(key),after=after.get(key)) for key in sorted(before.keys() | after.keys())
+               if key!='segments' and before.get(key)!=after.get(key)}
+        return dict(promptVersion=new_id,changedSegments=changed,otherChanges=other,
+                    currentSynopsis=current['synopsis'],musicBasisChanged=prior.get('segments')!=current['segments'])
 
     def _continuous_late_recheck(self,cid):
         from .decisions import _text_fields
@@ -181,11 +215,29 @@ class ContinuousDelivery:
             stage=impact['target_ref'][9:];art=self._continuous_art(eid,stage)
             if not art or not art['adopted_version_id']:continue
             vid=art['adopted_version_id'];content=self._continuous_version(vid)
-            if stage=='prompts':
+            changes=None
+            if (run.get('mode')!='fix' and stage=='publish' and impact['kind']=='workflow_change'
+                    and impact['source_ref'].startswith('prompts:')):
+                with connect(self.db_path) as db:
+                    if not db.execute("SELECT 1 FROM impact WHERE id=? AND state='pending'",(impact['id'],)).fetchone():continue
+                changes=self._publication_prompt_changes(eid,vid)
+            if changes is not None:
+                def check(answer):
+                    if (isinstance(answer,dict) and type(answer.get('needsRevision')) is bool
+                            and isinstance(answer.get('reason'),str) and answer['reason'].strip()
+                            and isinstance(answer.get('quote'),str) and answer['quote'].strip()
+                            and any(answer['quote'] in text for text in _text_fields(content))):return []
+                    return ['给出是否须改发布稿、具体理由和当前发布稿的逐字引文']
+                answer,_=self._continuous_bounded_json(cid,'提示词变动对发布稿的影响',vid,
+                    '对照发布稿采用时与当前提示词的实际差异，只判断发布文案和配乐对位是否仍成立。'
+                    '回复 {"needsRevision":true或false,"reason":"具体依据","quote":"当前发布稿中的逐字引文"}。',
+                    dict(publication=content,**changes),check,stage='publish')
+            elif stage=='prompts':
                 instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文","segments":["受影响段号"]}。不受影响则保留，不得凭空宣称已修复；如须修改，segments 仅列确实受影响的段号（只改备注可留空数组），禁止整批重写。\n'+dumps(dict(impact=impact,current=content,context=self._fix_context(eid)))
             else:
                 instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文"}。不受影响则保留，不得凭空宣称已修复。\n'+dumps(dict(impact=impact,current=content,context=self._fix_context(eid)))
-            answer=self._continuous_json(cid,stage,instruction,lambda a:isinstance(a,dict) and type(a.get('needsRevision')) is bool and isinstance(a.get('reason'),str) and bool(a['reason'].strip()) and isinstance(a.get('quote'),str) and bool(a['quote'].strip()) and any(a['quote'] in text for text in _text_fields(content)),base=vid)
+            if changes is None:
+                answer=self._continuous_json(cid,stage,instruction,lambda a:isinstance(a,dict) and type(a.get('needsRevision')) is bool and isinstance(a.get('reason'),str) and bool(a['reason'].strip()) and isinstance(a.get('quote'),str) and bool(a['quote'].strip()) and any(a['quote'] in text for text in _text_fields(content)),base=vid)
             self._continuous_checkpoint(cid)
             if answer['needsRevision']:
                 run=self._continuous_record(cid)
@@ -209,17 +261,28 @@ class ContinuousDelivery:
                         else:
                             top_notes_only=True
                     if not target_segments and not top_notes_only:
+                        # The expert quoted a top-level record (such as productionNoteResponses).
+                        # Route the quoted field itself, even in a fix run with older segment scope.
+                        fields = [key for key,value in content.items() if key != 'segments'
+                                  and any(answer['quote'] in text for text in _text_fields(value))]
+                        if fields:
+                            self._fix_stage(cid, stage, dict(instruction=answer['reason'], targets=fields,
+                                            segments=[], scenes=[], needKeys=[]))
+                            self._continuous_log(cid,stage,'choose_option',impact['id'],answer['reason'],dict(judgment=answer,versionId=vid))
+                            continue
                         target_segments=self._prompt_problem_segments(cid,vid,answer['reason'])
                 if run.get('mode')=='fix':
                     tasks=run['scope']
                     scoped_segments=sorted({s for t in tasks for s in t['segments']} | set(target_segments))
-                    if stage=='prompts' and target_segments:
+                    if stage=='prompts':
                         scoped_segments=sorted(set(target_segments))
-                    task=dict(type='other',stages=[stage],targets=[],segments=scoped_segments,scenes=sorted({s for t in tasks for s in t['scenes']}),mappedScenes=sorted({s for t in tasks for s in t.get('mappedScenes',[])}),needKeys=sorted({s for t in tasks for s in t['needKeys']}),instruction=run['cursor']['fixText']+'\n'+answer['reason'],reason=answer['reason'])
+                    if top_notes_only:
+                        scoped_segments = []
+                    task=dict(type='other',stages=[stage],targets=['notes'] if top_notes_only or notes_only else [],segments=scoped_segments,scenes=sorted({s for t in tasks for s in t['scenes']}),mappedScenes=sorted({s for t in tasks for s in t.get('mappedScenes',[])}),needKeys=sorted({s for t in tasks for s in t['needKeys']}),instruction=run['cursor']['fixText']+'\n'+answer['reason'],reason=answer['reason'])
                     self._fix_stage(cid,stage,task)
                 elif stage=='prompts':
                     if top_notes_only:
-                        self._continuous_create(cid,'prompts','仅修正顶层 notes 备注，不改动任何段正文：'+answer['reason'],base=vid,prompt_images=False)
+                        self._continuous_create(cid,'prompts','仅修正顶层 notes 备注，不改动任何段正文：'+answer['reason'],base=vid,prompt_images=False,prompt_notes_only=True)
                         revised=self._continuous_art(eid,'prompts')['versions'][-1]['id']
                     else:
                         revised=self._continuous_prompt_revision(cid,vid,target_segments,'根据核对结果修订受影响段：'+answer['reason'],notes_only=notes_only)

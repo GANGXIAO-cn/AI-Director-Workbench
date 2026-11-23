@@ -9,6 +9,8 @@ import sys
 
 def media_turn(proc, request):
     chunks = []
+    events = {}
+    denied = 0
     seq = 0
 
     def send(message):
@@ -16,7 +18,7 @@ def media_turn(proc, request):
         proc.stdin.flush()
 
     def call(method, params):
-        nonlocal seq
+        nonlocal seq, denied
         seq += 1
         send(dict(id=seq, method=method, params=params))
         for line in proc.stdout:
@@ -24,10 +26,13 @@ def media_turn(proc, request):
             if "method" in msg:
                 if msg["method"] == "session/update":
                     update = msg["params"]["update"]
-                    if update["sessionUpdate"] == "agent_message_chunk" and update["content"]["type"] == "text":
+                    name = update["sessionUpdate"]
+                    events[name] = events.get(name, 0) + 1
+                    if name == "agent_message_chunk" and update["content"]["type"] == "text":
                         chunks.append(update["content"]["text"])
                 elif "id" in msg:
                     if msg["method"] == "session/request_permission":
+                        denied += 1
                         send(dict(id=msg["id"], result={"outcome": {"outcome": "cancelled"}}))
                     else:
                         send(dict(id=msg["id"], error={"code": -32601, "message": "Unsupported client method"}))
@@ -56,9 +61,13 @@ def media_turn(proc, request):
         blocks.append(dict(type="image", mimeType=mimetypes.guess_type(path.name)[0] or "image/png",
                            data=base64.b64encode(path.read_bytes()).decode("ascii")))
     end = call("session/prompt", dict(sessionId=sid, prompt=blocks))
+    response = "".join(chunks)
+    if not response.strip():
+        return dict(status="ERROR", error_class="empty_response", response=response, session_id=sid,
+                    stopReason=end.get("stopReason"), deniedPermissions=denied, eventCounts=events)
     if end.get("stopReason") != "end_turn":
         raise ValueError(f"Antigravity ACP stopped: {end.get('stopReason')}")
-    return dict(status="SUCCESS", session_id=sid, response="".join(chunks))
+    return dict(status="SUCCESS", session_id=sid, response=response)
 
 
 if __name__ == "__main__":

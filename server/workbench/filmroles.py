@@ -10,6 +10,69 @@ def settings_key(episode_id, stage):
     return f"film-executors:{episode_id}:{stage}"
 
 
+def saved_roles(db, episode_id):
+    """Only explicitly changed roles supersede previously queued task selections."""
+    rec = db.execute("SELECT k.executor_plan, a.value FROM kickoff k JOIN app_setting a "
+                     "ON a.key='episode-role-scope:' || k.episode_id WHERE k.episode_id=?", (episode_id,)).fetchone()
+    if not rec:
+        return {}
+    plan = json.loads(rec[0])
+    return {role:plan[role] for role in json.loads(rec[1]) if role in plan}
+
+
+def save_role(db, episode_id, role, slot):
+    key = 'episode-role-scope:' + episode_id
+    updated = db.execute("UPDATE kickoff SET executor_plan=json_set(executor_plan,?,json(?)) WHERE episode_id=?",
+                         ('$.' + role, json.dumps(slot), episode_id))
+    if not updated.rowcount:
+        raise NotFound("本集尚未开工")
+    db.execute("INSERT INTO app_setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
+               "SET value=json_set(app_setting.value,?,1)", (key,json.dumps({role:1}),'$.' + role))
+    return slot
+
+
+def inherit_saved_roles(db):
+    """Recover the latest recorded director selection for installations with per-page settings."""
+    from .storage import canonical, sha256_bytes
+    records = {r[0]:(r[1],r[2]) for r in db.execute(
+        "SELECT payload_hash,created_at,rowid FROM command WHERE kind IN ('save_stage_executor','save_film_executor') ORDER BY created_at,rowid")}
+    choices = {}
+    candidates = {}
+
+    def consider(eid, role, slot, payload):
+        if role not in ("create", "review"):
+            return
+        candidates.setdefault((eid, role), {})[canonical(slot)] = slot
+        stamp = records.get(sha256_bytes(canonical(payload)))
+        if stamp and ((eid,role) not in choices or stamp > choices[eid,role][0]):
+            choices[eid,role] = (stamp,slot)
+
+    for eid,aid,role,raw in db.execute("SELECT s.episode_id,a.id,s.role,s.selection FROM stage_executor s "
+                                      "JOIN artifact a ON a.episode_id=s.episode_id AND a.stage=s.stage"):
+        slot = json.loads(raw)
+        consider(eid,role,slot,dict(artifact=aid,role=role,slot=slot))
+    for key,raw in db.execute("SELECT key,value FROM app_setting WHERE key LIKE 'film-executors:%'"):
+        _, eid, _ = key.split(':',2)
+        for role,slot in json.loads(raw).items():
+            if role in ('create','review'):
+                consider(eid,role,slot,[key,role,slot])
+    for (eid, role), alternatives in candidates.items():
+        if role in saved_roles(db, eid):
+            continue
+        kickoff = db.execute("SELECT executor_plan FROM kickoff WHERE episode_id=?", (eid,)).fetchone()
+        if not kickoff:
+            continue
+        if (eid, role) in choices:
+            slot = choices[eid, role][1]
+        elif len(alternatives) == 1:
+            slot = next(iter(alternatives.values()))
+        else:
+            # Old saves without receipts have no reliable cross-page ordering.
+            slot = json.loads(kickoff[0]).get(role)
+        if slot:
+            save_role(db, eid, role, slot)
+
+
 def selections(db, episode_id, stage):
     key = settings_key(episode_id, stage)
     kickoff = db.execute("SELECT executor_plan FROM kickoff WHERE episode_id=?", (episode_id,)).fetchone()
@@ -28,4 +91,4 @@ def selections(db, episode_id, stage):
                             "AND stage='prompts' AND role='create'", (episode_id,)).fetchone()
         if writer:
             result["create"] = json.loads(writer[0])
-    return {**result, **settings.get(key, {})}
+    return {**result, **settings.get(key, {}), **saved_roles(db, episode_id)}

@@ -66,6 +66,7 @@ def fetch_output(
             ]
             if len(outputs) != 1:
                 raise ValueError("未找到唯一的云端正式输出文件")
+            wait(0)
             phase = "下载"
             update(phase=phase)
             with hub.client.stream("GET", outputs[0]) as response:

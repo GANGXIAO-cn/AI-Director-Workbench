@@ -33,8 +33,31 @@ CREATE TABLE IF NOT EXISTS recovery(delivery TEXT,segment TEXT,round INTEGER,pha
 CREATE TABLE IF NOT EXISTS cooldown(name TEXT PRIMARY KEY, until REAL);
 CREATE TABLE IF NOT EXISTS media_retry(delivery TEXT,segment TEXT,round INTEGER,until REAL,attempts INTEGER,
  PRIMARY KEY(delivery,segment,round));
-CREATE TABLE IF NOT EXISTS episode_control(delivery TEXT PRIMARY KEY, paused INTEGER);
+CREATE TABLE IF NOT EXISTS episode_control(delivery TEXT PRIMARY KEY, paused INTEGER, ended INTEGER NOT NULL DEFAULT 0);
 """
+
+
+class _CancelWait:
+    """Wait helper that wakes on process stop or director-ended delivery."""
+
+    def __init__(self, queue, delivery):
+        self.queue = queue
+        self.delivery = delivery
+
+    def is_set(self):
+        return self.queue.stop.is_set() or self.queue.is_ended(self.delivery)
+
+    def wait(self, timeout=None):
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while not self.is_set():
+            remaining = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
+            if remaining <= 0:
+                return self.is_set()
+            if self.queue.stop.wait(remaining):
+                return True
+        return True
 
 
 def safe_id(name):
@@ -66,6 +89,9 @@ class VideoQueue:
         db.row_factory = sqlite3.Row
         try:
             db.executescript(SCHEMA + productionmusic.SCHEMA + videobudget.SCHEMA)
+            cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
+            if "ended" not in cols:
+                db.execute("ALTER TABLE episode_control ADD COLUMN ended INTEGER NOT NULL DEFAULT 0")
             db.execute("BEGIN IMMEDIATE")
             onlineworkflows.initialize(db)
             yield db
@@ -199,9 +225,11 @@ class VideoQueue:
                 "SELECT state,account,error,audio,handoff,task,attempted FROM soundtrack WHERE delivery=?",
                 (delivery,),
             ).fetchone()
-            pause = db.execute(
-                "SELECT paused FROM episode_control WHERE delivery=?", (delivery,)
+            control = db.execute(
+                "SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)
             ).fetchone()
+        paused = bool(control and control["paused"])
+        ended = bool(control and control["ended"])
         items = []
         for r in rows:
             item = dict(r)
@@ -215,12 +243,17 @@ class VideoQueue:
             current = self.directory(delivery, item["segment"], item["round"])
             item["cloud"] = timing(current)
             item["action"] = ""
-            if item["state"] in ("生成中", "审片中"):
-                item["action"] = production_steps.read_step(current).get("label", "")
-                if item["state"] == "生成中" and item["cloud"].get("task"):
-                    item["action"] = "工作台正在取回视频" if item["cloud"].get("phase") == "下载" else "H3 已接单，等候视频"
-                elif not item["action"]:
-                    item["action"] = "工作台正在准备本轮视频" if item["state"] == "生成中" else "视频已取回，等待审片"
+            if item["state"] == "已结束":
+                item["action"] = "导演已结束制作"
+            elif item["state"] in ("生成中", "审片中"):
+                if ended:
+                    item["action"] = "正在收束本轮在途任务"
+                else:
+                    item["action"] = production_steps.read_step(current).get("label", "")
+                    if item["state"] == "生成中" and item["cloud"].get("task"):
+                        item["action"] = "工作台正在取回视频" if item["cloud"].get("phase") == "下载" else "H3 已接单，等候视频"
+                    elif not item["action"]:
+                        item["action"] = "工作台正在准备本轮视频" if item["state"] == "生成中" else "视频已取回，等待审片"
             ledger = folder / "bindings.json"
             record = json.loads(ledger.read_bytes()) if ledger.is_file() else {}
             item["bindings"] = record.get("bindings", [])
@@ -259,7 +292,7 @@ class VideoQueue:
             cut["published"] = None
             if cut.get("state") == "已出片":
                 cut["state"] = "等待恢复成片文件"
-        return dict(jobs=items, cut=cut, budget=budget, accounts=accounts, paused=bool(pause and pause[0]), music=music)
+        return dict(jobs=items, cut=cut, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
 
     def segments(self, delivery):
         safe_id(delivery)
@@ -301,7 +334,12 @@ class VideoQueue:
         if not items or len({i["segment"] for i in items}) != len(items):
             raise ValueError("请选择要排队的分段")
         with self.db() as db:
-            if respect_pause and db.execute("SELECT 1 FROM episode_control WHERE delivery=? AND paused=1",(delivery,)).fetchone():
+            ctrl = db.execute("SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+            if ctrl and ctrl["ended"]:
+                if respect_pause:
+                    raise PollInterrupted()
+                raise ValueError("本集制作已结束，无法再次派发")
+            if respect_pause and ctrl and ctrl["paused"]:
                 raise PollInterrupted()
             self.register_old_deliveries(db)
             videobudget.register(self, db, delivery, slots)
@@ -473,17 +511,88 @@ class VideoQueue:
                 raise ValueError("请在当前生成和审片结束后采用")
         self.wake.set()
 
+    def is_ended(self, delivery):
+        path = self.root / "queue.sqlite"
+        if not path.is_file():
+            return False
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
+            if "ended" not in cols:
+                return False
+            return bool(db.execute("SELECT 1 FROM episode_control WHERE delivery=? AND ended=1", (delivery,)).fetchone())
+
+    def stop_signal(self, delivery):
+        return _CancelWait(self, delivery)
+
     def pause(self, delivery, value):
+        safe_id(delivery)
         with self.db() as db:
+            ctrl = db.execute("SELECT ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+            if ctrl and ctrl["ended"]:
+                if not value:
+                    raise ValueError("本集制作已结束，无法继续派发")
+                return
             db.execute(
-                "INSERT OR REPLACE INTO episode_control VALUES(?,?)",
+                "INSERT INTO episode_control(delivery,paused,ended) VALUES(?,?,0) "
+                "ON CONFLICT(delivery) DO UPDATE SET paused=excluded.paused",
                 (delivery, int(value)),
             )
+        self.wake.set()
+
+    def end(self, delivery):
+        safe_id(delivery)
+        with self.db() as db:
+            db.execute(
+                "INSERT INTO episode_control(delivery,paused,ended) VALUES(?,1,1) "
+                "ON CONFLICT(delivery) DO UPDATE SET paused=1,ended=1",
+                (delivery,),
+            )
+            db.execute("DELETE FROM media_retry WHERE delivery=?", (delivery,))
+            self.running = {k: v for k, v in self.running.items() if v.is_alive()}
+            for row in db.execute("SELECT segment,state FROM job WHERE delivery=?", (delivery,)).fetchall():
+                if row["state"] in ("已采用", "已出片待选剪", "已止损", "已结束"):
+                    continue
+                if (delivery, row["segment"]) in self.running:
+                    continue
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=?",
+                    (delivery, row["segment"]),
+                )
+            music = db.execute(
+                "SELECT state,handoff FROM soundtrack WHERE delivery=?", (delivery,)
+            ).fetchone()
+            if music and music["state"] not in ("已就绪", "已结束") and (delivery, None) not in self.running:
+                db.execute(
+                    "UPDATE soundtrack SET state='已结束',error='导演已结束制作' WHERE delivery=?",
+                    (delivery,),
+                )
+            if music and music["handoff"]:
+                folder = (self.data / music["handoff"]).parent
+                receipt = filmedit.status(folder)
+                if receipt and receipt.get("state") not in ("已出片", "已结束"):
+                    write_atomic(
+                        folder / "render.json",
+                        canonical(
+                            dict(
+                                receipt,
+                                state="已结束",
+                                endedAt=time.time(),
+                                action="已结束制作",
+                                retryAt=0,
+                            )
+                        ),
+                    )
         self.wake.set()
 
     def update(self, job, state, **fields):
         updates = {"state": state, **fields}
         with self.db() as db:
+            if self._ended_in(db, job["delivery"]):
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                    (job["delivery"], job["segment"]),
+                )
+                return
             db.execute(
                 "UPDATE job SET "
                 + ", ".join(k + "=?" for k in updates)
@@ -499,7 +608,13 @@ class VideoQueue:
             paused = {
                 r[0]
                 for r in db.execute(
-                    "SELECT delivery FROM episode_control WHERE paused=1"
+                    "SELECT delivery FROM episode_control WHERE paused=1 OR ended=1"
+                )
+            }
+            ended = {
+                r[0]
+                for r in db.execute(
+                    "SELECT delivery FROM episode_control WHERE ended=1"
                 )
             }
             for job in jobs:
@@ -514,7 +629,7 @@ class VideoQueue:
                 if j["state"] in ("已止损", "承接受阻")
             }
             for j in jobs:
-                if j["state"] != "排队中":
+                if j["state"] != "排队中" or j["delivery"] in ended:
                     continue
                 blocked = [
                     d["source"]
@@ -669,8 +784,22 @@ class VideoQueue:
         later = list(slots)[list(slots).index(segment) + 1 :]
         return {s: dict(references=slots[s], planned=targets[s]) for s in later if s in targets}
 
+    @staticmethod
+    def _ended_in(db, delivery):
+        return bool(
+            db.execute(
+                "SELECT 1 FROM episode_control WHERE delivery=? AND ended=1", (delivery,)
+            ).fetchone()
+        )
+
     def defer_media(self,job,state,error):
         with self.db() as db:
+            if self._ended_in(db, job["delivery"]):
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                    (job["delivery"], job["segment"]),
+                )
+                return
             key=(job["delivery"],job["segment"],job["round"])
             prior=db.execute("SELECT attempts FROM media_retry WHERE delivery=? AND segment=? AND round=?",key).fetchone()
             tries=prior[0]+1 if prior else 1
@@ -717,6 +846,12 @@ class VideoQueue:
             chosen.update(decision="采用并附剪点",cutAdvice=verdict["reason"])
             write_atomic(path,canonical(dict(report,visualReview=chosen,limitDecision=verdict)))
         with self.db() as db:
+            if self._ended_in(db, delivery):
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                    (delivery, segment),
+                )
+                return
             db.execute("UPDATE job SET state=?,adopted=?,error=? WHERE delivery=? AND segment=? AND round=?",
                        ("已采用" if usable else "已止损",str(folder.relative_to(self.data)) if usable else None,
                         reason+" · "+verdict["reason"],delivery,segment,job["round"]))
@@ -724,6 +859,12 @@ class VideoQueue:
     def finish(self, job, out, review, future):
         delivery, segment = job["delivery"], job["segment"]
         with self.db() as db:
+            if self._ended_in(db, delivery):
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                    (delivery, segment),
+                )
+                return
             for suggestion in sorted(review.get("carryForward", []), key=lambda d: d["slot"]):
                 target = suggestion["target"]
                 if (
@@ -770,7 +911,13 @@ class VideoQueue:
         path = self.root / "queue.sqlite"
         if path.is_file():
             with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                if db.execute("SELECT 1 FROM episode_control WHERE delivery=? AND paused=1", (delivery,)).fetchone():
+                cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
+                query = (
+                    "SELECT 1 FROM episode_control WHERE delivery=? AND (paused=1 OR ended=1)"
+                    if "ended" in cols
+                    else "SELECT 1 FROM episode_control WHERE delivery=? AND paused=1"
+                )
+                if db.execute(query, (delivery,)).fetchone():
                     raise PollInterrupted()
 
     def execute(self, job, account, deps, sources):
@@ -803,10 +950,16 @@ class VideoQueue:
                     account,
                     workflow=job["workflow"],
                     prepared=prepared,
-                    stop=self.stop,
+                    stop=self.stop_signal(delivery),
                 )
                 with self.db() as db:
                     videobudget.mark(db,delivery,segment,job["round"],"success")
+                    if self._ended_in(db, delivery):
+                        db.execute(
+                            "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                            (delivery, segment),
+                        )
+                        return
                     production_steps.save_step(out, "视频已取回，等待独立评审")
                     db.execute("UPDATE job SET state='审片中' WHERE delivery=? AND segment=?", (delivery,segment))
             images, continuity = [], []
@@ -828,6 +981,12 @@ class VideoQueue:
                 changes = json.loads(job["changes"])
                 next_round = job["round"] + 1
                 with self.db() as db:
+                    if self._ended_in(db, delivery):
+                        db.execute(
+                            "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                            (delivery, segment),
+                        )
+                        return
                     reason = (
                         "专家未给出可执行的局部修改"
                         if not review["localChange"].strip()
@@ -857,10 +1016,22 @@ class VideoQueue:
             downloaded=receipt.is_file() and json.loads(receipt.read_bytes()).get("status")=="downloaded"
             self.defer_media(job,"审片中" if downloaded else "排队中",exc)
         except PollInterrupted:
+            with self.db() as db:
+                if self._ended_in(db, delivery):
+                    db.execute(
+                        "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                        (delivery, segment),
+                    )
             return
         except videosegment.CloudCapacity:
             with self.db() as db:
                 videobudget.mark(db,delivery,segment,job["round"],"failed")
+                if self._ended_in(db, delivery):
+                    db.execute(
+                        "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                        (delivery, segment),
+                    )
+                    return
                 for a in db.execute(
                     "SELECT name FROM account WHERE name=? OR (pool<>'' AND pool=?)",
                     (account["name"], account["pool"]),
@@ -900,6 +1071,12 @@ class VideoQueue:
                 known_failure = status in ("rejected", "cloud_failed") or status is None or status in ("capacity","retry_ready")
                 if known_failure:
                     videobudget.mark(db,delivery,segment,job["round"],"failed")
+                if self._ended_in(db, delivery):
+                    db.execute(
+                        "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                        (delivery, segment),
+                    )
+                    return
                 if status == "cloud_failed" and not (out/"failed-submission.json").exists():
                     # A confirmed failure can retry this creative round once. Keep the cloud receipt.
                     videosegment.reset_failed(out)
@@ -921,6 +1098,8 @@ class VideoQueue:
 
     def retry(self, delivery, segment):
         with self.db() as db:
+            if self._ended_in(db, delivery):
+                raise ValueError("本集制作已结束，无法恢复原任务")
             row = db.execute(
                 "SELECT * FROM job WHERE delivery=? AND segment=?", (delivery, segment)
             ).fetchone()

@@ -34,10 +34,7 @@ class ProgressExpert:
         with transaction(self.db_path) as db:
             def save():
                 self._episode_in(db, episode_id)
-                db.execute("INSERT INTO app_setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
-                           "SET value=json_set(app_setting.value,?,json(?))",
-                           (key, dumps({role: slot}), "$." + role, dumps(slot)))
-                return slot
+                return filmroles.save_role(db,episode_id,role,slot)
             return self._command(db, command_id, "save_film_executor", [key, role, slot], save)
 
     def executor_defaults(self):
@@ -65,10 +62,8 @@ class ProgressExpert:
         self.validate_selection(provider, model, effort)
         with transaction(self.db_path) as db:
             def save():
-                rec = row(db, 'SELECT executor_plan FROM kickoff WHERE episode_id=?', episode_id)
-                plan = json.loads(rec['executor_plan']); plan['expert'] = dict(provider=provider, model=model, effort=effort)
-                db.execute('UPDATE kickoff SET executor_plan=? WHERE episode_id=?', (dumps(plan), episode_id))
-                return plan['expert']
+                from .filmroles import save_role
+                return save_role(db, episode_id, 'expert', dict(provider=provider,model=model,effort=effort))
             return self._command(db, command_id, 'episode_expert', [episode_id,provider,model,effort], save)
 
     def _material_issue(self, cid, need, assessment=None, text='', state='provisional'):
@@ -162,6 +157,7 @@ class ProgressExpert:
                 'summary 用白话说明发生什么、试过什么和下一步；不宣称问题已解决。以下是资料：\n'+dumps(evidence))
         answer=None; error=''
         for attempt in range(2):
+            slot=self.episode_expert(need["episode_id"])
             rid=new_id(); actual=None; connection=slot
             try:
                 connection=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))

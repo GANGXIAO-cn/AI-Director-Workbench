@@ -211,17 +211,48 @@ def test_pause_while_waiting_prevents_auto_wake(tmp_path):
     assert wb._run_continuous(cid)['state']=='paused'
 
 
-def test_exhausted_format_error_dispatches_repair_without_manual_resume(tmp_path):
-    from workbench.continuous import UserChange
+def test_repeated_invalid_json_resumes_original_task_with_previous_reply(tmp_path):
+    from workbench.executors.fake import draft
+    env=Env(tmp_path);case=env.full_episode(deliver=False);wb=env.wb
+    eid=case['eid'];base=case['prompts'];cid=run_record(env,eid)
+    job=wb.create_task(eid,'prompts','提交当前分镜对应的提示词和备注',base_version_id=base,prompt_images=False)
+    rid=job['runId']
+    wb._continuous_cursor(cid,stage='prompts',queue=[rid],ownedRuns=[rid])
+    fail(wb,rid)
+    bad='保留这段原稿 "unclosed'
+    def invalid(req):
+        (req.workdir.parent / f'raw-response-{req.attempt}.txt').write_text(bad)
+        return ExecOutcome(False,error_class='schema',diagnostic='Expecting value')
+    for attempt in range(4):
+        env.codex.script=[invalid,invalid]
+        with pytest.raises(Halt):wb._continuous_execute(cid)
+        state=wb._continuous_record(cid)
+        assert state['state']=='waiting_external' and not state['cursor'].get('nextRepair')
+        assert len(state['cursor']['queue'])==1
+        assert wb.changed_continuous_runs(now=wb.clock()+61*(attempt+1))==[cid]
+    env.codex.script=[lambda req:draft(req,notes='补正后的备注')]
+    wb._continuous_execute(cid)
+    assert json.dumps(bad,ensure_ascii=False) in env.codex.calls[-1].prompt
+    cursor=wb._continuous_record(cid)['cursor']
+    with env.db() as db:
+        attempts=db.execute('SELECT id,task_id,base_version_id FROM run WHERE task_id=?',(job['taskId'],)).fetchall()
+        assert {r['id'] for r in attempts}==set(cursor['ownedRuns'])
+        assert all(r['base_version_id']==base for r in attempts)
+        reply=json.loads(db.execute('SELECT content FROM version WHERE source_run_id=?',(cursor['runId'],)).fetchone()[0])
+    assert reply['notes']=='补正后的备注' and reply['segments']==wb._continuous_version(base)['segments']
+    assert not cursor['queue'] and env.art(eid,'prompts')['adopted_version_id']==base
+
+
+def test_saved_format_failure_resumes_task_without_dispatching_content_repair(tmp_path,monkeypatch):
     env,eid,cid,rid=make_run(tmp_path);wb=env.wb
-    wb.executors={'codex':env.codex}
-    wb._continuous_cursor(cid,stage='story')
-    fail(wb,rid,'回包两次不符合契约')
-    env.codex.script=[lambda req:ExecOutcome(False,error_class='schema')]*2
-    with pytest.raises(UserChange):wb._continuous_execute(cid)
-    run=wb._continuous_record(cid)
-    assert run['state']=='running' and run['choice'] is None
-    assert run['cursor']['nextRepair']['method']=='patch' and not run['cursor']['queue']
+    fail(wb,rid)
+    reason='本轮已重试过一次（codex），仍未通过：schema'
+    wb._continuous_cursor(cid,queue=[],formatRound=1,nextRepair=dict(stage='story',method='patch',reason=reason))
+    def unexpected(*args,**kwargs):pytest.fail('旧进度不应派发稿件返修')
+    monkeypatch.setattr(wb,'_continuous_create',unexpected)
+    wb._expert_repair_step(cid)
+    assert not wb._continuous_record(cid)['cursor'].get('nextRepair')
+    with env.db() as db:assert db.execute('SELECT count(DISTINCT task_id) FROM run').fetchone()[0]==1
 
 
 def test_failed_contract_saves_failed_result_json(tmp_path):
@@ -231,3 +262,27 @@ def test_failed_contract_saves_failed_result_json(tmp_path):
     wb.execute_run(rid)
     saved=wb.store.run_dir(rid)/'failed-result.json'
     assert saved.is_file() and '缺梗概' in saved.read_text(encoding='utf-8')
+
+
+def test_saved_legacy_prompt_reply_repairs_actual_response_without_new_scope(tmp_path):
+    from workbench.executors.fake import draft, sections
+    env=Env(tmp_path); case=env.full_episode(deliver=False); wb=env.wb
+    job=wb.create_task(case['eid'],'prompts','修改备注',base_version_id=case['prompts'],prompt_images=False)
+    with transaction(wb.db_path) as db:
+        previous = db.execute('SELECT * FROM run WHERE id=?',(job['runId'],)).fetchone()
+        header, entries = wb._snapshot_parts(previous)
+        header.pop('promptRevisionIndex')
+        legacy = wb._enqueue_snapshot(db, header, entries, False)
+    fail(wb,legacy)
+    bad = '{"notes":"新备注"'
+    (wb.store.run_dir(legacy) / 'raw-response-2.txt').write_text(bad)
+    retried = wb.retry_run(legacy, command_id='legacy:format-switch:retry')
+    def repair(req):
+        packet = sections(req.prompt)
+        assert 'segment_index' not in packet and 'prompt_scaffold' not in packet and 'base_version' not in packet
+        assert json.dumps(bad,ensure_ascii=False) in packet['format_repair_source']
+        return draft(req, notes='新备注')
+    env.codex.script = [repair]
+    env.drain(retried['runId'])
+    saved = env.art(case['eid'], 'prompts')['versions'][-1]
+    assert saved['content'] == dict(wb._continuous_version(case['prompts']), notes='新备注')

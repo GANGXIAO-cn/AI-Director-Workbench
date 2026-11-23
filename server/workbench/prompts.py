@@ -182,7 +182,8 @@ def review_trailer(required_keys, stage="story") -> str:
     if stage == "prompts":
         return "遍次：prompts\n整集一次审阅。逐段对照分镜、引用图、对白、画面文字和动作方向，observations 每个实际段号至少一条。objectId 为段号。意见写明涉及的镜号、原句和修订依据。"
     if stage == "plan":
-        return (f"遍次：plan\n"
+        from .revisionreview import PLAN_THRESHOLD
+        return (PLAN_THRESHOLD + f"遍次：plan\n"
                 "observations记录分镜实际观察，"
                 "objectId填段号或窗口编号；issues定位具体原句和影响。"
                 "仅违反已提供设定时填写settingId，其他为null。不要补造故事审核的逐条编号观察。"

@@ -55,6 +55,11 @@ def classify(text: str) -> str:
     return "unknown"
 
 
+def antigravity_quota_notice(reply):
+    return isinstance(reply, str) and bool(re.match(
+        r"^\s*(?:⚠\ufe0f?\s*)?Individual quota reached(?:[.!]|$)", reply, re.I))
+
+
 def resets_at(text: str):
     match = re.search(r"resets?\s+(?:at\s+)?([^\n\"|.]{2,40})", text, re.I)
     if match:
@@ -212,7 +217,8 @@ class CodexExecutor(CliExecutor):
         if not binary:
             return ExecOutcome(ok=False, error_class="unavailable", diagnostic="codex not found")
         schema_path = req.workdir.parent.resolve() / "output-schema.json"
-        schema_path.write_text(json.dumps(req.schema, ensure_ascii=False))
+        if req.schema is not None:
+            schema_path.write_text(json.dumps(req.schema, ensure_ascii=False))
         opts = []
         if req.model:
             opts += ["--model", req.model]
@@ -224,7 +230,7 @@ class CodexExecutor(CliExecutor):
                 "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
                 "--disable", "multi_agent", "--disable", "skill_search", "-c", 'web_search="disabled"',
                 *[a for p in req.images for a in ("--image", str(Path(p).resolve()))],
-                "--output-schema", str(schema_path), "-"]
+                *(["--output-schema", str(schema_path)] if req.schema is not None else []), "-"]
         # Keep discovery outside both the operator's profile and the project checkout.
         # Only the login file is shared. Never copy its contents into a project or run receipt.
         env = launch_env(self.name, req.connection)
@@ -397,8 +403,10 @@ class AntigravityExecutor(CliExecutor):
         if req.schema is not None:
             args += ["--json-schema", json.dumps(req.schema, ensure_ascii=False)]
         stdin = ""
-        independent = req.purpose in ("review", "cold_read", "comparison", "image_assess")
-        use_acp = bool(req.images) or independent
+        independent = req.independent_review or req.purpose in ("review", "cold_read", "comparison", "image_assess")
+        # Pass large UTF-8 payloads through the ACP pipe instead of a command-line argument.
+        argument_bytes = sum(len(arg.encode("utf-8")) + 1 for arg in [*args, req.prompt])
+        use_acp = bool(req.images) or independent or argument_bytes >= 64 * 1024 or bool(req.schema and "anyOf" in req.schema)
         if use_acp:
             prompt = req.prompt
             if req.schema:
@@ -409,6 +417,10 @@ class AntigravityExecutor(CliExecutor):
             args += ["-p", req.prompt]
         rc, out, err = invoke(args, req.workdir, stdin, req.timeout, req.run_id, extra_env=launch_env(self.name,req.connection))
         base = dict(executable=str(binary), isolation=dict(session=req.session_mode, sandbox="on"))
+        clipped = re.search(r"<truncated\s+[\d,]+\s+bytes>", out + "\n" + err, re.IGNORECASE)
+        if clipped and clipped[0] not in req.prompt:
+            return ExecOutcome(ok=False, error_class="truncated_response",
+                               diagnostic="Antigravity 返回了截断标记 " + clipped[0], **base)
         try:
             receipt = json.loads(out)
         except ValueError:
@@ -417,6 +429,18 @@ class AntigravityExecutor(CliExecutor):
                                quota_resets_at=resets_at(text), **base)
         if isinstance(receipt.get("response"), str):
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(receipt["response"], encoding="utf-8")
+            if not isinstance(receipt.get("structured_output"), dict) and antigravity_quota_notice(receipt["response"]):
+                notice = receipt["response"].strip()
+                return ExecOutcome(ok=False, error_class="quota", diagnostic=redact(notice),
+                                   quota_resets_at=resets_at(notice), **base)
+        if receipt.get("error_class") == "empty_response" or (receipt.get("status") == "SUCCESS"
+                and not isinstance(receipt.get("structured_output"), dict) and isinstance(receipt.get("response", ""), str)
+                and not (receipt.get("response") or "").strip()):
+            detail = {key:receipt[key] for key in ("stopReason","deniedPermissions","eventCounts") if key in receipt}
+            diagnostic = "Antigravity 未返回正文。" + json.dumps(detail,ensure_ascii=False)
+            with (req.workdir.parent / "empty-responses.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(dict(run=req.run_id,attempt=req.attempt,**detail),ensure_ascii=False) + "\n")
+            return ExecOutcome(ok=False,error_class="empty_response",diagnostic=diagnostic,**base)
         if (req.schema is None or use_acp) and receipt.get("status") == "SUCCESS":
             response = receipt.get("response")
             if not isinstance(response, str):

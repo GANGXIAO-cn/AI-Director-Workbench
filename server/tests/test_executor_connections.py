@@ -142,6 +142,22 @@ def test_antigravity_document_response(tmp_path, monkeypatch, response, ok, diag
     assert (tmp_path / 'raw-response-1.txt').read_text() == response
 
 
+def test_antigravity_review_quota_notice_in_success_receipt(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from workbench.executors import cli
+    from workbench.executors.base import ExecRequest
+    adapter = cli.AntigravityExecutor()
+    monkeypatch.setattr(adapter, 'binary', lambda: Path('/test/executable'))
+    notice = '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h46m9s.\n'
+    monkeypatch.setattr(cli, 'invoke', lambda *a, **kw: (0, json.dumps(dict(status='SUCCESS', response=notice)), ''))
+    work = tmp_path / 'work'
+    work.mkdir()
+    result = adapter.start(ExecRequest('fixture', 'review', 'review', 'test', {}, 'ephemeral', work))
+    assert not result.ok and result.error_class == 'quota'
+    assert result.quota_resets_at == 'in 1h46m9s'
+
+
 def test_antigravity_structured_output_keeps_priority(tmp_path, monkeypatch):
     import json
     from pathlib import Path
@@ -156,3 +172,98 @@ def test_antigravity_structured_output_keeps_priority(tmp_path, monkeypatch):
     work = tmp_path / 'work'
     work.mkdir()
     assert adapter.start(ExecRequest('fixture','create','draft','test',{},'new',work)).structured == {'ok':1}
+
+
+@pytest.mark.parametrize("with_image,independent", [(False,True),(True,True),(False,False)])
+def test_antigravity_acp_preserves_input_and_session_flags(tmp_path, with_image, independent):
+    import json
+    import sys
+    from workbench.executors.base import ExecRequest
+    from workbench.executors.cli import AntigravityExecutor
+
+    # The real bridge starts a local stand-in; capture the child's actual
+    # flags and ACP messages without contacting the provider.
+    binary = tmp_path / "agy"
+    binary.write_text(f"#!{sys.executable}\n" + """import json, sys
+from pathlib import Path
+Path("argv.json").write_text(json.dumps(sys.argv[1:]))
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialize":
+        result = {"agentCapabilities":{"promptCapabilities":{"image":True}}}
+    elif method == "session/new":
+        assert msg["params"]["mcpServers"] == []
+        result = {"sessionId":"isolated-test"}
+    elif method == "session/prompt":
+        blocks = msg["params"]["prompt"]
+        Path("received.txt").write_text(blocks[0]["text"], encoding="utf-8")
+        update = {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":json.dumps({"blocks":[b["type"] for b in blocks]})}}
+        print(json.dumps({"method":"session/update","params":{"update":update}}), flush=True)
+        result = {"stopReason":"end_turn"}
+    else:
+        raise ValueError(method)
+    print(json.dumps({"id":msg["id"],"result":result}), flush=True)
+""")
+    binary.chmod(0o700)
+    work = tmp_path / "work"
+    work.mkdir()
+    images = []
+    if with_image:
+        from workbench.images import png_bytes
+        face = work / "reference.png"
+        face.write_bytes(png_bytes(2, 2, (0, 0, 0)))
+        images.append(face)
+    prompt = "复看接点" if independent else "首镜\n" + "中" * 68000 + "\n末镜"
+    req = ExecRequest("test", "revise", "draft", prompt, {}, "ephemeral" if independent else "new", work,
+                      independent_review=independent, images=images)
+    outcome = AntigravityExecutor(str(binary)).start(req)
+    assert outcome.ok and outcome.session_id == "isolated-test"
+    assert outcome.structured["blocks"] == (["text", "image"] if with_image else ["text"])
+    flags = json.loads((work / "argv.json").read_text())
+    assert ("--process-per-session" in flags) == independent
+    assert ("--include-default-customizations=false" in flags) == independent
+    assert (work / "received.txt").read_text(encoding="utf-8") == prompt
+
+
+def test_empty_video_acp_reply_records_transport_diagnostics(tmp_path,monkeypatch):
+    import io,json
+    from types import SimpleNamespace
+    from workbench.executors import cli,agy_media
+    from workbench.executors.base import ExecRequest
+    events=[{'id':1,'result':{'agentCapabilities':{}}},{'id':2,'result':{'sessionId':'empty'}},
+            {'method':'session/request_permission','id':33},{'method':'session/update','params':{'update':{'sessionUpdate':'tool_call'}}},
+            {'id':3,'result':{'stopReason':'end_turn'}}]
+    stream=SimpleNamespace(stdin=io.StringIO(),stdout=io.StringIO('\n'.join(map(json.dumps,events))))
+    receipt=agy_media.media_turn(stream,{'images':[],'prompt':'审已有视频'})
+    assert receipt['error_class']=='empty_response' and receipt['deniedPermissions']==1
+    adapter=cli.AntigravityExecutor()
+    monkeypatch.setattr(adapter,'binary',lambda:tmp_path/'agy')
+    def invoke(args,cwd,stdin,*unused,**kwargs):
+        assert json.loads(stdin)['independent']
+        return 0,json.dumps(receipt),''
+    monkeypatch.setattr(cli,'invoke',invoke)
+    work=tmp_path/'work';work.mkdir()
+    out=adapter.start(ExecRequest('seg06','video_review','review','审片',{},'ephemeral',work,independent_review=True))
+    assert not out.ok and out.error_class=='empty_response' and 'end_turn' in out.diagnostic
+    assert json.loads((tmp_path/'empty-responses.jsonl').read_text())['eventCounts']=={'tool_call':1}
+
+
+def test_long_utf8_uses_acp_and_truncation_never_becomes_content(tmp_path, monkeypatch):
+    import json
+    from workbench.executors import cli
+    from workbench.executors.base import ExecRequest
+
+    prompt = "逐镜对照" * 7000 + "尾部标记"
+    executor = cli.AntigravityExecutor()
+    monkeypatch.setattr(executor, 'binary', lambda: tmp_path/'agy')
+
+    def clipped(args, cwd, stdin, *unused, **kwargs):
+        assert '-p' not in args and json.loads(stdin)['prompt'] == prompt
+        body = json.dumps({'reply': '部分正文<truncated 73000 bytes>'})
+        return 0, json.dumps({'status': 'SUCCESS', 'response': body}), ''
+
+    monkeypatch.setattr(cli, 'invoke', clipped)
+    req = ExecRequest('long', 'revise', 'draft', prompt, None, 'new', tmp_path)
+    outcome = executor.start(req)
+    assert not outcome.ok and outcome.error_class == 'truncated_response'

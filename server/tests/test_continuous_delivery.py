@@ -21,6 +21,21 @@ def test_delivery_completes_without_preview_confirmation(tmp_path):
     assert not wb.delivery_view(did)['packages']
 
 
+def test_delivery_recovers_missing_expert_decision_for_current_plan(tmp_path):
+    env,case,cid=fixture(tmp_path)
+    wb,eid=env.wb,case['eid']
+    plan=env.art(eid,'plan')['adopted_version_id']
+    with env.db() as db:
+        adoption=db.execute('SELECT id FROM adoption WHERE version_id=?',(plan,)).fetchone()[0]
+    wb._continuous_log(cid,'plan','adopt',adoption,'旧版采用回执',dict(versionId=plan))
+    wb._continuous_cursor(cid,roleProtocol=True)
+    assert wb._continuous_delivery(cid)
+    with env.db() as db:
+        rec=next(r for r in wb._role_receipts(db,eid) if r['stage']=='plan')
+    assert rec['version']==plan and rec['ruling'] and rec['review']
+    assert wb._continuous_record(cid)['state']=='done'
+
+
 def test_expert_delivery_only_packages_on_download(tmp_path):
     from fastapi.testclient import TestClient
     from workbench.app import create_app
@@ -47,6 +62,43 @@ def test_completed_finishing_resume_does_not_repeat_plan_review(tmp_path,monkeyp
     def unexpected(*args,**kwargs):raise AssertionError('unchanged finishing must not submit another review')
     monkeypatch.setattr(wb,'submit_review',unexpected)
     assert wb._continuous_finish_stages(cid)
+
+
+@pytest.mark.parametrize('source',['expert','director'])
+def test_publish_only_revision_goes_directly_to_verified_delivery(tmp_path,monkeypatch,source):
+    from workbench.executors.fake import draft
+    env,case,cid=fixture(tmp_path);wb=env.wb;eid=case['eid']
+    publication=env.art(eid,'publish')['adopted_version_id']
+    receipt=dict(worksheetRefs=1,plan=env.art(eid,'plan')['adopted_version_id'],prompts=case['prompts'])
+    wb._continuous_cursor(cid,finishingReceipt=receipt)
+    if source=='expert':
+        wb._continuous_cursor(cid,nextRepair=dict(stage='publish',method='expert',baseVersionId=publication,reason='只改发布标题'))
+        env.codex.script=[lambda req:draft(req,title='First Night Shift Revised')]
+    else:
+        art=env.art(eid,'publish')
+        wb.save_manual(art['id'],publication,dict(wb._continuous_version(publication),title='First Night Shift Revised'),'edit-publish')
+    # The fixture starts at publication and omits the optional earlier production stages.
+    monkeypatch.setattr('workbench.continuous.STAGES',())
+    monkeypatch.setattr(wb,'_continuous_stress',lambda cid:None)
+    def unexpected(*args,**kwargs):pytest.fail('发布文案返修后重新进入素材或提示词流程')
+    monkeypatch.setattr(wb,'_continuous_images',unexpected)
+    monkeypatch.setattr(wb,'_continuous_finish_stages',unexpected)
+    result=wb._advance_continuous(cid)
+    assert result['state']=='done'
+    assert wb.verify_delivery(result['cursor']['deliveryId'])['ok']
+    latest=env.art(eid,'publish')['adopted_version_id']
+    assert latest!=publication and wb._continuous_version(latest)['title']=='First Night Shift Revised'
+    assert result['cursor']['finishingReceipt']==receipt
+    assert env.art(eid,'prompts')['adopted_version_id']==case['prompts']
+
+
+def test_missing_finishing_receipt_reuses_adopted_prompts(tmp_path,monkeypatch):
+    env,case,cid=fixture(tmp_path);wb=env.wb
+    wb._continuous_cursor(cid,stage='publish',ignoredVersions=[case['prompts']])
+    def unexpected(*args,**kwargs):pytest.fail('已采用的提示词被重新起草')
+    monkeypatch.setattr(wb,'_continuous_create',unexpected)
+    assert wb._continuous_finish_stages(cid)
+    assert wb._continuous_record(cid)['cursor']['finishingReceipt']['prompts']==case['prompts']
 
 
 @pytest.mark.parametrize('stage',['space','cast','review','recheck','prompts','plan','assets','spec'])
@@ -126,3 +178,37 @@ def test_checklist_evidence_and_targeted_missing_reference(tmp_path, monkeypatch
     monkeypatch.setattr(wb,"_continuous_adopt",lambda *args:None)
     assert wb._continuous_delivery_problem(cid,issue)
     assert work[0][0]=={"G02"} and reference in work[0][1]
+
+
+@pytest.mark.parametrize('reason',['schema','network'])
+def test_resume_drops_only_stopped_legacy_format_rewrite(tmp_path,reason):
+    from workbench.db import transaction
+    env,case,cid=fixture(tmp_path);wb=env.wb;eid=case['eid'];base=case['prompts']
+    source=wb.create_task(eid,'prompts','原任务',base_version_id=base)['runId']
+    message='本轮已重试过一次（codex），仍未通过：解析失败'
+    repair=wb.create_task(eid,'prompts',message+'。只返回当前请求指定段',base_version_id=base)['runId']
+    wb.stop_run(repair)
+    wb._continuous_cursor(cid,stage='prompts',queue=[repair],ownedRuns=[source,repair],runId=repair,
+                          repairHistory={'prompts:prompts':[dict(runId=source,reason=message)]})
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET status='failed',reason=?,diagnostic='解析失败' WHERE id=?",(reason,source))
+        db.execute("UPDATE continuous_run SET state='paused',pause_requested=1 WHERE id=?",(cid,))
+        wb._claim_resume(db,cid)
+    cursor=wb._continuous_record(cid)['cursor']
+    if reason=='schema':
+        assert cursor['queue']==[] and cursor['promptCandidate']==base and cursor['phase']=='verify'
+    else:assert cursor['queue']==[repair]
+
+
+def test_publish_recheck_compares_to_prompts_used_in_adopted_copy(tmp_path):
+    env,case,cid=fixture(tmp_path);wb=env.wb;eid=case['eid']
+    publication=env.art(eid,'publish')['adopted_version_id']
+    prompts=wb._continuous_version(case['prompts'])
+    sid=next(iter(prompts['segments']))
+    before=prompts['segments'][sid]['txt']
+    prompts['segments'][sid]['txt']=before+' Hold the final shot.'
+    env.save_adopt(eid,'prompts',prompts,'changed-final-shot')
+    changes=wb._publication_prompt_changes(eid,publication)
+    assert set(changes['changedSegments'])=={sid}
+    assert changes['changedSegments'][sid]['txt']==dict(before=before,after=before+' Hold the final shot.')
+    assert changes['musicBasisChanged'] is False

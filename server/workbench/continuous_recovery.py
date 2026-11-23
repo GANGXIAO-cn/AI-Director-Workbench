@@ -17,12 +17,16 @@ def parse_resets(run):
     value = run.get('quota_resets_at')
     if not value:
         return None
-    match = re.fullmatch(r'in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', str(value))
-    if match:
+    text = str(value).strip()
+    if re.fullmatch(r'\d{9,13}', text):
+        ts = int(text)
+        return ts / 1000.0 if len(text) > 10 else float(ts)
+    match = re.fullmatch(r'in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', text)
+    if match and any(match.groups()):
         base = run.get('ended_at') or run.get('started_at')
         return base + sum(int(n or 0)*unit for n,unit in zip(match.groups(), (3600,60,1))) if base else None
     try:
-        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+        return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
     except (ValueError, TypeError, OverflowError):
         return None
 
@@ -49,7 +53,7 @@ class ContinuousRecovery:
                 role='review'
         if role == 'create':
             role = json.loads(task['executor_plan']).get('creationRole',role)
-            if task['stage']=='prompts' and run.get('manifest_relpath'):
+            if task['stage'] in ('prompts', 'plan') and run.get('manifest_relpath'):
                 manifest, _ = self.store.load_manifest(run['manifest_relpath'])
                 role = manifest.get('segmentRepair',{}).get('role',role)
         return task['stage'], role
@@ -57,13 +61,43 @@ class ContinuousRecovery:
     def _run_blocks(self, run, scope=None):
         reason = run.get('reason') or run.get('errorClass')
         kind = 'quota' if run.get('status')=='waiting_quota' or reason=='quota' else {
-            'authentication':'auth', 'network':'transient', 'timeout':'transient', 'interrupted':'transient'}.get(reason)
+            'authentication':'auth', 'network':'transient', 'empty_response':'transient', 'truncated_response':'transient', 'timeout':'transient', 'interrupted':'transient'}.get(reason)
         stage, role = self._continuous_run_role(run)
         block = self._recovery_block(scope or f'run:{stage}:{role}', kind,
                                      provider=run.get('provider'), role=role, resetsAt=parse_resets(run))
         if block:
             block.update(model=run.get('requested_model',run.get('model')), effort=run.get('requested_effort',run.get('effort')))
         return [block] if block else []
+
+    def _retire_stopped_prompt_repair(self, db, value, cursor):
+        # Old writers could turn a JSON parse error into a new scoped rewrite after publication.
+        # A stopped real content repair still belongs to the existing resume workflow.
+        queue=cursor.get('queue',[])
+        if len(queue)!=1 or value['target_stage']!='delivery' or value['mode']=='fix':
+            return
+        current=adopted(db,value['episode_id'])
+        if not current.get('publish') or not current.get('prompts') or current!=cursor.get('base'):
+            return
+        stopped=db.execute("""SELECT r.base_version_id,t.goal FROM run r JOIN task t ON t.id=r.task_id
+            WHERE r.id=? AND t.episode_id=? AND t.stage='prompts' AND r.purpose='revise'
+            AND r.status='stopped' AND r.reason='用户停止'""",(queue[0],value['episode_id'])).fetchone()
+        if not stopped or stopped['base_version_id']!=current['prompts']:
+            return
+        history=cursor.get('repairHistory',{}).get('prompts:prompts',[])
+        if not history:return
+        attempt=history[-1]
+        reason=attempt.get('reason','')
+        if not reason or not stopped['goal'].startswith(reason+'。'):return
+        failed=db.execute("""SELECT r.diagnostic FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?
+            AND t.episode_id=? AND t.stage='prompts' AND r.status='failed' AND r.reason='schema'
+            AND r.base_version_id=?""",(attempt.get('runId'),value['episode_id'],current['prompts'])).fetchone()
+        if not failed or not failed['diagnostic'] or not reason.endswith('仍未通过：'+failed['diagnostic']):return
+        cursor.update(queue=[],runId=None,waitingRun=None,nextRepair=None,promptCandidate=current['prompts'],
+                      stage='delivery',phase='verify',judgmentKind=None)
+        db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',
+                   (new_id(),value['id'],value['episode_id'],'delivery','decide_skip',queue[0],
+                    '已停止由旧版回包格式错误触发的返修，从已采用的提示词继续核验交付。',
+                    dumps(dict(promptVersion=current['prompts'],sourceRun=attempt['runId'])),self.clock()))
 
     def _claim_resume(self, db, cid, auto=None, now=None):
         value = row(db, 'SELECT * FROM continuous_run WHERE id=?', cid)
@@ -115,6 +149,8 @@ class ContinuousRecovery:
             cursor['phase']='draft'
             cursor['judgmentKind']=None
         self._claim_retry_descendants(db,cid,cursor)
+        if value['state']=='paused' and not cursor.get('pendingUserChange'):
+            self._retire_stopped_prompt_repair(db,value,cursor)
         actual = self._continuous_user_stamp(db,value['episode_id'],cursor['ownedRuns'])
         if actual!=cursor.get('userStamp',actual) or adopted(db,value['episode_id'])!=cursor['base']:
             self._continuous_reconcile(db,value['episode_id'],cursor)
@@ -133,6 +169,8 @@ class ContinuousRecovery:
             counts=cursor.setdefault('wakeCounts',{})
             for b in cursor.get('blocks',[]):
                 if b['id'] in auto:
+                    if b['scope'].endswith(':format'):
+                        cursor['formatRound']=cursor.get('formatRound',0)+1
                     counts[b['id']]=counts.get(b['id'],0)+1
                     b['lastTry']=self.clock() if now is None else now
         db.execute("UPDATE continuous_run SET cursor=?,state='running',choice=NULL,pause_requested=0,reason=NULL,updated_at=? WHERE id=?",
@@ -162,12 +200,36 @@ class ContinuousRecovery:
         kind=b['kind']
         # Exhausted probes slow down; changed external conditions remain recoverable.
         if counts.get(b['id'],0)>=LIMIT[kind] and b.get('lastTry') is not None and now-b['lastTry']<max(60,GAP[kind]):return False
-        if b.get('lastTry') is not None and now-b['lastTry']<GAP[kind]:return False
+        fresh_quota_reset = (kind=='quota' and b.get('resetsAt') is not None
+                             and (b.get('lastTry') is None or b['resetsAt']>b['lastTry']))
+        min_gap = 60 if fresh_quota_reset else GAP[kind]
+        if b.get('lastTry') is not None and now-b['lastTry']<min_gap:return False
         since=b.get('lastTry') if b.get('lastTry') is not None else b['at']
         if kind=='auth':return probes.get('switched',False) or probes.get('identity',{}).get(b.get('provider')) is True
         if kind=='quota':return now>=b['resetsAt'] if b.get('resetsAt') is not None else now-since>=1800
         if kind=='transient':return now-since>=GAP[kind]
         return bool(b.get('batchIds')) and all(probes.get('batches',{}).get(bid,False) for bid in b['batchIds'])
+
+    def _blocked_run_succeeded(self, db, cursor):
+        queue = cursor.get('queue') or []
+        if not queue:
+            return False
+        seed = queue[0]
+        start = db.execute('SELECT task_id FROM run WHERE id=?', (seed,)).fetchone()
+        if not start:
+            return False
+        runs = [dict(r) for r in db.execute('SELECT id,status,reason FROM run WHERE task_id=? ORDER BY created_at,rowid', (start['task_id'],))]
+        order = {r['id']: i for i, r in enumerate(runs)}
+        if seed not in order:
+            return False
+        linked = {seed}
+        for index, run in enumerate(runs):
+            if run['id'] not in linked:
+                continue
+            linked.update(child for child in (run['reason'] or '').split(' → 已重试为 ')[1:] if order.get(child, -1) > index)
+        latest_id = max(linked, key=order.__getitem__)
+        latest = runs[order[latest_id]]
+        return latest['status'] == 'succeeded'
 
     def _recovery_probes(self, snapshots, now):
         batches=set()
@@ -231,21 +293,42 @@ class ContinuousRecovery:
             for snapshot in snapshots:
                 r=dict(row(db,'SELECT * FROM continuous_run WHERE id=?',snapshot['id']))
                 cursor=json.loads(r['cursor']);r['cursor']=cursor
-                if r['pause_requested']:continue
+                if r['pause_requested']:
+                    if r['state']=='waiting_external':
+                        db.execute("UPDATE continuous_run SET state='paused',reason='已按你的要求暂停',updated_at=? WHERE id=? AND state='waiting_external' AND pause_requested=1",(now,r['id']))
+                    elif r['state']=='running' and snapshot['state']=='running':
+                        waiting_images=[cursor.get('images',{}).get(k,{}) for k,w in cursor.get('waits',{}).items() if w.get('running')]
+                        text_ids={rid for item in waiting_images for rid in item.get('parkedQueue',[])}
+                        if cursor.get('waitingRun'):text_ids.add(cursor['waitingRun'])
+                        batch_ids={item['pendingBatch'] for item in waiting_images if item.get('pendingBatch')}
+                        if text_ids or batch_ids:
+                            text_done=all(not (row_:=db.execute('SELECT status FROM run WHERE id=?',(rid,)).fetchone())
+                                          or row_['status'] not in ('queued','running','preparing') for rid in text_ids)
+                            batches_done=all(probes['batches'].get(bid) for bid in batch_ids)
+                            if text_done and batches_done:
+                                db.execute("UPDATE continuous_run SET state='paused',reason='已按你的要求暂停',updated_at=? WHERE id=? AND state='running' AND pause_requested=1",(now,r['id']))
+                    continue
                 if r['state']=='waiting_external':
                     if cursor.get('blocks')!=snapshot['cursor'].get('blocks'):continue
                     blocks=cursor.get('blocks',[])
+                    if any(b.get('scope','').startswith('run:') for b in blocks) and self._blocked_run_succeeded(db,cursor):
+                        if self._claim_resume(db,r['id'],auto=[],now=now):ready.append(r['id'])
+                        continue
                     deadlines={'auth':3600,'transient':3600,'image_wait':7200,'quota':86400}
-                    expired=next((b for b in blocks if now>=b['at']+deadlines[b['kind']]
-                                  or cursor.get('wakeCounts',{}).get(b['id'],0)>=LIMIT[b['kind']]),None)
-                    # Conditions are evaluated per item: run any still-eligible siblings first.
+                    expired=False
                     ids=[]
+                    counts=cursor.get('wakeCounts',{})
                     for block in blocks:
                         kind=block['kind']
+                        if block['scope'].endswith(':format'):
+                            # Keep the same queued task. Repeated bad replies back off without becoming content repairs.
+                            if self._block_ready(block,now,probes,counts):ids.append(block['id'])
+                            continue
+                        past_limit=now>=block['at']+deadlines[kind] or counts.get(block['id'],0)>=LIMIT[kind]
+                        expired=expired or past_limit
                         if kind in ('auth','quota','transient') and self._provider_switched(db,r,block):
                             ids.append(block['id'])
-                        elif (now<block['at']+deadlines[kind] and cursor.get('wakeCounts',{}).get(block['id'],0)<LIMIT[kind]
-                              and self._block_ready(block,now,probes,cursor.get('wakeCounts',{}))):
+                        elif not past_limit and self._block_ready(block,now,probes,counts):
                             ids.append(block['id'])
                     if ids:
                         if self._claim_resume(db,r['id'],auto=ids,now=now):ready.append(r['id'])
@@ -291,7 +374,7 @@ class ContinuousRecovery:
 
     def _continuous_retry_slot(self, cid, run):
         reason=(run.get('reason') or '').split(' → 已重试为 ')[0]
-        if reason not in ('authentication','quota','network','timeout','unavailable','model_not_found') or run.get('purpose')=='image':
+        if reason not in ('authentication','quota','network','timeout','unavailable','model_not_found','empty_response','truncated_response','分段独审校验失败') or run.get('purpose')=='image':
             return {}
         value=self._continuous_record(cid)
         stage, role = self._continuous_run_role(run)

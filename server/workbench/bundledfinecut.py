@@ -188,6 +188,9 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                       revision_guidance + "\n" + json.dumps(context, ensure_ascii=False), schema, "ephemeral", task, slot.get("model"),
                       slot.get("effort"), images=[Path(p) for p in reports["contact_sheets"]], connection=conn)
     for attempt in range(2):
+        executor, slot, conn, _ = episode_expert(data, delivery, "create", "finecut")
+        req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), conn
+        req.attempt = attempt + 1
         step("写稿 AI 正在拟剪辑表")
         result = executor.start(req)
         if not result.ok:
@@ -290,7 +293,7 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
     (review/"expert").mkdir(exist_ok=True)
     step("独立评审正在核对修改前后的成片")
     result = executor.start(ExecRequest("cut-review-"+sha256_bytes(canonical([feedback,plan]))[:16], "finecut", "review",
-        prompt, schema, "ephemeral", review/"expert", slot.get("model"), slot.get("effort"), images=images, connection=connection))
+        prompt, schema, "ephemeral", review/"expert", slot.get("model"), slot.get("effort"), images=images, connection=connection, independent_review=True))
     if not result.ok:
         from .videoreview import MediaCallError
         raise MediaCallError("新版的导演反馈尚未验收：" + str(result.diagnostic)[:260])
@@ -305,12 +308,19 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
     write_atomic(review/"result.json", canonical(dict(feedback=feedback, selection=slot, **verdict)))
     if not verdict["passed"]:
         from .videoreview import decision_schema, media_verdict
+        from .videosegment import episode_expert
+        expert_exec, _, _, _ = episode_expert(data, delivery, "expert", "finecut")
+        expert_images = images if getattr(expert_exec, "reads_images", False) else []
         step("专家 AI 正在根据独立验收意见决定是否返修剪辑")
         expert_decision = media_verdict(
             data, delivery, "expert", "finecut_decision", review/"expert",
-            "独立评审认为新版成片尚未完全满足导演反馈，请决定退回写稿人重拟剪辑表（revise）或按当前版继续进入成片复核（adopt），写清具体剪点或理由。"
+            "你是本集精剪最终拍板专家。独立评审认为新版成片尚未完全满足导演反馈，但独立评审仅作参考，不得盲目全盘接受。"
+            "请对照导演反馈" + ("与附带的修改前后采样画面" if expert_images else "") + "独立评定："
+            "若导演核心修改目标已实质达成、独审只是过度挑刺，你有权拒绝返修、选 adopt 继续进入成片复核并说明驳回理由；"
+            "确未满足导演核心要求时选 revise 并写清具体剪点改法。"
             + json.dumps(dict(feedback=feedback, independentReview=verdict), ensure_ascii=False),
             decision_schema(["revise", "adopt"]),
+            expert_images,
         )["result"]
         write_atomic(review/"expert-decision.json", canonical(expert_decision))
         if expert_decision["action"] == "revise":
@@ -365,7 +375,21 @@ def render(data, delivery, inputs, changes, output):
             from .filmedit import script_material
             _, _, _, root = episode_expert(data, delivery, "create", "finecut")
             script, _ = script_material(root)
-            finding = verify_movie(data, delivery, movie, work/"成片复核", dict(script=script, cuts=plan["cuts"], feedback=feedback_result))
+            finding = verify_movie(
+                data,
+                delivery,
+                movie,
+                work/"成片复核",
+                dict(
+                    script=script,
+                    cuts=plan["cuts"],
+                    protectedDialogue=sorted(plan.get("dialogueDurations") or []),
+                    feedback=feedback_result,
+                    reviewRound=attempt + 1,
+                    maxRounds=2,
+                ),
+                final_round=(attempt == 1 and not feedback),
+            )
 
             break
         except FeedbackMismatch as exc:

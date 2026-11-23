@@ -390,17 +390,32 @@ def test_publish_triggers_once_without_browser_and_music_cannot_regenerate(
         assert start["state"] == "已开工", start["error"]
     d = start["delivery"]
     assert len(q.view(d)["jobs"]) == 2 and q.view(d)["music"]["state"] == "排队中"
+    from workbench import productionmusic
     with q.db() as db:
-        db.execute("UPDATE soundtrack SET state='云端失败',task='original',attempted=1")
+        db.execute("UPDATE soundtrack SET state='云端失败',task='original',attempted=1,error='云端确认本次配乐生成失败'")
+        productionmusic.advance(q, db)
+        assert tuple(
+            db.execute("SELECT state,task,attempted FROM soundtrack").fetchone()
+        ) == ("排队中", None, 0)
+    assert (q.root / d / "music" / "failed-submission-original.json").is_file()
+    with q.db() as db:
+        db.execute("UPDATE soundtrack SET state='云端失败',task='second',attempted=1,error='云端确认本次配乐生成失败'")
+        productionmusic.advance(q, db)
+        assert db.execute("SELECT state FROM soundtrack").fetchone()[0] == "排队中"
+        db.execute("UPDATE soundtrack SET state='云端失败',task='third',attempted=1,error='云端确认本次配乐生成失败'")
+        productionmusic.advance(q, db)
+        assert db.execute("SELECT state FROM soundtrack").fetchone()[0] == "云端失败"
     route = next(
         r for r in videoapi.router(q, False).routes if r.path.endswith("/bgm/retry")
     )
-    with pytest.raises(Rejected):
-        route.endpoint(d)
+    route.endpoint(d)
     with q.db() as db:
         assert tuple(
             db.execute("SELECT state,task,attempted FROM soundtrack").fetchone()
-        ) == ("云端失败", "original", 1)
+        ) == ("排队中", None, 0)
+        db.execute("UPDATE soundtrack SET state='待核对',task=NULL,attempted=1")
+    with pytest.raises(Rejected):
+        route.endpoint(d)
 
 
 @pytest.mark.parametrize("failure", ["timeout", "network", "authentication"])
@@ -723,3 +738,234 @@ def test_recut_preserves_first_decision_in_conversation(setup):
     path.write_text(json.dumps({"result":{"action":"adopt","reason":"剪点已对齐"}}))
     messages = filmconversation.messages(setup, "d", "finecut", {})
     assert [m["text"] for m in messages] == ["第2段提前切","剪点已对齐"]
+
+
+def test_end_production_migrates_old_control_table_and_blocks_restart(setup):
+    import sqlite3
+
+    q = setup
+    q.enqueue_batch("d", [body("A"), body("B")])
+    adopted_dir = q.directory("d", "A", 0)
+    adopted_dir.mkdir(parents=True)
+    with q.db() as db:
+        db.execute(
+            "UPDATE job SET state='已采用',adopted=? WHERE delivery='d' AND segment='A'",
+            (str(adopted_dir.relative_to(q.data)),),
+        )
+    # Simulate an older queue.sqlite whose episode_control lacks the ended column.
+    raw = sqlite3.connect(q.root / "queue.sqlite")
+    raw.execute("DROP TABLE episode_control")
+    raw.execute("CREATE TABLE episode_control(delivery TEXT PRIMARY KEY, paused INTEGER)")
+    raw.execute("INSERT INTO episode_control VALUES('d', 0)")
+    raw.commit()
+    raw.close()
+
+    q.end("d")
+    q.end("d")  # idempotent
+    view = q.view("d")
+    assert view["ended"] is True and view["paused"] is True
+    by_seg = {j["segment"]: j for j in view["jobs"]}
+    assert by_seg["A"]["state"] == "已采用"
+    assert by_seg["B"]["state"] == "已结束"
+    with pytest.raises(ValueError, match="已结束"):
+        q.pause("d", False)
+    with pytest.raises(ValueError, match="已结束"):
+        q.retry("d", "B")
+    with pytest.raises(ValueError, match="已结束"):
+        q.enqueue_batch("d", [body("B")])
+
+
+def test_late_video_receipt_and_review_after_end_do_not_restart_or_advance(setup, monkeypatch):
+    q = setup
+    q.enqueue_batch("d", [body("A"), body("B", [{"source": "A", "slot": 2, "note": "接动作"}])])
+    with q.db() as db:
+        db.execute("UPDATE job SET state='生成中',account='acc' WHERE delivery='d' AND segment='A'")
+        job_a = dict(db.execute("SELECT * FROM job WHERE delivery='d' AND segment='A'").fetchone())
+
+    review_called = []
+    monkeypatch.setattr(videosegment, "prepare", lambda *a, **kw: ({}, []))
+
+    def late_generate(data, delivery, segment, out, account, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "result.mp4").write_bytes(b"late-mp4")
+        q.end(delivery)
+
+    monkeypatch.setattr(videosegment, "generate", late_generate)
+    monkeypatch.setattr(videosegment, "review", lambda *a, **kw: review_called.append(1) or {"visualReview": {"decision": "采用"}})
+
+    q.execute(dict(job_a, workflow="wf"), {"name": "acc", "key": "k"}, [], {})
+    assert not review_called
+    assert (q.directory("d", "A", 0) / "result.mp4").is_file()
+    by_seg = {j["segment"]: j for j in q.view("d")["jobs"]}
+    assert by_seg["A"]["state"] == "已结束"
+    assert by_seg["B"]["state"] == "已结束"
+
+    # Also test a late review verdict (asking for rework) arriving after director ended production.
+    q2 = setup
+    with q2.db() as db:
+        db.execute("DELETE FROM episode_control")
+        db.execute("UPDATE job SET state='审片中',round=0,error='' WHERE delivery='d' AND segment='A'")
+        db.execute("UPDATE job SET state='排队中',error='' WHERE delivery='d' AND segment='B'")
+        job_a2 = dict(db.execute("SELECT * FROM job WHERE delivery='d' AND segment='A'").fetchone())
+
+    def late_review(*a, **kw):
+        q2.end("d")
+        return {"visualReview": {"decision": "局部返工", "localChange": "重拍第1镜", "usableStart": 0, "usableEnd": 5}}
+
+    monkeypatch.setattr(videosegment, "review", late_review)
+    q2.execute(dict(job_a2, workflow="wf"), {"name": "acc", "key": "k"}, [], {})
+    q2.dispatch()
+    by_seg2 = {j["segment"]: j for j in q2.view("d")["jobs"]}
+    assert by_seg2["A"]["state"] == "已结束"
+    assert by_seg2["A"]["round"] == 0
+    assert by_seg2["B"]["state"] == "已结束"
+    assert not q2.running
+
+
+def test_late_music_receipt_and_finecut_after_end_do_not_advance(setup, monkeypatch):
+    from workbench import filmedit, productionmusic
+
+    q = setup
+    q.enqueue_batch("d", [body("A")])
+    with q.db() as db:
+        db.execute(
+            "INSERT INTO soundtrack(delivery,brief,state,account,task) VALUES('d',?,'生成中','acc','m1')",
+            (json.dumps({"publish": "pub1", "segments": ["A"], "title": "T", "style": "Piano", "exclude": "", "seed": 1}),),
+        )
+        music_job = dict(db.execute("SELECT delivery,state,account FROM soundtrack WHERE delivery='d'").fetchone(), segment=None)
+
+    def fake_fetch(hub, task, pending, node, **kw):
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        pending.write_bytes(b"audio-bytes")
+        q.end("d")
+        return {"code": "0", "data": []}
+
+    monkeypatch.setattr(productionmusic, "fetch_output", fake_fetch)
+    monkeypatch.setattr(
+        productionmusic.subprocess,
+        "check_output",
+        lambda *a, **kw: json.dumps({"streams": [{"codec_type": "audio"}], "format": {"duration": "30", "format_name": "mp3"}}).encode(),
+    )
+    productionmusic.generate(q, music_job, {"name": "acc", "site": "https://www.runninghub.cn", "instance": "plus", "key": "k", "pool": ""})
+    with q.db() as db:
+        productionmusic.advance(q, db)
+        row = dict(db.execute("SELECT * FROM soundtrack WHERE delivery='d'").fetchone())
+    assert row["state"] == "已结束"
+    assert row["audio"] and (q.data / row["audio"]).is_file()
+    assert row["handoff"] is None
+
+    # Late finecut completion after director ends production must preserve previous final.mp4.
+    cut_dir = q.root / "d" / "finecut"
+    cut_dir.mkdir(parents=True, exist_ok=True)
+    inputs = cut_dir / "inputs.json"
+    inputs.write_text(json.dumps({"delivery": "d", "publish": "pub1", "clips": [{"segment": "A", "video": "v.mp4", "review": {"usableStart": 0, "usableEnd": 5}}], "bgm": row["audio"]}))
+    old_final = cut_dir / "final.mp4"
+    old_final.write_bytes(b"old-published-mp4")
+    (cut_dir / "render.json").write_text(json.dumps({"revision": "old", "state": "已出片", "published": "old"}))
+    with q.db() as db:
+        db.execute("DELETE FROM episode_control")
+        db.execute("UPDATE soundtrack SET state='已就绪',handoff=? WHERE delivery='d'", (str(inputs.relative_to(q.data)),))
+
+    class FakeWB:
+        def __init__(self, path):
+            self.db_path = path
+
+    db_path = q.data / "wb-finecut.sqlite"
+    import sqlite3
+    with sqlite3.connect(db_path) as wbdb:
+        wbdb.execute("CREATE TABLE finecut_edit(turn TEXT PRIMARY KEY, delivery TEXT, edits TEXT)")
+        wbdb.execute("CREATE TABLE free_turn(id TEXT PRIMARY KEY, text TEXT)")
+        wbdb.execute("CREATE TABLE project(id TEXT PRIMARY KEY, config_id TEXT)")
+        wbdb.execute("CREATE TABLE episode(id TEXT PRIMARY KEY, project_id TEXT)")
+        wbdb.execute("CREATE TABLE delivery(id TEXT PRIMARY KEY, episode_id TEXT, relpath TEXT)")
+        wbdb.execute("INSERT INTO project VALUES('p1','general')")
+        wbdb.execute("INSERT INTO episode VALUES('e1','p1')")
+        wbdb.execute("INSERT INTO delivery VALUES('d','e1','pkg')")
+        wbdb.commit()
+
+    def fake_verdict(*a, **kw):
+        (cut_dir / "rendering.mp4").write_bytes(b"new-mp4")
+        q.end("d")
+        return {"result": {"reply": "ok", "edits": []}}
+
+    monkeypatch.setattr("workbench.videoreview.media_verdict", fake_verdict)
+    monkeypatch.setattr("workbench.videoreview.verify_movie", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(filmedit, "render", lambda *a, **kw: (cut_dir / "rendering.mp4").write_bytes(b"new-mp4"))
+    monkeypatch.setattr(filmedit, "script_material", lambda *a, **kw: ({}, set()))
+
+    filmedit.advance(FakeWB(db_path), q)
+    assert old_final.read_bytes() == b"old-published-mp4"
+    receipt = filmedit.status(cut_dir)
+    assert receipt["state"] == "已结束"
+    assert receipt["published"] == "old"
+
+
+def test_unified_end_aligns_frontend_continuous_and_backend_video_queue(tmp_path):
+    from fastapi.testclient import TestClient
+    from helpers import Env
+    from workbench import filmauto
+    from workbench.app import create_app
+    from workbench.db import transaction
+    from workbench.storage import canonical, file_sha256, sha256_bytes
+    from workbench.videoqueue import VideoQueue
+
+    env = Env(tmp_path)
+    wb = env.wb
+    pid, eid = env.new_episode()
+
+    def make_pkg(did, pub_id="vpub"):
+        pkg = wb.store.root / "packages" / did
+        pkg.mkdir(parents=True)
+        ep_path = pkg / "episode.json"
+        ep_path.write_text(json.dumps({
+            "scope": "full",
+            "assets": [],
+            "segments": [{"id": "SEG01", "references": []}],
+            "workbench": {"adopted": {"publish": pub_id}, "page": {"publish": {"fields": [["title", "", "", "T"], ["suno-style", "", "", "Piano"]]}}},
+        }))
+        manifest = {"deliveryId": did, "files": {"episode.json": file_sha256(ep_path)}}
+        (pkg / "manifest.json").write_bytes(canonical(manifest))
+        return sha256_bytes(canonical(manifest))
+
+    m1 = make_pkg("d1")
+    with transaction(wb.db_path) as db:
+        db.execute("INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,choice,pause_requested,created_at,updated_at) VALUES('c1',?,'delivery','running','{\"deliveryId\":\"d1\"}',NULL,NULL,0,1,1)", (eid,))
+        db.execute("INSERT INTO artifact(id,project_id,episode_id,stage,revision) VALUES('apub',?,?,'publish',1)", (pid, eid))
+        db.execute("INSERT INTO version(id,artifact_id,display_no,origin,content,blob_hash,created_at) VALUES('vpub','apub',1,'manual','{}','h1',1)")
+        db.execute("UPDATE artifact SET adopted_version_id='vpub' WHERE id='apub'")
+        db.execute("INSERT INTO delivery(id,episode_id,scope,segments,manifest_hash,relpath,state,versions,created_at) VALUES('d1',?,'full','[\"SEG01\"]',?,'packages/d1','deliverable','{\"publish\":\"vpub\"}',1)", (eid, m1))
+        db.execute("INSERT INTO film_start(episode_id,publish,state,delivery,error) VALUES(?,'vpub','已开工','d1','')", (eid,))
+    q = VideoQueue(wb.store.root)
+    q.enqueue_batch("d1", [body("SEG01")], whole_episode=True)
+
+    # Direction A: ending frontend continuous run also ends backend video queue and film_start.
+    wb.cancel_continuous("c1")
+    assert q.view("d1")["ended"] is True
+    assert q.view("d1")["jobs"][0]["state"] == "已结束"
+    assert q.view("d1")["music"]["state"] == "已结束"
+    assert filmauto.resume_delivery(wb, "d1")["state"] == "已结束"
+
+    # Direction B: ending from backend video API also cancels active frontend continuous_run.
+    _, eid2 = env.new_episode(code="E02", project_id=pid)
+    m2 = make_pkg("d2", "vpub2")
+    with transaction(wb.db_path) as db:
+        db.execute("INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,choice,pause_requested,created_at,updated_at) VALUES('c2',?,'delivery','paused','{\"deliveryId\":\"d2\"}',NULL,NULL,1,2,2)", (eid2,))
+        db.execute("INSERT INTO artifact(id,project_id,episode_id,stage,revision) VALUES('apub2',?,?,'publish',1)", (pid, eid2))
+        db.execute("INSERT INTO version(id,artifact_id,display_no,origin,content,blob_hash,created_at) VALUES('vpub2','apub2',1,'manual','{}','h2',2)")
+        db.execute("UPDATE artifact SET adopted_version_id='vpub2' WHERE id='apub2'")
+        db.execute("INSERT INTO delivery(id,episode_id,scope,segments,manifest_hash,relpath,state,versions,created_at) VALUES('d2',?,'full','[\"SEG01\"]',?,'packages/d2','deliverable','{\"publish\":\"vpub2\"}',2)", (eid2, m2))
+        db.execute("INSERT INTO film_start(episode_id,publish,state,delivery,error) VALUES(?,'vpub2','待开工','d2','')", (eid2,))
+    q.enqueue_batch("d2", [body("SEG01")], whole_episode=True)
+
+    app = create_app(wb, inline_worker=True, token="tok")
+    client = TestClient(app)
+    headers = {"x-adw-token": "tok"}
+    res = client.post("/api/video/d2/end", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["ended"] is True
+    assert wb._continuous_record("c2")["state"] == "cancelled"
+    r_pause = client.post("/api/video/d2/pause/false", headers=headers)
+    assert r_pause.status_code == 422 and "已结束" in r_pause.json()["error"]
+    r_bgm = client.post("/api/video/d2/bgm/retry", headers=headers)
+    assert r_bgm.status_code == 422 and "已结束" in r_bgm.json()["error"]
+    assert client.post("/api/video/d2/continue", headers=headers).json()["state"] == "已结束"

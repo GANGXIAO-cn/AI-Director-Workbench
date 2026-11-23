@@ -221,7 +221,16 @@ class DeliveryMixin:
                  AND d.kind='expert_judgment' AND d.reverted_at IS NULL ORDER BY d.rowid DESC LIMIT 1) AS ruling
             FROM artifact a WHERE a.episode_id=? AND a.stage IN ('story','script','stress','plan','prompts','publish')
             AND a.adopted_version_id IS NOT NULL ORDER BY a.rowid""",(episode_id,))
-        return [dict(rec) for rec in rows]
+        from .revisionreview import acceptance
+        receipts = []
+        for rec in rows:
+            item = dict(rec)
+            if not rec['review'] and rec['stage'] in ('story','script','plan'):
+                receipt = acceptance(db, rec['version'])
+                if receipt:
+                    item['revisionAcceptance'] = receipt
+            receipts.append(item)
+        return receipts
 
     def delivery_checklist(self, episode_id, scope="full", segments=None):
         checked=set()
@@ -567,6 +576,13 @@ class DeliveryMixin:
             if plan_review:
                 review_lines.append("08分镜审核原结论："+plan_review['original_decision'])
                 manifest["workbench"]["planReview"] = dict(id=plan_review['id'],decision=plan_review['original_decision'])
+            elif (receipt := self.adoption_gate(ctx["adopted"]["plan"], db).get("revisionAcceptance")):
+                review_lines.extend([f"08 分镜沿用 R{receipt['firstNumber']:02d} 首审，本版由专家返修验收。",
+                                     "本轮核对："+ "、".join(receipt['checked']),
+                                     "沿用上版："+ "、".join(receipt['inherited']),
+                                     "接点："+ "、".join(receipt['handoffs']),
+                                     "返修要求："+receipt['instruction'], "专家验收："+receipt['reason']])
+                manifest["workbench"]["planRevisionAcceptance"] = receipt
             else:
                 ancestor=db.execute("""WITH RECURSIVE lineage(id,depth) AS (
                     SELECT base_id,1 FROM version WHERE id=? UNION ALL

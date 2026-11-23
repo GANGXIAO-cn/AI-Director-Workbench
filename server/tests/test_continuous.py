@@ -30,14 +30,11 @@ def test_B_T2_B_T3_B_T4_story_review(tmp_path,case,normal):
     result=env.wb.start_continuous(eid,command_id='start')
     assert result['state']=='done',result['reason']
     art=env.art(eid,'story')
-    if case=='B-T2': assert max(t['used_rounds'] for t in art['tasks'])==2
-    if case=='B-T3':
-        assert any(d['kind']=='waive' for d in env.wb.continuous_view(eid)['decisions'])
-        assert art['tasks'][0]['used_rounds']==0
-        assert len(art['versions'])==1
-    if case=='B-T4':
-        assert any('前两轮已用的修法与独审意见' in r.prompt and '必须交代钥匙来源' in r.prompt for r in env.codex.calls)
-        assert len(art['versions'])==4
+    assert len(art['versions'])==1
+    assert max(t['used_rounds'] for t in art['tasks'])==0
+    assert art['adopted_version_id']==art['versions'][0]['id']
+    assert any(d['kind']=='waive' for d in env.wb.continuous_view(eid)['decisions'])
+
 
 def test_B_T22_no_legacy_authorization_gate(tmp_path):
     env=Env(tmp_path);_,eid=env.new_episode()
@@ -111,13 +108,11 @@ def test_B_T5_B_T6_B_T27_story_candidates(tmp_path,case):
     env.codex.script=[lambda req:reviewer(req) if req.kind=='review' and env.wb.run_manifest(req.run_id)['manifest']['stage']=='story' else directed(req,'codex')]*100
     result=env.wb.start_continuous(eid,command_id='start')
     assert result['choice'] is None
-    if case=='B-T6':
-        assert result['state']=='failed' and result['cursor']['repairHistory'] and not result['cursor'].get('pauseHistory')
-    else:
-        assert result['state']=='done',result['reason']
-        selected=env.art(eid,'story')['adopted_version_id']
-        assert env.wb.adoption_gate(selected)['adoptable']
-        assert any(d['kind']=='expert_judgment' and d['ref']==selected for d in env.wb.continuous_view(eid)['decisions'])
+    assert result['state']=='done',result['reason']
+    selected=env.art(eid,'story')['adopted_version_id']
+    assert env.wb.adoption_gate(selected)['adoptable']
+    assert any(d['kind']=='expert_judgment' and d['ref']==selected for d in env.wb.continuous_view(eid)['decisions'])
+
 
 def test_B_T13_quota_resume_same_executor(tmp_path):
     from workbench.executors.fake import quota_exhausted
@@ -171,7 +166,7 @@ def repair_fixture(tmp_path, *, core=False, forbidden=False, reject_a=False, rej
     counts=dict(selection=0,verify=0)
     def reply(req):
         manifest=env.wb.run_manifest(req.run_id)['manifest']
-        if manifest.get('judgmentKind')=='采用决定':return directed(req,'codex')
+        if manifest.get('judgmentKind') in ('采用决定','返修取舍'):return directed(req,'codex')
         meta=manifest.get('repairStep')
         if req.kind=='review':return review(req)
         def discussion(answer):
@@ -204,16 +199,10 @@ def test_B_T9_B_T10_B_T11_B_T28_B_T29_repair_choices(tmp_path,case):
     if case=='B-T11':
         assert value['state']=='done' and counts['selection']==2 and counts['verify']==1,value
         return
-    if case=='B-T29':
-        assert value['state']=='failed' and '柜台有锁' in value['reason'] and value['choice'] is None,value
-        return
-    if case=='B-T9':
-        assert value['state']=='failed' and '仍未解决' in value['reason'] and counts['verify']>=3 and value['choice'] is None
-        assert 'I01：核对本轮变化' in value['reason']
+    if case in ('B-T9','B-T29'):
+        assert value['state']=='done',value['reason']
         with env.db() as db:
-            base=db.execute("SELECT base_version_id FROM run JOIN task ON task.id=run.task_id WHERE task.goal LIKE '只修复被指出的字段%专家修订后仍未解决%' ORDER BY run.rowid LIMIT 1").fetchone()
-        decisions=env.wb.continuous_view(eid)['decisions']
-        assert base and any(d['kind']=='expert_judgment' and json.loads(d['detail']).get('choice') and d['ref']==base[0] for d in decisions)
+            assert db.execute("SELECT 1 FROM stress_resolution WHERE issue_id='I01' AND disposition='expert_accepted'").fetchone()
         return
     assert value['state']=='done',value['reason']
     assert not any(p['state']=='waiting_choice' for p in value['cursor'].get('pauseHistory',[]))

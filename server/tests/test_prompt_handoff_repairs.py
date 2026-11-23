@@ -57,23 +57,30 @@ def test_frozen_scaffold_round_trip_and_notes_real_service(tmp_path,provider):
     custom_plan=dict(plan,rhythmTable=custom)
     rhythm.check(custom_plan,frozen['segments'])
     assert custom_plan['rhythmTable']==custom
-    entries={}
-    for sid,s in frozen['segments'].items():
-        free=copy.deepcopy(s['blocks'])
-        for heading,phrases in s['fixedSections'].items():
-            for phrase in phrases:free[heading]=free[heading].replace(phrase,'',1)
-        entries[sid]=dict(authoredBlocks=free,sound=s['sound'])
-    if provider=='codex':env.codex.script=[lambda req:draft(req,segments=json.dumps(entries),notes='仅用于制作管理')]
-    else:
-        env.ag.strict_schema=False
-        env.ag.script=[lambda req:dict(kind='draft',fields=dict(segments=entries,notes='仅用于制作管理'))]
+    # The service freezes the current H3 reference order for each writing turn.
+    from workbench.executors.fake import sections
+    def emit(req, fields):
+        return dict(kind='draft',fields=fields) if provider=='antigravity' else draft(req,**{
+            k:json.dumps(v) if not isinstance(v,str) else v for k,v in fields.items()})
+    def select(req):
+        assert 'prompt_scaffold' not in sections(req.prompt)
+        return emit(req, dict(segments=['G01','G02']))
+    def write(req):
+        sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
+        fields = dict(segments={sid:dict(txt='Shot 1: The dog follows the camera.')})
+        if sid == 'G01':
+            fields['notes'] = '仅用于制作管理'
+        return emit(req, fields)
+    writer = env.ag if provider=='antigravity' else env.codex
+    writer.strict_schema = provider!='antigravity'
+    writer.script = [select, write, write]
     job=wb.create_task(eid,'prompts','固定栏目装配',base_version_id=vid,prompt_images=False,executor={'create':{'provider':provider}})
     env.drain(job['runId'])
     with env.db() as db:
         run=dict(db.execute('SELECT * FROM run WHERE id=?',(job['runId'],)).fetchone())
         assert run['status']=='succeeded',run['diagnostic']
         saved=json.loads(db.execute('SELECT content FROM version WHERE source_run_id=?',(job['runId'],)).fetchone()[0])
-    assert saved.get('notes')=='仅用于制作管理',[(p.name,p.read_text()) for p in wb.store.run_dir(job['runId']).glob('validation-attempt-*.json')]
+    assert saved.get('notes','').splitlines()[-1]=='仅用于制作管理',[(p.name,p.read_text()) for p in wb.store.run_dir(job['runId']).glob('validation-attempt-*.json')]
     assert all('authoredBlocks' not in e for e in saved['segments'].values())
     rhythm.check(plan,saved['segments'])
 

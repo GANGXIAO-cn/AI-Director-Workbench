@@ -336,3 +336,92 @@ def test_quota_wait_honors_director_model_change_on_same_provider(tmp_path):
     assert wb.changed_continuous_runs()==[cid]
     wb._continuous_execute(cid)
     assert [r.model for r in env.codex.calls]==['original','replacement']
+
+
+def test_pause_during_quota_failure_enters_paused_not_waiting_external(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    cid=run_record(env,eid,stage='story')
+    def pause_then_quota(req):
+        wb.pause_continuous(cid)
+        return ExecOutcome(False,error_class='quota',quota_resets_at='in 1h')
+    env.codex.script=[pause_then_quota]
+    rid=wb.create_task(eid,'story','写稿')['runId']
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid,rid)
+    rec=wb._continuous_record(cid)
+    assert rec['state']=='paused' and rec['pause_requested']==1
+    assert wb.changed_continuous_runs()==[]
+    env.codex.script=[]
+    resumed=wb.resume_continuous(cid,command_id='resume-after-pause-quota')
+    assert resumed['pause_requested']==0
+
+
+def test_atomic_update_coerces_waiting_external_when_pause_requested(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    cid=run_record(env,eid,stage='story')
+    wb.pause_continuous(cid)
+    wb._continuous_update(cid,state='waiting_external',reason='执行器额度用完，等待自动恢复')
+    rec=wb._continuous_record(cid)
+    assert rec['state']=='paused' and '已按你的要求暂停' in (rec['reason'] or '')
+
+
+def test_stale_waiting_external_with_pause_requested_self_heals(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    cid=run_record(env,eid,'waiting_external',blocks=[wb._recovery_block('run:story:create','quota',provider='codex',role='create',resetsAt=wb.clock()-60)])
+    with transaction(wb.db_path) as db:
+        db.execute('UPDATE continuous_run SET pause_requested=1 WHERE id=?',(cid,))
+    assert wb.changed_continuous_runs()==[]
+    assert wb._continuous_record(cid)['state']=='paused'
+    # Also verify startup recovery heals legacy rows directly.
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE continuous_run SET state='waiting_external',pause_requested=1 WHERE id=?",(cid,))
+    wb2=Workbench(env.wb.store.root,env.wb.executors,image_providers=env.wb.image_providers_map)
+    assert wb2._continuous_record(cid)['state']=='paused'
+
+
+def test_pause_during_waiting_run_finalizes_when_run_ends(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    rid=wb.create_task(eid,'story','写稿')['runId']
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET status='running' WHERE id=?",(rid,))
+    cid=run_record(env,eid,'running',waitingRun=rid)
+    wb._continuous_cursor(cid,queue=[rid])
+    wb.pause_continuous(cid)
+    assert wb.changed_continuous_runs()==[]
+    assert wb._continuous_record(cid)['state']=='running'
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET status='succeeded' WHERE id=?",(rid,))
+    assert wb.changed_continuous_runs()==[]
+    assert wb._continuous_record(cid)['state']=='paused'
+
+
+def test_manual_retry_success_wakes_waiting_external_before_reset(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    cid=run_record(env,eid,stage='story')
+    env.codex.script=[lambda req:ExecOutcome(False,error_class='quota',quota_resets_at='in 12h')]
+    rid=wb.create_task(eid,'story','写稿')['runId']
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid,rid)
+    assert wb._continuous_record(cid)['state']=='waiting_external'
+    assert wb.changed_continuous_runs()==[]
+    env.codex.script=[]
+    retry_id=wb.retry_run(rid,command_id='manual-retry-early')['runId']
+    wb.execute_run(retry_id)
+    assert wb.changed_continuous_runs()==[cid]
+    rec=wb._continuous_record(cid)
+    assert rec['state']=='running' and retry_id in rec['cursor']['ownedRuns']
+    assert list(rec['cursor']['wakeCounts'].values())==[0]
+
+
+def test_parse_resets_and_fresh_quota_resets_at_spacing(tmp_path):
+    from workbench.continuous_recovery import parse_resets
+    assert parse_resets({'quota_resets_at':'1795271411'})==1795271411.0
+    assert parse_resets({'quota_resets_at':'1795271411000'})==1795271411.0
+    assert parse_resets({'quota_resets_at':'in ','ended_at':1000}) is None
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb;cid=run_record(env,eid)
+    wb.clock=lambda:10000
+    stop(wb,cid,[wb._recovery_block('run:story:create','quota',provider='codex',role='create',resetsAt=10100)])
+    assert wb.changed_continuous_runs(10100)==[cid]
+    stop(wb,cid,[wb._recovery_block('run:story:create','quota',provider='codex',role='create',resetsAt=10280)])
+    assert wb.changed_continuous_runs(10279)==[]
+    assert wb.changed_continuous_runs(10280)==[cid]

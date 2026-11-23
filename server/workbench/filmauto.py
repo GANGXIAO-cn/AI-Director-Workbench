@@ -19,6 +19,9 @@ def register(db, episode, publish):
 
 def resume_delivery(wb, delivery):
     """Entering production resumes only the current adopted full delivery."""
+    from .videoqueue import VideoQueue
+    if VideoQueue(wb.store.root).is_ended(delivery):
+        return {"state": "已结束", "error": ""}
     with transaction(wb.db_path) as db:
         row=db.execute("SELECT d.episode_id,a.adopted_version_id FROM delivery d JOIN artifact a "
                        "ON a.episode_id=d.episode_id AND a.stage='publish' "
@@ -44,7 +47,9 @@ def recover_existing(wb):
             AND EXISTS (SELECT 1 FROM delivery d WHERE d.episode_id=a.episode_id AND d.scope='full'
                         AND d.state='deliverable' AND json_extract(d.versions,'$.publish')=a.adopted_version_id)
             AND EXISTS (SELECT 1 FROM continuous_run r WHERE r.episode_id=a.episode_id
-                        AND r.target_stage='delivery' AND r.state='done' AND json_extract(r.cursor,'$.roleProtocol')=1)""")
+                        AND r.target_stage='delivery' AND r.state='done' AND json_extract(r.cursor,'$.roleProtocol')=1)
+            AND COALESCE((SELECT state FROM continuous_run r WHERE r.episode_id=a.episode_id
+                        ORDER BY created_at DESC,rowid DESC LIMIT 1),'')<>'cancelled'""")
 
 
 # Recheck eligibility after planning too: planning may outlast a pause or a new adoption.
@@ -78,8 +83,13 @@ def advance(wb, queue):
             if delivery is None:
                 delivery = wb.deliver(eid, "full", "publish-final:" + publish)["deliveryId"]
             with queue.db() as qdb:
-                if qdb.execute("SELECT 1 FROM episode_control WHERE delivery=? AND paused=1", (delivery,)).fetchone():
-                    continue
+                ctrl = qdb.execute("SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+            if ctrl and ctrl["ended"]:
+                with transaction(wb.db_path) as db:
+                    db.execute("UPDATE film_start SET state='已结束',error='' WHERE episode_id=? AND publish=?", (eid, publish))
+                continue
+            if ctrl and ctrl["paused"]:
+                continue
             slots, _ = videoplan.material(queue.data, delivery)
             links = (
                 videoplan.plan(queue.data, delivery, queue.root / delivery)

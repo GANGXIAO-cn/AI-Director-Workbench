@@ -1,0 +1,371 @@
+"""Evidence for expert-ordered revisions of an independently reviewed manuscript."""
+import difflib
+import json
+import re
+
+from .db import connect
+from .decisions import decision_entries
+from .materialcontext import material_context
+from .storage import canonical, sha256_bytes
+
+
+PLAN_THRESHOLD = (
+    "只为影响成片或下游执行的硬伤退回：关键动作或因果看不懂、明显穿帮、违反锁定要求、"
+    "错绑参考或自然表演确实装不进时窗。微小支点差异、零点几秒语速估算或锦上添花只作备注。"
+    "对白确实放不下时先调动作和停顿，仍不足则延长，保留原词和自然语速。"
+)
+
+
+def assessment(db, vid):
+    row = db.execute(
+        """SELECT detail,reason FROM ai_decision WHERE ref=? AND kind='expert_judgment'
+                        AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1""",
+        (vid,),
+    ).fetchone()
+    if row:
+        detail = json.loads(row["detail"])
+        if detail.get("acceptance"):
+            receipt = dict(detail["acceptance"], reason=row["reason"], decision=detail["decision"])
+            receipt.pop("sourceBasis", None)
+            return receipt
+    return None
+
+
+def acceptance(db, vid):
+    receipt = assessment(db, vid)
+    return receipt if receipt and receipt["decision"] == "adopt" else None
+
+
+def repair_order(wb, db, version, cursor):
+    """Only follow the actual ordered writing run (and its internal preparation)."""
+    current = version
+    while current["base_id"]:
+        base = wb._version_of(db, current["base_id"], version["artifact_id"])
+        rid = current["source_run_id"]
+        if rid:
+            run = db.execute(
+                "SELECT r.*,t.goal FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?", (rid,)
+            ).fetchone()
+            if not run or run["base_version_id"] != base["id"]:
+                return None
+            manifest, digest = wb.store.load_manifest(run["manifest_relpath"])
+            if digest != run["input_hash"]:
+                from .errors import Rejected
+
+                raise Rejected("返修任务的输入记录指纹不符")
+            rows = db.execute(
+                """SELECT * FROM ai_decision WHERE ref=? AND kind='expert_judgment'
+                                 AND reverted_at IS NULL ORDER BY rowid DESC""",
+                (base["id"],),
+            )
+            for order in rows:
+                detail = json.loads(order["detail"])
+                if detail.get("decision") != "revise":
+                    continue
+                marker = manifest.get("repairDecision")
+                if marker != order["id"]:
+                    # Pre-existing repair tasks froze the expert's verbatim instruction.
+                    if marker or ("保留已定角色、事件因果和导演要求。具体问题：" + order["reason"]) not in run["goal"]:
+                        continue
+                root = (detail.get("acceptance") or {}).get("firstReviewId") or (
+                    detail.get("review") or {}
+                ).get("id")
+                first = db.execute(
+                    """SELECT r.id,r.run_id,r.version_id,v.display_no FROM review r JOIN version v ON v.id=r.version_id
+                                      WHERE r.id=? AND v.artifact_id=? AND coalesce(r.scope,'')=''""",
+                    (root, version["artifact_id"]),
+                ).fetchone()
+                if first:
+                    return base, order, detail, first, manifest
+                return None
+            # An automated structure correction can wrap the ordered revision.
+            if rid not in cursor.get("ownedRuns", []) or not run["goal"].startswith(
+                ("按结构错误修正：", "保留已登记的制作补充，修订候选正文", "两条补充在各自场次成立；保留正文事实")
+            ):
+                return None
+        elif current["id"] not in cursor.get("ownedVersions", []):
+            return None
+        current = base
+    return None
+
+
+def indexed(items):
+    return {item["id"]: item for item in items if isinstance(item, dict) and "id" in item}
+
+
+def text_changes(before, after):
+    # Include adjacent sentences as reading context, including for single-paragraph synopses.
+    parts = lambda text: re.split(r"(?<=[。！？\n])|(?<=[.!?])(?=\s)", text)
+    old, new = parts(before), parts(after)
+    changes = []
+    for group in difflib.SequenceMatcher(None, old, new, autojunk=False).get_grouped_opcodes(1):
+        changes.append(
+            dict(
+                before="".join(old[group[0][1] : group[-1][2]]),
+                after="".join(new[group[0][3] : group[-1][4]]),
+            )
+        )
+    return changes
+
+
+def changed_fields(before, after, exclude=()):
+    changes = {}
+    for key in sorted((before.keys() | after.keys()) - set(exclude)):
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if isinstance(old, str) and isinstance(new, str):
+            changes[key] = text_changes(old, new)
+        elif (
+            isinstance(old, list)
+            and isinstance(new, list)
+            and all(isinstance(x, dict) and "id" in x for x in old + new)
+        ):
+            changes[key] = changed_fields(indexed(old), indexed(new))
+            if list(indexed(old)) != list(indexed(new)):
+                changes[key]["orderChange"] = dict(before=list(indexed(old)), after=list(indexed(new)))
+        else:
+            changes[key] = dict(before=old, after=new)
+    return changes
+
+
+def plan_units(plan):
+    units = {s["id"]: dict(segment=s, shots=[]) for s in sorted(plan["segments"], key=lambda s: s["order"])}
+    for shot in sorted(plan["shots"], key=lambda s: s["order"]):
+        # Earlier edits may shift the global order of every subsequent shot.
+        units[shot["segment"]]["shots"].append({k: v for k, v in shot.items() if k != "order"})
+    return units
+
+
+def source_basis(units, refs, script):
+    lines = indexed(script.get("shootingSegments", []))
+    scenes = indexed(script.get("scenes", []))
+    by_shot = {}
+    for ref in refs.values():
+        for shot in ref["shots"]:
+            by_shot.setdefault(shot, []).append((ref["assetVersionId"], ref.get("role")))
+    result = {}
+    for sid, unit in units.items():
+        scene_ids = {s.get("origin", {}).get("scene") for s in unit["shots"]}
+        if sid in lines:
+            scene_ids.add(lines[sid].get("sceneId"))
+        result[sid] = sha256_bytes(
+            canonical(
+                dict(
+                    script=lines.get(sid),
+                    scenes=[scenes[i] for i in sorted(i for i in scene_ids if i in scenes)],
+                    references={s["id"]: sorted(by_shot.get(s["id"], [])) for s in unit["shots"]},
+                )
+            )
+        )
+    return result
+
+
+def original_basis(wb, run_id, units):
+    snapshot = wb.run_manifest(run_id)
+    if not snapshot["matches"]:
+        from .errors import Rejected
+
+        raise Rejected("首审输入记录指纹不符")
+    manifest = snapshot["manifest"]
+    values = {
+        e["role"]: json.loads(wb.store.read_blob(e["sha256"]))
+        for e in manifest["inputs"]
+        if e["role"] in ("adopted_script", "material_use_conclusions")
+    }
+    refs = {r["assetVersionId"]: r["reference"] for r in values.get("material_use_conclusions", [])}
+    return source_basis(units, refs, values.get("adopted_script") or {})
+
+
+def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis):
+    before, after = plan_units(old), plan_units(new)
+    refs = wb._plan_review_refs(db, eid, new)
+    script = wb._adopted_content(db, eid, "script") or {}
+    basis = source_basis(after, refs, script)
+    previous_basis = previous_basis or original_basis(wb, first_run, before)
+    order = list(dict.fromkeys([*after, *before]))
+    checked = [
+        s
+        for s in order
+        if s in requested or before.get(s) != after.get(s) or basis.get(s) != previous_basis.get(s)
+    ]
+    edges = {}
+    for side, unit_map in (("before", before), ("after", after)):
+        seq = list(unit_map)
+        for i, sid in enumerate(seq):
+            if sid not in checked:
+                continue
+            for edge, step in ((0, -1), (-1, 1)):
+                other = (after if unit_map is before else before).get(sid, {}).get("shots", [])
+                own = unit_map[sid]["shots"]
+                if other and own and own[edge] == other[edge]:
+                    continue
+                j = i + step
+                if 0 <= j < len(seq) and seq[j] not in checked:
+                    neighbor = unit_map[seq[j]]["shots"]
+                    if neighbor:
+                        shot = neighbor[-1 if step == -1 else 0]
+                        handoff = edges.setdefault(shot["id"], dict(shot=shot, related=[], counterparts={}))
+                        handoff["related"].append(sid)
+                        if own:
+                            handoff["counterparts"].setdefault(side, {})[sid] = own[edge]["id"]
+    shot_ids = {s["id"] for sid in checked for s in after.get(sid, {}).get("shots", [])} | set(edges)
+    used = [
+        dict(ref, shots=[s for s in ref["shots"] if s in shot_ids])
+        for ref in refs.values()
+        if shot_ids.intersection(ref["shots"])
+    ]
+    scene_ids = {
+        s.get("origin", {}).get("scene") for sid in checked for s in after.get(sid, {}).get("shots", [])
+    }
+    reference_only = [s for s in checked if s not in requested and before.get(s) == after.get(s)]
+    payload = dict(
+        requested=[s for s in checked if s in requested],
+        manuscriptChanged=[s for s in checked if before.get(s) != after.get(s)],
+        sourceOnly=reference_only,
+        before={s: before[s] for s in checked if s in before},
+        after={s: after[s] for s in checked if s in after},
+        handoffs=[dict(e, related=sorted(set(e["related"]))) for e in edges.values()],
+        references=material_context(db, eid, used),
+        scriptSegments=[s for s in script.get("shootingSegments", []) if s["id"] in checked],
+        scriptScenes=[s for s in script.get("scenes", []) if s["id"] in scene_ids],
+        otherChanges=changed_fields(old, new, ("segments", "shots", "rhythmTable")),
+        imageIds=[r["assetVersionId"] for r in used],
+    )
+    if old.get("rhythmTable") != new.get("rhythmTable"):
+        payload["otherChanges"]["rhythmTable"] = text_changes(
+            str(old.get("rhythmTable", "")), str(new.get("rhythmTable", ""))
+        )
+    record = dict(
+        checked=checked,
+        inherited=[s for s in after if s not in checked],
+        handoffs=list(edges),
+        sourceBasis=basis,
+        sourceOnly=reference_only,
+    )
+    return payload, record
+
+
+def target_fragments(doc, anchors):
+    fragments = {}
+    for field, value in doc.items():
+        if isinstance(value, str):
+            for sentence in re.split(r"(?<=[。！？\n])|(?<=[.!?])(?=\s)", value):
+                if any(a in sentence or sentence.strip() and sentence.strip() in a for a in anchors):
+                    fragments.setdefault(field, []).append(sentence)
+        elif isinstance(value, list):
+            for item in value:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                if item["id"] in anchors:
+                    fragments.setdefault(field, []).append(item)
+                elif found := target_fragments(item, anchors):
+                    fragments.setdefault(field, []).append(dict(id=item["id"], fields=found))
+    return fragments
+
+
+def prepare(wb, cid, stage, vid):
+    run = wb._continuous_record(cid)
+    eid = run["episode_id"]
+    with connect(wb.db_path) as db:
+        version = db.execute("SELECT * FROM version WHERE id=?", (vid,)).fetchone()
+        order_info = repair_order(wb, db, version, run["cursor"])
+        if not order_info:
+            return None
+        base, order, detail, first, manifest = order_info
+        old, new = json.loads(base["content"]), json.loads(version["content"])
+        requested = detail.get("segments") or manifest.get("planSegments") or []
+        if stage == "plan" and not requested:
+            from .planwriting import mentioned_plan_segments
+
+            requested = mentioned_plan_segments(old, order["reason"])
+        if stage == "plan":
+            payload, record = plan_changes(
+                wb,
+                db,
+                eid,
+                old,
+                new,
+                requested,
+                first["run_id"],
+                (detail.get("acceptance") or {}).get("sourceBasis"),
+            )
+        else:
+            changes = changed_fields(old, new)
+            anchors = detail.get("anchors") or []
+            payload = dict(
+                changes=changes,
+                targetsBefore=target_fragments(old, anchors),
+                targetsAfter=target_fragments(new, anchors),
+            )
+            visible_fields = set(changes) | set(payload["targetsBefore"]) | set(payload["targetsAfter"])
+            record = dict(
+                checked=sorted(visible_fields), inherited=[k for k in new if k not in visible_fields]
+            )
+            for key in ("scenes", "shootingSegments"):
+                if key in changes and isinstance(changes[key], dict):
+                    record["checked"] += list(changes[key])
+            if not changes:
+                payload["unchanged"] = True
+                payload["instructionStatus"] = "指向的稿件内容没有发生变化；请对照上轮必改要求作出决定。"
+        payload["directorDecisions"] = [json.loads(e["text"]) for e in decision_entries(db, eid, stage)]
+        payload["requirements"] = wb._kickoff(db, eid).get("settings_snapshot")
+        payload.update(version=vid, stage=stage, repairInstruction=order["reason"])
+        record.update(
+            baseVersionId=base["id"],
+            baseNumber=base["display_no"],
+            orderId=order["id"],
+            firstReviewId=first["id"],
+            firstNumber=first["display_no"],
+            firstVersionId=first["version_id"],
+            instruction=order["reason"],
+        )
+        return payload, record
+
+
+def consult_material(material, answer):
+    ids = set(answer["segments"])
+    parts = {k: {sid: v for sid, v in material[k].items() if sid in ids} for k in ("before", "after")}
+    edges = [e for e in material["handoffs"] if e["shot"]["segment"] in ids or ids.intersection(e["related"])]
+    # A request may name only the neighbouring segment. Include just the facing
+    # shot on the revised side, from each version, so the join can be compared.
+    for side, selected in parts.items():
+        boundary_ids = {}
+        for edge in edges:
+            if edge["shot"]["segment"] in ids:
+                for sid, shot_id in edge["counterparts"].get(side, {}).items():
+                    if sid not in ids:
+                        boundary_ids.setdefault(sid, set()).add(shot_id)
+        for sid, shot_ids in boundary_ids.items():
+            selected[sid] = dict(segment={"id": sid}, shots=[
+                shot for shot in material[side][sid]["shots"] if shot["id"] in shot_ids
+            ])
+    shots = [shot for group in parts["after"].values() for shot in group["shots"]] + [
+        e["shot"] for e in edges
+    ]
+    shot_ids = {s["id"] for s in shots}
+    scene_ids = {s.get("origin", {}).get("scene") for s in shots}
+    references = []
+    for ref in material["references"]:
+        relevant = [s for s in ref["reference"]["shots"] if s in shot_ids]
+        if relevant:
+            references.append(
+                dict(
+                    ref,
+                    reference=dict(ref["reference"], shots=relevant),
+                    binding=dict(ref["binding"], shots=relevant),
+                )
+            )
+    return dict(
+        **parts,
+        question=answer["reason"],
+        sourceOnly=[s for s in material["sourceOnly"] if s in ids],
+        segments=answer["segments"],
+        handoffs=edges,
+        scriptSegments=[s for s in material["scriptSegments"] if s["id"] in ids],
+        scriptScenes=[s for s in material["scriptScenes"] if s["id"] in scene_ids],
+        requirements=material["requirements"],
+        directorDecisions=material["directorDecisions"],
+        references=references,
+        imageIds=[r["assetVersionId"] for r in references],
+    )

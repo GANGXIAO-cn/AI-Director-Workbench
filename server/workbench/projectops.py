@@ -109,6 +109,7 @@ class ProjectOpsMixin(HistoryMixin):
     def _run_proposal(self, run_id, closure_id):
         with connect(self.db_path) as db:
             run = row(db, "SELECT * FROM run WHERE id=?", run_id)
+            task = row(db, "SELECT * FROM task WHERE id=?", run["task_id"])
         manifest, digest = self.store.load_manifest(run["manifest_relpath"])
         entries = self.store.manifest_texts(manifest)
         trailer = ("items 中每项写类别、内容、真实出处（source.objectId 选择本次提供的 story 或 script）、建议强度（required/variable）和提议依据。只提可以长期复用的设定。")
@@ -123,7 +124,7 @@ class ProjectOpsMixin(HistoryMixin):
             outcome = ExecOutcome(ok=False, error_class="输入清单指纹不符")
         else:
             try:
-                outcome = self.executors[run["provider"]].start(request)
+                outcome = self._send_run_request(run, task, manifest, request)
             except Exception as exc:
                 outcome = ExecOutcome(ok=False, error_class="executor_error", diagnostic=str(exc)[:500])
         result = outcome.structured if outcome.ok else None
@@ -663,8 +664,11 @@ class ProjectOpsMixin(HistoryMixin):
         return dict(provider=provider, model=model, effort=effort, status=entry["status"])
 
     def _stage_executors(self, db, episode_id, stage):
-        return {role:self.active_selection(json.loads(slot)) for role, slot in db.execute(
+        from .filmroles import saved_roles
+        legacy = {role:json.loads(slot) for role,slot in db.execute(
             "SELECT role,selection FROM stage_executor WHERE episode_id=? AND stage=?", (episode_id,stage))}
+        return {role:self.active_selection(slot) for role,slot in {**legacy, **saved_roles(db,episode_id)}.items()}
+
 
     def save_stage_executor(self, artifact_id, role, provider, model=None, effort=None, command_id=None):
         if role not in ("create","review"):
@@ -674,15 +678,8 @@ class ProjectOpsMixin(HistoryMixin):
         with transaction(self.db_path) as db:
             art = row(db,"SELECT episode_id,stage FROM artifact WHERE id=?",artifact_id)
             def save():
-                db.execute("INSERT INTO stage_executor(episode_id,stage,role,selection) VALUES(?,?,?,?) "
-                           "ON CONFLICT(episode_id,stage,role) DO UPDATE SET selection=excluded.selection",
-                           (art["episode_id"],art["stage"],role,dumps(slot)))
-                for t in db.execute("SELECT id,executor_plan FROM task WHERE artifact_id=? AND state NOT IN ('closed','abandoned')",
-                                    (artifact_id,)).fetchall():
-                    plan = json.loads(t["executor_plan"])
-                    plan[role] = slot
-                    db.execute("UPDATE task SET executor_plan=? WHERE id=?", (dumps(plan),t["id"]))
-                return slot
+                from .filmroles import save_role
+                return save_role(db, art["episode_id"], role, slot)
             return self._command(db,command_id,"save_stage_executor",dict(artifact=artifact_id,role=role,slot=slot),save)
 
     def set_task_executor(self, task_id, role, provider, model=None, effort=None):

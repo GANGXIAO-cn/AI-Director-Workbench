@@ -26,12 +26,12 @@ def test_production_page_and_worker_use_same_saved_roles(tmp_path):
             wb.save_film_executor(eid, stage, role, "antigravity", stage + role)
     for stage in ("package", "finecut"):
         shown = wb.film_executors(eid, stage)
-        for role, model in (("create", stage + "create"), ("review", stage + "review"), ("expert", "episode-expert")):
+        for role, model in (("create", "finecutcreate"), ("review", "finecutreview"), ("expert", "episode-expert")):
             executor, selection, _, _ = episode_expert(wb.store.root, delivery, role, stage)
             assert executor is wb.executors[shown[role]["provider"]]
             assert selection["model"] == shown[role]["model"] == model
     with env.db() as db:
-        assert wb._stage_executors(db, eid, "prompts")["create"]["model"] == "original-writer"
+        assert wb._stage_executors(db, eid, "prompts")["create"]["model"] == "finecutcreate"
 
 
 def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
@@ -129,3 +129,49 @@ with queue.db() as db:
 """
     subprocess.run([sys.executable, "-c", verify, str(wb.store.root)], check=True,
                    env={**os.environ, "PYTHONPATH":str(Path(__file__).resolve().parents[1])})
+
+
+def test_queued_and_mid_batch_writes_follow_episode_selection(tmp_path):
+    from test_continuous_finishing import finishing_fixture
+    from workbench.executors.fake import sections
+    env,case,_,_=finishing_fixture(tmp_path)
+    wb,eid=env.wb,case['eid']
+    job=wb.create_task(eid,'prompts','逐段起草',rebuild=True,prompt_images=False)
+    wb.save_film_executor(eid,'finecut','create','antigravity','first')
+    seen=[]
+    def write(req):
+        sid,=json.loads(sections(req.prompt)['prompt_scaffold'])
+        seen.append((sid,req.model))
+        if sid=='G01':
+            wb.save_stage_executor(env.art(eid,'plan')['id'],'create','codex','second')
+        return draft(req,segments=json.dumps({sid:{'txt':'Shot 1: The dog turns around.'}}))
+    env.ag.script=[write];env.codex.script=[write]
+    env.drain(job['runId'])
+    assert seen==[('G01','first'),('G02','second')]
+    with env.db() as db:
+        assert db.execute('select status from run where id=?',(job['runId'],)).fetchone()[0]=='succeeded'
+        records=[json.loads(r[0]) for r in db.execute('select payload from event where run_id=? order by seq',(job['runId'],))]
+    assert [r['model'] for r in records if r.get('type')=='model_dispatch']==['first','second']
+
+
+def test_legacy_page_choices_inherit_the_last_recorded_change(tmp_path):
+    from workbench.filmroles import inherit_saved_roles, saved_roles
+    from workbench.storage import canonical, sha256_bytes
+
+    env = Env(tmp_path)
+    pid, eid = env.new_episode()
+    with transaction(env.wb.db_path) as db:
+        for index, (stage, model) in enumerate((('script', 'old'), ('plan', 'new'))):
+            db.execute('INSERT OR IGNORE INTO artifact(id,project_id,episode_id,stage) VALUES(?,?,?,?)',
+                       (stage, pid, eid, stage))
+            aid = db.execute('SELECT id FROM artifact WHERE episode_id=? AND stage=?', (eid,stage)).fetchone()[0]
+            slot = dict(provider='codex', model=model, effort=None)
+            db.execute('INSERT INTO stage_executor(episode_id,stage,role,selection) VALUES(?,?,?,?)',
+                       (eid,stage,'create',json.dumps(slot)))
+            payload = dict(artifact=aid,role='create',slot=slot)
+            db.execute('INSERT INTO command VALUES(?,?,?,?,?)',
+                       (stage,'save_stage_executor',sha256_bytes(canonical(payload)),'{}',index+1))
+        inherit_saved_roles(db)
+        assert saved_roles(db,eid)['create']['model'] == 'new'
+        old_page = env.wb._stage_executors(db,eid,'script')
+        assert old_page['create']['model'] == 'new'

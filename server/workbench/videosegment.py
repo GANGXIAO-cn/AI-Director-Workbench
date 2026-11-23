@@ -143,27 +143,43 @@ def review(
 
     script, board = source("剧本.json"), source("制作方案.json")
     segments = script_segments(script, board)
+    seg_meta = next((s for s in board.get("segments", []) if s.get("id") == segment), {})
     brief = dict(
         script=[s for s in segments if s["id"] == segment],
         shots=[
-            {k: s.get(k) for k in ("id", "action", "reaction", "continuity", "sound")}
+            {
+                k: s.get(k)
+                for k in ("id", "attention", "action", "reaction", "continuity", "sound")
+                if k != "attention" or s.get(k)
+            }
             for s in board["shots"]
             if s.get("segment") == segment
         ],
     )
+    if seg_meta.get("purpose"):
+        brief["purpose"] = seg_meta["purpose"]
+    if seg_meta.get("omit"):
+        brief["omit"] = seg_meta["omit"]
     if not brief["shots"]:
         raise ValueError("没有找到本段采用分镜")
     if future:
-        brief["future"] = [
-            {
-                "id": s["id"],
-                "start": s.get("startState"),
-                "action": s.get("action"),
-                **future[s["id"]],
-            }
-            for s in segments
-            if s["id"] in future
-        ]
+        # Repeated reference lineups occur throughout a long episode. Keep each
+        # slot name and protection flag once while retaining distant carry targets.
+        lineups = []
+        targets = []
+        purposes = {s["id"]: s.get("purpose") for s in board.get("segments", [])}
+        for item in segments:
+            sid = item["id"]
+            if sid not in future:
+                continue
+            refs = future[sid]["references"]
+            if refs not in lineups:
+                lineups.append(refs)
+            planned = [{k:d[k] for k in ("source","slot","note") if k in d} for d in future[sid]["planned"]]
+            targets.append(dict(id=sid, start=item.get("startState"), action=purposes.get(sid) or item.get("action"),
+                                pictureSet=lineups.index(refs)+1, planned=planned))
+        brief["future"] = targets
+        brief["pictureSets"] = lineups
     if continuity:
         brief["continuity"] = continuity
     result = visual_review(
@@ -177,19 +193,131 @@ def review(
         receipt_name="independent-review.json",
     )
     opinion = result["visualReview"]
-    options = ["采用", "采用并附剪点"] if opinion["usableEnd"] > opinion["usableStart"] else []
-    if opinion.get("affectedShots") and opinion.get("localChange","").strip():
+    options = ["采用", "采用并附剪点"]
+    if (opinion.get("affectedShots") and opinion.get("localChange", "").strip()) or opinion["usableEnd"] <= opinion["usableStart"]:
         options.append("局部返工")
-    if not options:
-        options = ["局部返工"]
-    join_warn = "注意：独立评审标记了「关键承接失败」，请重点评估是否需要局部返工或可否附剪点采用。" if opinion.get("join") == "关键承接失败" else ""
-    verdict = media_verdict(data, delivery, "expert", "video_decision", out/"expert",
-        "根据该版素材的独立审片观察，决定采用、保留剪点或按具体镜号返工。说明取舍依据。" + join_warn
-        + json.dumps(dict(segment=segment,version=state["sha256"],shots=brief["shots"],review=opinion),ensure_ascii=False),
-        decision_schema(options))
-    chosen = dict(opinion, decision=verdict["result"]["action"], reason=verdict["result"]["reason"])
-    if chosen["decision"]=="局部返工":
-        chosen["localChange"] = " ".join("[Shot "+str(n)+"]" for n in opinion["affectedShots"])+" "+opinion["localChange"]
+    duration = float((result.get("media") or {}).get("format", {}).get("duration") or 0)
+    rework_round = None
+    if out.name.startswith("round-") and out.name.removeprefix("round-").isdigit():
+        rework_round = int(out.name.removeprefix("round-"))
+    expert_executor, _, _, _ = episode_expert(data, delivery, "expert")
+    work_frames = sorted(
+        (out / "expert/work").glob("frames-*.jpg"),
+        key=lambda p: int(p.stem.split("-")[-1]),
+    ) if getattr(expert_executor, "reads_images", False) else []
+    expert_images = [*source_images, *work_frames] if work_frames else []
+    decision_payload = dict(
+        segment=segment,
+        version=state["sha256"],
+        duration=duration or None,
+        reworkRound=rework_round,
+        remainingReworks=max(0, 3 - rework_round) if rework_round is not None else None,
+        script=brief["script"],
+        shots=brief["shots"],
+        review=opinion,
+    )
+    if brief.get("purpose"):
+        decision_payload["purpose"] = brief["purpose"]
+    if brief.get("omit"):
+        decision_payload["omit"] = brief["omit"]
+    if brief.get("continuity"):
+        decision_payload["continuity"] = brief["continuity"]
+    round_note = (
+        f"当前为本段{'首发' if rework_round == 0 else f'第 {rework_round} 次返工'}（每段最多返工 3 次，剩余 {max(0, 3 - rework_round)} 次返工名额）。"
+        if rework_round is not None
+        else ""
+    )
+    duration_note = f"原片总时长 {duration} 秒。" if duration > 0 else ""
+    decision_prompt = (
+        "你是本集视频审片的最终拍板专家。请综合剧本、本段目的（purpose）、可省略过程（omit）、逐镜观看重点（attention）和独立评审观察，"
+        + ("并直接对照附带的采样帧画面，" if expert_images else "")
+        + "独立权衡并决定采用、采用并附剪点，还是局部返工。"
+        "独立评审仅提供风险参考，你有权直接否定独立评审的「局部返工」或「关键承接失败」结论，拒绝返工并改判采用。"
+        + round_note + duration_note +
+        "重要制作代价：H3 每次返工都会整段重新抽卡生成（不是片场单补一个特写），既消耗返工名额，又极易把本版已经拍好的镜头抽坏或造成回退。"
+        "请做全局平衡：优先看核心剧情因果、本段目的、节奏与整体可剪性。"
+        "只要本版主因果成立、观众能看懂，且独审挑出的主要是次要道具动作、分镜允许省略的过程、AI 生成难以同时完美兑现的微观物理细节，或精剪可以通过剪点与下段承接化解的问题，"
+        "就应果断拒绝返工，选「采用」或「采用并附剪点」，将瑕疵写成给精剪的备注（cutAdvice），并在 usableStart / usableEnd 填你认定的实际可用时段（保留全段可填 0 和原片总时长）。"
+        "只有当画面会导致观众看错核心事件、主转折缺失或跨段承接彻底无法剪接，且整段重抽的收益明显大于抽坏已有好镜头的风险时，才判「局部返工」；"
+        "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄），在 localChange 写仅针对这些镜头的具体改法，usableStart/usableEnd 填 null、cutAdvice 填 \"\"。"
+        "若决定采用或采用并附剪点，affectedShots 填 []、localChange 填 \"\"；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间则填 null。"
+        + json.dumps(decision_payload, ensure_ascii=False)
+    )
+    video_decision_schema = dict(
+        type="object",
+        properties=dict(
+            action={"enum": options},
+            reason={"type": "string", "minLength": 1},
+            affectedShots={"type": "array", "items": {"type": "integer"}},
+            localChange={"type": "string"},
+            usableStart={"type": ["number", "null"]},
+            usableEnd={"type": ["number", "null"]},
+            cutAdvice={"type": "string"},
+        ),
+        required=["action", "reason", "affectedShots", "localChange", "usableStart", "usableEnd", "cutAdvice"],
+        additionalProperties=False,
+    )
+    verdict = media_verdict(
+        data,
+        delivery,
+        "expert",
+        "video_decision",
+        out / "expert",
+        decision_prompt,
+        video_decision_schema,
+        images=expert_images,
+    )
+    v = verdict["result"]
+    chosen = dict(opinion, decision=v["action"], reason=v["reason"])
+    if chosen["decision"] == "局部返工":
+        shots_n = len(brief["shots"])
+        raw_shots = v.get("affectedShots")
+        if raw_shots:
+            chosen_shots = list(dict.fromkeys(raw_shots))
+            if any(not (1 <= n <= shots_n) for n in chosen_shots):
+                raise ValueError(f"专家指定的返工镜号超出范围（本段共 {shots_n} 镜）")
+        else:
+            chosen_shots = list(opinion.get("affectedShots") or [])
+        if not chosen_shots:
+            raise ValueError("专家决定局部返工时缺少返工镜号")
+        expert_change = (v.get("localChange") or "").strip()
+        if not expert_change:
+            if chosen_shots == list(opinion.get("affectedShots") or []) and (opinion.get("localChange") or "").strip():
+                expert_change = opinion["localChange"].strip()
+            else:
+                expert_change = v["reason"].strip()
+        chosen["affectedShots"] = chosen_shots
+        chosen["localChange"] = " ".join(f"[Shot {n}]" for n in chosen_shots) + " " + expert_change
+    else:
+        u_start, u_end = v.get("usableStart"), v.get("usableEnd")
+        if u_start is not None or u_end is not None:
+            start = float(0 if u_start is None else u_start)
+            end = float(duration if (u_end is None and duration > 0) else (u_end if u_end is not None else chosen.get("usableEnd", 0)))
+            if duration > 0:
+                labelled_end = float(f"{duration:.3f}")
+                if end == labelled_end and end > duration:
+                    end = duration
+                if not (0 <= start < end <= duration):
+                    raise ValueError(f"专家指定的可用区间 {start}–{end} 秒无效，实际素材范围为 0–{duration} 秒")
+            elif not (0 <= start < end):
+                raise ValueError(f"专家指定的可用区间 {start}–{end} 秒无效")
+            chosen["usableStart"] = start
+            chosen["usableEnd"] = end
+        elif chosen.get("usableEnd", 0) <= chosen.get("usableStart", 0) and duration > 0:
+            chosen["usableStart"] = 0
+            chosen["usableEnd"] = duration
+        if (v.get("cutAdvice") or "").strip():
+            chosen["cutAdvice"] = v["cutAdvice"].strip()
+        if chosen.get("join") == "关键承接失败":
+            chosen["join"] = "调整剪点可用" if chosen["decision"] == "采用并附剪点" else "可直接剪"
+        if "affectedShots" in chosen:
+            chosen["affectedShots"] = []
+        chosen["localChange"] = ""
+        if (
+            chosen.get("stateSecond") is not None
+            and not chosen["usableStart"] <= chosen["stateSecond"] <= chosen["usableEnd"]
+        ):
+            chosen["stateSecond"] = None
     final = dict(result, visualReview=chosen, independentReview=opinion, expertDecision=verdict)
     write_atomic(out/"expert/visual-review.json",canonical(final))
     return final
@@ -388,6 +516,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     saved = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
     images = [r for r in seg["refs"] if assets[r["assetId"]]["kind"] == "image"]
     original_count = len(images)
+    frame_paths = {}
     bindings = []
     skipped = []
     for dep in sorted(dependencies, key=lambda d: d["slot"]):
@@ -446,6 +575,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
         assets[aid] = asset
         ref["assetId"] = aid
         inputs[asset["path"]] = raw
+        frame_paths[slot] = src / frame["file"]
         note = dep["note"].strip()
         bindings.append(
             dict(
@@ -463,9 +593,9 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     if saved.get("task") or saved.get("status") in ("submitting","rejected"):
         seg["prompt"] = submitted_prompt(saved)
     elif out.name.startswith("round-") and int(out.name.removeprefix("round-")) > 0:
-        seg["prompt"] = confirmed_rework(data, delivery, segment, out, changes[-1] if changes else "", bindings)
+        seg["prompt"] = confirmed_rework(data, delivery, segment, out, changes[-1] if changes else "", bindings, frame_paths=frame_paths)
     elif bindings:
-        seg["prompt"] = compile_revision(data, delivery, seg["prompt"], [], bindings, out.parent)
+        seg["prompt"] = compile_revision(data, delivery, seg["prompt"], [], bindings, out.parent, frame_paths=frame_paths)
     out.mkdir(parents=True, exist_ok=True)
     write_atomic(
         out / "bindings.json", canonical(dict(bindings=bindings, skipped=skipped, changes=list(changes)))

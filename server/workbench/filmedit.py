@@ -203,7 +203,7 @@ def advance(wb, queue):
     from .videoreview import verify_movie, media_verdict, MediaCallError
     from .bundledfinecut import FeedbackMismatch
     with queue.db() as db:
-        ready = db.execute("SELECT delivery,handoff FROM soundtrack s WHERE handoff IS NOT NULL AND NOT EXISTS (SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND c.paused=1)").fetchall()
+        ready = db.execute("SELECT delivery,handoff FROM soundtrack s WHERE handoff IS NOT NULL AND NOT EXISTS (SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1))").fetchall()
     for delivery, handoff in ready:
         source=queue.data/handoff
         folder=source.parent
@@ -213,14 +213,15 @@ def advance(wb, queue):
                                "JOIN project p ON p.id=e.project_id WHERE d.id=?", (delivery,)).fetchone()
         revision=revision_for(source,changes)
         previous=status(folder)
-        if previous.get("revision")==revision and (previous["state"]=="修改受阻" or previous.get("retryAt",0)>time.time() or
+        blocked_stuck = previous.get("state")=="修改受阻" and (bool(changes) or previous.get("recoveryVersion")==2)
+        if previous.get("revision")==revision and (blocked_stuck or previous.get("retryAt",0)>time.time() or
                 previous["state"]=="已出片" and (folder/"final.mp4").is_file()):
             continue
         started = previous.get("startedAt") if previous.get("revision")==revision and previous.get("state")=="渲染中" else None
         started = started or time.time()
         def record(state, **extra):
             write_atomic(folder/"render.json", canonical(dict(revision=revision,state=state,startedAt=started,
-                endedAt=None if state=="渲染中" else time.time(),**extra)))
+                endedAt=None if state=="渲染中" else time.time(),hasUserChanges=bool(changes),recoveryVersion=2,**extra)))
         last=previous.get("published")
         record("渲染中", published=last, action="工作台正在准备精剪素材")
         try:
@@ -253,20 +254,43 @@ def advance(wb, queue):
                                     encoded.get("sha256")==file_sha256(candidate)):
                                 render(queue.data,inputs,[dict(text=answer["reply"],edits=edits),*changes],candidate,dialogue)
                                 write_atomic(receipt, canonical(dict(plan=stamp, sha256=file_sha256(candidate))))
-                            finding = verify_movie(queue.data, delivery, folder/"rendering.mp4", folder/"成片复核",
-                                                   dict(context,editingPlan=answer))
+                            finding = verify_movie(
+                                queue.data,
+                                delivery,
+                                folder/"rendering.mp4",
+                                folder/"成片复核",
+                                dict(
+                                    context,
+                                    editingPlan=answer,
+                                    protectedDialogue=sorted(dialogue),
+                                    reviewRound=attempt + 1,
+                                    maxRounds=2,
+                                ),
+                                final_round=(attempt == 1 and not changes),
+                            )
                             break
                         except (FeedbackMismatch, ValueError) as exc:
                             if attempt:
                                 raise
                             context["上版具体修改意见"]=str(exc)
                             context["上版剪辑表"]=answer
+                if queue.is_ended(delivery):
+                    raise PollInterrupted()
                 (folder/"rendering.mp4").replace(folder/"final.mp4")
                 record("已出片",published=revision, **({"finalReview":finding} if isinstance(finding,dict) else {"feedbackReview":finding} if finding else {}))
         except PollInterrupted:
-            record("等待恢复精剪", published=last)
+            if queue.is_ended(delivery):
+                record("已结束", published=last, action="已结束制作")
+            else:
+                record("等待恢复精剪", published=last)
         except (MediaCallError, TimeoutError, ConnectionError, subprocess.TimeoutExpired) as exc:
-            tries = previous.get("retries", 0) + 1 if previous.get("revision")==revision else 1
-            record("等待自动重试", error=str(exc)[:500], retries=tries, retryAt=time.time()+min(300, 10*2**min(tries,5)), published=last)
+            if queue.is_ended(delivery):
+                record("已结束", published=last, action="已结束制作")
+            else:
+                tries = previous.get("retries", 0) + 1 if previous.get("revision")==revision else 1
+                record("等待自动重试", error=str(exc)[:500], retries=tries, retryAt=time.time()+min(300, 10*2**min(tries,5)), published=last)
         except (OSError,ValueError,subprocess.SubprocessError,StopIteration) as exc:
-            record("修改受阻",error=str(exc)[:500],published=last)
+            if queue.is_ended(delivery):
+                record("已结束", published=last, action="已结束制作")
+            else:
+                record("修改受阻",error=str(exc)[:500],published=last)

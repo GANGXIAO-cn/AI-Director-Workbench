@@ -134,10 +134,13 @@ def plan(data: Path, delivery, folder):
             connection=connection,
         )
         for attempt in (1, 2):
+            executor, slot, connection, _ = episode_expert(data, delivery)
+            req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), connection
+            req.attempt = attempt
             answer = executor.start(req)
             if not answer.ok:
                 message = "承接分析失败：" + str(answer.diagnostic)[:300]
-                if answer.error_class in ("network", "timeout", "quota"):
+                if answer.error_class in ("network", "empty_response", "timeout", "quota"):
                     raise RetryablePlanError(message)
                 raise ValueError(message)
             try:

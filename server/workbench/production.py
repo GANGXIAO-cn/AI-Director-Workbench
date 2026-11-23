@@ -778,6 +778,30 @@ class ProductionMixin:
                                                    rhythmTable=plan.get("rhythmTable","")), ensure_ascii=False)))
         return extra
 
+    def _plan_review_refs(self, db, eid, content):
+        refs={}
+        def add(vid,usage,shots):
+            if not vid:return
+            item=refs.setdefault(vid,dict(assetVersionId=vid,role=usage,shots=[]))
+            item['shots'].extend(sid for sid in shots if sid not in item['shots'])
+        for segment in content.get('segments',[]):
+            shots=[shot['id'] for shot in content.get('shots',[]) if shot['segment']==segment['id']]
+            for ref in segment.get('referenceImages',[]):
+                if isinstance(ref,dict):add(ref.get('imageId'),ref.get('purpose') or '分镜指定参考',shots)
+        for shot in content.get('shots',[]):
+            for field,use in (('startAssetId','起幅'),('endAssetId','落幅')):
+                add(shot.get(field),use,[shot['id']])
+            for role in shot.get('visibleRoles',[]):
+                baseline=db.execute('SELECT asset_version_id FROM episode_role_baseline WHERE episode_id=? AND role=?',(eid,role)).fetchone()
+                if not baseline:
+                    baseline=db.execute('SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=? AND role=?',(eid,role)).fetchone()
+                if baseline:add(baseline[0],role+'身份',[shot['id']])
+        for rule in imagechoices.requirements(db,eid):
+            targets=set(rule.get('targetSegments',[]));bound=set(rule.get('shotIds',[]))
+            shots=[shot['id'] for shot in content.get('shots',[]) if shot['segment'] in targets or shot['id'] in bound]
+            if shots:add(rule['versionId'],rule.get('usage') or '已指定参考',shots)
+        return refs
+
     def _extra_review_inputs(self, db, task, version):
         from .decisions import decision_entries
         entries = self._source_entries(db, task["episode_id"], task["stage"])
@@ -793,27 +817,7 @@ class ProductionMixin:
             script=self._adopted_content(db,eid,"script")
             if script:
                 entries.append(dict(role="adopted_script",name="分镜对应剧本.json",text=dumps(script)))
-            refs={}
-            def add(vid,usage,shots):
-                if not vid:return
-                item=refs.setdefault(vid,dict(assetVersionId=vid,role=usage,shots=[]))
-                item['shots'].extend(sid for sid in shots if sid not in item['shots'])
-            for segment in content.get('segments',[]):
-                shots=[shot['id'] for shot in content.get('shots',[]) if shot['segment']==segment['id']]
-                for ref in segment.get('referenceImages',[]):
-                    if isinstance(ref,dict):add(ref.get('imageId'),ref.get('purpose') or '分镜指定参考',shots)
-            for shot in content.get('shots',[]):
-                for field,use in (('startAssetId','起幅'),('endAssetId','落幅')):
-                    add(shot.get(field),use,[shot['id']])
-                for role in shot.get('visibleRoles',[]):
-                    baseline=db.execute('SELECT asset_version_id FROM episode_role_baseline WHERE episode_id=? AND role=?',(eid,role)).fetchone()
-                    if not baseline:
-                        baseline=db.execute('SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=? AND role=?',(eid,role)).fetchone()
-                    if baseline:add(baseline[0],role+'身份',[shot['id']])
-            for rule in imagechoices.requirements(db,eid):
-                targets=set(rule.get('targetSegments',[]));bound=set(rule.get('shotIds',[]))
-                shots=[shot['id'] for shot in content.get('shots',[]) if shot['segment'] in targets or shot['id'] in bound]
-                if shots:add(rule['versionId'],rule.get('usage') or '已指定参考',shots)
+            refs=self._plan_review_refs(db,eid,content)
             if refs:
                 entries.append(dict(role="material_use_conclusions",name="实际图片用途与既有结论.json",text=dumps(material_context(db,eid,list(refs.values())))))
                 entries.append(dict(role="review_boundary",name="素材用途尺度",text=RULE))

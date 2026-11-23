@@ -342,7 +342,7 @@ function storyAdoptionHint(version:any,adopted:boolean) {
   if(gate.formatErrors.length) return "暂不能采用："+gate.formatErrors[0];
   const issues=gate.blocking.length+gate.unresolved.length;
   if(issues) return "暂不能采用。请先处理本版的 "+issues+" 条独审意见。";
-  if(gate.reviewRequired && !gate.review) return "请先完成独立审查，再采用这版故事。";
+  if(gate.reviewRequired && !gate.review && !gate.revisionAcceptance) return "请先完成独立审查，再采用这版故事。";
   return "认可这版故事后，可点「采用并继续」进入角色创作。";
 }
 
@@ -701,7 +701,7 @@ function StoryView({ ctx }: { ctx: Ctx }) {
       {tab!=="compare" && tab === "review" && <StoryReview ctx={ctx} version={current} review={review} />}
       <ErrorLine error={act.error} />
       {tab!=="compare" && <AdoptBar ctx={ctx} art={art} version={current} next="characters"
-        hint={current.gate.blocking.length ? "必须守住的设定未守住：只能改故事或改设定" : current.gate.review ? "必需审核已执行，可采用" : "故事稿通过独审后才能交给制作"} />}
+        hint={current.gate.blocking.length ? "必须守住的设定未守住：只能改故事或改设定" : current.gate.revisionAcceptance ? "专家已验收本轮返修" : current.gate.review ? "必需审核已执行，可采用" : "故事稿通过独审后才能交给制作"} />}
     </div>
   );
 }
@@ -747,6 +747,15 @@ function CastTable({ md }: { md: string }) {
 function StoryReview({ ctx, version, review }: { ctx: Ctx; version: any; review: any }) {
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const act = useAction();
+  const receipt=version.gate?.revisionAcceptance ?? version.gate?.revisionAssessment;
+  if (!review && receipt) return <div className="card"><b>专家返修验收</b>
+    <p><button className="btn ghost" onClick={()=>ctx.setFocus(receipt.firstVersionId)}>查看 {rno(receipt.firstNumber)} 首审</button> 本轮要求：{receipt.instruction}</p>
+    <p>{receipt.decision==="revise" ? "专家退回局部修改" : "专家验收通过"} · {receipt.reason}</p>
+    {receipt.checked?.length>0 && <p>本轮核对：{receipt.checked.join("、")}</p>}
+    {receipt.handoffs?.length>0 && <p>相关接点：{receipt.handoffs.join("、")}</p>}
+    {receipt.inherited?.length>0 && <p>沿用上版：{receipt.inherited.join("、")}</p>}
+    {receipt.localReview?.map((r:any)=><p key={r.segments.join(',')}>局部独审 · {r.segments.join('、')}：{r.opinion}</p>)}
+  </div>;
   if (!review) return <div className="card" style={{ marginTop: 16 }}><b>独立审查</b><div className="muted small" style={{ marginTop: 6 }}>尚未送审。送审冻结这次读取的版本，审核者另开会话，只读输入清单。</div></div>;
   const cold = review.observations[0];
   return (
@@ -760,13 +769,13 @@ function StoryReview({ ctx, version, review }: { ctx: Ctx; version: any; review:
       </div>
       <div className="row" style={{ margin: "12px 0" }}><Tag tone={review.original_decision === "pass" ? "green" : "red"}>原结论 {review.original_decision === "pass" ? "通过" : "退回"}</Tag><span className="muted small">{review.issues.length} 条意见</span></div>
       {review.issues.map((i: any) => (
-        <div key={i.id} className={`card ${i.blocking ? "red" : "line"}`} style={{ marginBottom: 10 }}>
-          <div className="row"><Tag tone={i.blocking ? "red" : "amber"}>{i.blocking ? (i.category === "format" ? "硬错误" : "必须守住") : "普通意见"}</Tag><b>{i.loc.anchor}</b><span className="muted small">{i.category}</span></div>
+        <div key={i.id} className={`card ${i.blocking && !i.waiver_reason ? "red" : "line"}`} style={{ marginBottom: 10 }}>
+          <div className="row"><Tag tone={i.waiver_reason ? "green" : i.blocking ? "red" : "amber"}>{i.waiver_reason ? "已放行" : i.blocking ? "独审建议必改" : "普通意见"}</Tag><b>{i.loc.anchor}</b><span className="muted small">{i.category}</span></div>
           <ReviewEvidence issue={i} content={version.content}/>
           <div className="small" style={{ margin: "6px 0" }}>{i.reason}</div>
-          {i.blocking ? <div className="row"><button className="btn" onClick={() => ctx.setSel({ label: `${i.loc.anchor}（审查意见）`, data: { issue: i.id, anchor: i.loc.anchor } })}>改故事</button>
+          {i.waiver_reason ? <div className="ok small">已放行（仅本版本）：{i.waiver_reason}</div>
+            : i.blocking ? <div className="row"><button className="btn" onClick={() => ctx.setSel({ label: `${i.loc.anchor}（审查意见）`, data: { issue: i.id, anchor: i.loc.anchor } })}>改故事</button>
             <a className="btn" href={`#/p/${ctx.view.episode.project_id}/settings`}>去项目设定</a><span className="muted tiny">没有放行入口</span></div>
-            : i.waiver_reason ? <div className="ok small">已放行（仅本版本）：{i.waiver_reason}</div>
               : <div className="row"><input style={{ flex: 1 }} aria-label="放行备注（选填）" placeholder="备注（选填）" value={reasons[i.id] ?? ""} onChange={(e) => setReasons({ ...reasons, [i.id]: e.target.value })} />
                 <button className="btn" onClick={() => act.run(async () => { await cmd("waive", { issue_id: i.id, version_id: version.id, reason: reasons[i.id] ?? "" }); ctx.reload(); })} disabled={act.busy}>按本版放行</button>
                 <button className="btn" onClick={() => ctx.setSel({ label: `${i.loc.anchor}（审查意见）`, data: { issue: i.id } })}>修订</button></div>}
@@ -982,8 +991,18 @@ function PlanView({ ctx }: { ctx: Ctx }) {
     return () => { active = false; };
   }, [shot, current?.id, art?.adopted_version_id, ctx.eid]);
   if (!art) return <div className="empty"><p>正式镜头表会引用已采用的剧本。</p><button className="btn" onClick={ctx.openTrial}>先试写本阶段</button></div>;
+  const latestPlanRun = art.tasks?.flatMap((t: any) => t.runs).filter((r: any) => ["create", "revise"].includes(r.purpose)).at(-1);
+  const planProgress = latestPlanRun?.segmentProgress;
   if (!current) return <div><div className="stagehead"><h1>08 分镜</h1></div>
-    <p className="muted">可在「创作对话」中查看标准提示词并起草本阶段稿件。</p></div>;
+    {planProgress ? <div className="card" style={{ marginTop: 10 }}>
+      <b>分批起草进度：已完成 {Object.keys(planProgress.saved ?? {}).length}/{planProgress.total} 段</b>
+      <div className="muted small" style={{ marginTop: 4 }}>{["running", "queued"].includes(latestPlanRun.status)
+        ? (Object.keys(planProgress.saved ?? {}).length >= planProgress.total ? "全部拍摄段已完成，正在汇总整集分镜…" : `正在编写 ${planProgress.current}（写完即自动存盘，中断可从断点续写）`)
+        : "已保存上述分批结果，重试时将自动跳过已完成段。"}</div>
+      {Object.keys(planProgress.saved ?? {}).length > 0 && <div className="row" style={{ flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+        {Object.entries(planProgress.saved).map(([sid, summary]) => <Tag key={sid} tone="green">{sid} · {String(summary)}</Tag>)}
+      </div>}
+    </div> : <p className="muted">可在「创作对话」中查看标准提示词并起草本阶段稿件。</p>}</div>;
   const shots = current.content.shots ?? [];
   const scenes: string[] = [...new Set<string>(shots.map((s: any) => s.origin?.scene ?? "参考镜头"))];
   const segmentLimit = Number(ctx.view.kickoff.spec.segmentMaxSeconds ?? 15);
@@ -997,6 +1016,10 @@ function PlanView({ ctx }: { ctx: Ctx }) {
           <button key={t} className={`tab ${tab === t ? "on" : ""}`} onClick={() => setTab(t)}>{l}</button>))}</div>
       </div>
       <VersionTabs ctx={ctx} art={art} current={current} />
+      {planProgress && ["running", "queued"].includes(latestPlanRun.status) && <div className="card" style={{ marginTop: 10 }}>
+        <b>分批修订进度：已完成 {Object.keys(planProgress.saved ?? {}).length}/{planProgress.total} 段</b>
+        <span className="muted small"> · {Object.keys(planProgress.saved ?? {}).length >= planProgress.total ? "正在汇总…" : `正在写 ${planProgress.current}`}</span>
+      </div>}
       {belowTarget && <p className="card amber">本集目标严格超过 60 秒，当前设计 {lay.total / 1000} 秒。请在整集交付前调整镜头时长。</p>}
       {over.map((s: any) => (
         <div key={s.id} className="card amber" style={{ marginTop: 10 }}>
@@ -1838,7 +1861,7 @@ function ReviewView({ ctx }: { ctx: Ctx }) {
       })}>审核当前分镜</button><button className="btn primary" onClick={()=>go(`#/e/${ctx.eid}/prompts`)}>进入09提示词</button></div>
     </div>
     <VersionTabs ctx={ctx} art={art} current={current}/>
-    {latest ? <StoryReview ctx={ctx} version={current} review={latest}/> : <p className="muted">本版未执行独立审核，不标记为已审通过。</p>}
+    {latest || current.gate.revisionAcceptance || current.gate.revisionAssessment ? <StoryReview ctx={ctx} version={current} review={latest}/> : <p className="muted">本版未执行独立审核，不标记为已审通过。</p>}
     <ErrorLine error={act.error}/>
   </div>;
 }
@@ -1985,7 +2008,7 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
       {problems.error ? <ErrorLine error={{message:problems.error}}/> : !choosingSegments && !problems.data ? <p>正在核验本次材料…</p> : problems.data && <div className="card"><b>本次核验 · {purpose}</b>{problems.data.groups.map((g:any)=><p className="small" key={g.title}>{g.title} · {g.state}</p>)}{problems.data.evidence?.segments && <p>本次核对 {problems.data.evidence.segments.join("、")} · {problems.data.evidence.shots} 镜 · 共 {problems.data.evidence.durationMs/1000} 秒</p>}
         {problems.data.roleReceipts?.filter((r:any)=>["plan","prompts"].includes(r.stage)).map((r:any)=><a key={r.stage} className="btn ghost" href={`#/e/${ctx.eid}/${r.stage}?v=${r.version}`}>{r.stage==="plan"?"分镜":"提示词"} · 第 {r.number} 版</a>)}
         {problems.data.evidence?.promptSegments && <p className="small">已核对 {problems.data.evidence.promptSegments.length} 段提示词，成功读取 {problems.data.evidence.readableImages} 张不同版本的参考图。{problems.data.evidence.requiredImages.map((r:any)=>r.name+" · "+(r.used.join("、") || "尚未落实到输入段")).join("；")}</p>}
-        {problems.data.roleReceipts?.length>0 && <details><summary>查看采用稿的评审与决定</summary>{problems.data.roleReceipts.map((r:any)=><p className="small" key={r.stage}>{({story:"故事",script:"剧本",stress:"故事诊断",plan:"分镜",prompts:"分段提示词",publish:"发布文案"} as Record<string,string>)[r.stage]} · {r.stage==="prompts" ? "按段写作与校验" : r.review ? "有本版独审" : r.stage==="stress" ? "诊断稿" : "无单独独审记录"} · {r.stage==="prompts" ? "已采用" : r.ruling || "无专家决定记录"}</p>)}</details>}</div>}
+        {problems.data.roleReceipts?.length>0 && <details><summary>查看采用稿的评审与决定</summary>{problems.data.roleReceipts.map((r:any)=><p className="small" key={r.stage}>{({story:"故事",script:"剧本",stress:"故事诊断",plan:"分镜",prompts:"分段提示词",publish:"发布文案"} as Record<string,string>)[r.stage]} · {r.stage==="prompts" ? "按段写作与校验" : r.revisionAcceptance ? "沿用首审，专家已验收返修" : r.review ? "有本版独审" : r.stage==="stress" ? "诊断稿" : "无单独独审记录"} · {r.stage==="prompts" ? "已采用" : r.ruling || "无专家决定记录"}</p>)}</details>}</div>}
       {missingFrames.length > 0 && <details className="card">
         <summary>未单独绑定起落幅 · {missingFrames.length} 个动作窗口（可选）</summary>
         <p className="small">{missingFrames.join("；")}</p>

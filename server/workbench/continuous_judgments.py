@@ -46,7 +46,12 @@ class ContinuousJudgments:
             if len(attempts) <= attempt:
                 art = self._continuous_art(eid, stage)
                 expert = self.episode_expert(eid)
-                job = self.create_task(eid, stage, instruction_now, discussion_only=True,
+                role = 'expert'
+                if kind == '返修独审复看':
+                    with connect(self.db_path) as db:
+                        slots = {**self._kickoff(db,eid)['executor_plan'], **self._stage_executors(db,eid,stage)}
+                    role, expert = 'review', slots['review']
+                job = self.create_task(eid, stage, instruction_now, discussion_only=True, creation_role=role,
                     workspace_revision=art['revision'], executor=dict(create=expert),
                     bounded_judgment=dict(kind=kind, materials=materials),
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')
@@ -117,18 +122,20 @@ class ContinuousJudgments:
             if any(sid in r.get('targetSegments',[]) or ids.intersection(r['shotIds']) for r in rules):continue
             scenes={s.get('origin',{}).get('scene') for s in group}
             candidates=[dict(versionId=n['adopted_version_id'],title=n['title'],description=n['description']) for n in needs if scenes.intersection(n.get('scene_ids',[]))]
-            if candidates:pending.append(dict(segment=sid,shots=group,candidates=candidates))
+            if candidates:pending.append(dict(segment=sid,shots=compact_shots(dict(shots=group)),candidates=candidates))
         if not pending:return
-        def valid(answer):
-            picks=answer.get('selections') if isinstance(answer,dict) else None
-            ok=isinstance(picks,list) and len(picks)==len(pending) and {p.get('segment') for p in picks if isinstance(p,dict)}=={p['segment'] for p in pending} and all(isinstance(p,dict) and p.get('versionId') in {c['versionId'] for row in pending if row['segment']==p.get('segment') for c in row['candidates']} and isinstance(p.get('reason'),str) and p['reason'].strip() for p in picks)
-            return [] if ok else ['每个待选图段须选择一张候选场景图并说明用途']
-        answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in pending),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选版本","reason":"用途"}]}。',dict(segments=pending),valid,fallback=lambda:dict(selections=[dict(segment=p['segment'],versionId=p['candidates'][0]['versionId'],reason='采用本场已选用的环境参考图') for p in pending]))
-        for pick in answer['selections']:
-            with connect(self.db_path) as db:expected=next((r for r in imagechoices.requirements(db,eid) if r['versionId']==pick['versionId']),None)
-            ids=[s['id'] for s in shots.values() if s['segment']==pick['segment']]
-            prior=(expected or {}).get('autoBindings',{}).get('scene',{}).get('shotIds',[])
-            self._continuous_bind(cid,pick['versionId'],list(dict.fromkeys([*prior,*ids])),art['adopted_version_id'],'scene',basis,pick['reason'],expected)
+        for start in range(0,len(pending),6):
+            chunk=pending[start:start+6]
+            def valid(answer,chunk=chunk):
+                picks=answer.get('selections') if isinstance(answer,dict) else None
+                ok=isinstance(picks,list) and len(picks)==len(chunk) and {p.get('segment') for p in picks if isinstance(p,dict)}=={p['segment'] for p in chunk} and all(isinstance(p,dict) and p.get('versionId') in {c['versionId'] for row in chunk if row['segment']==p.get('segment') for c in row['candidates']} and isinstance(p.get('reason'),str) and p['reason'].strip() for p in picks)
+                return [] if ok else ['每个待选图段须选择一张候选场景图并说明用途']
+            answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in chunk),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选版本","reason":"用途"}]}。',dict(segments=chunk),valid,fallback=lambda chunk=chunk:dict(selections=[dict(segment=p['segment'],versionId=p['candidates'][0]['versionId'],reason='采用本场已选用的环境参考图') for p in chunk]))
+            for pick in answer['selections']:
+                with connect(self.db_path) as db:expected=next((r for r in imagechoices.requirements(db,eid) if r['versionId']==pick['versionId']),None)
+                ids=[s['id'] for s in shots.values() if s['segment']==pick['segment']]
+                prior=(expected or {}).get('autoBindings',{}).get('scene',{}).get('shotIds',[])
+                self._continuous_bind(cid,pick['versionId'],list(dict.fromkeys([*prior,*ids])),art['adopted_version_id'],'scene',basis,pick['reason'],expected)
 
     def _continuous_required_bindings(self, cid):
         eid = self._continuous_record(cid)['episode_id']
@@ -182,40 +189,43 @@ class ContinuousJudgments:
             else:self._continuous_problem(cid,item['needKey']+'：'+item['unresolvedReason'])
         if not pending:return
         self._continuous_cursor(cid, phase='judgment', judgmentKind='素材用途匹配')
-        material = dict(images=pending, shots=[s for s in shots if any(s['id'] in p['candidateShotIds'] for p in pending)])
-        def validate(answer):
-            if not isinstance(answer,dict) or not isinstance(answer.get('bindings'),list):return ['bindings 须为数组']
-            items = answer['bindings']; keys = [(p['needKey'],p['versionId']) for p in pending]
-            if len(items)!=len(keys) or any(not isinstance(i,dict) for i in items):return ['每张素材须有且只有一个结果']
-            if sorted((i.get('needKey',''),i.get('versionId','')) for i in items)!=sorted(keys):return ['素材编号或版本缺失、重复或不属于请求']
-            errors=[]
-            for item in items:
-                src=next(p for p in pending if p['versionId']==item['versionId'])
-                chosen=item.get('shotIds')
-                if not isinstance(chosen,list) or any(not isinstance(s,str) for s in chosen) or len(set(chosen))!=len(chosen) or set(chosen)-set(src['candidateShotIds']):errors.append(item['needKey']+'：镜头编号无效')
-                elif not chosen and (not isinstance(item.get('unresolvedReason'),str) or not item['unresolvedReason'].strip()):errors.append(item['needKey']+'：未匹配须说明原因')
-                elif chosen and (not isinstance(item.get('reason'),str) or not item['reason'].strip()):errors.append(item['needKey']+'：缺用途依据')
-            return errors
         instruction='为每张素材选择适合作为生成参考的候选镜头。场次只提供候选，不证明每镜可见；propStates 不单独证明可见。不改变镜头，不编造看图证据。reply 内业务对象 {"bindings":[{"needKey":"原编号","versionId":"原版本","shotIds":["候选镜头"],"reason":"依据","unresolvedReason":"无匹配时说明"}]}。'
-        answer,basis=self._continuous_bounded_json(cid,'素材用途匹配',','.join(p['versionId'] for p in pending),instruction,material,validate)
-        saved=self._continuous_record(cid)['cursor'].get('materialJudgments', {})
-        for item in answer['bindings']:
-            saved[item['versionId']]=dict(basisHash=next(p['basisHash'] for p in pending if p['versionId']==item['versionId']),result=item)
-        self._continuous_cursor(cid,materialJudgments=saved)
-        self._continuous_checkpoint(cid)
-        current_needs={n['need_key']:n.get('adopted_version_id') for n in self.asset_worksheet(eid)['rows']}
-        if any(p['needKey'] in current_needs and current_needs[p['needKey']]!=p['versionId'] for p in pending):
-            from .continuous import UserChange
-            raise UserChange()
         unresolved=[]
-        for item in answer['bindings']:
-            if not item['shotIds']:
-                rule=expected[item['versionId']]
-                if optional_agent_reference(rule):
-                    self.mark_image(eid,item['versionId'],'required',enabled=False,command_id=f'{cid}:unused:{plan_id}:'+item['versionId'])
-                else:unresolved.append(item['needKey']+'：'+item['unresolvedReason'])
-                continue
-            self._continuous_bind(cid,item['versionId'],item['shotIds'],plan_id,'material',next(p['basisHash'] for p in pending if p['versionId']==item['versionId']),item['reason'],expected[item['versionId']],need_key=needs.get(item['versionId'],{}).get('need_key'))
+        for start in range(0,len(pending),6):
+            chunk=pending[start:start+6]
+            chunk_shot_ids={sid for p in chunk for sid in p['candidateShotIds']}
+            material = dict(images=chunk, shots=[s for s in shots if s['id'] in chunk_shot_ids])
+            def validate(answer,chunk=chunk):
+                if not isinstance(answer,dict) or not isinstance(answer.get('bindings'),list):return ['bindings 须为数组']
+                items = answer['bindings']; keys = [(p['needKey'],p['versionId']) for p in chunk]
+                if len(items)!=len(keys) or any(not isinstance(i,dict) for i in items):return ['每张素材须有且只有一个结果']
+                if sorted((i.get('needKey',''),i.get('versionId','')) for i in items)!=sorted(keys):return ['素材编号或版本缺失、重复或不属于请求']
+                errors=[]
+                for item in items:
+                    src=next(p for p in chunk if p['versionId']==item['versionId'])
+                    chosen=item.get('shotIds')
+                    if not isinstance(chosen,list) or any(not isinstance(s,str) for s in chosen) or len(set(chosen))!=len(chosen) or set(chosen)-set(src['candidateShotIds']):errors.append(item['needKey']+'：镜头编号无效')
+                    elif not chosen and (not isinstance(item.get('unresolvedReason'),str) or not item['unresolvedReason'].strip()):errors.append(item['needKey']+'：未匹配须说明原因')
+                    elif chosen and (not isinstance(item.get('reason'),str) or not item['reason'].strip()):errors.append(item['needKey']+'：缺用途依据')
+                return errors
+            answer,basis=self._continuous_bounded_json(cid,'素材用途匹配',','.join(p['versionId'] for p in chunk),instruction,material,validate)
+            saved=self._continuous_record(cid)['cursor'].get('materialJudgments', {})
+            for item in answer['bindings']:
+                saved[item['versionId']]=dict(basisHash=next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),result=item)
+            self._continuous_cursor(cid,materialJudgments=saved)
+            self._continuous_checkpoint(cid)
+            current_needs={n['need_key']:n.get('adopted_version_id') for n in self.asset_worksheet(eid)['rows']}
+            if any(p['needKey'] in current_needs and current_needs[p['needKey']]!=p['versionId'] for p in chunk):
+                from .continuous import UserChange
+                raise UserChange()
+            for item in answer['bindings']:
+                if not item['shotIds']:
+                    rule=expected[item['versionId']]
+                    if optional_agent_reference(rule):
+                        self.mark_image(eid,item['versionId'],'required',enabled=False,command_id=f'{cid}:unused:{plan_id}:'+item['versionId'])
+                    else:unresolved.append(item['needKey']+'：'+item['unresolvedReason'])
+                    continue
+                self._continuous_bind(cid,item['versionId'],item['shotIds'],plan_id,'material',next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),item['reason'],expected[item['versionId']],need_key=needs.get(item['versionId'],{}).get('need_key'))
         if unresolved:self._continuous_problem(cid,'素材用途未匹配：'+'；'.join(unresolved))
 
     def _continuous_reference_props(self, cid, sid, ref, shots, assessed, identity_roles=(), prompt_text="", usage_conclusion=None):

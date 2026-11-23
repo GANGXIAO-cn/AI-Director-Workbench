@@ -1,0 +1,860 @@
+"""Write 08 plan segments in scene-aligned batches with system-owned IDs, ordering and checkpoints."""
+import json
+import re
+
+from . import acting, contracts, prompts, shooting, shotrefs, timeline
+from .db import connect, dumps, transaction
+from .executors.base import ExecOutcome, ExecRequest
+from .replyformat import bind_writing_reply, document_to_internal
+from .stages import WRITABLE, normalize
+from .storage import canonical, sha256_bytes
+
+MAX_BATCH_SEGMENTS = 4
+SPLIT_CHUNK_SIZE = 3
+VALID_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+PROP_KEY_RE = re.compile(r"[a-z][a-z0-9_-]*")
+
+
+def shooting_segments(script: dict | None) -> list[dict]:
+    """Return validated shootingSegments in canonical script order, or [] if unavailable."""
+    if not isinstance(script, dict):
+        return []
+    raw = script.get("shootingSegments")
+    if not isinstance(raw, list) or not raw or any(not isinstance(s, dict) for s in raw):
+        return []
+    ordered = [
+        item for _, item in sorted(
+            enumerate(raw),
+            key=lambda pair: (pair[1].get("order", pair[0]) if isinstance(pair[1].get("order"), (int, float)) else pair[0], pair[0]),
+        )
+    ]
+    ids = [s.get("id") for s in ordered]
+    if any(not isinstance(sid, str) or not sid.strip() for sid in ids) or len(set(ids)) != len(ids):
+        return []
+    out = []
+    for index, seg in enumerate(ordered, 1):
+        dur = seg.get("duration_ms")
+        if type(dur) is not int or dur % timeline.SEGMENT_STEP_MS or not timeline.MIN_SEGMENT_MS <= dur <= timeline.MAX_SEGMENT_MS:
+            return []
+        out.append(dict(seg, id=seg["id"].strip(), order=index))
+    return out
+
+
+def group_batches(segments: list[dict], max_per_batch: int = MAX_BATCH_SEGMENTS) -> list[list[dict]]:
+    """Group shooting segments by sceneId when present, capping each batch size."""
+    if not segments:
+        return []
+    groups: list[list[dict]] = []
+    current_scene = None
+    bucket: list[dict] = []
+    for seg in segments:
+        scene = seg.get("sceneId") if isinstance(seg.get("sceneId"), str) and seg.get("sceneId").strip() else None
+        if bucket and (scene is None or scene != current_scene):
+            groups.append(bucket)
+            bucket = []
+        bucket.append(seg)
+        current_scene = scene
+    if bucket:
+        groups.append(bucket)
+
+    batches: list[list[dict]] = []
+    # Merge consecutive scene-less singletons into chunks of SPLIT_CHUNK_SIZE.
+    pending_unscoped: list[dict] = []
+    def flush_unscoped():
+        nonlocal pending_unscoped
+        for i in range(0, len(pending_unscoped), SPLIT_CHUNK_SIZE):
+            batches.append(pending_unscoped[i:i + SPLIT_CHUNK_SIZE])
+        pending_unscoped = []
+
+    for group in groups:
+        has_scene = bool(group[0].get("sceneId") if isinstance(group[0].get("sceneId"), str) else False)
+        if not has_scene:
+            pending_unscoped.extend(group)
+            continue
+        flush_unscoped()
+        if len(group) <= max_per_batch:
+            batches.append(group)
+        else:
+            for i in range(0, len(group), SPLIT_CHUNK_SIZE):
+                batches.append(group[i:i + SPLIT_CHUNK_SIZE])
+    flush_unscoped()
+    return batches
+
+
+def canonical_shot_id(seg_id: str, seg_order: int, local_index: int) -> str:
+    prefix = seg_id if VALID_ID_RE.fullmatch(seg_id) else f"SEG{seg_order:02d}"
+    return f"{prefix}_S{local_index:02d}"
+
+
+def mentioned_plan_segments(plan: dict | None, text: str) -> list[str]:
+    """Extract segment IDs explicitly referenced (by segment ID or shot ID) in text."""
+    if not isinstance(plan, dict) or not text:
+        return []
+    seg_ids = [s["id"] for s in (plan.get("segments") or []) if isinstance(s, dict) and isinstance(s.get("id"), str)]
+    shot_to_seg = {
+        s["id"]: s["segment"]
+        for s in (plan.get("shots") or [])
+        if isinstance(s, dict) and isinstance(s.get("id"), str) and isinstance(s.get("segment"), str)
+    }
+    found = {
+        sid for sid in seg_ids
+        if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(sid) + r"(?![A-Za-z0-9_-])", text)
+    }
+    found.update(
+        seg for sh, seg in shot_to_seg.items()
+        if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(sh) + r"(?![A-Za-z0-9_-])", text)
+    )
+    return [sid for sid in seg_ids if sid in found]
+
+
+def _extract_role_ids(entries: list[dict]) -> list[str]:
+    roles: list[str] = []
+    for e in entries:
+        if e.get("role") == "adopted_characters":
+            try:
+                data = json.loads(e["text"])
+                for item in data.get("characters", []):
+                    rid = item.get("id")
+                    if isinstance(rid, str) and rid.strip() and rid not in roles:
+                        roles.append(rid.strip())
+            except Exception:
+                pass
+        elif e.get("role") == "role_states":
+            try:
+                data = json.loads(e["text"])
+                if isinstance(data, dict):
+                    for key in data.keys():
+                        if isinstance(key, str) and key.strip() and key not in roles:
+                            roles.append(key.strip())
+                elif isinstance(data, list):
+                    for item in data:
+                        rid = item.get("roleId") or item.get("role") or item.get("id") if isinstance(item, dict) else None
+                        if isinstance(rid, str) and rid.strip() and rid not in roles:
+                            roles.append(rid.strip())
+            except Exception:
+                pass
+    return roles
+
+
+def _extract_prop_ids(entries: list[dict]) -> list[str]:
+    props: list[str] = []
+    for e in entries:
+        if e.get("role") == "adopted_asset_design":
+            try:
+                data = json.loads(e["text"])
+                for asset in data.get("assets", []):
+                    if not isinstance(asset, dict):
+                        continue
+                    aid = asset.get("id")
+                    if isinstance(aid, str) and PROP_KEY_RE.fullmatch(aid) and aid not in props:
+                        props.append(aid)
+            except Exception:
+                pass
+    return props
+
+
+def _compact_handoff(saved_part: dict | None) -> dict | None:
+    if not saved_part or not saved_part.get("shots"):
+        return None
+    seg = saved_part.get("segment") or {}
+    last_shot = saved_part["shots"][-1]
+    return dict(
+        segmentId=seg.get("id"),
+        lastShotId=last_shot.get("id"),
+        action=last_shot.get("action"),
+        camera=last_shot.get("camera"),
+        continuity=last_shot.get("continuity"),
+        visibleRoles=last_shot.get("visibleRoles", []),
+        propStates=last_shot.get("propStates", {}),
+    )
+
+
+def _scoped_entries(
+    entries: list[dict],
+    script: dict,
+    all_segments: list[dict],
+    batch: list[dict],
+    batch_index: int,
+    total_batches: int,
+    previous_handoff: dict | None,
+    silent_roles: list[str],
+    base_plan: dict | None,
+    already_applied_decisions: list[str],
+    already_applied_notes: list[str],
+    remaining_decisions: list[str] | None,
+    remaining_notes: list[str] | None,
+) -> list[dict]:
+    batch_ids = [s["id"] for s in batch]
+    batch_id_set = set(batch_ids)
+    batch_scenes = [s["sceneId"] for s in batch if isinstance(s.get("sceneId"), str) and s["sceneId"].strip()]
+    batch_scene_set = set(batch_scenes)
+    scenes = script.get("scenes") or []
+    scene_order = [s.get("id") for s in scenes if isinstance(s, dict) and s.get("id")]
+    neighbor_scenes: set[str] = set()
+    for idx, sc_id in enumerate(scene_order):
+        if sc_id in batch_scene_set:
+            if idx > 0:
+                neighbor_scenes.add(scene_order[idx - 1])
+            if idx + 1 < len(scene_order):
+                neighbor_scenes.add(scene_order[idx + 1])
+    neighbor_scenes -= batch_scene_set
+
+    script_slice = dict(
+        episodeOutline=dict(
+            scenes=[dict(id=s.get("id"), heading=s.get("heading", "")) for s in scenes if isinstance(s, dict)],
+            segments=[dict(id=s["id"], order=s["order"], sceneId=s.get("sceneId"), duration_ms=s["duration_ms"]) for s in all_segments],
+        ),
+        neighborScenes=[
+            dict(id=s.get("id"), heading=s.get("heading", ""), action=(s.get("action") or "")[:300])
+            for s in scenes if isinstance(s, dict) and s.get("id") in neighbor_scenes
+        ],
+        scenes=[s for s in scenes if isinstance(s, dict) and (not batch_scene_set or s.get("id") in batch_scene_set)],
+        shootingSegments=batch,
+    )
+
+    result: list[dict] = []
+    for e in entries:
+        role = e.get("role")
+        if role == "adopted_script":
+            result.append(dict(e, text=dumps(script_slice)))
+            continue
+        if role == "adopted_asset_design":
+            try:
+                design = json.loads(e["text"])
+                assets = design.get("assets", [])
+                relevant, others = [], []
+                for asset in assets:
+                    if not isinstance(asset, dict):
+                        continue
+                    sids = asset.get("sceneIds") or []
+                    if not sids or not batch_scene_set or any(sid in batch_scene_set for sid in sids):
+                        relevant.append(asset)
+                    else:
+                        others.append({k: asset[k] for k in ("id", "kind", "roleId", "title") if k in asset})
+                slim = dict(strategy=design.get("strategy"), assets=relevant, otherAssets=others)
+                result.append(dict(e, text=dumps(slim)))
+                continue
+            except Exception:
+                pass
+        if role == "base_version" and base_plan:
+            base_segs = [s for s in base_plan.get("segments", []) if s.get("id") in batch_id_set]
+            base_shots = [s for s in base_plan.get("shots", []) if s.get("segment") in batch_id_set]
+            result.append(dict(e, name="本批原分镜.json", text=dumps(dict(segments=base_segs, shots=base_shots))))
+            continue
+        result.append(e)
+
+    batch_spec = dict(
+        batch=f"{batch_index}/{total_batches}",
+        segmentIds=batch_ids,
+        segments=[
+            {k: s[k] for k in ("id", "order", "sceneId", "duration_ms", "action", "dialogue", "sound", "startState", "endState") if k in s}
+            for s in batch
+        ],
+        allowedRoleIds=_extract_role_ids(entries),
+        allowedPropIds=_extract_prop_ids(entries),
+        silentRoles=silent_roles,
+        numberingRule="段号与段序由系统锁定；全局镜号 id、全局镜序 order 与引用回填由系统代码统一生成，模型只需按播放先后输出本批段内窗口。",
+    )
+    if previous_handoff:
+        batch_spec["previousHandoff"] = previous_handoff
+    if already_applied_decisions:
+        batch_spec["alreadyAppliedDecisions"] = already_applied_decisions
+    if already_applied_notes:
+        batch_spec["alreadyAppliedProductionNotes"] = already_applied_notes
+    if remaining_decisions is not None:
+        batch_spec["remainingRequiredDecisions"] = remaining_decisions
+    if remaining_notes is not None:
+        batch_spec["remainingRequiredProductionNotes"] = remaining_notes
+
+    result.append(dict(role="plan_batch", name=f"batch-{batch_index:02d}.json", text=dumps(batch_spec)))
+    return result
+
+
+def _resolve_local_shot_ref(raw_ref, alias_map: dict, label: str) -> str:
+    if raw_ref is None or raw_ref == "":
+        return ""
+    if isinstance(raw_ref, bool):
+        raise ValueError(f"{label} 不能为布尔值")
+    if isinstance(raw_ref, int):
+        if raw_ref in alias_map:
+            return alias_map[raw_ref]
+        raise ValueError(f"{label} 索引 {raw_ref} 超出本段镜头数")
+    text = str(raw_ref).strip()
+    if not text:
+        return ""
+    if text in alias_map:
+        return alias_map[text]
+    if text.isdigit() and int(text) in alias_map:
+        return alias_map[int(text)]
+    raise ValueError(f"{label} 引用了本段不存在的镜头：{raw_ref}")
+
+
+def normalize_and_validate_batch(
+    fields: dict,
+    batch_specs: list[dict],
+    silent_roles: set[str],
+    report_version_id: str | None = None,
+) -> tuple[dict[str, dict], dict]:
+    """System-owned ID/order assignment and strict per-batch validation.
+
+    Returns (per_segment_records, batch_meta_fields).
+    """
+    spec_by_id = {s["id"]: s for s in batch_specs}
+    batch_ids = [s["id"] for s in batch_specs]
+
+    raw_segments = fields.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        raise ValueError("本批须提供 segments 数组，覆盖本批全部段号：" + "、".join(batch_ids))
+
+    # Match segments by id first, or positionally if exact length and ids omitted.
+    matched_segs: dict[str, dict] = {}
+    nested_shots: dict[str, list[dict]] = {}
+    if len(raw_segments) == len(batch_specs) and all(isinstance(s, dict) and not s.get("id") for s in raw_segments):
+        pairs = list(zip(batch_specs, raw_segments))
+    else:
+        pairs = []
+        for item in raw_segments:
+            if not isinstance(item, dict):
+                raise ValueError("segments 每项须为对象")
+            sid = item.get("id")
+            if not isinstance(sid, str) or sid.strip() not in spec_by_id:
+                raise ValueError(f"segments 包含不属于本批的段号：{sid}（本批应为 {'、'.join(batch_ids)}）")
+            sid = sid.strip()
+            if sid in matched_segs:
+                raise ValueError(f"segments 段号重复：{sid}")
+            matched_segs[sid] = item
+            pairs.append((spec_by_id[sid], item))
+        if set(matched_segs) != set(batch_ids):
+            missing = [sid for sid in batch_ids if sid not in matched_segs]
+            raise ValueError("本批 segments 缺少段号：" + "、".join(missing))
+
+    ordered_seg_raw: dict[str, dict] = {}
+    for spec, raw_seg in pairs:
+        seg_copy = dict(raw_seg)
+        embedded = seg_copy.pop("shots", None)
+        if isinstance(embedded, list) and embedded:
+            nested_shots[spec["id"]] = embedded
+        ordered_seg_raw[spec["id"]] = seg_copy
+
+    raw_shots = fields.get("shots")
+    shots_by_seg: dict[str, list[dict]] = {sid: [] for sid in batch_ids}
+    if isinstance(raw_shots, list) and raw_shots:
+        for item in raw_shots:
+            if not isinstance(item, dict):
+                raise ValueError("shots 每项须为对象")
+            sid = item.get("segment")
+            if (not isinstance(sid, str) or not sid.strip()) and len(batch_ids) == 1:
+                sid = batch_ids[0]
+            elif isinstance(sid, str):
+                sid = sid.strip()
+            if sid not in shots_by_seg:
+                raise ValueError(f"镜头所属段号不属于本批：{sid}（本批应为 {'、'.join(batch_ids)}）")
+            shots_by_seg[sid].append(dict(item))
+    elif nested_shots:
+        for sid in batch_ids:
+            shots_by_seg[sid] = [dict(s) for s in nested_shots.get(sid, []) if isinstance(s, dict)]
+    else:
+        raise ValueError("本批缺少 shots 镜头数组")
+
+    normalized_segments: list[dict] = []
+    normalized_shots: list[dict] = []
+    per_segment: dict[str, dict] = {}
+    batch_alias_map: dict[str, str] = {}
+
+    for spec in batch_specs:
+        sid = spec["id"]
+        seg_order = spec["order"]
+        raw_seg = ordered_seg_raw[sid]
+        seg_shots = shots_by_seg[sid]
+        if not seg_shots:
+            raise ValueError(f"{sid} 缺少镜头")
+
+        strategy = raw_seg.get("strategy") or "flex"
+        if strategy not in ("flex", "grid"):
+            raise ValueError(f"{sid} 的 strategy 须为 flex 或 grid")
+
+        seg_out = dict(raw_seg)
+        # System owns segment id and global order.
+        seg_out["id"] = sid
+        seg_out["order"] = seg_order
+        seg_out["strategy"] = strategy
+
+        alias_map: dict = {}
+        clean_shots: list[dict] = []
+        for local_idx, raw_shot in enumerate(seg_shots, 1):
+            sys_id = canonical_shot_id(sid, seg_order, local_idx)
+            alias_map[local_idx] = sys_id
+            alias_map[str(local_idx)] = sys_id
+            alias_map[sys_id] = sys_id
+            raw_id = raw_shot.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                raw_key = raw_id.strip()
+                alias_map.setdefault(raw_key, sys_id)
+                batch_alias_map.setdefault(raw_key, sys_id)
+            alias_map.setdefault(f"S{local_idx:02d}", sys_id)
+            alias_map.setdefault(f"S{local_idx}", sys_id)
+
+            shot = dict(raw_shot)
+            # System owns shot id, segment, order and rhythmShot derivation.
+            shot["id"] = sys_id
+            shot["segment"] = sid
+            shot["order"] = local_idx
+            shot.pop("rhythmShot", None)
+
+            dur = shot.get("duration_ms")
+            if type(dur) is not int or dur not in (1000, 2000, 3000):
+                raise ValueError(f"{sys_id} 观看窗口须为 1000、2000 或 3000 毫秒整数，当前为 {dur!r}")
+
+            if not isinstance(shot.get("action"), str) or not shot["action"].strip():
+                raise ValueError(f"{sys_id} 缺少 action 动作说明")
+            if not isinstance(shot.get("camera"), str) or not shot["camera"].strip():
+                raise ValueError(f"{sys_id} 缺少 camera 构图或机位说明")
+
+            origin = shot.get("origin")
+            if isinstance(origin, dict):
+                origin = dict(origin)
+                if (not isinstance(origin.get("scene"), str) or not origin["scene"].strip()) and spec.get("sceneId"):
+                    origin["scene"] = spec["sceneId"]
+                shot["origin"] = origin
+            elif spec.get("sceneId"):
+                shot["origin"] = dict(scene=spec["sceneId"], line=(spec.get("action") or "")[:60])
+
+            roles = shot.get("visibleRoles")
+            if not isinstance(roles, list):
+                raise ValueError(f"{sys_id} 缺少 visibleRoles 数组（空镜填 []）")
+            props = shot.get("propStates")
+            if not isinstance(props, dict):
+                raise ValueError(f"{sys_id} 缺少 propStates 对象（无道具填 {{}}）")
+
+            clean_shots.append(shot)
+
+        # Second pass: resolve intra-segment throughShot references & validate silentRoles.
+        for shot in clean_shots:
+            cues = shot.get("dialogueCues")
+            if cues is None:
+                continue
+            if not isinstance(cues, list):
+                raise ValueError(f"{shot['id']} 的 dialogueCues 须为数组")
+            fixed_cues = []
+            for cue in cues:
+                if not isinstance(cue, dict):
+                    raise ValueError(f"{shot['id']} 的 dialogueCues 每项须为对象")
+                c = dict(cue)
+                raw_through = c.pop("throughShotIndex", None)
+                if raw_through is None:
+                    raw_through = c.get("throughShot")
+                if raw_through is not None and raw_through != "":
+                    c["throughShot"] = _resolve_local_shot_ref(raw_through, alias_map, f"{shot['id']} throughShot")
+                else:
+                    c.pop("throughShot", None)
+                speaker = str(c.get("speaker") or "").strip().casefold()
+                if speaker and speaker in silent_roles:
+                    raise ValueError(f"{shot['id']} · {c.get('speaker')} 是项目设定中的无对白角色")
+                fixed_cues.append(c)
+            shot["dialogueCues"] = fixed_cues
+
+        # Resolve grid cells shotIndex / shotId -> exact system shot ID.
+        if strategy == "grid":
+            cells = seg_out.get("cells")
+            if not isinstance(cells, list) or len(cells) != 9:
+                raise ValueError(f"{sid} 为 grid 段，须提供 9 项 cells")
+            if not isinstance(seg_out.get("gridPrompt"), str) or not seg_out["gridPrompt"].strip():
+                raise ValueError(f"{sid} 为 grid 段，须提供非空 gridPrompt")
+            fixed_cells = []
+            for idx, cell in enumerate(cells, 1):
+                if not isinstance(cell, dict):
+                    raise ValueError(f"{sid} 第 {idx} 格须为对象")
+                c = dict(cell)
+                raw_ref = c.pop("shotIndex", None)
+                if raw_ref is None:
+                    raw_ref = c.get("shotId")
+                c["shotId"] = _resolve_local_shot_ref(raw_ref, alias_map, f"{sid} 九宫格第 {idx} 格")
+                if not isinstance(c.get("visual"), str) or not c["visual"].strip():
+                    raise ValueError(f"{sid} 九宫格第 {idx} 格缺少 visual 画面描述")
+                fixed_cells.append(c)
+            seg_out["cells"] = fixed_cells
+
+        total_ms = sum(s["duration_ms"] for s in clean_shots)
+        if total_ms != spec["duration_ms"]:
+            raise ValueError(f"{sid} 段内窗口合计 {total_ms}ms，与剧本拍摄预算 {spec['duration_ms']}ms 不一致")
+
+        normalized_segments.append(seg_out)
+        normalized_shots.extend(clean_shots)
+        per_segment[sid] = dict(segment=seg_out, shots=clean_shots)
+
+    mini_plan = dict(segments=normalized_segments, shots=normalized_shots)
+    problems = [p["problem"] if not p["segment"] else f"{p['segment']}：{p['problem']}" for p in timeline.check(mini_plan)]
+    problems.extend(acting.report(mini_plan)["errors"])
+    problems.extend(shooting.writing_problems("plan", mini_plan, {"shootingSegments": batch_specs}))
+    try:
+        shotrefs.board_rows(mini_plan)
+    except (ValueError, KeyError, TypeError) as exc:
+        problems.append(str(exc))
+    if problems:
+        raise ValueError("；".join(dict.fromkeys(problems)))
+
+    # Normalize optional meta fields and rewrite any raw local shot IDs to canonical IDs.
+    meta: dict = {}
+    if isinstance(fields.get("notes"), str) and fields["notes"].strip():
+        meta["notes"] = fields["notes"].strip()
+    if isinstance(fields.get("supplements"), list) and fields["supplements"]:
+        meta["supplements"] = fields["supplements"]
+    if isinstance(fields.get("decisionNotes"), list) and fields["decisionNotes"]:
+        fixed_decisions = []
+        for note in fields["decisionNotes"]:
+            if not isinstance(note, dict):
+                continue
+            item = dict(note)
+            where = item.get("where")
+            if isinstance(where, str) and where in batch_alias_map and where not in spec_by_id:
+                item["where"] = batch_alias_map[where]
+            fixed_decisions.append(item)
+        meta["decisionNotes"] = fixed_decisions
+    if isinstance(fields.get("productionNoteResponses"), list) and fields["productionNoteResponses"]:
+        fixed_responses = []
+        valid_batch_ids = set(spec_by_id) | {s["id"] for s in normalized_shots}
+        for resp in fields["productionNoteResponses"]:
+            if not isinstance(resp, dict):
+                continue
+            item = dict(resp)
+            if report_version_id:
+                item["reportVersionId"] = report_version_id
+            if item.get("owner") == "acting":
+                item["owner"] = "plan"
+            if item.get("status") == "applied":
+                item["owner"] = "plan"
+            if isinstance(item.get("whereIds"), list):
+                item["whereIds"] = list(dict.fromkeys(
+                    batch_alias_map[w] if isinstance(w, str) and w in batch_alias_map and w not in spec_by_id else w
+                    for w in item["whereIds"]
+                ))
+            if isinstance(item.get("where"), str) and item["where"] in batch_alias_map and item["where"] not in spec_by_id:
+                item["where"] = batch_alias_map[item["where"]]
+            if item.get("status") == "applied":
+                locs = item.get("whereIds") if isinstance(item.get("whereIds"), list) else ([item["where"]] if isinstance(item.get("where"), str) else [])
+                if not any(loc in valid_batch_ids for loc in locs):
+                    item["whereIds"] = list(batch_ids)
+                    item.pop("where", None)
+            fixed_responses.append(item)
+        meta["productionNoteResponses"] = fixed_responses
+
+    return per_segment, meta
+
+
+def _merge_decision_notes(all_notes: list[dict]) -> list[dict]:
+    applied_codes = {n.get("decision") for n in all_notes if isinstance(n, dict) and n.get("status") == "applied"}
+    merged: list[dict] = []
+    seen_na: set[str] = set()
+    for note in all_notes:
+        if not isinstance(note, dict):
+            continue
+        code = note.get("decision")
+        if note.get("status") == "applied":
+            if note not in merged:
+                merged.append(note)
+        elif code not in applied_codes:
+            if code not in seen_na:
+                seen_na.add(code)
+                merged.append(note)
+    return merged
+
+
+def _merge_production_note_responses(all_responses: list[dict]) -> list[dict]:
+    from .productionnotes import merge_segment_responses
+    applied_ids = {r.get("id") for r in all_responses if isinstance(r, dict) and r.get("status") == "applied"}
+    filtered: list[dict] = []
+    seen_other: set[tuple] = set()
+    for resp in all_responses:
+        if not isinstance(resp, dict):
+            continue
+        rid = resp.get("id")
+        if resp.get("status") == "applied":
+            filtered.append(resp)
+        elif rid not in applied_ids:
+            key = (rid, resp.get("owner"), resp.get("status"))
+            if key not in seen_other:
+                seen_other.add(key)
+                filtered.append(resp)
+    return merge_segment_responses(filtered)
+
+
+def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], base_plan: dict | None = None) -> dict:
+    """Assemble full plan in exact script shootingSegments order with system-owned global orders."""
+    base_segs = {s["id"]: dict(s) for s in (base_plan or {}).get("segments", []) if isinstance(s, dict) and s.get("id")}
+    base_shots_by_seg: dict[str, list[dict]] = {}
+    for shot in sorted((base_plan or {}).get("shots", []), key=lambda s: s.get("order", 0)):
+        if isinstance(shot, dict) and shot.get("segment"):
+            base_shots_by_seg.setdefault(shot["segment"], []).append(dict(shot))
+
+    segments_out: list[dict] = []
+    shots_out: list[dict] = []
+    notes_list: list[str] = []
+    supplements_out: list = []
+    decisions_out: list[dict] = []
+    prod_notes_out: list[dict] = []
+
+    if base_plan:
+        if isinstance(base_plan.get("notes"), str) and base_plan["notes"].strip():
+            notes_list.append(base_plan["notes"].strip())
+        for item in base_plan.get("supplements") or []:
+            if item not in supplements_out:
+                supplements_out.append(item)
+        decisions_out.extend(base_plan.get("decisionNotes") or [])
+        prod_notes_out.extend(base_plan.get("productionNoteResponses") or [])
+
+    global_shot_order = 0
+    seen_shot_ids: set[str] = set()
+    for seg_order, spec in enumerate(all_segments, 1):
+        sid = spec["id"]
+        saved = saved_by_seg.get(sid)
+        if saved:
+            seg_obj = dict(saved["segment"], id=sid, order=seg_order)
+            seg_shots = [dict(s) for s in saved["shots"]]
+            meta = saved.get("meta") or {}
+            if meta.get("notes") and meta["notes"] not in notes_list:
+                notes_list.append(meta["notes"])
+            for item in meta.get("supplements") or []:
+                if item not in supplements_out:
+                    supplements_out.append(item)
+            decisions_out.extend(meta.get("decisionNotes") or [])
+            prod_notes_out.extend(meta.get("productionNoteResponses") or [])
+        else:
+            if sid not in base_segs or not base_shots_by_seg.get(sid):
+                raise ValueError(f"缺少段 {sid} 的分镜结果")
+            seg_obj = dict(base_segs[sid], id=sid, order=seg_order)
+            seg_shots = [dict(s) for s in base_shots_by_seg[sid]]
+
+        segments_out.append(seg_obj)
+        for local_idx, shot in enumerate(seg_shots, 1):
+            global_shot_order += 1
+            shot["segment"] = sid
+            shot["order"] = global_shot_order
+            # Guard against any legacy base shot ID colliding with newly generated IDs.
+            if shot["id"] in seen_shot_ids:
+                shot["id"] = canonical_shot_id(sid, seg_order, local_idx)
+            seen_shot_ids.add(shot["id"])
+            shots_out.append(shot)
+
+    fields: dict = dict(segments=segments_out, shots=shots_out)
+    if notes_list:
+        fields["notes"] = "\n".join(notes_list)
+    if supplements_out:
+        fields["supplements"] = supplements_out
+    if decisions_out:
+        fields["decisionNotes"] = _merge_decision_notes(decisions_out)
+    if prod_notes_out:
+        fields["productionNoteResponses"] = _merge_production_note_responses(prod_notes_out)
+    return fields
+
+
+def write_plan_segments(wb, run, task, manifest, entries):
+    """Write 08 plan in scene-aligned batches with system-assigned IDs and per-segment checkpoints."""
+    rid, tid = run["id"], task["id"]
+    basis = sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
+    with connect(wb.db_path) as db:
+        script = wb._adopted_content(db, task["episode_id"], "script")
+        ep = wb._episode_in(db, task["episode_id"])
+        production = json.loads(db.execute("SELECT production FROM project WHERE id=?", (ep["project_id"],)).fetchone()[0])
+        base_plan = json.loads(db.execute("SELECT content FROM version WHERE id=?", (run["base_version_id"],)).fetchone()[0]) if run["base_version_id"] else None
+    all_segments = shooting_segments(script)
+    if not all_segments:
+        return None  # Caller falls back to standard single-call flow.
+
+    scope = manifest.get("planSegments")
+    if scope:
+        all_id_set = {s["id"] for s in all_segments}
+        if set(scope) - all_id_set:
+            raise ValueError("局部修订段不属于当前剧本拍摄段落")
+        target_segments = [s for s in all_segments if s["id"] in set(scope)]
+    else:
+        target_segments = list(all_segments)
+
+    batches = group_batches(target_segments)
+    silent_roles_list = list(production.get("silentRoles") or [])
+    silent_roles = {str(name).strip().casefold() for name in silent_roles_list if str(name).strip()}
+    values = {e["role"]: e for e in entries}
+    decisions_required = [d["code"] for d in (json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []) if isinstance(d, dict) and d.get("code")]
+    report_entry = values.get("production_note_assignments")
+    report_info = json.loads(report_entry["text"]) if report_entry else {}
+    report_version_id = report_info.get("reportVersionId")
+    assignment_rows = report_info.get("assignments") or report_info.get("notes") or []
+    notes_required = list(dict.fromkeys(
+        n["id"] for n in assignment_rows
+        if isinstance(n, dict) and n.get("id") and n.get("owner") in ("plan", "acting") and n.get("status") != "applied"
+    ))
+    document = wb._document_mode(run, task)
+    if document:
+        entries = prompts.document_entries(entries)
+
+    saved_by_seg: dict[str, dict] = {}
+    outcome = ExecOutcome(ok=True)
+    seg_index_map = {s["id"]: idx for idx, s in enumerate(all_segments)}
+
+    for batch_num, batch in enumerate(batches, 1):
+        batch_ids = [s["id"] for s in batch]
+        batch_label = batch_ids[0] if len(batch_ids) == 1 else f"{batch_ids[0]}-{batch_ids[-1]}"
+        with transaction(wb.db_path) as db:
+            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                return []
+            db.execute(
+                "INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",
+                (rid, basis, batch_label, len(target_segments)),
+            )
+            prior_rows = {
+                r[0]: json.loads(r[1])
+                for r in db.execute(
+                    "SELECT segment,fields FROM prompt_segment_result WHERE task_id=? AND basis=?",
+                    (tid, basis),
+                ).fetchall()
+            }
+        if all(sid in prior_rows for sid in batch_ids):
+            for sid in batch_ids:
+                saved_by_seg[sid] = prior_rows[sid]
+            continue
+
+        # Only ask the LLM for unsaved segments in this batch (supports partial reuse).
+        unsaved_batch = [s for s in batch if s["id"] not in prior_rows]
+        for sid in batch_ids:
+            if sid in prior_rows:
+                saved_by_seg[sid] = prior_rows[sid]
+
+        first_idx = seg_index_map[unsaved_batch[0]["id"]]
+        prev_part = None
+        if first_idx > 0:
+            prev_sid = all_segments[first_idx - 1]["id"]
+            prev_part = saved_by_seg.get(prev_sid) or prior_rows.get(prev_sid)
+            if not prev_part and base_plan:
+                prev_seg_obj = next((s for s in base_plan.get("segments", []) if s.get("id") == prev_sid), None)
+                prev_shots = [s for s in sorted(base_plan.get("shots", []), key=lambda x: x.get("order", 0)) if s.get("segment") == prev_sid]
+                if prev_seg_obj and prev_shots:
+                    prev_part = dict(segment=prev_seg_obj, shots=prev_shots)
+
+        applied_decisions: list[str] = []
+        applied_notes: list[str] = []
+        for rec in saved_by_seg.values():
+            meta = rec.get("meta") or {}
+            for dn in meta.get("decisionNotes") or []:
+                if isinstance(dn, dict) and dn.get("status") == "applied" and dn.get("decision") not in applied_decisions:
+                    applied_decisions.append(dn["decision"])
+            for pn in meta.get("productionNoteResponses") or []:
+                if isinstance(pn, dict) and pn.get("status") == "applied" and pn.get("id") not in applied_notes:
+                    applied_notes.append(pn["id"])
+
+        is_last_batch = batch_num == len(batches)
+        remaining_decisions = [c for c in decisions_required if c not in applied_decisions] if is_last_batch and decisions_required else None
+        remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required else None
+
+        scoped = _scoped_entries(
+            entries, script, all_segments, unsaved_batch, batch_num, len(batches),
+            _compact_handoff(prev_part), silent_roles_list, base_plan,
+            applied_decisions, applied_notes, remaining_decisions, remaining_notes,
+        )
+        trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes")
+        seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
+        trailer += (
+            f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
+            "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
+            "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
+            "每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数，各段内窗口合计必须精确等于该段预算。"
+            "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
+            "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
+            "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
+            "\n不要重复输出其他批次的段或镜头。"
+        )
+        if remaining_notes:
+            trailer += f"\n这是最后一批：以下制作提醒尚未在前面批次标记落实，请在本批 productionNoteResponses 中给出最终回应（applied 或 reassign）：{'、'.join(remaining_notes)}。"
+        if remaining_decisions:
+            trailer += f"\n这是最后一批：以下导演决定尚未在前面批次标记落实，请在本批 decisionNotes 中给出最终回应（applied 或 not_applicable）：{'、'.join(remaining_decisions)}。"
+
+        prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
+        repair = manifest.get("segmentRepair", {})
+        if repair.get("segment") == batch_label:
+            prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+
+        work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        request = ExecRequest(
+            rid, run["purpose"], "draft", prompt, None if document else contracts.writing_schema(),
+            run["session_mode"], work, run["requested_model"], run["requested_effort"],
+            int(wb.get_setting("executor_timeout", 600)), [], manifest.get("executorConnection", {}),
+        )
+
+        per_seg_result = None
+        batch_meta: dict = {}
+        for attempt in (1, 2):
+            with connect(wb.db_path) as db:
+                if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                    return []
+            request.attempt = attempt
+            outcome = wb._send_run_request(run, task, manifest, request)
+            if not outcome.ok and outcome.error_class != "schema":
+                return wb._finish(
+                    rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
+                    reason=outcome.error_class, diagnostic=f"{batch_label}：{outcome.diagnostic}", outcome=outcome,
+                )
+            try:
+                if not outcome.ok:
+                    raise ValueError(outcome.diagnostic)
+                result = outcome.structured
+                if document:
+                    result = document_to_internal(run, task, result, None, WRITABLE["plan"])
+                else:
+                    result = bind_writing_reply(run, task, result)
+                if result.get("kind") != "draft" or result.get("baseVersionId") != run["base_version_id"]:
+                    raise ValueError("须提交对应基版的本批分镜")
+                fields = {}
+                for c in result["changes"]:
+                    key = c["field"]
+                    if key not in WRITABLE["plan"] or key in fields or c["targetId"] != task["artifact_id"]:
+                        raise ValueError("稿件字段或目标不符")
+                    fields[key] = normalize("plan", key, c["value"])
+                per_seg_result, batch_meta = normalize_and_validate_batch(
+                    fields, unsaved_batch, silent_roles, report_version_id=report_version_id,
+                )
+                break
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                previous = outcome.structured
+                if previous is None:
+                    raw = work.parent / f"raw-response-{attempt}.txt"
+                    if raw.is_file():
+                        previous = raw.read_text(encoding="utf-8")
+                if attempt == 2:
+                    receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous)
+                    (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
+                    return wb._finish(
+                        rid, "failed", reason="分段分镜校验失败",
+                        diagnostic=f"{batch_label}：{exc}", outcome=outcome,
+                    )
+                request.prompt = wb._format_repair_prompt(prompt, previous, [str(exc)])
+
+        # Persist each validated segment immediately for checkpoint/resume.
+        with transaction(wb.db_path) as db:
+            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                return []
+            first_sid = unsaved_batch[0]["id"]
+            for spec in unsaved_batch:
+                sid = spec["id"]
+                record = dict(per_seg_result[sid])
+                if sid == first_sid and batch_meta:
+                    record["meta"] = batch_meta
+                saved_by_seg[sid] = record
+                db.execute(
+                    "INSERT INTO prompt_segment_result VALUES(?,?,?,?) "
+                    "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
+                    (tid, basis, sid, dumps(record)),
+                )
+
+    assembled = assemble_full_plan(all_segments, saved_by_seg, base_plan=base_plan if scope else None)
+    changes = [
+        dict(targetId=task["artifact_id"], field=k, value=v if isinstance(v, str) else dumps(v))
+        for k, v in assembled.items()
+    ]
+    outcome.structured = dict(
+        schemaVersion=1, kind="draft", runId=rid, inputFingerprint=run["input_hash"],
+        baseVersionId=run["base_version_id"], changes=changes,
+    )
+    errors = wb._precheck(run, task, "draft", outcome.structured)
+    if errors:
+        return wb._finish(rid, "failed", reason="整稿校验失败", diagnostic="；".join(errors), outcome=outcome)
+    (wb.store.run_dir(rid) / "result.json").write_bytes(canonical(outcome.structured))
+    return wb._ingest(rid, "draft", outcome, 0)

@@ -169,12 +169,23 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         return dict(action="确认提交", reason="隔离测试已核对本轮修订。")
     if req.purpose == "finecut_plan":
         return dict(reply="沿用采用素材的剪点。",edits=[])
-    if req.purpose in ("finecut_review","finecut_decision","video_decision"):
+    if req.purpose == "video_decision":
+        action = req.schema["properties"]["action"]["enum"][0]
+        return dict(
+            action=action,
+            reason="已对照此版实际画面及剪辑意见。",
+            affectedShots=[1] if action == "局部返工" else [],
+            localChange="局部修正第1镜动作。" if action == "局部返工" else "",
+            usableStart=None,
+            usableEnd=None,
+            cutAdvice="",
+        )
+    if req.purpose in ("finecut_review","finecut_decision"):
         return dict(action=req.schema["properties"]["action"]["enum"][0],reason="已对照此版实际画面及剪辑意见。")
     p = req.prompt
     sec = sections(p)
     request = sec.get("request", "")
-    if '独立评审。reply 按每个 versionId' in sec.get('judgment_instruction',''):
+    if 'reply 按每个 versionId' in sec.get('judgment_instruction',''):
         rows=_json.loads(sec['judgment_materials'])
         decisions={r['versionId']:dict(action='repair' if r['critical'] else 'use',reason=r['reason']) for r in rows}
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(decisions))
@@ -262,6 +273,26 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         if request.strip():
             scenes[-1]["action"] += f"（按要求：{request.strip()[:40]}）"
         return draft(req, scenes=_json.dumps(scenes, ensure_ascii=False))
+    if "plan_batch" in sec and "shots" in writable:
+        batch = _json.loads(sec["plan_batch"])
+        segments, shots = [], []
+        roles = batch.get("allowedRoleIds") or ["afu"]
+        for spec in batch["segments"]:
+            sid = spec["id"]
+            segments.append(dict(id=sid, strategy="flex", purpose=spec.get("action") or "推进剧情"))
+            remaining = spec["duration_ms"]
+            idx = 0
+            while remaining > 0:
+                idx += 1
+                step = 3000 if remaining > 4000 or remaining == 3000 else 2000 if remaining >= 2000 else 1000
+                remaining -= step
+                shots.append(dict(
+                    segment=sid, duration_ms=step, camera="固定中景",
+                    action=f"{sid} 第{idx}窗动作", attention="主角动作", txtAnchor=f"{sid}第{idx}窗",
+                    continuity="承接前镜", visibleRoles=[roles[0]], propStates={},
+                    origin=dict(scene=spec.get("sceneId") or "场01", line=(spec.get("action") or "测试分场")[:30]),
+                ))
+        return draft(req, segments=_json.dumps(segments, ensure_ascii=False), shots=_json.dumps(shots, ensure_ascii=False))
     if "shots" in writable and not base:
         shots = [dict(id="K01",segment="G01",order=1,duration_ms=8000,camera="固定中景",action="阿福推开店门。",visibleRoles=["afu"],propStates={},
                       origin=dict(scene="场01",line="测试分场"))]

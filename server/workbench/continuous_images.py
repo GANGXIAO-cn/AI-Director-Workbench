@@ -342,7 +342,7 @@ class ContinuousImages(ProgressExpert):
         except Exception as exc:
             from .continuous import Halt
             value=self._continuous_record(cid)
-            if parallel or not isinstance(exc,Halt) or value['state']!='waiting_external':raise
+            if parallel or not isinstance(exc,Halt) or value['state']!='waiting_external' or value['pause_requested']:raise
             self._image_state(cid,key,parkedQueue=value['cursor'].get('queue',[]),executionFailure=value['reason'])
             self._continuous_cursor(cid,queue=[])
             self._continuous_update(cid,state='running',reason=None)
@@ -611,22 +611,23 @@ class ContinuousImages(ProgressExpert):
                 for vid,decision in answer.items():
                     if not isinstance(decision,dict) or decision.get('action') not in ('use','repair') or not str(decision.get('reason') or '').strip():
                         return ['请写明采用或修图及理由']
-                    if by_id[vid]['critical'] and decision['action']=='use':
-                        return ['严重缺陷的图版须先修图']
                 return []
             choices,_=self._continuous_bounded_json(cid,'选图决定',review['runId'],
-                '阅读本轮实际图版的独立评审。reply 按每个 versionId 返回 {"action":"use 或 repair","reason":"依据或具体修法"}。严重缺陷必须修图。',
+                '你是本集选图最终拍板专家。阅读本轮实际图版的独立评审。reply 按每个 versionId 返回 {"action":"use 或 repair","reason":"独立评定依据或具体修法"}。'
+                '独立评审仅作参考，不得盲目全盘接受：即使独审标出了缺陷，只要经你评定不影响镜头识别、角色身份或核心道具用途，'
+                '就有权拒绝修图、直接选 use 并写明驳回/放行理由；确需修图时选 repair 并写清具体修法。',
                 assessments, validate_choices, stage='asset_design')
             review['decisions']=choices
+            fixes_by_vid={}
             for vid,decision in choices.items():
-                if decision['action']=='repair' and not by_id[vid]['critical']:
-                    by_id[vid]['critical']=[dict(type='other',where='画面',text=decision['reason'])]
+                if decision['action']=='repair':
+                    fixes_by_vid[vid]=by_id[vid]['critical'] or [dict(type='other',where='画面',text=decision['reason'])]
             for key,vid in review['selected'].items():
                 if key.startswith('grid:'):continue
                 need=self._need(eid,key)
-                if need['adopted_version_id']==vid and not by_id[vid]['critical']:
-                    self._image_choose(cid,need,dict(by_id[vid],reason=choices[vid]['reason']))
-            review['fixes']={key:by_id[vid]['critical'] for key,vid in review['selected'].items() if by_id[vid]['critical']}
+                if need['adopted_version_id']==vid and vid not in fixes_by_vid:
+                    self._image_choose(cid,need,dict(by_id[vid],critical=[],reason=choices[vid]['reason']))
+            review['fixes']={key:fixes_by_vid[vid] for key,vid in review['selected'].items() if vid in fixes_by_vid}
             self._continuous_cursor(cid,episodeImageReview=review)
         fixes=list(review['fixes'].items())
         if fixes:

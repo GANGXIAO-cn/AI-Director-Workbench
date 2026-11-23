@@ -13,6 +13,67 @@ from .stages import WRITABLE, check_segment_prompt, normalize, render
 from .storage import canonical, sha256_bytes
 
 
+def scope_outline(plan):
+    """Small shot index for locating a change without sending the episode manuscript."""
+    result = {s["id"]: [] for s in plan.get("segments", [])}
+    for shot in plan.get("shots", []):
+        result.setdefault(shot["segment"], []).append({
+            "id": shot["id"], "action": str(shot.get("action") or "")[:160],
+        })
+    return result
+
+
+def revision_index(entries, base, notes_only, dialogue):
+    keep = {"request", "format_repair_source", "director_decisions", "citation", "stage_status",
+            "conversation", "production_note_assignments", "repair_scope", "trial_reference"}
+    result = [e for e in entries if e["role"] in keep or (e.get("binary") and e["name"].startswith("附件"))]
+    fields = {"notes": base.get("notes", "")} if notes_only else {k:v for k,v in base.items() if k != "segments"}
+    result.append(dict(role="base_version", name="原稿备注与记录", text=dumps(fields)))
+    if not notes_only:
+        plan = next((json.loads(e["text"]) for e in entries if e["role"] == "plan_layout"), {})
+        outline = scope_outline(dict(segments=plan.get("layout", {}).get("segments", []), shots=plan.get("shots", [])))
+        result.append(dict(role="segment_index", name="可定位段与镜头", text=dumps(outline)))
+        # An interactive question or cross-stage check can cite the current text
+        # of the named shots. Explicit read-only discussions use their normal input.
+        if dialogue:
+            from .planwriting import mentioned_plan_segments
+            material = "\n".join(e["text"] for e in result if e["role"] in ("request","repair_scope"))
+            ids = mentioned_plan_segments(dict(segments=plan.get("layout", {}).get("segments", []), shots=plan.get("shots", [])), material)
+            if ids:
+                excerpts = {sid:base["segments"][sid] for sid in ids if sid in base.get("segments", {})}
+                result.append(dict(role="selected_segments", name="点名段原文", text=dumps(excerpts)))
+    return result
+
+
+def requested_scope(reply, entries, manifest):
+    """A draft with segment IDs dispatches work; all other replies use normal validation."""
+    if not isinstance(reply, dict) or reply.get("kind") != "draft":
+        return None
+    changes = reply.get("changes")
+    if not isinstance(changes, list) or any(not isinstance(c, dict) for c in changes):
+        raise ValueError("请按本次契约提交修订字段")
+    fields = [c.get("field") for c in changes]
+    if manifest.get("promptNotesOnly") and fields != ["notes"]:
+        raise ValueError("本次只修改顶层 notes，段正文由程序继承")
+    if "segments" not in fields:
+        return None
+    if fields != ["segments"] or not isinstance(changes[0].get("value"), str):
+        raise ValueError("按索引只提交 segments 段号数组")
+    dialogue = manifest.get("stageDialogue")
+    if dialogue:
+        schema = contracts.stage_dialogue_schema(dialogue.get("auto"))
+        if (not contracts.Draft202012Validator(schema).is_valid(reply)
+                or reply.get("directorRequest") != dialogue["request"] or reply.get("removedIds")):
+            raise ValueError("改稿须给出本条导演要求原文及有效段号")
+    elif contracts.validate(reply):
+        raise ValueError("段号选择回包不符合本次写稿格式")
+    scope = json.loads(changes[0]["value"])
+    scaffold = next((json.loads(e["text"]) for e in entries if e["role"] == "prompt_scaffold"), {})
+    if not isinstance(scope, list) or not scope or any(not isinstance(s,str) or s not in scaffold for s in scope):
+        raise ValueError("请从本次索引中选择确实需要修改的段号")
+    return sorted(set(scope))
+
+
 def scoped_entries(entries, sid, segment, layout):
     refs = [ref["assetVersionId"] for ref in segment["refs"]]
     images = {}
@@ -22,7 +83,7 @@ def scoped_entries(entries, sid, segment, layout):
         if e.get("binary"):
             images[Path(e["name"]).stem] = e
             continue
-        if role.startswith("adopted_") or role in {"required_images"}:
+        if role.startswith("adopted_") or role in {"required_images", "format_repair_source"}:
             continue
         if role in {"prompt_scaffold", "material_use_conclusions", "plan_layout", "shot_rhythm",
                     "script_scene_source", "cast_bindings", "episode_assets", "dialogue_timing"}:
@@ -44,7 +105,7 @@ def scoped_entries(entries, sid, segment, layout):
                 data = [r for r in data.get("rows", []) if r["segment"] == sid]
             e = dict(e, text=dumps(data))
         result.append(e)
-    return result + [images[vid] for vid in refs if vid in images]
+    return result + [images[vid] for vid in refs if vid in images] + [e for key,e in images.items() if key.startswith("附件")]
 
 
 def segment_map(value, sid):
@@ -180,7 +241,7 @@ def write_segments(wb, run, task, manifest, entries):
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
             request.attempt = attempt
-            outcome = wb.executors[run["provider"]].start(request)
+            outcome = wb._send_run_request(run, task, manifest, request)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
                                   reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
@@ -277,8 +338,15 @@ def write_segments(wb, run, task, manifest, entries):
                for k,v in fields.items()]
     outcome.structured = dict(schemaVersion=1,kind="draft",runId=rid,inputFingerprint=run["input_hash"],
                               baseVersionId=base_id,changes=changes)
-    errors = wb._precheck(run,task,"draft",outcome.structured)
+    dialogue = manifest.get("stageDialogue")
+    if dialogue:
+        outcome.structured.update(reply="", directorRequest=dialogue["request"])
+        if dialogue.get("auto"):
+            outcome.structured["removedIds"] = []
+        _, errors = wb._check_stage_dialogue(run, task, dialogue, outcome.structured)
+    else:
+        errors = wb._precheck(run,task,"draft",outcome.structured)
     if errors:
         return wb._finish(rid,"failed",reason="整稿校验失败",diagnostic="；".join(errors),outcome=outcome)
     (wb.store.run_dir(rid)/"result.json").write_bytes(canonical(outcome.structured))
-    return wb._ingest(rid,"draft",outcome,0)
+    return wb._ingest(rid,"draft",outcome,0,dialogue=manifest.get("stageDialogue"))

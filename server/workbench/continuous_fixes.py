@@ -84,8 +84,10 @@ class ContinuousFixes:
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,stage);base=art['adopted_version_id'];old=self._continuous_version(base)
         instruction=task['instruction']+'\n只改以下范围，未列出的场次、段、素材条目保持原样：'+dumps(task)
         scoped=sorted((set(task['segments'])|set(task.get('targets',[]))) & old.get('segments',{}).keys()) if stage=='prompts' else []
-        self._continuous_create(cid,stage,instruction,base=base,prompt_images=stage=='prompts',
-                                **({'prompt_segments':scoped, 'prompt_notes_only':set(task.get('targets',[])) & set(stages.WRITABLE[stage])=={'notes'}} if scoped else {}))
+        notes_only = stage == 'prompts' and set(task.get('targets', [])) & set(stages.WRITABLE[stage]) == {'notes'}
+        self._continuous_create(cid,stage,instruction,base=base,prompt_images=stage=='prompts' and not notes_only,
+                                **({'prompt_segments':scoped} if scoped else {}),
+                                **({'prompt_notes_only':True} if notes_only else {}))
         candidate=self._continuous_art(eid,stage)['versions'][-1];content=dict(candidate['content'])
         scene_ids=set(task['scenes'])|set(task.get('mappedScenes',[]));segment_ids=set(task['segments']);need_ids=set(task['needKeys'])
         targets=set(task.get('targets',[]));scene_ids|=targets;segment_ids|=targets;need_ids|=targets
@@ -105,6 +107,11 @@ class ContinuousFixes:
             for item in content['assets']:
                 if item['id'] in need_ids:item['dependsOn']=list(dict.fromkeys([*item.get('dependsOn',[]),scene_key]))
         if stage=='prompts':
+            if 'segments' in fields and not scoped:
+                # A field-only request was located and written one segment at a time.
+                # Carry its actual edits into the final merge and observation scope.
+                revised = content.get('segments', {})
+                segment_ids.update(sid for sid,entry in old['segments'].items() if sid in revised and revised[sid] != entry)
             content['segments']={sid:content.get('segments',{}).get(sid,entry) if sid in segment_ids else entry for sid,entry in old['segments'].items()}
             required=task.get('standardSceneVersionId')
             if required and any(not any(ref['assetVersionId']==required for ref in content['segments'][sid]['refs']) for sid in task['segments']):
