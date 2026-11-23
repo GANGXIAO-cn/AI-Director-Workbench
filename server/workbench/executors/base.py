@@ -49,3 +49,8 @@ class Executor:
 
     def cancel(self, run_id: str) -> bool:
         return False
+
+
+def supports_images(executor, model):
+    check = getattr(executor, "supports_images", None)
+    return check(model) if check else getattr(executor, "reads_images", False)

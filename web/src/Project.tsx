@@ -1,3 +1,4 @@
+import {RoleModelSelect} from "./RoleModelSelect";
 import { ArchiveControls } from "./ArchiveControls";
 import {ExecutorPlanFields,useExecutorPlan} from "./ExecutorDefaults";
 
@@ -13,9 +14,9 @@ import { ProjectPresets } from "./ProjectPresets";
 import { useProjectRoute } from "./projectNavigation";
 import {specLabels,specChoices} from "./specs";
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useEffect, useId, useState } from "react";
-import { blob, cmd, q, commandId, importManuscript } from "./api";
-import { ErrorLine, Modal, Pills, PROVIDER_LABEL, pickable, SegBar, Tag, fmtMs, useAction, useQuery } from "./ui";
+import { useEffect, useRef, useState } from "react";
+import { blob, cmd, commandId, importManuscript } from "./api";
+import { ErrorLine, Modal, Pills, SegBar, Tag, fmtMs, useAction, useQuery } from "./ui";
 
 export default function Project({ id }: { id: string }) {
   const { hash, active } = useProjectRoute();
@@ -274,23 +275,23 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
   );
 }
 
-export function ModelPick({ label, provider, setProvider, sel, setSel, catalog }: any) {
-  const models = catalog?.text?.[provider]?.models ?? [];
-  const modelOptions = useId();
-  const m = models.find((x: any) => x.id === sel.model) ?? models[0];
-  const [warn, setWarn] = useState("");
-  const pickEffort = async (effort: string | null) => {
-    try { await q("validate_selection", { provider, model: sel.model, effort }); setWarn(""); setSel({ ...sel, effort }); }
-    catch (e: any) { setWarn(e.message); setSel({ ...sel, effort: null }); }
-  };
-  return (
-    <div className="col" style={{ gap: 4 }}>
-      <div className="row small">{label}
-        <select aria-label={label+"执行器"} value={provider} onChange={(e) => setProvider(e.target.value)}>{pickable(Object.keys(catalog?.text ?? { codex: 1, antigravity: 1 }),provider).map((k) => <option key={k} value={k}>{catalog?.text?.[k]?.label ?? PROVIDER_LABEL[k] ?? k}</option>)}</select>
-        {provider?.startsWith("api:") ? <><input list={modelOptions} aria-label={label+"型号"} placeholder="选择或填写型号" value={sel.model ?? ""} onChange={e=>setSel({model:e.target.value || null,effort:null})}/><datalist id={modelOptions}>{models.map((x:any)=><option key={x.id} value={x.id}/>)}</datalist></> : <select aria-label={label+"型号"} value={sel.model ?? ""} onChange={(e) => setSel({ model: e.target.value || null, effort: null })}>{!models.some((x:any)=>x.id==null) && <option value="">选择型号</option>}{models.map((x: any) => <option key={x.label} value={x.id ?? ""}>{x.label}</option>)}</select>}
-        <select aria-label={label+"推理强度"} value={sel.effort ?? ""} onChange={(e) => pickEffort(e.target.value || null)}>{["", "low", "medium", "high", "xhigh", "max"].map((x) => <option key={x} value={x}>{x || "默认强度"}{x && !(m?.efforts ?? []).includes(x) ? "（清单未列）" : ""}</option>)}</select>
-      </div>
-      {warn && <span className="error tiny">{warn}</span>}
-    </div>
-  );
+export function useChatModelSave(projectId:string, purpose:"free_chat"|"topic_research") {
+  const pending = useRef(Promise.resolve());
+  const [error,setError] = useState<{message:string}|null>(null);
+  function commit(provider:string, model:string|null, effort:string|null) {
+    if (!provider || (provider.startsWith("api:") && !model?.trim())) return;
+    pending.current = pending.current.then(async () => {
+      try { await cmd("save_chat_selection",{project_id:projectId,purpose,provider,model,effort}); setError(null); }
+      catch (e) { setError({message:e instanceof Error ? e.message : String(e)}); }
+    });
+  }
+  return {commit,flush:()=>pending.current,error};
+}
+
+export function ModelPick({label,provider,setProvider,sel,setSel,catalog,onCommit}:any) {
+  return <RoleModelSelect allowOtherEfforts label={label} slot={{...sel,provider}} catalog={catalog} onChange={slot=>{
+    setProvider(slot.provider);
+    setSel(slot);
+    onCommit?.(slot.provider,slot.model,slot.effort);
+  }}/>;
 }

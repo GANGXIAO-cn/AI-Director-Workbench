@@ -167,6 +167,8 @@ def test_episode_chat_uses_expert_selected_after_queueing(tmp_path):
     env = Env(tmp_path)
     wb = env.wb
     pid, eid = env.new_episode()
+    wb.set_role_model_enabled('codex','earlier',True)
+    wb.set_role_model_enabled('antigravity','selected-later',True)
     wb.save_episode_expert(eid, 'codex', 'earlier')
     turn = wb.send_free_chat(pid, '视频进度？', 'codex', episode_id=eid, stage='package')
     wb.save_episode_expert(eid, 'antigravity', 'selected-later')

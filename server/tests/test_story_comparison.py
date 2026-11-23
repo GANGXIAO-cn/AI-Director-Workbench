@@ -72,10 +72,10 @@ def test_story_candidates_use_identical_frozen_material_and_exact_episode_select
 
 
 def test_failed_slot_retries_original_snapshot_without_restarting_other_author(tmp_path):
-    env,eid,base=seed(tmp_path,{"create":{"provider":"claude","model":"author-fixture","effort":"high"},"review":{"provider":"codex"}})
+    env,eid,base=seed(tmp_path,{"create":{"provider":"antigravity","model":"author-fixture","effort":"high"},"review":{"provider":"codex"}})
     wb=env.wb
     a,b=wb.start_story_comparison(base,"two")["runIds"]
-    env.claude.script=[quota_exhausted]
+    env.ag.script=[quota_exhausted]
     env.drain(a)
     env.drain(b)
     slots=env.art(eid,"story")["comparisons"]

@@ -2,12 +2,10 @@ import { ModelPick } from "./Project";
 import {RunningHubWorkflows} from "./RunningHubWorkflows";
 import {RunningHubKeys} from "./RunningHubKeys";
 import { ImageAPISettings } from "./ImageAPISettings";
-import {ExecutorDefaults} from "./ExecutorDefaults";
 import { SeriesArchive } from "./SeriesArchive";
 import {useStoryImport} from "./storyExcerpt";
 import { FILM_STAGES } from "./workflow";
 import { ResourceBrowser } from "./Resources";
-import {ExecutorConnection} from "./ExecutorConnection";
 import { ProjectBaselines } from "./ProjectBaselines";
 import { TopicRuntimeTag, runtimeLabel, useManualRuntime } from "./TopicRuntime";
 import { isKickoffTopic } from "./topics";
@@ -22,8 +20,8 @@ import { ProjectLibrary, HistoricalChecks } from "./ProjectLibrary";
 import { ProjectPresets } from "./ProjectPresets";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Fragment, useEffect, useState } from "react";
-import { blob, cmd, commandId, q, setCliPath, upload } from "./api";
-import { ErrorLine, Modal, PROVIDER_LABEL, pickable, Pills, Tag, fmtMs, useAction, usePoll, useQuery } from "./ui";
+import { blob, cmd, commandId, q, upload } from "./api";
+import { ErrorLine, Modal, PROVIDER_LABEL, Pills, Tag, fmtMs, useAction, usePoll, useQuery } from "./ui";
 
 const settingTitles:Record<string,string>={"cat-no-dialogue":"两只猫没有对白","biped-paws":"两只猫怎样走路和拿东西","milo-active":"MILO 主动推动故事","leo-own-goal":"LEO 和主人的行动","owner-relationship":"主人和猫的关系","tone-not-cruel":"喜剧的语气","complete-light-continuity":"每集怎样联系前集","recent-difference":"与近期已拍作品的差异"};
 const CATS: Record<string, string> = { character: "角色", relationship: "关系", space: "常用场景", rule: "世界规则", signature: "角色的习惯动作", prop: "道具" };
@@ -460,7 +458,7 @@ function RefFilm({ id, packId, p }: any) {
             {cur.start_ms > 0 && <div style={{ marginTop: 10 }}>
               <div className="row">
                 <input className="input" style={{ flex: 1 }} placeholder={`例如：${fmtMs(cur.start_ms)} 是切镜吗？`} value={askText} onChange={(e) => setAskText(e.target.value)} />
-                <ModelPick label="拉片问答" catalog={modelCatalog.data} provider={askBy} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setAskBy(p);setSelection({model:modelCatalog.data?.text[p]?.models[0]?.id??null,effort:null});}}/>
+                <ModelPick label="拉片问答" catalog={modelCatalog.data} provider={askBy} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setAskBy(p);setSelection({model:null,effort:null});}}/>
                 <button className="btn" disabled={!askText.trim()} onClick={() => act.run(async () => { await cmd("ask_cut", { pack_id: packId, at_ms: cur.start_ms, question: askText, provider: askBy, ...selection }); setAskText(""); asks.reload(); })}>问模型</button></div>
               {(asks.data ?? []).filter((a: any) => a.at_ms === cur.start_ms).map((a: any) => (
                 <div key={a.id} className="card" style={{ marginTop: 8 }}>
@@ -515,19 +513,19 @@ function RefFilm({ id, packId, p }: any) {
 export function SystemPage({ sub }: { sub: string }) {
   if (sub === "tasks") return <div className="page"><Tasks/></div>;
   const groups:[string,[string,string][]][] = [
-    ["执行与生成", [["executors","执行器连接与型号"],["providers","我的模型服务"],["images","图像通道"],["runninghub","RunningHub API Key 管理"],["workflows","在线工作流"],["packager","H3 打包器"]]],
+    ["执行与生成", [["providers","我的模型服务"],["images","图像通道"],["runninghub","RunningHub API Key 管理"],["workflows","在线工作流"],["packager","H3 打包器"]]],
     ["制作资料", [["knowledge","剧本知识库与索引"],["palette","色卡资料位置"],["skills","方法包版本"]]],
     ["本机工作台", [["storage","服务、数据与备份"],["display","界面与快捷键"],["about","关于导演工作台"]]],
   ];
-  const panels:Record<string,React.ReactNode> = {executors:<Executors/>,providers:<Providers/>,images:<ImageConnections/>,
+  const panels:Record<string,React.ReactNode> = {providers:<Providers/>,executors:<Providers/>,images:<ImageConnections/>,
     runninghub:<RunningHubKeys/>,workflows:<RunningHubWorkflows editable/>,packager:<PackagerStatus/>,knowledge:<ResourceBrowser kind="knowledge" settingsOnly/>,palette:<ResourceBrowser kind="palette" settingsOnly/>,
     skills:<Skills/>,storage:<Storage/>,display:<DisplaySettings/>,about:<About/>};
-  const current=Object.prototype.hasOwnProperty.call(panels,sub)?sub:"executors";
+  const activeKey = sub === "executors" ? "providers" : (Object.prototype.hasOwnProperty.call(panels,sub)?sub:"providers");
   return <div className="page settings-page"><h1>设置</h1><div className="settings-layout">
     <nav className="settings-menu" aria-label="设置分类">{groups.map(([group,items])=><div key={group}>
       <h2>{group}</h2>{items.map(([key,label])=><a key={key} href={"#/sys/settings/"+key}
-        aria-current={current===key?"page":undefined}>{label}</a>)}</div>)}</nav>
-    <section className="settings-panel" key={current} aria-label="设置内容">{panels[current]}</section>
+        aria-current={activeKey===key?"page":undefined}>{label}</a>)}</div>)}</nav>
+    <section className="settings-panel" key={activeKey} aria-label="设置内容">{panels[activeKey]}</section>
   </div></div>;
 }
 
@@ -572,44 +570,6 @@ function ImageConnections() {
     {Object.entries(providers.data || {}).filter(([,item]:any)=>item.settings).map(([key,item]:any)=>
       <ImageAPISettings key={key} provider={key} settings={item.settings} reload={providers.reload}/>)}
     </section>;
-}
-
-function Executors() {
-  const probe = useQuery<any>("probe");
-  const cat = useQuery<any>("model_catalog");
-  const [paths, setPaths] = useState<Record<string,string>>({});
-  const act = useAction();
-
-  return (
-    <div>
-      <h1>执行器连接与型号</h1><p className="muted">工作台沿用本机 CLI 的登录账号。点“验证连接”可检查登录状态，Google CLI 使用本机账号验证结果。验证不会发起生成任务。</p>
-      <button className="btn" disabled={act.busy} onClick={() => act.run(async () => {await Promise.all([probe.reload(), cat.reload()]);})}>重新检测本机程序</button>{!probe.data&&!probe.error&&<p role="status">正在检测本机 CLI…</p>}<ErrorLine error={probe.error||cat.error?{message:probe.error||cat.error||""}:null}/>
-      <div className="grid3">{Object.entries(probe.data ?? {}).filter(([k]) => !k.startsWith("api:") && pickable([k]).length).map(([k, v]: any) => (
-        <div key={k} className={`card ${v.version ? "line" : "amber"}`}>
-          <div className="spread"><b>{PROVIDER_LABEL[k] ?? k}</b><Tag tone={v.version?"green":"amber"}>{v.status==="simulated"?"模拟执行器":v.version?"已检测到程序":"程序不可用"}</Tag></div>
-          <div className="small" style={{ margin: "6px 0" }}>{v.version ?? "未检测到版本"} · 代理 {v.proxy ? "已传入" : "无"}</div>
-          <div className="muted tiny mono">{v.executable ?? "未找到"}</div>
-          <div className="small">独审隔离　{v.isolation === "session" ? "支持独立会话" : "待验证"}</div>
-          {v.missing_flags?.length > 0 && <div className="small">缺少参数　{v.missing_flags.join("、")}</div>}
-          {v.checkedAt && <div className="muted tiny">检测于 {new Date(v.checkedAt * 1000).toLocaleTimeString()}</div>}
-          {v.status !== "simulated" && <label className="col small">可执行文件路径<input value={paths[k] ?? v.configured ?? ""}
-            placeholder="留空时自动探测" onChange={e => setPaths({...paths, [k]:e.target.value})}/>
-            <button className="btn" disabled={act.busy} onClick={() => act.run(async () => {
-              await setCliPath(k, paths[k] ?? v.configured ?? ""); await probe.reload();
-            })}>保存路径</button></label>}
-          {cat.data?.text[k]?.connection && <ExecutorConnection key={[v.executable,v.configured,v.checkedAt,cat.data.text[k].connection.revision].join(":")} provider={k} probe={v} pathDirty={(paths[k] ?? v.configured ?? "")!==(v.configured ?? "")} settings={cat.data.text[k].connection}
-            models={cat.data.text[k].models} reload={cat.reload}/>}
-        </div>))}</div>
-      <ExecutorDefaults/>
-      <h2 style={{ marginTop: 20 }}>型号与可选推理强度</h2>
-      <p className="muted small">“验证连接”检查本机 CLI 的连接情况。“刷新本机型号”读取型号清单，两项操作都不会发送生成请求。</p>
-      <table className="table"><thead><tr><th>执行器</th><th>型号</th><th>可选强度</th><th>型号来源</th><th>已有生成实测记录</th></tr></thead>
-        <tbody>{Object.entries(cat.data?.text ?? {}).filter(([k]) => pickable([k]).length).flatMap(([prov, c]: any) => c.models.map((m: any) => (
-          <tr key={prov + m.id}><td>{c.label ?? PROVIDER_LABEL[prov] ?? prov}</td><td>{m.label}</td><td>{m.efforts.map((e: any) => e ?? "默认").join(" / ")}</td><td className="small">{m.source}</td><td className="muted small">{m.status === "verified" ? "有实测记录" : m.status === "partially_verified" ? "部分强度有记录" : "未登记实测结果"}</td></tr>)))}</tbody></table>
-
-      <ErrorLine error={act.error} />
-    </div>
-  );
 }
 
 function Skills() {

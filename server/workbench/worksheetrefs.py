@@ -1,7 +1,7 @@
 """Choose adopted artwork for the shots that will actually use it."""
 from collections import defaultdict
 
-from . import imagechoices
+from . import imagechoices, referenceops
 from .db import connect
 from .worksheet import CATEGORIES
 
@@ -45,6 +45,9 @@ def select(wb, cid, eid, plan_id, plan, matrix):
              and CATEGORIES.get(n['kind']) in ('scene', 'prop', 'state', 'costume')]
     with connect(wb.db_path) as db:
         rules = {r['versionId']: r for r in imagechoices.requirements(db, eid)}
+        operations,stale=referenceops.decisions(db,eid,plan)
+        products={r[0] for r in db.execute('SELECT version_id FROM episode_product WHERE episode_id=?',(eid,))}
+        unchanged=referenceops.unchanged_segments(db,eid,plan)
     old = {vid: rule for vid, rule in rules.items() if 'worksheet' in rule.get('autoBindings', {})}
     fixed = [r for r in rules.values() if not owned(r)]
     segments = []
@@ -56,6 +59,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
         sid = seg['id']
         group = [s for s in shots if s['segment'] == sid]
         shot_ids = {s['id'] for s in group}
+        if sid in unchanged and seg['strategy']!='grid':continue
         if seg['strategy'] == 'grid':
             # A resumed grid already occupies the cast cells. Count the original
             # artwork that goes into the drawing, not the resulting board.
@@ -89,15 +93,20 @@ def select(wb, cid, eid, plan_id, plan, matrix):
                          and bool(rule.get('autoBindings')))
             if vid in reserved or (seg['strategy'] != 'grid' and not shareable):
                 continue
+            if vid in products and any(k.startswith('product:') for k in (rule or {}).get('autoBindings',{})):
+                continue
             eligible = [s['id'] for s in group
                         if (not n['scene_ids'] or s.get('origin', {}).get('scene') in n['scene_ids'])
-                        and (not n.get('role_id') or 'visibleRoles' not in s or n['role_id'] in s['visibleRoles'])]
+                        and (CATEGORIES.get(n['kind']) not in ('identity', 'state', 'costume')
+                             or not n.get('role_id') or 'visibleRoles' not in s or n['role_id'] in s['visibleRoles'])]
+            eligible=referenceops.permitted(operations,vid,eligible)
             if eligible:
                 candidates.append(dict(key=n['need_key'], title=n['title'], detail=n['description'],
                                        kind=n['kind'], shots=eligible))
         limit = (16 if seg['strategy'] == 'grid' else 9) - len(reserved)
         if candidates and limit > 0:
-            segments.append(dict(segment=sid, strategy=seg['strategy'], shots=group, candidates=candidates, limit=limit))
+            segments.append(dict(segment=sid, strategy=seg['strategy'], referenceUse=seg.get('referenceUse'),
+                                 shots=group, candidates=candidates, limit=limit))
 
     def validate(answer):
         rows = answer.get('segments') if isinstance(answer, dict) else None
@@ -131,12 +140,15 @@ def select(wb, cid, eid, plan_id, plan, matrix):
     flex = defaultdict(list)
     need_keys = {}
     grid = defaultdict(list)
+    for vid,rule in old.items():
+        kept=[s['id'] for s in shots if s['segment'] in unchanged and s['id'] in rule['shotIds']]
+        if kept:flex[vid].extend(kept)
     if segments:
         instruction = ('按定稿分镜选本段实际需要的参考图。优先维持主场景、角色装束、关键道具及其正确状态。'
                        '同一物件的不同状态只选对应镜头。通用道具可不选；不必凑数。flex 用于视频，grid 用于画九宫格。'
                        '只读条目与分镜，无须评图。reply {"segments":{"段号":[{"key":"素材编号","shots":["镜号"]}]}}。')
         answer, basis = wb._continuous_bounded_json(cid, '采用素材逐段选图', plan_id, instruction,
-                                                     dict(segments=segments), validate, fallback=fallback)
+                                                     dict(segments=segments,referenceDecisions=operations,staleReferenceDecisions=stale), validate, fallback=fallback)
         for seg in segments:
             for pick in answer['segments'][seg['segment']]:
                 key = pick['key']
@@ -147,6 +159,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
                     need_keys[vid] = key
                     flex[vid].extend(pick['shots'])
         for vid, ids in flex.items():
+            if vid not in need_keys:continue
             key = need_keys[vid]
             wb._continuous_bind(cid, vid, list(dict.fromkeys(ids)), plan_id, 'worksheet', basis,
                                 '按分镜选用：' + by_key[key]['title'], rules.get(vid), need_key=key)

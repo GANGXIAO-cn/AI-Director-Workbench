@@ -44,6 +44,14 @@ def get_item(rows, key, value):
     return found
 
 
+def conversion_evidence(source, working):
+    """Byte identities differ across formats; decoded pixels must not."""
+    with Image.open(BytesIO(source)) as a, Image.open(BytesIO(working)) as b:
+        equal = a.size == b.size and a.convert('RGBA').tobytes() == b.convert('RGBA').tobytes()
+        return dict(originalSha256=sha256_bytes(source), workingSha256=sha256_bytes(working),
+                    pixelsEqual=equal, size=list(a.size), method='decoded-rgba-v1')
+
+
 class ProjectLibraryMixin:
     def _project_resources(self, db, project_id, episode_id=None):
         from .sourcefiles import production
@@ -108,19 +116,28 @@ class ProjectLibraryMixin:
         ep = self._episode_in(db, episode_id)
         root, items = self._project_resources(db, ep["project_id"], episode_id)
         item = get_item(items["products"], "code", code)
-        prior = db.execute("SELECT version_id FROM episode_product WHERE episode_id=? AND code=?", (episode_id, code)).fetchone()
+        prior = db.execute("SELECT version_id,source FROM episode_product WHERE episode_id=? AND code=?", (episode_id, code)).fetchone()
         if prior:
-            return dict(versionId=prior[0], originalSha256=item["sha256"])
+            ref = json.loads(prior['source'])
+            asset = self.asset_version(prior['version_id'], db)
+            proof = ref.get('conversion', {})
+            if (proof.get('originalSha256'), proof.get('workingSha256'), proof.get('pixelsEqual')) != (item['sha256'], asset['sha256'], True):
+                source = original(root, item['path'], item['sha256'])
+                ref['conversion'] = conversion_evidence(source, self.store.read_blob(asset['sha256']))
+                if not ref['conversion']['pixelsEqual']:
+                    raise Rejected('已登记的商品工作图与目录原图画面不一致')
+                db.execute('UPDATE episode_product SET source=? WHERE episode_id=? AND code=?', (dumps(ref), episode_id, code))
+            return dict(versionId=prior[0], originalSha256=item["sha256"], conversion=ref['conversion'])
         source = original(root, item["path"], item["sha256"])
         # Keep the exact WebP. Register a lossless PNG for image generation and delivery.
         with Image.open(BytesIO(source)) as img:
             png = BytesIO()
             img.save(png, format="PNG")
-        ref = dict(item, originalSha256=self.store.put_blob(source))
+        ref = dict(item, originalSha256=self.store.put_blob(source), conversion=conversion_evidence(source, png.getvalue()))
         asset = self.register_asset(ep["project_id"], item["name"], png.getvalue(), "product_reference",
                                     episode_id=episode_id, origin="project_library", note=dumps(ref), db=db)
         db.execute("INSERT INTO episode_product VALUES(?,?,?,?)", (episode_id, code, asset["versionId"], dumps(ref)))
-        return dict(versionId=asset["versionId"], originalSha256=ref["originalSha256"])
+        return dict(versionId=asset["versionId"], originalSha256=ref["originalSha256"], conversion=ref['conversion'])
 
     def _product_drawing_source(self,db,eid,board,master,sid):
         """Verify the actual successful generation/edit receipt, including resubmitted requests."""
@@ -177,9 +194,12 @@ class ProjectLibraryMixin:
             prompts = candidate if candidate is not None else self._adopted_content(db, episode_id, "prompts") or {}
             products = {p["code"]:json.loads(p["source"]) for p in db.execute("SELECT * FROM episode_product WHERE episode_id=?", (episode_id,))}
             product_versions = dict(db.execute("SELECT code,version_id FROM episode_product WHERE episode_id=?", (episode_id,)))
-            required = {r[0] for r in db.execute("SELECT asset_version_id FROM image_choice WHERE episode_id=? AND mark='required'", (episode_id,))}
             from .imagechoices import requirements
-            uses = {r['versionId']:r.get('autoBindings',{}) for r in requirements(db,episode_id)}
+            effective={r['versionId']:r for r in requirements(db,episode_id)}
+            required=set(effective)
+            uses = {v:r.get('autoBindings',{}) for v,r in effective.items()}
+            from . import referenceops
+            operations,_=referenceops.decisions(db,episode_id,plan)
             records = [dict(r) for r in db.execute("SELECT * FROM product_placement WHERE episode_id=? ORDER BY code,shot_id", (episode_id,))]
             byshot={s['id']:s for s in plan.get('shots',[])}
             for item in records:
@@ -189,6 +209,7 @@ class ProjectLibraryMixin:
             shot = shots.get(item["shot_id"])
             sid = shot.get("segment") if shot else None
             version = item["scene_version"]
+            item['inactive']=bool(version and not referenceops.permitted(operations,version,[item['shot_id']]))
             refs = prompts.get("segments", {}).get(sid, {}).get("refs", [])
             issue = ""
             selected = uses.get(version, {}).get('product:'+item['code'])
@@ -200,8 +221,10 @@ class ProjectLibraryMixin:
                 issue = "待绑定该镜头的商品参考"
             elif version not in required:
                 issue = "商品参考未标必用"
+            elif effective[version].get('effectiveScope') and item['shot_id'] not in effective[version]['shotIds']:
+                issue = "专家已解除此镜头的商品参考用途"
             elif check_prompt_refs and not any(r.get("assetVersionId") == version for r in refs):
                 issue = "采用提示词的对应段未引用该商品参考"
             item.update(segment=sid, issue=issue, product=products[item["code"]], directReference=(version==product_versions.get(item["code"])), dynamic="not_tested")
-        return dict(minimum=minimum, products=list(products.values()), records=records,
-                    verified=sum(not item["issue"] for item in records))
+        return dict(minimum=minimum, products=list(products.values()), records=[r for r in records if not r['inactive']],
+                    history=[r for r in records if r['inactive']],verified=sum(not item["issue"] and not item['inactive'] for item in records))

@@ -132,11 +132,15 @@ def document_entries(entries):
 
 
 def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False) -> str:
+    from .productionnotes import model_entries, MODEL_BOUNDARY
+    entries, production_notes = model_entries(entries)
     head = ("你是本次任务的独立审查者。只依据下列材料审查，不使用任何工具，不读取其他文件。"
             if purpose in ("review", "cold_read", "comparison") else
             "你是本次短片制作任务的作者。只依据下列材料写作，不使用任何工具，不读取其他文件。")
     if purpose == "bounded_judgment":
         head = "你负责本次限定范围的只读判断。只依据提供的材料，不使用工具，不读取其他文件。"
+    if production_notes:
+        head += '\n' + MODEL_BOUNDARY
     body = "\n\n".join(f"===== {e['role']} · {e['name']} =====\n" + (e['text'] if e.get('text') is not None
                          else f"（图片，按顺序附在本次请求中，sha256={e['sha256']}）") for e in entries)
     heading = "本次回复要求"

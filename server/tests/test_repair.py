@@ -288,9 +288,11 @@ def test_local_catalog_and_atomic_followup_model(tmp_path, monkeypatch):
                  context_window=12000, supported_reasoning_levels=[dict(effort="high")]),
                  dict(slug="hidden-model", visibility="hide")])
     (tmp_path / "models_cache.json").write_text(json.dumps(cache))
-    public = wb.model_catalog()["text"]["codex"]
+    public = wb.model_catalog(management=True)["text"]["codex"]
     assert [m["id"] for m in public["models"]] == [None, "extra-model"]
     assert "private" not in str(public) and public["models"][1]["context_window"] == 12000
+    assert "extra-model" not in [m["id"] for m in wb.model_catalog()["text"]["codex"]["models"]]
+    wb.set_role_model_enabled("codex","extra-model",True)
     _, eid = env.new_episode()
     task = wb.create_task(eid, "story", "写一稿")
     selection = dict(provider="codex", model="extra-model", effort="high")
@@ -300,7 +302,7 @@ def test_local_catalog_and_atomic_followup_model(tmp_path, monkeypatch):
     assert (m["provider"], m["requestedModel"], m["requestedEffort"]) == ("codex", "extra-model", "high")
     assert wb.run_manifest(task["runId"])["manifest"]["requestedModel"] is None
     with pytest.raises(Rejected):
-        wb.post_message(task["taskId"], "改写", "invalid", create_executor={**selection, "effort":"ultra"})
+        wb.post_message(task["taskId"], "改写", "invalid", create_executor={**selection, "effort":"invalid effort!"})
 
 
 def test_prompt_author_reads_only_bound_originals_when_selected(tmp_path):

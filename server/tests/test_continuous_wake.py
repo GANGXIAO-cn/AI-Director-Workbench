@@ -295,6 +295,148 @@ def test_unqueryable_submission_never_reissued_even_when_wait_expires(tmp_path):
     assert wb._continuous_record(cid)['state']=='failed'
 
 
+def recoverable_direct_batch(tmp_path):
+    env,eid,cid,bid=parked_batch(tmp_path)
+    # Only the direct provider explicitly declares a finished, unretrievable call.
+    env.images.cannot_retrieve=lambda _:True
+    stop(env.wb,cid,[env.wb._recovery_block('need:bell','image_wait',batchIds=[bid])])
+    return env,eid,cid,bid
+
+
+def test_lost_image_replacement_wakes_once_and_keeps_original(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    old=wb.batch_view(bid)['requests'][0]
+    assert wb.changed_continuous_runs(old['ended_at']+29)==[]
+    now=old['ended_at']+31
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda _:wb.changed_continuous_runs(now),range(2)))
+    before=wb.batch_view(bid)
+    assert len(before['requests'])==2
+    original,replacement=before['requests']
+    assert original['state']=='unknown' and original['replaced']
+    assert replacement['replaces_id']==old['id'] and replacement['state']=='pending'
+    assert env.images.sent==1  # recovery only queues; normal workflow dispatches
+    from workbench.errors import Conflict
+    need=wb._need(eid,'bell')
+    assert need['request']['state']=='pending'
+    with pytest.raises(Conflict):
+        wb.adopt_asset_needs(eid,{'bell':dict(versionId='not-yet-returned',revision=need['revision'])},'too-early')
+    wb._image_generate(cid,wb._need(eid,'bell'))
+    assert wb.batch_view(bid)['state']=='completed' and env.images.sent==2
+    assert wb.changed_continuous_runs(now+90)==[]
+    assert len(wb.batch_view(bid)['requests'])==2
+    assert wb._image_state(cid,'bell')['pendingBatch'] is None
+    # Reproduce E26: original remains unknown, replacement succeeds, then adoption
+    # and final image completion must both proceed without another model call.
+    need=wb._need(eid,'bell')
+    assert need['request'] is None
+    with pytest.raises(Conflict):
+        wb.adopt_asset_needs(eid,{'bell':dict(versionId=need['candidates'][-1],revision=need['revision']-1)},'stale-revision')
+    calls=len(env.codex.calls)
+    assert wb._image_need_round(cid,need) is None
+    assert wb._need(eid,'bell')['adopted_version_id']==wb.batch_view(bid)['requests'][-1]['asset_version_id']
+    assert wb._image_fill_records(cid)
+    assert len(env.codex.calls)==calls and env.images.sent==2
+    assert wb.batch_view(bid)['requests'][0]['state']=='unknown'
+
+
+@pytest.mark.parametrize('failures',[1,3])
+def test_storage_conflict_retries_without_creative_repair_or_receipt_reset(tmp_path,monkeypatch,failures):
+    from workbench.errors import Conflict
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    cid=run_record(env,eid,stage='asset_design',phase='images',
+                   promptCandidate='saved-candidate',finishingReceipt={'saved':True})
+    before=wb._continuous_record(cid)['cursor']
+    attempts=[]
+    def save(_):
+        attempts.append(1)
+        if len(attempts)<=failures:raise Conflict('条目已更新，请重新核对')
+        wb._continuous_update(cid,state='done',reason='已保存')
+        raise Halt()
+    monkeypatch.setattr(wb,'_continuous_settle_report_impacts',save)
+    result=wb._advance_continuous(cid)
+    assert result['state']==('done' if failures==1 else 'failed')
+    assert len(attempts)==(2 if failures==1 else 3)
+    assert not env.codex.calls and not result['cursor'].get('nextRepair')
+    assert not result['cursor'].get('repairHistory') and not result['cursor'].get('pendingUserChange')
+    for key in ('base','promptCandidate','finishingReceipt','ownedRuns'):
+        assert result['cursor'][key]==before[key]
+    if failures==3:assert '未派发改稿' in result['reason']
+
+
+def test_legacy_storage_repair_is_not_sent_to_writer(tmp_path):
+    env=Env(tmp_path);_,eid=env.new_episode();wb=env.wb
+    repair=dict(stage='asset_design',method='simplify',reason='同一基版多次发生写入冲突：条目已更新，请重新核对')
+    cid=run_record(env,eid,nextRepair=repair)
+    wb._expert_repair_step(cid)
+    assert wb._continuous_record(cid)['cursor']['nextRepair'] is None
+    assert not env.codex.calls
+
+
+def test_lost_image_retry_limit_survives_recovery_and_stops_waiting(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    env.images.script=['timeout']*3
+    for n in range(2):
+        latest=wb.batch_view(bid)['requests'][-1]
+        assert wb.changed_continuous_runs(latest['ended_at']+100*(n+1))==[cid]
+        with pytest.raises(MaterialWait):wb._image_generate(cid,wb._need(eid,'bell'))
+        stop(wb,cid,[wb._recovery_block('need:bell','image_wait',batchIds=[bid])])
+    latest=wb.batch_view(bid)['requests'][-1]
+    assert wb.changed_continuous_runs(latest['ended_at']+500)==[]
+    assert wb._continuous_record(cid)['state']=='failed'
+    assert '补发 2 次' in wb._continuous_record(cid)['reason']
+    assert env.images.sent==3 and len(wb.batch_view(bid)['requests'])==3
+    assert all(r['state']=='unknown' for r in wb.batch_view(bid)['requests'])
+    assert wb._need(eid,'bell')['request']['state']=='unknown'  # the last unresolved attempt still blocks
+
+
+def test_pausing_after_probe_snapshot_prevents_image_replacement(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    snapshot=wb._continuous_record(cid)
+    wb.pause_continuous(cid)
+    assert wb._retry_unretrievable_images([snapshot],wb.clock()+7201)==(set(),set())
+    assert len(wb.batch_view(bid)['requests'])==1 and env.images.sent==1
+
+
+def test_saved_original_image_is_recovered_before_replacement(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    from workbench.images import png_bytes
+    width,height=map(int,wb.batch_view(bid)['size'].split('x'))
+    env.images.inspect=lambda _:ImageOutcome('succeeded',png_bytes(width,height))
+    assert wb.changed_continuous_runs(wb.clock()+7201)==[cid]
+    assert wb.batch_view(bid)['state']=='completed'
+    assert len(wb.batch_view(bid)['requests'])==1 and env.images.sent==1
+
+
+def test_late_original_does_not_replace_new_image(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    old=wb.batch_view(bid)['requests'][0]
+    assert wb.changed_continuous_runs(wb.clock()+7201)==[cid]
+    wb._image_generate(cid,wb._need(eid,'bell'))
+    current=wb._need(eid,'bell')['candidates']
+    from workbench.images import png_bytes
+    b=wb.batch_view(bid)
+    assert not wb._land(bid,old['id'],ImageOutcome('succeeded',png_bytes(64,64)),b,b['spec']['items'][0])
+    assert wb._need(eid,'bell')['candidates']==current
+
+
+def test_pending_image_replacement_is_recovered_after_restart(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    now=wb.clock()+7201
+    snapshot=wb._continuous_record(cid)
+    assert wb._retry_unretrievable_images([snapshot],now)==({bid},set())
+    assert wb.changed_continuous_runs(now)==[cid]
+    assert len(wb.batch_view(bid)['requests'])==2 and env.images.sent==1
+
+
+def test_live_image_request_never_gets_replacement(tmp_path):
+    env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE image_request SET state='submitted',ended_at=NULL WHERE batch_id=?",(bid,))
+    assert wb._retry_unretrievable_images([wb._continuous_record(cid)],wb.clock()+7201)==(set(),set())
+    assert len(wb.batch_view(bid)['requests'])==1
+
+
 def test_transport_retry_only_draws_missing_item(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path)
     wb=env.wb

@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from jsonschema import validate
 
 from .production_steps import step
-from .executors.base import ExecRequest
+from .executors.base import supports_images, ExecRequest
 from .storage import canonical, file_sha256, write_atomic
 
 
@@ -191,7 +191,7 @@ def _same_review_brief(previous, current):
 def visual_review(
     video: Path, directory: Path, executor, slot, connection, brief, source_images=(), receipt_name="visual-review.json"
 ):
-    if not getattr(executor, "reads_images", False):
+    if not supports_images(executor, slot.get("model")):
         raise ValueError("本集评审连接没有图像输入能力")
     digest = file_sha256(video)
     receipt = directory / receipt_name
@@ -351,7 +351,7 @@ def media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=
         if saved.get("basis") == basis:
             return saved
     folder.mkdir(parents=True, exist_ok=True)
-    if images and not getattr(executor, "reads_images", False):
+    if images and not supports_images(executor, slot.get("model")):
         raise ValueError("本集独立评审无法读取成片画面")
     labels = {"prompt_confirmation":"专家正在确认本轮返工提示词", "prompt_scope":"专家正在定位本轮返工镜头",
               "video_decision":"专家正在决定采用、剪辑或重拍", "finecut_plan":"写稿 AI 正在拟剪辑表",
@@ -402,8 +402,8 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
         + "reason 指明实际观察和秒数；画面需要修改则选 revise。音频未试听。"+json.dumps(material,ensure_ascii=False),
         decision_schema(["pass","revise"]), [folder/p for p in frames["images"]])
     from .videosegment import episode_expert
-    expert_exec, _, _, _ = episode_expert(data, delivery, "expert", "finecut")
-    expert_images = [folder/p for p in frames["images"]] if getattr(expert_exec, "reads_images", False) else []
+    expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
+    expert_images = [folder/p for p in frames["images"]] if supports_images(expert_exec, expert_slot.get("model")) else []
     final_note = (
         "当前已是本轮自动精剪的最后一次复核（已无额外自动重剪轮次）。如成片已可观看、核心剧情成立，请选 adopt 交片并把余留可优化点写入 reason 供导演参考。"
         if final_round

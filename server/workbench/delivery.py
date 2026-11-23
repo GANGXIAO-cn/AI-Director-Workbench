@@ -218,14 +218,14 @@ class DeliveryMixin:
                 (SELECT r.id FROM review r WHERE r.version_id=a.adopted_version_id AND r.scope=''
                  AND r.pass=a.stage ORDER BY r.rowid DESC LIMIT 1) AS review,
                 (SELECT reason FROM ai_decision d WHERE d.episode_id=a.episode_id AND d.ref=a.adopted_version_id
-                 AND d.kind='expert_judgment' AND d.reverted_at IS NULL ORDER BY d.rowid DESC LIMIT 1) AS ruling
+                 AND d.kind='expert_judgment' AND json_extract(d.detail,'$.recordKind') IS NULL AND d.reverted_at IS NULL ORDER BY d.rowid DESC LIMIT 1) AS ruling
             FROM artifact a WHERE a.episode_id=? AND a.stage IN ('story','script','stress','plan','prompts','publish')
             AND a.adopted_version_id IS NOT NULL ORDER BY a.rowid""",(episode_id,))
         from .revisionreview import acceptance
         receipts = []
         for rec in rows:
             item = dict(rec)
-            if not rec['review'] and rec['stage'] in ('story','script','plan'):
+            if rec['stage'] in ('story','script','plan'):
                 receipt = acceptance(db, rec['version'])
                 if receipt:
                     item['revisionAcceptance'] = receipt
@@ -279,6 +279,8 @@ class DeliveryMixin:
             if not adopted["plan"]:
                 return problems, None
             plan = self._adopted_content(db, episode_id, "plan")
+            if self.adoption_gate(adopted['plan'],db).get('bindingPending'):
+                problems.append(dict(stage='plan',segment=None,file=None,problem='当前引用修订尚待专家局部验收'))
             story = self._adopted_content(db, episode_id, "story") or {}
             directions = finecut.directions(db, episode_id) if scope == "full" else None
             if scope == "full" and adopted["publish"]:
@@ -576,14 +578,14 @@ class DeliveryMixin:
             if plan_review:
                 review_lines.append("08分镜审核原结论："+plan_review['original_decision'])
                 manifest["workbench"]["planReview"] = dict(id=plan_review['id'],decision=plan_review['original_decision'])
-            elif (receipt := self.adoption_gate(ctx["adopted"]["plan"], db).get("revisionAcceptance")):
+            if (receipt := self.adoption_gate(ctx["adopted"]["plan"], db).get("revisionAcceptance")):
                 review_lines.extend([f"08 分镜沿用 R{receipt['firstNumber']:02d} 首审，本版由专家返修验收。",
                                      "本轮核对："+ "、".join(receipt['checked']),
                                      "沿用上版："+ "、".join(receipt['inherited']),
                                      "接点："+ "、".join(receipt['handoffs']),
                                      "返修要求："+receipt['instruction'], "专家验收："+receipt['reason']])
                 manifest["workbench"]["planRevisionAcceptance"] = receipt
-            else:
+            elif not plan_review:
                 ancestor=db.execute("""WITH RECURSIVE lineage(id,depth) AS (
                     SELECT base_id,1 FROM version WHERE id=? UNION ALL
                     SELECT v.base_id,l.depth+1 FROM version v JOIN lineage l ON v.id=l.id)

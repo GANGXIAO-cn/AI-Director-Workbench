@@ -137,6 +137,9 @@ class ImageAssessmentMixin:
                     asset=self.asset_version(vid,db)
                     if asset['project_id']!=ep['project_id'] or asset['kind']!='image':raise Rejected('只能评估本项目候选图片')
                     entries.append(assess_attachment('候选-'+vid,self.store.read_blob(asset['sha256'])))
+                from .materialcontext import material_context
+                entries.append(dict(role='material_sources',name='图片来源与已确认用途.json',text=dumps(
+                    material_context(db,episode_id,[dict(assetVersionId=v,shots=[],role='本批声明用途') for v in version_ids]))))
                 accepted=[dict(r) for vid in version_ids for r in db.execute('SELECT * FROM accepted_image_issue WHERE asset_version_id=?',(vid,))]
                 entries.append(dict(role='accepted_image_issue',name='用户已接受的问题清单.json',text=dumps(accepted)))
                 matrix=self._cast_matrix(db,episode_id)
@@ -189,7 +192,9 @@ class ImageAssessmentMixin:
                 for item in values:
                     needs=[p['needId'] for p in spec.get('purposes',[]) if p['versionId']==item['versionId']] or [spec['needId']]
                     for need in needs:
-                        db.execute('INSERT INTO image_assessment VALUES(?,?,?,?,?,?,?,?)',(new_id(),manifest['episodeId'],need,item['versionId'],run_id,item['verdict'],dumps(item),self.clock()))
+                        use=next((p for p in spec.get('purposes',[]) if p.get('needId')==need and p['versionId']==item['versionId']),None)
+                        saved=dict(item,assessedUse=use) if use else item
+                        db.execute('INSERT INTO image_assessment VALUES(?,?,?,?,?,?,?,?)',(new_id(),manifest['episodeId'],need,item['versionId'],run_id,item['verdict'],dumps(saved),self.clock()))
         return values
 
     def assess_images(self,episode_id,version_ids,command_id,need_key=None,context=None,continuous_id=None):

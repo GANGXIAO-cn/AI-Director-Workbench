@@ -2,7 +2,9 @@
 import json
 from .db import connect, dumps
 from .storage import canonical, sha256_bytes
-from . import imagechoices
+from . import imagechoices, referenceops
+from .productionnotes import contains_quote
+from .worksheet import CATEGORIES
 
 
 def fingerprint(value):
@@ -21,7 +23,7 @@ def optional_agent_reference(rule):
 
 
 class ContinuousJudgments:
-    def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate, stage='plan', fallback=None):
+    def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate, stage='plan', fallback=None, legacy=None):
         value = self._continuous_checkpoint(cid)
         eid = value['episode_id']
         basis = fingerprint(dict(protocol=1, kind=kind, instruction=instruction, materials=materials, stage=stage))
@@ -39,10 +41,15 @@ class ContinuousJudgments:
             receipt={k:v for k,v in receipt.items() if k!='result'}
         current_round=value['cursor'].get('formatRound',0)
         if 'result' not in receipt and len(receipt['attempts'])==2 and receipt['attempts'][-1].get('problems') and current_round>receipt.get('round',0):
-            receipt=dict(basisHash=basis,attempts=[],round=current_round)
+            receipt=dict(basisHash=basis,attempts=[],round=current_round,
+                         priorFailure={k:receipt['attempts'][-1].get(k) for k in ('reply','problems')})
         instruction_now = instruction
         for attempt in range(2):
             attempts = receipt['attempts']
+            failure=attempts[attempt-1] if attempt and len(attempts)>=attempt else receipt.get('priorFailure',{})
+            instruction_now=instruction
+            if failure.get('problems'):
+                instruction_now+='\n前次业务回复：\n'+str(failure.get('reply',''))+'\n具体校验问题：'+dumps(failure['problems'])+'\n只修正上述问题，提交完整业务对象。'
             if len(attempts) <= attempt:
                 art = self._continuous_art(eid, stage)
                 expert = self.episode_expert(eid)
@@ -51,9 +58,16 @@ class ContinuousJudgments:
                     with connect(self.db_path) as db:
                         slots = {**self._kickoff(db,eid)['executor_plan'], **self._stage_executors(db,eid,stage)}
                     role, expert = 'review', slots['review']
-                job = self.create_task(eid, stage, instruction_now, discussion_only=True, creation_role=role,
-                    workspace_revision=art['revision'], executor=dict(create=expert),
-                    bounded_judgment=dict(kind=kind, materials=materials),
+                options=dict(creation_role=role,executor=dict(create=expert),bounded_judgment=dict(kind=kind,materials=materials))
+                if legacy is not None:
+                    # Retain the original stage role, source context and image mode.
+                    with connect(self.db_path) as db:
+                        slots={**self._kickoff(db,eid)['executor_plan'],**self._stage_executors(db,eid,stage)}
+                    options=dict(executor={k:slots[k] for k in ('create','review')},
+                                 base_version_id=legacy['base'],prompt_images=legacy['prompt_images'])
+                    if stage=='stress':options.update(creation_role='expert',executor=dict(create=expert))
+                job = self.create_task(eid, stage, instruction_now, discussion_only=True,
+                    workspace_revision=art['revision'], **options,
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')
                 attempts.append(dict(runId=job['runId']))
                 receipts = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
@@ -99,6 +113,13 @@ class ContinuousJudgments:
         return values[-1]['body'] if values else None
 
     def _continuous_bind(self, cid, vid, shots, plan_id, source, basis, reason, expected, need_key=None):
+        run=self._continuous_record(cid)
+        if run['state']!='running' or run['pause_requested']:self._continuous_checkpoint(cid)
+        eid=run['episode_id']
+        with connect(self.db_path) as db:
+            operations,_=referenceops.decisions(db,eid,self._continuous_version(plan_id))
+        shots=referenceops.permitted(operations,vid,shots)
+        if not shots:return
         old = (expected or {}).get('autoBindings', {}).get(source, {})
         if old.get('basisHash') == basis and old.get('shotIds') == shots and set(shots) <= set((expected or {}).get('shotIds', [])):
             return
@@ -112,7 +133,9 @@ class ContinuousJudgments:
         plan=self._continuous_version(art['adopted_version_id']);shots={s['id']:s for s in plan['shots']}
         matrix=self.cast_matrix(eid);cast={r['segment']:r['cells'] for r in matrix['rows']}
         needs=[n for n in self.asset_worksheet(eid)['rows'] if n.get('kind')=='scene' and n.get('adopted_version_id')]
-        with connect(self.db_path) as db:rules=imagechoices.requirements(db,eid)
+        with connect(self.db_path) as db:
+            rules=imagechoices.requirements(db,eid)
+            operations,_=referenceops.decisions(db,eid,plan)
         pending=[]
         for seg in plan['segments']:
             sid=seg['id'];group=[s for s in shots.values() if s['segment']==sid]
@@ -121,7 +144,7 @@ class ContinuousJudgments:
             if any(b.get('status')=='ok' and b.get('assetVersionId') for b in cast.get(sid,{}).values()):continue
             if any(sid in r.get('targetSegments',[]) or ids.intersection(r['shotIds']) for r in rules):continue
             scenes={s.get('origin',{}).get('scene') for s in group}
-            candidates=[dict(versionId=n['adopted_version_id'],title=n['title'],description=n['description']) for n in needs if scenes.intersection(n.get('scene_ids',[]))]
+            candidates=[dict(versionId=n['adopted_version_id'],title=n['title'],description=n['description']) for n in needs if scenes.intersection(n.get('scene_ids',[])) and referenceops.permitted(operations,n['adopted_version_id'],list(ids))]
             if candidates:pending.append(dict(segment=sid,shots=compact_shots(dict(shots=group)),candidates=candidates))
         if not pending:return
         for start in range(0,len(pending),6):
@@ -146,21 +169,24 @@ class ContinuousJudgments:
         identities = {v['assetVersionId'] for v in matrix['roster'].values() if v.get('assetVersionId')}
         identities.update(b.get('assetVersionId') for r in matrix['rows'] for b in r['cells'].values() if b.get('status') == 'ok')
         needs = {r.get('adopted_version_id'): r for r in self.asset_worksheet(eid)['rows'] if r.get('adopted_version_id')}
-        with connect(self.db_path) as db: rules = imagechoices.requirements(db, eid)
-        pending = []; expected = {}; cached = []
+        with connect(self.db_path) as db:
+            rules = imagechoices.requirements(db, eid)
+            operations,_=referenceops.decisions(db,eid,plan)
+        pending = []; expected = {}; cached = []; unresolved=[]
         saved = self._continuous_record(cid)['cursor'].get('materialJudgments', {})
         for rule in rules:
-            if 'worksheet' in rule.get('autoBindings', {}):continue
+            if rule.get('autoBindings', {}).get('worksheet') and not rule['autoBindings']['worksheet'].get('inactive'):continue
             vid = rule['versionId']; asset = self.asset_version(vid)
+            need = needs.get(vid, {})
+            role_reference=CATEGORIES.get(need.get('kind')) in ('identity','state','costume') and need.get('role_id')
             # Cast creates exact identity scope; combined boards retain their existing
             # extra scope for the observation/validate_scope path, never widen it here.
-            if vid in identities or asset.get('category') == 'character':continue
-            if rule.get('selectedBy') != 'agent' and not rule.get('autoBindings'):continue
+            if (vid in identities or asset.get('category') == 'character') and not role_reference:continue
+            if rule.get('selectedBy') != 'agent' and not rule.get('autoBindings') and not role_reference:continue
             if asset.get('grid'):continue
-            need = needs.get(vid, {})
             known = rule.get('autoBindings', {}).get('material', {})
             existing = set(rule['shotIds'])
-            if existing and existing <= byid.keys() and not known:continue
+            if existing and existing <= byid.keys() and not known and not role_reference:continue
             candidates = shots
             details = {k: need.get(k) for k in ('title','kind','description','image_prompt','role_id','state_id','scene_ids')}
             scene_ids = need.get('scene_ids', [])
@@ -171,30 +197,38 @@ class ContinuousJudgments:
             director_targets = set(rule.get('targetSegments', [])) - auto_segments
             if director_targets:
                 candidates = [s for s in candidates if s['segment'] in director_targets]
+            scope_shots=[s['id'] for s in candidates]
+            if CATEGORIES.get(need.get('kind')) in ('identity','state','costume') and need.get('role_id'):
+                candidates=[s for s in candidates if 'visibleRoles' not in s or need['role_id'] in s['visibleRoles']]
+            allowed=referenceops.permitted(operations,vid,[s['id'] for s in candidates])
+            candidates=[s for s in candidates if s['id'] in allowed]
             item = dict(needKey=need.get('need_key') or vid, versionId=vid,
                 purpose=details, reason=rule['reason'], limitations=rule['limitations'],
-                assessment=self._continuous_existing_assessment(eid,vid), candidateShotIds=[s['id'] for s in candidates])
+                assessment=self._continuous_existing_assessment(eid,vid), candidateShotIds=[s['id'] for s in candidates],
+                scopeShotIds=scope_shots,directorRequired=rule.get('selectedBy')=='user')
             item_basis = fingerprint(dict(image=item, shots=candidates, protocol=1))
             if known.get('basisHash') == item_basis and set(known.get('shotIds', [])) <= existing and existing <= byid.keys():continue
             item['basisHash'] = item_basis
             expected[vid] = rule
             if saved.get(vid, {}).get('basisHash') == item_basis:
-                cached.append((saved[vid]['result'],item_basis))
+                cached.append((dict(item,**saved[vid]['result']),item_basis))
             else:pending.append(item)
         for item,item_basis in cached:
             if item['shotIds']:
                 self._continuous_bind(cid,item['versionId'],item['shotIds'],plan_id,'material',item_basis,item['reason'],expected[item['versionId']],need_key=needs.get(item['versionId'],{}).get('need_key'))
             elif optional_agent_reference(expected[item['versionId']]):
-                self.mark_image(eid,item['versionId'],'required',enabled=False,command_id=f'{cid}:unused:{plan_id}:'+item['versionId'])
-            else:self._continuous_problem(cid,item['needKey']+'：'+item['unresolvedReason'])
-        if not pending:return
+                self.bind_required_image(eid,item['versionId'],[],plan_id,'material',fingerprint(item),item.get('unresolvedReason') or '当前镜头不用',expected[item['versionId']],command_id=f'{cid}:unused:{plan_id}:'+item['versionId']+':'+fingerprint(item))
+            else:unresolved.append(item)
+        if not pending:
+            if unresolved:self._resolve_unmatched_required_images(cid,eid,plan_id,plan,unresolved)
+            return
         self._continuous_cursor(cid, phase='judgment', judgmentKind='素材用途匹配')
         instruction='为每张素材选择适合作为生成参考的候选镜头。场次只提供候选，不证明每镜可见；propStates 不单独证明可见。不改变镜头，不编造看图证据。reply 内业务对象 {"bindings":[{"needKey":"原编号","versionId":"原版本","shotIds":["候选镜头"],"reason":"依据","unresolvedReason":"无匹配时说明"}]}。'
-        unresolved=[]
         for start in range(0,len(pending),6):
             chunk=pending[start:start+6]
             chunk_shot_ids={sid for p in chunk for sid in p['candidateShotIds']}
-            material = dict(images=chunk, shots=[s for s in shots if s['id'] in chunk_shot_ids])
+            material = dict(images=chunk, shots=[s for s in shots if s['id'] in chunk_shot_ids],referenceDecisions=operations,
+                            referenceUse={s['id']:s.get('referenceUse') for s in plan['segments'] if any(byid[k]['segment']==s['id'] for k in chunk_shot_ids)})
             def validate(answer,chunk=chunk):
                 if not isinstance(answer,dict) or not isinstance(answer.get('bindings'),list):return ['bindings 须为数组']
                 items = answer['bindings']; keys = [(p['needKey'],p['versionId']) for p in chunk]
@@ -222,11 +256,62 @@ class ContinuousJudgments:
                 if not item['shotIds']:
                     rule=expected[item['versionId']]
                     if optional_agent_reference(rule):
-                        self.mark_image(eid,item['versionId'],'required',enabled=False,command_id=f'{cid}:unused:{plan_id}:'+item['versionId'])
-                    else:unresolved.append(item['needKey']+'：'+item['unresolvedReason'])
+                        self.bind_required_image(eid,item['versionId'],[],plan_id,'material',fingerprint(item),item.get('unresolvedReason') or '当前镜头不用',expected[item['versionId']],command_id=f'{cid}:unused:{plan_id}:'+item['versionId']+':'+fingerprint(item))
+                    else:unresolved.append(dict(next(p for p in chunk if p['versionId']==item['versionId']),**item))
                     continue
                 self._continuous_bind(cid,item['versionId'],item['shotIds'],plan_id,'material',next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),item['reason'],expected[item['versionId']],need_key=needs.get(item['versionId'],{}).get('need_key'))
-        if unresolved:self._continuous_problem(cid,'素材用途未匹配：'+'；'.join(unresolved))
+        if unresolved:self._resolve_unmatched_required_images(cid,eid,plan_id,plan,unresolved)
+
+    def _resolve_unmatched_required_images(self,cid,eid,plan_id,plan,items):
+        """An expert resolves the scope conflict before any manuscript or binding edit."""
+        from .materialcontext import material_context
+        from .errors import Conflict
+        shots={s['id']:s for s in plan['shots']}
+        # Same small batches as matching, with only the affected segment evidence.
+        for start in range(0,len(items),6):
+            chunk=items[start:start+6];byid={v['versionId']:v for v in chunk}
+            scope={s for v in chunk for s in v['scopeShotIds']}
+            with connect(self.db_path) as db:
+                refs=material_context(db,eid,[dict(assetVersionId=v['versionId'],role='待匹配必用图',shots=v['scopeShotIds']) for v in chunk])
+            material=dict(images=chunk,shots=[s for s in plan['shots'] if s['id'] in scope],references=refs,imageIds=list(byid))
+            def validate(answer):
+                values=answer.get('resolutions') if isinstance(answer,dict) else None
+                if not isinstance(values,list) or any(not isinstance(v,dict) for v in values):return ['resolutions 须为对象数组']
+                if sorted(v.get('versionId','') for v in values)!=sorted(byid):return ['逐一决定本批必用图，不遗漏或增加图片']
+                for v in values:
+                    src=byid[v['versionId']];action=v.get('action')
+                    if action not in ('drop_requirement','bind_shots','revise_plan'):return ['action 须为 drop_requirement/bind_shots/revise_plan']
+                    if not isinstance(v.get('reason'),str) or not v['reason'].strip():return ['reason 须说明具体依据与最小改法']
+                    if action=='drop_requirement':
+                        if src['directorRequired']:return ['不能解除导演显式必用要求']
+                        if not src['scopeShotIds']:return ['无现有范围可解除，须核对具体分镜段']
+                    elif action=='bind_shots':
+                        selected=v.get('shots')
+                        if not isinstance(selected,list) or not selected or any(not isinstance(s,str) or s not in src['candidateShotIds'] for s in selected):return ['shots 只选该图现有合法候选镜头']
+                    else:
+                        segments=v.get('segments');allowed={shots[s]['segment'] for s in src['scopeShotIds']}
+                        if not isinstance(segments,list) or not segments or any(not isinstance(s,str) or s not in allowed for s in segments):return ['segments 只列冲突范围内确需修改的拍摄段']
+                return []
+            answer,_=self._continuous_bounded_json(cid,'未匹配必用图裁决',fingerprint([plan_id,list(byid)]),
+                '核对必用图与当前镜头用途的冲突，先独立决定再执行。不复审图片质量，不因有一张图就新增剧情。'
+                'reply {"resolutions":[{"versionId":"本批图号","action":"drop_requirement/bind_shots/revise_plan","reason":"具体依据与最小改法","shots":[],"segments":[]}]}。'
+                'drop_requirement 仅可解除非导演显式必用图在所列 scopeShotIds 内的要求；bind_shots 仅选 candidateShotIds；'
+                '确需改正文才选 revise_plan，点名 segments，保留导演决定和采用剧情。',material,validate,stage='plan')
+            self._continuous_checkpoint(cid)
+            if self._continuous_art(eid,'plan')['adopted_version_id']!=plan_id:raise Conflict('分镜采用版已变化，重新核对用途冲突')
+            ops=[];segments=set();instructions=[]
+            for v in answer['resolutions']:
+                src=byid[v['versionId']]
+                if v['action']=='revise_plan':segments.update(v['segments']);instructions.append(v['reason'])
+                else:
+                    dropping=v['action']=='drop_requirement'
+                    ops.append(dict(action='remove' if dropping else 'add',shots=src['scopeShotIds'] if dropping else v['shots'],
+                        **({'from':v['versionId']} if dropping else {'to':v['versionId']}),purpose=src['reason'] or '素材参考',reason=v['reason']))
+            reason='；'.join(instructions) if instructions else '；'.join(v['reason'] for v in answer['resolutions'])
+            detail=dict(decision='revise',referenceOps=ops,manuscriptChange=bool(segments),segments=sorted(segments),
+                referencePlanBase=plan_id,referenceBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']},versionId=plan_id)
+            oid=referenceops.record_order(self,cid,plan_id,reason,detail)
+            self._continuous_problem(cid,reason,stage='plan',repair_base=plan_id,segments=sorted(segments),expert_revision=True,repair_decision=oid)
 
     def _continuous_reference_props(self, cid, sid, ref, shots, assessed, identity_roles=(), prompt_text="", usage_conclusion=None):
         """Align observation identifiers, keeping raw evidence and real state conflicts."""
@@ -264,7 +349,7 @@ class ContinuousJudgments:
                 if mode=='unresolved':
                     shot=next((s for s in shots if s['id']==m.get('shotId') and s['id'] in ref.get('shots',[])),None)
                     quote=m.get('quote')
-                    if key!='' or not shot or not isinstance(quote,str) or not quote.strip() or not (quote in prompt_text or quote in shot.get('action','')):
+                    if key!='' or not shot or not isinstance(quote,str) or not quote.strip() or not (contains_quote(prompt_text,quote) or contains_quote(shot.get('action',''),quote)):
                         errors.append(source+'：未匹配用途须提供作用镜头 shotId、正文或该镜头 action 的逐字 quote，target 为空')
                 elif mode=='background':
                     if key!='' or source in used:errors.append(source+'：不能将当前镜头使用的道具隐藏为背景')

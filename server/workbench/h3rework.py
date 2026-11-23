@@ -5,7 +5,7 @@ import re
 
 from jsonschema import ValidationError, validate
 
-from .executors.base import ExecRequest
+from .executors.base import supports_images, ExecRequest
 from .officialh3 import QUOTED_LITERAL, has_unquoted_chinese
 from .readable import WINDOW
 from .storage import canonical, sha256_bytes, write_atomic
@@ -75,6 +75,19 @@ def literal_text(content):
     return QUOTED_LITERAL.findall(content) + re.findall(r"<d>.*?</d>", content)
 
 
+def _find_unique_shot_span(shot_text, old_snippet):
+    if not isinstance(old_snippet,str) or not old_snippet.strip():return None
+    count=shot_text.count(old_snippet)
+    if count==1:
+        start=shot_text.index(old_snippet)
+        return start,start+len(old_snippet)
+    if count>1:return None
+    def token_pattern(token):
+        return ''.join('["“”]' if c in '"“”' else "['‘’]" if c in "'‘’" else re.escape(c) for c in token)
+    matches=list(re.finditer(r'\s+'.join(token_pattern(t) for t in old_snippet.split()),shot_text))
+    return matches[0].span() if len(matches)==1 else None
+
+
 def apply_shot_edits(text, edits, notes=(), slots=()):
     ranges = shot_ranges(text)
     original = text
@@ -93,11 +106,12 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
             raise ValueError("改写指定的镜头不存在")
         a, b = ranges[edit["shot"]]
         old, new = edit["before"], edit["after"]
+        span = _find_unique_shot_span(text[a:b], old)
         if (
             not old.strip()
             or not new.strip()
             or new.strip() == old.strip()
-            or text[a:b].count(old) != 1
+            or span is None
         ):
             raise ValueError("修改必须对应镜头内唯一的原句和新的画面描述")
         if re.search(r"[\r\n]", new):
@@ -115,12 +129,11 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
             raise ValueError(f"第 {edit['shot']} 镜的正文含审片意见或修改指令")
         if set(re.findall(r"<(?:Picture|Subject|Video|Audio) \d+>", new)) - refs:
             raise ValueError("修改引用了未绑定的素材")
-        if re.findall(r"\b\d\d:\d\d(?:\.\d+)?\b", old) != re.findall(
+        if re.findall(r"\b\d\d:\d\d(?:\.\d+)?\b", text[a+span[0]:a+span[1]]) != re.findall(
             r"\b\d\d:\d\d(?:\.\d+)?\b", new
         ):
             raise ValueError("局部返工不能改变既有镜头时间码")
-        pos = text.index(old, a, b)
-        replacements.append((pos, pos + len(old), new))
+        replacements.append((a + span[0], a + span[1], new))
     for slot in slots:
         if not any(f"<Picture {slot}>" in edit["after"] for edit in edits):
             raise ValueError(f"修改后的镜头正文缺少承接图引用 <Picture {slot}>，请在对应镜头的 after 中写出该图号和实际画面状态")
@@ -226,7 +239,7 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
     correction = ""
     for attempt in range(2):
         executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
-        attachments = sorted((frame_paths or {}).items()) if getattr(executor, "reads_images", False) else []
+        attachments = sorted((frame_paths or {}).items()) if supports_images(executor, slot.get("model")) else []
         legend = "\n".join(f"附件 {i} 对应 H3 图号 <Picture {n}>" for i,(n,_) in enumerate(attachments, 1))
         if frame_paths and not attachments:
             legend = "本次连接仅支持文字，按所附承接帧说明写作。"

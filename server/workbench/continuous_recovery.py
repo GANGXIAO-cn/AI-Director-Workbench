@@ -11,6 +11,8 @@ LIMIT = dict(auth=3, quota=6, transient=3, image_wait=3)
 GAP = dict(auth=60, quota=1800, transient=30, image_wait=30)
 INTERRUPTED = ('服务重启时中断', '已收到回包，入库完成前服务中断', '已收到回包，恢复时无法核验')
 ENDED_BATCHES = ('completed', 'failed', 'partially_succeeded', 'cancelled')
+IMAGE_RECOVERY_GRACE = 30
+IMAGE_RECOVERY_RETRIES = 2
 
 
 def parse_resets(run):
@@ -36,9 +38,16 @@ class ContinuousRecovery:
         if not kind:
             return None
         batches = sorted(set(batchIds or ()))
+        if kind == 'auth' and provider and provider.startswith('api:'):
+            owner = getattr(self, 'parent', self)
+            ignored['keyRevision'] = owner.get_setting('api-key-change:' + provider[4:], 0)
+        if kind == 'auth':
+            stamp = self._credential_stamp(provider)
+            if stamp is not None:
+                ignored['credentialStamp'] = stamp
         return dict(id=f'{scope}|{kind}|'+('b:'+','.join(batches) if batches else str(provider or '')),
                     scope=scope, kind=kind, provider=provider, role=role, batchIds=batches,
-                    resetsAt=resetsAt, at=self.clock(), lastTry=None, **{k:ignored[k] for k in ('model','effort') if k in ignored})
+                    resetsAt=resetsAt, at=self.clock(), lastTry=None, **{k:ignored[k] for k in ('model','effort','keyRevision','credentialStamp') if k in ignored})
 
     def _continuous_run_role(self, run):
         purpose = run.get('purpose') or run.get('role')
@@ -47,15 +56,16 @@ class ContinuousRecovery:
             return run.get('stage','kickoff'), role
         with connect(self.db_path) as db:
             task = row(db,'SELECT stage,executor_plan FROM task WHERE id=?',run['task_id'])
+            if role == 'create':
+                from .filmroles import creation_role
+                role = creation_role(db, task, purpose, run.get('id'))
         if role=='image_assess' and run.get('manifest_relpath'):
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
             if manifest.get('imageAssessment',{}).get('coarse'):
                 role='review'
-        if role == 'create':
-            role = json.loads(task['executor_plan']).get('creationRole',role)
-            if task['stage'] in ('prompts', 'plan') and run.get('manifest_relpath'):
-                manifest, _ = self.store.load_manifest(run['manifest_relpath'])
-                role = manifest.get('segmentRepair',{}).get('role',role)
+        if purpose in ('create','parallel','revise') and task['stage'] in ('prompts', 'plan') and run.get('manifest_relpath'):
+            manifest, _ = self.store.load_manifest(run['manifest_relpath'])
+            role = manifest.get('segmentRepair',{}).get('role',role)
         return task['stage'], role
 
     def _run_blocks(self, run, scope=None):
@@ -231,6 +241,56 @@ class ContinuousRecovery:
         latest = runs[order[latest_id]]
         return latest['status'] == 'succeeded'
 
+    def _retry_unretrievable_images(self, snapshots, now):
+        """Director-authorised replacement, never a claim that the old call did not execute."""
+        ready, exhausted = set(), set()
+        for snapshot in snapshots:
+            with transaction(self.db_path) as db:
+                current = row(db, 'SELECT * FROM continuous_run WHERE id=?', snapshot['id'])
+                if current['state'] not in ('running', 'waiting_external') or current['pause_requested']:
+                    continue
+                cursor = json.loads(current['cursor'])
+                bids = {bid for b in cursor.get('blocks', []) if b['kind'] == 'image_wait' for bid in b.get('batchIds', [])}
+                bids.update(i['pendingBatch'] for i in cursor.get('images', {}).values() if i.get('pendingBatch'))
+                for bid in bids:
+                    batch = db.execute('SELECT * FROM image_batch WHERE id=? AND episode_id=?', (bid, current['episode_id'])).fetchone()
+                    if not batch or not batch['authorization'] or batch['state'] == 'cancelled':
+                        continue
+                    provider = self.image_providers_map.get(batch['provider'])
+                    recoverable = getattr(provider, 'cannot_retrieve', None)
+                    if not recoverable:
+                        continue
+                    requests = db.execute("SELECT * FROM image_request WHERE batch_id=? AND state='unknown' AND id NOT IN "
+                                          "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (bid,)).fetchall()
+                    for req in requests:
+                        if req['ended_at'] is None or now - req['ended_at'] < IMAGE_RECOVERY_GRACE:
+                            continue
+                        if not recoverable(req['local_request_id']):
+                            continue
+                        ancestor, retries = req, 0
+                        while ancestor['replaces_id']:
+                            retries += 1
+                            ancestor = row(db, 'SELECT * FROM image_request WHERE id=?', ancestor['replaces_id'])
+                        if retries >= IMAGE_RECOVERY_RETRIES:
+                            exhausted.add(bid)
+                            continue
+                        n = db.execute('SELECT max(ordinal)+1 FROM image_request WHERE batch_id=?', (bid,)).fetchone()[0]
+                        nid = new_id()
+                        db.execute('INSERT INTO image_request(id,batch_id,ordinal,local_request_id,state,replaces_id) VALUES(?,?,?,?,?,?)',
+                                   (nid, bid, n, f'adw-{bid[:8]}-{n:02d}', 'pending', req['id']))
+                        db.execute('INSERT INTO asset_need_request SELECT ?,need_id FROM asset_need_request WHERE request_id=?', (nid, req['id']))
+                        self._batch_state(db, bid)
+                        db.execute('INSERT INTO ai_decision(id,episode_id,continuous_id,stage,kind,ref,reason,detail,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                                   (new_id(), current['episode_id'], current['id'], cursor.get('stage', 'assets'), 'regenerate_image', bid,
+                                    f'原图片结果无法取回，自动补发第 {retries + 1}/{IMAGE_RECOVERY_RETRIES} 次；旧请求结果仍未知',
+                                    dumps(dict(originalRequestId=req['id'], replacementRequestId=nid, recoveryRetry=retries + 1)), now))
+                        ready.add(bid)
+                    # Preserve a queued replacement across a restart before dispatch.
+                    if db.execute("SELECT 1 FROM image_request WHERE batch_id=? AND state='pending' AND replaces_id IS NOT NULL", (bid,)).fetchone():
+                        db.execute("UPDATE image_batch SET state='partial' WHERE id=?", (bid,))
+                        ready.add(bid)
+        return ready, exhausted
+
     def _recovery_probes(self, snapshots, now):
         batches=set()
         providers=set()
@@ -242,6 +302,7 @@ class ContinuousRecovery:
             if r['state']=='running':
                 batches.update(i['pendingBatch'] for i in c.get('images',{}).values() if i.get('pendingBatch'))
         if batches:self.settle_unknown_requests(sorted(batches))
+        replacements, exhausted = self._retry_unretrievable_images(snapshots, now)
         identities={}
         # The probe lock also coalesces timer / POST checks; never held with a DB write lock.
         with self._recovery_probe_lock:
@@ -257,16 +318,41 @@ class ContinuousRecovery:
         with connect(self.db_path) as db:
             for bid in batches:
                 batch=db.execute('SELECT state FROM image_batch WHERE id=?',(bid,)).fetchone()
-                live=db.execute("SELECT 1 FROM image_request WHERE batch_id=? AND state IN ('submitted','unknown')",(bid,)).fetchone()
-                ended[bid]=bool(batch and batch[0] in ENDED_BATCHES and not live)
-        return dict(identity=identities,batches=ended)
+                live=db.execute("SELECT 1 FROM image_request WHERE batch_id=? AND state IN ('submitted','unknown') AND id NOT IN "
+                                "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)",(bid,)).fetchone()
+                ended[bid]=bid in replacements or bool(batch and batch[0] in ENDED_BATCHES and not live)
+        return dict(identity=identities,batches=ended,imageRetriesExhausted=exhausted)
+
+    def _credential_stamp(self, provider):
+        from .storage import sha256_bytes
+        if provider in self.executors and provider.startswith('api:'):
+            adapter = self.executors[provider]
+            key = adapter.key(adapter.config())
+        elif provider == 'openai-image-api' and provider in self.image_providers_map:
+            key = self.image_providers_map[provider]._credentials().get('OPENAI_API_KEY')
+        else:
+            return None
+        return sha256_bytes(key.encode())[:16] if key else ''
 
     def _provider_switched(self, db, r, b):
         role=b.get('role')
-        if role == 'image' or not role or not b.get('provider'):return False
+        if not role or not b.get('provider'):return False
+        if b.get('kind') == 'auth' and 'credentialStamp' in b:
+            stamp = self._credential_stamp(b['provider'])
+            if stamp and stamp != b['credentialStamp']:
+                return True
+        if b.get('kind') == 'auth' and b['provider'].startswith('api:'):
+            owner = getattr(self, 'parent', self)
+            if owner.get_setting('api-key-change:' + b['provider'][4:], 0) > b.get('keyRevision', 0):
+                return True
+        if role == 'image':
+            saved = self.get_setting('image-channel:' + r['episode_id']) or {}
+            prior = 'codex-native' if b['provider'] == 'codex' else b['provider']
+            return bool(saved.get('provider') and (saved['provider'] != prior or
+                        'model' in b and saved.get('model') != b['model']))
         c=r['cursor']
         if role=='kickoff':
-            plan=c.get('startArgs',{}).get('executor_plan',{})
+            plan=self._kickoff_plan(r['episode_id'],c)
             slot=plan.get('expert') or plan.get('create',{})
         elif role in ('image_assess','expert'):
             slot=self.episode_expert(r['episode_id'])
@@ -278,7 +364,9 @@ class ContinuousRecovery:
             cfg=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
             slot=dict(slot,model=cfg['model'],effort=cfg['effort'])
         if b['kind']=='quota' and slot.get('provider')!=b.get('provider') and self.get_setting('quota_retry_policy')=='same_cli':
-            return False
+            from .filmroles import saved_roles
+            if role != 'kickoff' and role not in saved_roles(db,r['episode_id']):
+                return False
         return bool(slot.get('provider') and (slot['provider']!=b.get('provider') or
                     'model' in b and any(slot.get(key) != b.get(key) for key in ('model','effort'))))
 
@@ -328,10 +416,16 @@ class ContinuousRecovery:
                         expired=expired or past_limit
                         if kind in ('auth','quota','transient') and self._provider_switched(db,r,block):
                             ids.append(block['id'])
+                        elif kind == 'image_wait' and self._block_ready(block,now,probes,counts):
+                            ids.append(block['id'])
                         elif not past_limit and self._block_ready(block,now,probes,counts):
                             ids.append(block['id'])
                     if ids:
                         if self._claim_resume(db,r['id'],auto=ids,now=now):ready.append(r['id'])
+                        continue
+                    if any(bid in probes.get('imageRetriesExhausted', ()) for b in blocks for bid in b.get('batchIds', [])):
+                        db.execute("UPDATE continuous_run SET state='failed',reason=?,updated_at=? WHERE id=? AND state='waiting_external'",
+                                   (f'图片结果无法取回，自动补发 {IMAGE_RECOVERY_RETRIES} 次后仍未取得结果；已保留所有请求记录', now, r['id']))
                         continue
                     if expired or not blocks:
                         db.execute("UPDATE continuous_run SET state='failed',reason=?,updated_at=? WHERE id=? AND state='waiting_external'",('外部服务未能完成请求：'+(r['reason'] or ''),now,r['id']))
@@ -374,7 +468,7 @@ class ContinuousRecovery:
 
     def _continuous_retry_slot(self, cid, run):
         reason=(run.get('reason') or '').split(' → 已重试为 ')[0]
-        if reason not in ('authentication','quota','network','timeout','unavailable','model_not_found','empty_response','truncated_response','分段独审校验失败') or run.get('purpose')=='image':
+        if run.get('purpose')=='image':
             return {}
         value=self._continuous_record(cid)
         stage, role = self._continuous_run_role(run)

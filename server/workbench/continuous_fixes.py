@@ -4,6 +4,7 @@ from .db import connect,transaction,dumps,new_id
 from .errors import row,Rejected,Conflict
 from .stressrepairs import adopted
 from . import workflow,stages
+from .productionnotes import model_value
 
 
 class ContinuousFixes:
@@ -37,7 +38,15 @@ class ContinuousFixes:
     def _fix_classify(self,cid):
         value=self._continuous_record(cid);eid=value['episode_id'];text=value['cursor']['fixText'];context=self._fix_context(eid)
         plan=context['adopted']['plan']['content'];segments={s['id'] for s in plan['segments']}
-        answer=self._continuous_json(cid,'prompts','判断用户是在讨论还是要求修改。reply JSON {"kind":"discussion|change","earliestStage":"最早受影响阶段","instruction":"保留用户原话的指令或问题答复","segments":[],"reason":"依据"}。不把问题自动当修改。\n'+dumps(dict(userText=text,**context)),lambda a:isinstance(a,dict) and a.get('kind') in ('discussion','change') and isinstance(a.get('instruction'),str) and bool(a['instruction'].strip()) and isinstance(a.get('segments'),list) and set(a['segments'])<=segments and (a['kind']=='discussion' or a.get('earliestStage') in workflow.ORDER),base=context['adopted']['prompts']['versionId'])
+        def validate_classification(a):
+            if not isinstance(a,dict):return ['回复须为对象']
+            errors=[]
+            if a.get('kind') not in ('discussion','change'):errors.append('kind 须为 discussion 或 change')
+            if not isinstance(a.get('instruction'),str) or not a['instruction'].strip():errors.append('instruction 缺少用户指令或问题答复')
+            if not isinstance(a.get('segments'),list) or any(not isinstance(v,str) or v not in segments for v in a['segments']):errors.append('segments 含不存在的段号：'+dumps(a.get('segments')))
+            if a.get('kind')=='change' and a.get('earliestStage') not in workflow.ORDER:errors.append('earliestStage 不属于制作阶段')
+            return errors
+        answer=self._continuous_json(cid,'prompts','判断用户是在讨论还是要求修改。reply JSON {"kind":"discussion|change","earliestStage":"最早受影响阶段","instruction":"保留用户原话的指令或问题答复","segments":[],"reason":"依据"}。不把问题自动当修改。\n'+dumps(model_value(dict(userText=text,**context))),validate_classification,base=context['adopted']['prompts']['versionId'])
         if answer['kind']=='discussion':
             prior=value['cursor'].get('priorChoice')
             self._continuous_cursor(cid,fixPhase='discussion',reply=answer['instruction'])
@@ -46,21 +55,22 @@ class ContinuousFixes:
         scenes={s['id'] for s in context['adopted'].get('script',{}).get('content',{}).get('scenes',[])}
         needs={n['needKey'] for n in context['needs']}
         def valid(items):
-            if not isinstance(items,list) or not items:return False
-            for item in items:
-                if not isinstance(item,dict) or item.get('type') not in ('prompt','image','continuity','story','other'):return False
+            if not isinstance(items,list) or not items:return ['任务须为非空数组']
+            for i,item in enumerate(items,1):
+                prefix=f'任务 {i}：'
+                if not isinstance(item,dict) or item.get('type') not in ('prompt','image','continuity','story','other'):return [prefix+'type 无效']
                 for key,known in (('segments',segments),('needKeys',needs),('scenes',scenes)):
-                    if not isinstance(item.get(key),list) or any(not isinstance(v,str) for v in item[key]) or not set(item[key])<=known:return False
-                if not all(isinstance(item.get(key),str) and item[key].strip() for key in ('instruction','reason')):return False
-                if item['type'] in ('prompt','continuity') and not item['segments']:return False
-                if item['type']=='image' and not item['needKeys']:return False
-                if item['type']=='story' and not item['scenes']:return False
+                    if not isinstance(item.get(key),list) or any(not isinstance(v,str) or v not in known for v in item[key]):return [prefix+key+' 须为有效编号数组：'+dumps(item.get(key))]
+                for key in ('instruction','reason'):
+                    if not isinstance(item.get(key),str) or not item[key].strip():return [prefix+key+' 不能为空']
+                required={'prompt':'segments','continuity':'segments','image':'needKeys','story':'scenes'}.get(item['type'])
+                if required and not item[required]:return [prefix+required+' 须指定本次修改范围']
                 if item['type']=='other':
-                    if not isinstance(item.get('stages'),list) or not item['stages'] or not set(item['stages'])<=set(workflow.ORDER):return False
+                    if not isinstance(item.get('stages'),list) or not item['stages'] or any(not isinstance(v,str) or v not in workflow.ORDER for v in item['stages']):return [prefix+'stages 须为有效制作阶段数组']
                     known=segments|needs|scenes|{field for stage in item['stages'] for field in stages.WRITABLE[stage]}
-                    if not isinstance(item.get('targets'),list) or not item['targets'] or any(not isinstance(t,str) or t not in known for t in item['targets']):return False
-            return True
-        instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。story 仅剧本本身确有问题。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。类型不限制用户需求。\n'+dumps(dict(userText=text,rangeJudgment=answer,**context))
+                    if not isinstance(item.get('targets'),list) or not item['targets'] or any(not isinstance(t,str) or t not in known for t in item['targets']):return [prefix+'targets 须为现有段号、场次、素材或可写字段']
+            return []
+        instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。story 仅剧本本身确有问题。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。类型不限制用户需求。\n'+dumps(model_value(dict(userText=text,rangeJudgment=answer,**context)))
         tasks=self._continuous_json(cid,'prompts',instruction,valid,base=context['adopted']['prompts']['versionId'])
         order={'story':0,'image':1,'continuity':2,'prompt':3,'other':4};tasks.sort(key=lambda t:order[t['type']])
         for task in tasks:
@@ -175,9 +185,18 @@ class ContinuousFixes:
             adopted_scenes={n['adopted_version_id'] for n in self.asset_worksheet(eid)['rows'] if n['kind']=='scene' and n['adopted_version_id']}
             images=[a for a in self.episode_assets(eid) if a['id'] in adopted_scenes]
             ids={a['id'] for a in images}
-            instruction='按本次连续性反馈和两段既有绑定，选用同一张已采用的标准场景图；不复审图片质量，不虚构看图观察。没有适用的场景才要求新增。reply JSON {"explanation":"已有依据和改法","sceneVersionId":"已采用场景图版本或 null","newSceneInstruction":"需要新图时的清晰要求，否则空串","stateNeedKeys":[]}。仅列需要同步的状态图。\n'+dumps(dict(task=task,context=context,images=images))
+            instruction='按本次连续性反馈和两段既有绑定，选用同一张已采用的标准场景图；不复审图片质量，不虚构看图观察。没有适用的场景才要求新增。reply JSON {"explanation":"已有依据和改法","sceneVersionId":"已采用场景图版本或 null","newSceneInstruction":"需要新图时的清晰要求，否则空串","stateNeedKeys":[]}。仅列需要同步的状态图。\n'+dumps(model_value(dict(task=task,context=context,images=images)))
             keys={n['needKey'] for n in context['needs']}
-            selected=self._continuous_json(cid,'prompts',instruction,lambda a:isinstance(a,dict) and isinstance(a.get('explanation'),str) and bool(a['explanation'].strip()) and (a.get('sceneVersionId') in ids or a.get('sceneVersionId') is None and isinstance(a.get('newSceneInstruction'),str) and bool(a['newSceneInstruction'].strip())) and isinstance(a.get('stateNeedKeys'),list) and set(a['stateNeedKeys'])<=keys,base=context['adopted']['prompts']['versionId'],prompt_images=False)
+            def validate_scene(a):
+                if not isinstance(a,dict):return ['回复须为对象']
+                errors=[]
+                if not isinstance(a.get('explanation'),str) or not a['explanation'].strip():errors.append('explanation 缺少依据和改法')
+                scene=a.get('sceneVersionId')
+                if scene is not None and (not isinstance(scene,str) or scene not in ids):errors.append('sceneVersionId 只能选已采用的场景候选')
+                if scene is None and (not isinstance(a.get('newSceneInstruction'),str) or not a['newSceneInstruction'].strip()):errors.append('无适用场景时须填写 newSceneInstruction')
+                if not isinstance(a.get('stateNeedKeys'),list) or any(not isinstance(v,str) or v not in keys for v in a['stateNeedKeys']):errors.append('stateNeedKeys 含不存在的素材条目：'+dumps(a.get('stateNeedKeys')))
+                return errors
+            selected=self._continuous_json(cid,'prompts',instruction,validate_scene,base=context['adopted']['prompts']['versionId'],prompt_images=False)
             # A choice must be an actually adopted scene image, not a rejected candidate.
             if selected['sceneVersionId']:
                 allowed={n['adopted_version_id'] for n in self.asset_worksheet(eid)['rows'] if n['kind']=='scene'}
@@ -249,7 +268,13 @@ class ContinuousFixes:
                     # a rewritten scene can use mismatching previous images.
                     context=self._fix_context(eid)
                     keys={n['needKey'] for n in context['needs']}
-                    repair=self._continuous_json(cid,'asset_design','上游指定范围已修改。核对哪些采用图片必须随之改变。reply JSON {"needKeys":[],"reason":"依据"}。只列实际不匹配的现有条目。\n'+dumps(dict(task=task,context=context)),lambda a:isinstance(a,dict) and isinstance(a.get('needKeys'),list) and set(a['needKeys'])<=keys and isinstance(a.get('reason'),str))
+                    def validate_images(a):
+                        if not isinstance(a,dict):return ['回复须为对象']
+                        errors=[]
+                        if not isinstance(a.get('needKeys'),list) or any(not isinstance(v,str) or v not in keys for v in a['needKeys']):errors.append('needKeys 含不存在的素材条目：'+dumps(a.get('needKeys')))
+                        if not isinstance(a.get('reason'),str):errors.append('reason 须为依据文本')
+                        return errors
+                    repair=self._continuous_json(cid,'asset_design','上游指定范围已修改。核对哪些采用图片必须随之改变。reply JSON {"needKeys":[],"reason":"依据"}。只列实际不匹配的现有条目。\n'+dumps(dict(task=task,context=context)),validate_images)
                     if repair['needKeys']:
                         if not self._fix_images(cid,dict(task,needKeys=repair['needKeys'])):return self._continuous_record(cid)
                     self._fix_stage(cid,'plan',task);self._continuous_cast(cid)

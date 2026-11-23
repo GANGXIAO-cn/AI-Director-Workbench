@@ -61,7 +61,7 @@ function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:B
       <button className="btn" disabled={action.busy || text===block.text || !text.trim()} onClick={()=>action.run(async()=>setPreview(await cmd("revise_baseline",args)))}>比较修订</button>
       <button className="btn" onClick={cancel}>关闭编辑</button></div></div>
     {ai && <aside><h3>导演助手</h3><label>起草要求<input value={goal} onChange={e=>setGoal(e.target.value)}/></label>
-      <ModelPick label="起草" provider={executor} sel={selection} catalog={catalog.data} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:catalog.data?.text[p]?.models[0]?.id??null,effort:null});}}/>
+      <ModelPick label="起草" provider={executor} sel={selection} catalog={catalog.data} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:null,effort:null});}}/>
       <button className="btn" disabled={action.busy || !goal.trim() || !executor || (!!turn && !reply) || ["queued","running"].includes(reply?.status || "")}
         onClick={()=>action.run(async()=>setTurn(await cmd("send_free_chat",{project_id:pid,provider:executor,...selection,
           text:"只返回可替换此固定块的完整正文。导演的修订要求为\n"+goal,baseline:{kind:source.kind,key:block.key,revision:source.revision,sha256:source.sha256}})))}>发送原文与要求</button>

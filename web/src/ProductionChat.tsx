@@ -99,7 +99,7 @@ export function ProductionChat({project,episode,stage,delivery,view,reload}:{
               <small>{label}</small><span>{modelName}</span><i aria-hidden="true">⌄</i>
             </button>
             {modelOpen===role && catalog.data && <div className="executor-panel">
-              <StageExecutor role={role} slot={slot} catalog={catalog.data} refreshCatalog={catalog.reload}
+              <StageExecutor role={role} slot={slot} catalog={catalog.data}
                 busy={act.busy} onChange={value=>act.run(async()=>{
                   if(role==="expert")await cmd("save_episode_expert",{episode_id:episode,...value});
                   else await cmd("save_film_executor",{episode_id:episode,stage,role,...value});

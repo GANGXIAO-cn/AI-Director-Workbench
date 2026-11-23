@@ -3,6 +3,55 @@ import json
 
 STAGES=('asset_design','acting','plan','prompts')
 
+MODEL_BOUNDARY = (
+    '制作提醒的报告版本关联由工作台自动保存和校验，内部字段 reportVersionId、reportVersionIds 不属于创作正文，'
+    '已从本次模型材料的结构化数据中隐藏。写稿人不填写、不修改这些字段；独审和专家不因其存在、缺省或自动回填要求返修。'
+    '历史备注或返修要求中提到删除这些内部字段，只表示作者交稿不携带它们，不表示工作台须删除内部关联；'
+    '该项不再作为作者返修验收项。继续核对提醒 id、owner、status、reason、whereIds 及实际落实内容，'
+    '不因此忽略真正的提醒缺失、职责错误或内容问题。'
+)
+
+
+def model_value(value):
+    """A copy for model context only; persisted provenance and validation stay intact."""
+    if isinstance(value, dict):
+        return {k: model_value(v) for k, v in value.items() if k not in ('reportVersionId', 'reportVersionIds')}
+    if isinstance(value, list):
+        return [model_value(v) for v in value]
+    return value
+
+
+def model_entries(entries):
+    """Project JSON at the shared API/native prompt boundary, including frozen old runs.
+
+    Never parse or rewrite prose. Instructions mentioning the fields are handled
+    by the explicit ownership contract, not by keyword-based semantic decisions.
+    """
+    result = []
+    relevant = False
+    for entry in entries:
+        text = entry.get('text')
+        if isinstance(text, str) and any(k in text for k in ('productionNoteResponses', 'reportVersionId')):
+            relevant = True
+            try:
+                value = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                projected = model_value(value)
+                if projected != value:
+                    entry = dict(entry, text=json.dumps(projected, ensure_ascii=False))
+        result.append(entry)
+    return result, relevant
+
+def contains_quote(text, quote):
+    """Ignore typography and repeated whitespace, preserving word/number boundaries."""
+    if not isinstance(text,str) or not isinstance(quote,str) or not quote.strip():return False
+    if quote in text:return True
+    mapping=str.maketrans({'“':'"','”':'"','‘':"'",'’':"'"})
+    return ' '.join(quote.translate(mapping).split()) in ' '.join(text.translate(mapping).split())
+
+
 def handoff_value(value):
     """Ignore typographic quotation changes, retaining all words and identifiers."""
     if isinstance(value,str):return value.translate(str.maketrans({'“':'"','”':'"','‘':'"','’':'"'}))

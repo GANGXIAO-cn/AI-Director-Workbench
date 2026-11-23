@@ -25,7 +25,7 @@ def validate_request(value, plan):
                 fitness=fitness, limitations=limitations.strip())
 
 
-def requirements(db, eid):
+def raw_requirements(db, eid, *, include_inactive=False):
     result = []
     for row in db.execute(
         "SELECT c.asset_version_id,c.shot_ids,a.name,v.sha256,i.details FROM image_choice c "
@@ -36,9 +36,15 @@ def requirements(db, eid):
         details = json.loads(row["details"]) if row["details"] else dict(
             targetSegments=[], selectedBy="unrecorded", reason="", fitness="not_tested", limitations="")
         details.setdefault("sha256", row["sha256"])
+        if details.get('inactive') and not include_inactive:continue
         result.append(dict(versionId=row["asset_version_id"], name=row["name"], shotIds=json.loads(row["shot_ids"]),
                            **details))
     return result
+
+
+def requirements(db,eid,plan=None):
+    from . import referenceops
+    return referenceops.requirements(db,eid,plan or referenceops.current_plan(db,eid),raw_requirements(db,eid))
 
 
 def check_scope(rules, plan, scope, selected, used):

@@ -26,14 +26,14 @@ def test_optional_current_cli_and_cache(tmp_path):
     wb = env.wb
     source = setup_case(env)
     local = wb.kickoff_check_view(source)
-    assert local["state"] == "local" and not env.claude.calls
+    assert local["state"] == "local" and not env.codex.calls
     # Accepting one phrase must not clear a later finding about another passage.
     wb.kickoff_check_decide(source,local["basis"],"dialogue","主角",False)
-    env.claude.script = [report]
+    env.codex.script = [report]
     result = wb.kickoff_check_run(source, local["basis"], "claude")
     assert result["state"] == "done" and result["blocked"]
     assert wb.kickoff_check_run(source, local["basis"], "codex") == result
-    assert not env.codex.calls and len(env.claude.calls) == 1
+    assert not env.claude.calls and len(env.codex.calls) == 1
     with pytest.raises(Conflict,match="冲突"):
         wb.start_episode(None, executor_plan=PLAN, **source)
     assert wb.kickoff_check_view(source) == result
@@ -41,7 +41,7 @@ def test_optional_current_cli_and_cache(tmp_path):
     changed = dict(source,idea_text="让主角在纸上写下最后一句话。")
     assert wb.kickoff_check_view(changed)["state"] == "local"
     wb.start_episode(None,executor_plan=PLAN,**changed)
-    assert len(env.claude.calls) == 1
+    assert len(env.codex.calls) == 1
 
 
 def test_manual_and_unverified_cli_output(tmp_path):

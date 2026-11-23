@@ -23,7 +23,13 @@ def material_context(db,eid,refs):
         marks=[r[0] for r in db.execute('SELECT mark FROM image_choice WHERE episode_id=? AND asset_version_id=?',(eid,vid))]
         adopted=[dict(r) for r in db.execute('SELECT need_key,source_version_id,role_id,state_id,scene_ids,description FROM asset_need WHERE episode_id=? AND adopted_version_id=? AND removed=0',(eid,vid))]
         for item in adopted:item['scene_ids']=json.loads(item['scene_ids'])
+        product=db.execute('SELECT code,source FROM episode_product WHERE episode_id=? AND version_id=?',(eid,vid)).fetchone()
+        source=json.loads(product['source']) if product else None
+        if source:
+            proof=source.get('conversion',{})
+            source=dict(source,verification='目录原文件已校验；工作图解码后尺寸和像素一致，跨格式文件指纹不同是正常现象。来源核验不代替商品图案与用途判断。' if proof.get('pixelsEqual') else '当前没有已完成的格式转换核验证据')
         result.append(dict(adoptedUses=adopted,assetVersionId=vid,reference={k:v for k,v in ref.items() if k!='visualReviewId'},
+                           productSource=source,
                            marks=marks,binding=binding_context(ref,json.loads(assessment['body']) if assessment else None),identity=identity_context(db,eid,vid),assessmentId=assessment['id'] if assessment else None,assessment=json.loads(assessment['body']) if assessment else {}))
     return result
 

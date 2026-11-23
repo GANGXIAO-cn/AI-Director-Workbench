@@ -1,0 +1,184 @@
+"""Non-streaming official OpenAI calls: one background POST, then GET by ID."""
+import json
+import re
+from time import monotonic, sleep, time
+from uuid import uuid4
+
+import httpx
+
+from .base import ExecOutcome
+from .chat_api import UNKNOWN_REPLY, record_usage
+from ..storage import canonical, write_atomic
+
+
+TERMINAL = {"completed", "failed", "incomplete", "cancelled"}
+
+
+def input_content(content):
+    if isinstance(content, str):
+        return content
+    return [dict(type="input_text", text=p["text"]) if p["type"] == "text" else
+            dict(type="input_image", image_url=p["image_url"]["url"]) for p in content]
+
+
+def response_metadata(receipt, body):
+    response_id = body.get("id")
+    if isinstance(response_id, str) and re.fullmatch(r"resp_[A-Za-z0-9_-]+", response_id):
+        if receipt.get("responseId") not in (None, response_id):
+            raise ValueError("返回了不同任务的结果")
+        receipt["responseId"] = response_id
+    receipt["responseStatus"] = body.get("status")
+    usage = body.get("usage")
+    normalized = dict(body)
+    if isinstance(usage, dict):
+        normalized["usage"] = {
+            "prompt_tokens": usage.get("input_tokens"),
+            "completion_tokens": usage.get("output_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "prompt_tokens_details": usage.get("input_tokens_details"),
+            "completion_tokens_details": usage.get("output_tokens_details"),
+        }
+    record_usage(receipt, normalized)
+
+
+def finish(body, request, receipt):
+    response_metadata(receipt, body)
+    text = "".join(part.get("text", "") for item in body.get("output", [])
+                   if item.get("type") == "message" and item.get("role") == "assistant"
+                   for part in item.get("content", []) if part.get("type") == "output_text")
+    if text:
+        write_atomic(request.workdir.parent / f"raw-response-{request.attempt}.txt", text.encode())
+        receipt["outputChars"] = len(text)
+    receipt["state"] = "returned"
+    if body.get("status") != "completed":
+        state = body.get("status")
+        reason = {"incomplete": "服务端返回未完成结果，已保留原文，未重新提交",
+                  "failed": "服务端确认原任务失败，未重新提交",
+                  "cancelled": "原任务已取消"}.get(state, "服务端未确认任务完成")
+        return ExecOutcome(False, error_class="truncated_response" if state == "incomplete" else "unavailable",
+                           diagnostic=reason)
+    if not text.strip():
+        return ExecOutcome(False, error_class="empty_response", diagnostic="所选 API 返回了空回复")
+    raw = text.strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw.split("\n", 1)[-1][:-3].strip()
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("需要 JSON 对象")
+    return ExecOutcome(True, structured=result, reported_model=body.get("model"))
+
+
+def start_background(request, config, key, content):
+    marker = request.workdir / f"api-dispatch-{request.attempt}.json"
+    # Never reinterpret an unresolved old Chat Completions call as a new Responses call.
+    if marker.is_file() and json.loads(marker.read_bytes()).get("state") == "submitted":
+        return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+    receipt = dict(provider="api:" + config["id"], binding=config["binding"], model=request.model,
+                   effort=request.effort, state="submitted", clientRequestId=str(uuid4()),
+                   startedAt=time(), streaming=False, background=True, api="responses")
+    headers = {"X-Client-Request-Id": receipt["clientRequestId"]}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    payload = dict(model=request.model, input=[dict(role="user", content=input_content(content))],
+                   background=True, stream=False)
+    if request.effort:
+        payload["reasoning"] = dict(effort=request.effort)
+    url = config["base_url"].rstrip("/") + "/responses"
+    started = monotonic()
+    phase = "response_headers"
+    body = None
+
+    def elapsed():
+        return round((monotonic() - started) * 1000)
+
+    def save():
+        write_atomic(marker, canonical(receipt))
+
+    def disconnected(error):
+        receipt.update(transportError=type(error).__name__, errorPhase=phase,
+                       disconnectedMs=elapsed())
+        save()
+
+    save()
+    try:
+        with httpx.Client(follow_redirects=False, trust_env=False, timeout=request.timeout) as client:
+            try:
+                with client.stream("POST", url, headers=headers, json=payload) as response:
+                    receipt.update(status=response.status_code, responseHeadersMs=elapsed())
+                    rid = response.headers.get("x-request-id")
+                    if rid and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", rid) and (not key or key not in rid):
+                        receipt["requestId"] = rid
+                    save()
+                    if response.status_code >= 300:
+                        receipt["state"] = "returned"
+                        reason = {401:"authentication", 403:"authentication", 429:"quota"}.get(response.status_code, "unavailable")
+                        return ExecOutcome(False, error_class=reason,
+                                           diagnostic=f"所选 API 返回 HTTP {response.status_code}，未重新提交")
+                    phase = "response_body"
+                    response.read()
+                    body = response.json()
+                    response_metadata(receipt, body)
+                    if receipt.get("responseId"):
+                        receipt["acceptedMs"] = elapsed()
+                    save()
+            except httpx.TransportError as error:
+                disconnected(error)
+                if not receipt.get("responseId"):
+                    if phase == "response_headers" and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                        receipt["state"] = "not_sent"
+                        return ExecOutcome(False, error_class="network", diagnostic="未能连接所选 API，请求未发送")
+                    return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                receipt["parseError"] = True
+                if not receipt.get("responseId"):
+                    return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+
+            # Poll only the accepted job. Generation is submitted exactly once.
+            if receipt.get("responseStatus") not in TERMINAL:
+                if not receipt.get("responseId"):
+                    return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+                receipt["waitingResult"] = True
+                phase = "response_retrieve"
+                deadline = monotonic() + request.timeout
+                save()
+                while monotonic() < deadline:
+                    receipt["retrievalCount"] = receipt.get("retrievalCount", 0) + 1
+                    try:
+                        result = client.get(url + "/" + receipt["responseId"], headers=headers,
+                                            timeout=min(30, max(.1, deadline - monotonic())))
+                        receipt["retrieveStatus"] = result.status_code
+                        if result.status_code == 200:
+                            candidate = result.json()
+                            if candidate.get("id") != receipt["responseId"]:
+                                raise ValueError("任务编号不符")
+                            response_metadata(receipt, candidate)
+                            body = candidate
+                            if receipt.get("responseStatus") in TERMINAL:
+                                receipt["retrieved"] = True
+                                receipt["recovered"] = "transportError" in receipt
+                                break
+                        elif result.status_code in (400, 401, 403, 404):
+                            break
+                    except httpx.TransportError as error:
+                        disconnected(error)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        receipt["retrieveParseError"] = True
+                    save()
+                    sleep(min(2, max(0, deadline - monotonic())))
+                receipt["waitingResult"] = False
+            if receipt.get("responseStatus") not in TERMINAL:
+                return ExecOutcome(False, error_class="submission_unknown",
+                                   diagnostic="原任务已受理，暂未取回完整结果；已保存任务编号，未重新提交")
+            receipt["responseCompleteMs"] = elapsed()
+            if "acceptedMs" in receipt:
+                receipt["resultWaitMs"] = receipt["responseCompleteMs"] - receipt["acceptedMs"]
+            return finish(body, request, receipt)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        receipt.update(parseError=True, errorPhase=phase)
+        if receipt.get("responseStatus") in TERMINAL:
+            receipt["state"] = "returned"
+            return ExecOutcome(False, error_class="schema", diagnostic="原任务已结束，但回包缺少有效 JSON 对象")
+        return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+    finally:
+        receipt["totalMs"] = elapsed()
+        save()

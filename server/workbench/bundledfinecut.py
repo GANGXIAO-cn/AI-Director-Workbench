@@ -9,7 +9,7 @@ from pathlib import Path
 
 from jsonschema import ValidationError, validate
 
-from .executors.base import ExecRequest
+from .executors.base import supports_images, ExecRequest
 from .storage import canonical, sha256_bytes, write_atomic
 from .production_steps import step
 from .filmconversation import keep_previous_reply
@@ -309,8 +309,8 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
     if not verdict["passed"]:
         from .videoreview import decision_schema, media_verdict
         from .videosegment import episode_expert
-        expert_exec, _, _, _ = episode_expert(data, delivery, "expert", "finecut")
-        expert_images = images if getattr(expert_exec, "reads_images", False) else []
+        expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
+        expert_images = images if supports_images(expert_exec, expert_slot.get("model")) else []
         step("专家 AI 正在根据独立验收意见决定是否返修剪辑")
         expert_decision = media_verdict(
             data, delivery, "expert", "finecut_decision", review/"expert",

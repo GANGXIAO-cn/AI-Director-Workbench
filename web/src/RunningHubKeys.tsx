@@ -37,7 +37,7 @@ export function RunningHubKeys(){
       <div className="grid3">
         <label>账户别名<input required disabled={editing} value={account.name} onChange={e=>setAccount({...account,name:e.target.value})}/></label>
         <label>站点<select value={account.site} onChange={e=>setAccount({...account,site:e.target.value})}>{["https://www.runninghub.ai","https://www.runninghub.cn"].map(s=><option key={s}>{s}</option>)}</select></label>
-        <label>API Key（保存到本机配置文件）<input required={!editing} placeholder={editing?"留空沿用当前 Key":""} type="password" autoComplete="off" value={account.key} onChange={e=>setAccount({...account,key:e.target.value})}/></label>
+        <label>API Key（保存到服务器 .env）<input required={!editing} placeholder={editing?"留空沿用当前 Key":""} type="password" autoComplete="off" value={account.key} onChange={e=>setAccount({...account,key:e.target.value})}/></label>
         <label>此 Key 并发数<input type="number" min={1} value={account.capacity} onChange={e=>setAccount({...account,capacity:Number(e.target.value)})}/></label>
         <label>档位<select value={account.instance} onChange={e=>setAccount({...account,instance:e.target.value})}>{Object.entries(instanceNames).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
         <label>共享额度账户名（可留空）<input value={account.pool} onChange={e=>setAccount({...account,pool:e.target.value})}/></label>

@@ -42,10 +42,20 @@ def fixture(tmp_path,last_scene=False,scene=False):
     return env,case
 
 
-def test_K_T2_question_does_not_change_versions_or_register_decision(tmp_path):
+def test_K_T2_question_does_not_change_versions_or_register_decision(tmp_path,monkeypatch):
     env,case=fixture(tmp_path);wb=env.wb;eid=case['eid']
     before=[a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts']]
-    env.codex.script=[reply(dict(kind='discussion',earliestStage=None,instruction='这里用冷淡反应形成反差。',segments=[],reason='用户询问原因'))]
+    original_context=wb._fix_context
+    def context(episode):
+        value=original_context(episode)
+        value['adopted']['prompts']['content']['productionNoteResponses']=[dict(id='P01',reportVersionId='private-report-binding',owner='prompts',status='applied',whereIds=['G07'],reason='保留反应')]
+        return value
+    monkeypatch.setattr(wb,'_fix_context',context)
+    def answer(req):
+        assert 'private-report-binding' not in req.prompt
+        assert '保留反应' in req.prompt
+        return reply(dict(kind='discussion',earliestStage=None,instruction='这里用冷淡反应形成反差。',segments=[],reason='用户询问原因'))(req)
+    env.codex.script=[answer]
     result=wb.fix_after_delivery(eid,'为什么结尾这样处理？','question')
     assert result['state']=='done' and '冷淡反应' in result['reason']
     assert [a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts']]==before

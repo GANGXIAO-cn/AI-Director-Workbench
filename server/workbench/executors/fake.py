@@ -185,10 +185,20 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     p = req.prompt
     sec = sections(p)
     request = sec.get("request", "")
+    if '仅含 prompt 字符串' in sec.get('judgment_instruction',''):
+        material=_json.loads(sec['judgment_materials'])
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(prompt=material['source']+'，主体清楚完整。')))
     if 'reply 按每个 versionId' in sec.get('judgment_instruction',''):
         rows=_json.loads(sec['judgment_materials'])
+        if isinstance(rows,dict):rows=rows['assessments']
         decisions={r['versionId']:dict(action='repair' if r['critical'] else 'use',reason=r['reason']) for r in rows}
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(decisions))
+    if '保留原专家要求，仅补齐执行动作' in sec.get('judgment_instruction',''):
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(action='repair',reason='按原要求修复画面缺失主体')))
+    if '核对旧素材说明是否指向本集目录中的商品' in sec.get('judgment_instruction',''):
+        material=_json.loads(sec['judgment_materials'])
+        answer={n['key']:dict(productCode=None,decision='generate',reason='离线夹具为普通道具') for n in material['items']}
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(answer))
     if '采用决定' in sec.get('judgment_instruction','') or ('judgment_instruction' in sec and '退回写稿人' in p):
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(action='adopt',reason='已核对本版与本轮意见。')))
     if MARK_QUOTA in request and name == "codex":

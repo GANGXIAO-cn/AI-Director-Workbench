@@ -10,12 +10,25 @@ def settings_key(episode_id, stage):
     return f"film-executors:{episode_id}:{stage}"
 
 
+def creation_role(db, task, purpose, run_id):
+    role = json.loads(task["executor_plan"]).get("creationRole")
+    if role:
+        return role
+    # Earlier comparison jobs recorded the author only in the candidate list.
+    if task["stage"] == "story" and purpose == "revise":
+        candidate = db.execute("SELECT side FROM story_candidate WHERE run_id=?", (run_id,)).fetchone()
+        if candidate and candidate[0] == "B":
+            return "review"
+    return "create"
+
+
 def saved_roles(db, episode_id):
     """Only explicitly changed roles supersede previously queued task selections."""
     rec = db.execute("SELECT k.executor_plan, a.value FROM kickoff k JOIN app_setting a "
                      "ON a.key='episode-role-scope:' || k.episode_id WHERE k.episode_id=?", (episode_id,)).fetchone()
     if not rec:
-        return {}
+        pending = db.execute("SELECT value FROM app_setting WHERE key=?", ('kickoff-roles:' + episode_id,)).fetchone()
+        return json.loads(pending[0]) if pending else {}
     plan = json.loads(rec[0])
     return {role:plan[role] for role in json.loads(rec[1]) if role in plan}
 
@@ -25,7 +38,13 @@ def save_role(db, episode_id, role, slot):
     updated = db.execute("UPDATE kickoff SET executor_plan=json_set(executor_plan,?,json(?)) WHERE episode_id=?",
                          ('$.' + role, json.dumps(slot), episode_id))
     if not updated.rowcount:
-        raise NotFound("本集尚未开工")
+        pending = db.execute("SELECT 1 FROM continuous_run WHERE episode_id=? AND json_extract(cursor,'$.phase')='kickoff'",
+                             (episode_id,)).fetchone()
+        if not pending:
+            raise NotFound("本集尚未开工")
+        db.execute("INSERT INTO app_setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
+                   "SET value=json_set(app_setting.value,?,json(?))",
+                   ('kickoff-roles:' + episode_id, json.dumps({role:slot}), '$.' + role, json.dumps(slot)))
     db.execute("INSERT INTO app_setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE "
                "SET value=json_set(app_setting.value,?,1)", (key,json.dumps({role:1}),'$.' + role))
     return slot

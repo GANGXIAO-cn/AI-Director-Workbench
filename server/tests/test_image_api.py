@@ -69,18 +69,18 @@ def test_api_errors_do_not_leak_or_repeat(tmp_path,status,state):
     assert p.submit(request()).state==state and len(calls)==1
 
 
-def test_timeout_is_retryable_under_a_new_request(tmp_path):
+def test_read_timeout_retains_the_original_request(tmp_path):
     calls=[]
     def handle(req):
         calls.append(req)
         raise httpx.ReadTimeout("test-secret")
     p=provider(tmp_path,handle)
-    assert p.submit(request()).state=="failed"
-    assert p.submit(request()).state=="failed" and len(calls)==1
+    assert p.submit(request()).state=="unknown"
+    assert p.submit(request()).state=="unknown" and len(calls)==1
     assert p.settings()["activeRequests"]==0
     receipt = p.root / "request-1" / "receipt.json"
     receipt.write_text(json.dumps(dict(state="unknown", error="API 连接中断或超时，请核对原请求")))
-    assert p.inspect("request-1").state == "failed"
+    assert p.inspect("request-1").state == "unknown"
     receipt.write_text(json.dumps(dict(state="unknown")))
     assert p.inspect("request-1").state == "unknown"
 
@@ -175,3 +175,19 @@ def test_queue_deadline_never_submits_or_claims_unknown(tmp_path,monkeypatch):
     result=p.submit(request())
     assert result.state=='failed' and '未发送' in result.error
     assert calls==[] and p.active==0
+
+
+def test_only_finished_unretrievable_direct_receipts_allow_replacement(tmp_path):
+    def disconnected(req):raise httpx.ReadTimeout('connection lost')
+    p=provider(tmp_path,disconnected)
+    assert not p.cannot_retrieve('request-1')
+    assert p.submit(request()).state=='unknown'
+    assert p.cannot_retrieve('request-1')
+    path=p.root/'request-1'/'receipt.json'
+    original=json.loads(path.read_text())
+    for changes in [dict(responseId='resp_original'),dict(background=True),dict(error=None),dict(state='succeeded')]:
+        path.write_text(json.dumps({**original,**changes}))
+        assert not p.cannot_retrieve('request-1')
+    path.write_text(json.dumps(original))
+    (p.root/'request-1'/'result.png').write_bytes(png_bytes(64,64))
+    assert not p.cannot_retrieve('request-1')

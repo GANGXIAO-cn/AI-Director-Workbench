@@ -187,7 +187,6 @@ def write_segments(wb, run, task, manifest, entries):
             base = json.loads(db.execute("SELECT content FROM version WHERE id=?",(base_id,)).fetchone()[0])
             note_blocks = saved_note_blocks(db,base_id,base.get("notes",""))
     decisions = json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []
-    document = wb._document_mode(run, task)
     report_entry = values.get("production_note_assignments")
     report = json.loads(report_entry["text"])["reportVersionId"] if report_entry else None
     parts = []
@@ -212,19 +211,6 @@ def write_segments(wb, run, task, manifest, entries):
             previous = dict(segments={sid:base.get("segments",{}).get(sid)},
                             notes=base.get("notes","") if legacy_notes else note_blocks.get(sid,""))
             scoped.append(dict(role="base_version", name="本段原稿", text=render("prompts",previous)))
-        trailer = prompts.draft_trailer("prompts",scoped,
-                                        mode="document" if document else "changes")
-        trailer += f"\n本次只起草 {sid}，segments 只含这一段。txt 为完整官方 H3 英文正文，原语言对白和画面文字用引号。按本段冻结的镜头、时间和图片顺序编写。素材限制和审查意见是写作依据，把它们落实到对应画面，不把评语或修改要求写进正文。"
-        if notes_only:
-            trailer = prompts.draft_trailer("prompts",scoped,mode="document" if document else "changes")
-            trailer += f"\n本次只修 {sid} 的备注。只提交 notes，包含本段完整修正备注。"
-            if legacy_notes:
-                trailer += '历史备注没有分段记录，notes 请写含 before、after 的 JSON 文本，逐字引用本段需替换的原句及其修正。'
-
-        prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
-        repair = manifest.get("segmentRepair", {})
-        if repair.get("segment") == sid:
-            prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
         work = wb.store.run_dir(rid) / f"segment-{number:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         images = []
@@ -233,15 +219,33 @@ def write_segments(wb, run, task, manifest, entries):
                 image = work / Path(e["name"]).name
                 wb.store.materialize_blob(e["sha256"], image)
                 images.append(image)
-        request = ExecRequest(rid,run["purpose"],"draft",prompt,None if document else contracts.writing_schema(),
-                              run["session_mode"],work,run["requested_model"],run["requested_effort"],
-                              int(wb.get_setting("executor_timeout",600)),images,manifest.get("executorConnection",{}))
+        repair_error = None
         for attempt in (1,2):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
+            slot = wb._current_run_slot(run, task, manifest) or {}
+            document = wb._document_mode(run, task, slot)
+            trailer = prompts.draft_trailer("prompts",scoped,
+                                            mode="document" if document else "changes")
+            trailer += f"\n本次只起草 {sid}，segments 只含这一段。txt 为完整官方 H3 英文正文，原语言对白和画面文字用引号。按本段冻结的镜头、时间和图片顺序编写。素材限制和审查意见是写作依据，把它们落实到对应画面，不把评语或修改要求写进正文。"
+            if notes_only:
+                trailer = prompts.draft_trailer("prompts",scoped,mode="document" if document else "changes")
+                trailer += f"\n本次只修 {sid} 的备注。只提交 notes，包含本段完整修正备注。"
+                if legacy_notes:
+                    trailer += '历史备注没有分段记录，notes 请写含 before、after 的 JSON 文本，逐字引用本段需替换的原句及其修正。'
+
+            prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
+            repair = manifest.get("segmentRepair", {})
+            if repair.get("segment") == sid:
+                prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+            request = ExecRequest(rid,run["purpose"],"draft",prompt,None if document else contracts.writing_schema(),
+                                  run["session_mode"],work,run["requested_model"],run["requested_effort"],
+                                  int(wb.get_setting("executor_timeout",600)),images,manifest.get("executorConnection",{}))
+            if repair_error is not None:
+                request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             request.attempt = attempt
-            outcome = wb._send_run_request(run, task, manifest, request)
+            outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
                                   reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
@@ -301,7 +305,7 @@ def write_segments(wb, run, task, manifest, entries):
                     receipt = dict(segment=sid, error=str(exc), previousResponse=previous)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(rid,"failed",reason="分段提示词校验失败",diagnostic=f"{sid}：{exc}",outcome=outcome)
-                request.prompt = wb._format_repair_prompt(prompt,previous,[str(exc)])
+                repair_error = str(exc)
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []

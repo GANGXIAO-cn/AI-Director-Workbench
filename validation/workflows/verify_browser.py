@@ -10,7 +10,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 def test_X_T2_offline_page(script):
     """X-T2: execute the existing page assertions against an isolated service."""
-    if script not in {"continuous_images","fill_defaults","quickstart","continuous","auto_chat_preview","stress_repairs","asset_worksheet","project_stage_methods","stage_inputs","review_scope","director_decisions","supplements","original_handoff","idea_handoff","kickoff_checks","cli_connections","layout_controls","stage_checklist","activity_log","library_images","empty_project","grid_cells","episode_specs","topic_research","revision_sessions","cooperation","project_context","director_inputs","editing_navigation","history","shot_wall","enhancements","story_skill","script_methods","home","archive_page","baselines","publish_handoff","mixed_media","h3_sound","h3_guides","interrupted_history","free_chat","image_inventory","story_handoff","prompt_signals","project_folder","browser","resources","knowledge","script_bodies","presets","delivery_page","projects","shot_refs","navigation","story_comparison","providers","method_sync","custom_methods","contact_sheet"}:
+    if script not in {"continuous_images","fill_defaults","quickstart","continuous","auto_chat_preview","stress_repairs","asset_worksheet","project_stage_methods","stage_inputs","review_scope","director_decisions","supplements","original_handoff","idea_handoff","kickoff_checks","cli_connections","layout_controls","stage_checklist","activity_log","library_images","empty_project","grid_cells","episode_specs","topic_research","revision_sessions","cooperation","project_context","director_inputs","editing_navigation","history","shot_wall","enhancements","story_skill","script_methods","home","archive_page","baselines","publish_handoff","mixed_media","h3_sound","h3_guides","interrupted_history","free_chat","image_inventory","story_handoff","prompt_signals","project_folder","browser","resources","knowledge","script_bodies","presets","delivery_page","projects","shot_refs","navigation","story_comparison","providers","role_models","method_sync","custom_methods","contact_sheet"}:
         raise ValueError(script)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -24,6 +24,8 @@ def test_X_T2_offline_page(script):
             env["ADW_TEST_"+script.upper()] = "1"
     if script == "kickoff_checks":
         env["ADW_TEST_KICKOFF_CHECKS"]="1"
+    if script == "role_models":
+        env["ADW_TEST_ROLE_MODELS"]="1"
     if script == "cli_connections":
         env["ADW_TEST_CLI_CONNECTIONS"]="1"
     if script == "layout_controls":

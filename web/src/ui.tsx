@@ -18,6 +18,11 @@ export function useQuery<T = any>(name: string | null, args: Record<string, any>
     catch (e) { if(current.current===key && ticket===seq.current){setError(e instanceof ApiError?e.message:String(e));setData(null);setLoadedKey(key);} }
   }, [key]);
   useEffect(() => { load(); }, [load, ...deps]);
+  useEffect(() => {
+    if (name !== "model_catalog") return;
+    window.addEventListener("focus",load);
+    return ()=>window.removeEventListener("focus",load);
+  }, [name,load]);
   return { data: name && loadedKey===key ? data : null, error: name && loadedKey===key ? error : null, reload:load, setData };
 }
 
@@ -97,6 +102,15 @@ export function SegBar({ total, done, now }: { total: number; done: number; now?
 }
 
 export const PROVIDER_LABEL: Record<string, string> = { codex: "Codex", claude: "Claude Code", antigravity: "Antigravity" };
+export function executorStatusText(provider:string, status:{authenticated?:boolean|null;simulated?:boolean;unavailable?:boolean;accountLabel?:string;lastVerifiedAccount?:string}|null) {
+  if (!status) return "正在读取连接状态…";
+  if (provider.startsWith("api:")) return status.authenticated===false ? "API 密钥未配置" : "API 连接已配置";
+  if (status.unavailable) return "CLI 未找到";
+  if (status.simulated) return "模拟执行器";
+  if (status.authenticated===true) return (status.accountLabel || "本机账号")+" · 已登录";
+  if (status.authenticated===false) return "CLI 未登录";
+  return status.lastVerifiedAccount ? status.lastVerifiedAccount+" · 上次验证已登录" : "尚未验证登录";
+}
 // 实测 137：需要暂时隐藏某个执行器时写进此列表（曾隐藏 Claude，已按导演要求恢复）；当前值仍是隐藏项时保留显示，避免选择框显示错值。
 export const HIDDEN_PROVIDERS: string[] = ["claude"];
 export const pickable = (keys: string[], _current?: string) => keys.filter(k => !HIDDEN_PROVIDERS.includes(k));

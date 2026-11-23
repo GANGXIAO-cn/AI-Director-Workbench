@@ -60,7 +60,6 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
   const project = useQuery<any>(existing ? "project_overview" : null, { project_id: projectId });
   const topics = useQuery<any[]>(existing ? "topics" : null, { project_id: projectId });
   const configs=useQuery<any[]>("available_configs");
-  const exec = useQuery<any>("probe");
   const act = useAction();
   const list = projects.data ?? [];
   useEffect(() => { if (!projectId && projects.data) setProjectId(list.find((p) => p.id === localStorage.getItem("lastProject"))?.id ?? (list.length===1 ? list[0].id : list.length ? "" : "__new")); }, [projectId, projects.data]);
@@ -201,15 +200,9 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
     {tab==="projects"?<div className="director-grid">{list.map(p=><ProjectCard p={p} key={p.id}/>)}</div>:list.map(p=><section key={p.id}><h2>{p.name}</h2>{p.deliveries?.length?p.deliveries.map((d:any)=><p key={d.id}><a href={`#/e/${d.episode_id}/delivery?delivery=${encodeURIComponent(d.id)}`}>{d.display_code} · {d.title || p.name} · {d.scope==="full"?"整集":"限定段落"} · {new Date(d.created_at*1000).toLocaleString()}</a></p>):<p>暂无交付记录</p>}</section>)}</main></div>;
   const recent = list.filter(p => p.recentVisible).flatMap(project => project.recent.map((episode:any) => ({episode, project})))
     .sort((a,b) => b.episode.created_at - a.episode.created_at).slice(0,5);
-  const statusOf = (name: string) => exec.data?.[name]?.status === "available";
   return (
     <div className="app">
       <main className="main home">
-        <div className="row" style={{ justifyContent: "flex-end", paddingTop: 16 }}>
-          {["codex", "antigravity"].map((n) => <span key={n} className="chip"><span className="dot" style={{ background: statusOf(n) ? "var(--green)" : "var(--muted)" }} />{PROVIDER_LABEL[n]}</span>)}
-          <a className="chip" href="#/deliveries">本地交付包</a>
-
-        </div>
         <div className="hero">
           <h1>和导演助手聊聊这一集</h1>
           <div className="bigbox" style={{ position: "relative" }}

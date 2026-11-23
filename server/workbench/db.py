@@ -445,6 +445,9 @@ CREATE TABLE IF NOT EXISTS topic(
 CREATE TABLE IF NOT EXISTS project_archive(project_id TEXT PRIMARY KEY REFERENCES project(id), archived INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS episode_archive(episode_id TEXT PRIMARY KEY REFERENCES episode(id), archived INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS topic_runtime(topic_id TEXT PRIMARY KEY REFERENCES topic(id), runtime TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS topic_summary(
+  project_id TEXT NOT NULL REFERENCES project(id), topic_code TEXT NOT NULL, summary TEXT NOT NULL,
+  PRIMARY KEY(project_id,topic_code));
 CREATE TABLE IF NOT EXISTS topic_intent(topic_id TEXT PRIMARY KEY REFERENCES topic(id), intent TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS topic_publication(topic_id TEXT REFERENCES topic(id), platform TEXT NOT NULL, platform_id TEXT NOT NULL,
     title TEXT NOT NULL, published_at TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(topic_id,platform,platform_id));
@@ -617,16 +620,22 @@ def _migrate_stage_constraints(db, path):
     db.execute("BEGIN IMMEDIATE")
     try:
         for table in pending:
-            # These two tables have only autoindexes. Refuse future schema changes
-            # rather than silently losing an application trigger or index.
-            if db.execute("SELECT 1 FROM sqlite_master WHERE tbl_name=? AND type IN ('trigger','index') AND sql IS NOT NULL", (table,)).fetchone():
-                raise RuntimeError(f"{table} 存在新增索引或触发器，须先扩展迁移")
+            objects = db.execute("SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('trigger','index') AND sql IS NOT NULL", (table,)).fetchall()
+            active_index = None
+            for obj in objects:
+                # SQLite keeps named indexes attached to the archived table.
+                expected = re.search(r"CREATE INDEX IF NOT EXISTS expert_ruling_version [^;]+", SCHEMA).group()
+                if table != "ai_decision" or obj[0] != expected.replace(" IF NOT EXISTS", "", 1):
+                    raise RuntimeError(f"{table} 存在新增索引或触发器，须先扩展迁移")
+                active_index = obj[0].replace("INDEX expert_ruling_version ", "INDEX expert_ruling_version_active ", 1)
             ddl = re.search(r"CREATE TABLE IF NOT EXISTS " + table + r"\(.*?;", SCHEMA, re.S).group()
             db.execute(ddl.replace(table + "(", table + "_unified_pending(", 1))
             db.execute(f"INSERT INTO {table}_unified_pending SELECT * FROM {table}")
             archive = table + ("_before_progress_expert" if table == "ai_decision" else "_before_nine_stages")
             db.execute(f"ALTER TABLE {table} RENAME TO {archive}")
             db.execute(f"ALTER TABLE {table}_unified_pending RENAME TO {table}")
+            if active_index:
+                db.execute(active_index)
         violations = db.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise RuntimeError("九阶段迁移外键检查失败：" + repr([tuple(v) for v in violations[:5]]))

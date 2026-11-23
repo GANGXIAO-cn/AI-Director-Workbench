@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 
+from .executors.base import supports_images
 from . import h3export, imagechoices, promptrefs, readable, shotrefs
 from . import stages, timeline, rhythm, acting
 from .palette_inputs import stage_card
@@ -796,11 +797,11 @@ class ProductionMixin:
                 if not baseline:
                     baseline=db.execute('SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=? AND role=?',(eid,role)).fetchone()
                 if baseline:add(baseline[0],role+'身份',[shot['id']])
-        for rule in imagechoices.requirements(db,eid):
-            targets=set(rule.get('targetSegments',[]));bound=set(rule.get('shotIds',[]))
-            shots=[shot['id'] for shot in content.get('shots',[]) if shot['segment'] in targets or shot['id'] in bound]
+        from . import referenceops
+        for rule in imagechoices.requirements(db,eid,content):
+            shots=rule['shotIds'] if rule.get('effectiveScope') else referenceops.scope_shots(rule,content)
             if shots:add(rule['versionId'],rule.get('usage') or '已指定参考',shots)
-        return refs
+        return referenceops.effective_refs(db,eid,content,refs)
 
     def _extra_review_inputs(self, db, task, version):
         from .decisions import decision_entries
@@ -1535,7 +1536,7 @@ class ProductionMixin:
         """The executor looks at the frames 500 ms before/after `at_ms` and explains. Evidence frames are stored."""
         from . import contracts
         from .executors.base import ExecRequest
-        self.ask_cut_precheck(pack_id, at_ms, question, provider)
+        self.ask_cut_precheck(pack_id, at_ms, question, provider, model=model, effort=effort)
         frames = self.ref_frames(pack_id, around_ms=at_ms)
         if not all(f["sha256"] for f in frames.values()):
             raise Rejected("取不到该时点的画面")
@@ -1584,7 +1585,7 @@ class ProductionMixin:
         """Synchronous checks, so the HTTP layer can refuse before handing the run to the worker pool."""
         if provider not in self.executors:
             raise Rejected("未配置的执行器")
-        if not getattr(self.executors[provider], "reads_images", True):
+        if not supports_images(self.executors[provider], model):
             raise Rejected(f"{provider} 在当前隔离配置下不能读图，请选择能读图的执行器")
         if not str(question).strip():
             raise Rejected("先写下要问的问题")

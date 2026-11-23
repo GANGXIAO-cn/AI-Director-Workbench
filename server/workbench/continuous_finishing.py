@@ -26,13 +26,15 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         return vid
 
     def _continuous_json(self,cid,stage,instruction,validate,base=None,prompt_images=None):
-        for attempt in range(2):
-            try:
-                answer=json.loads(self._continuous_discuss(cid,stage,instruction,base,prompt_images=prompt_images))
-                if validate(answer):return answer
-            except (ValueError,TypeError,KeyError,AttributeError):pass
-            instruction+='\n上次回复格式不合格，请按指定 JSON 契约重回。'
-        self._continuous_problem(cid,'只读判断格式重试后仍不符合契约',allow_content_repair=False)
+        eid=self._continuous_record(cid)['episode_id']
+        base=base or self._continuous_art(eid,stage)['adopted_version_id']
+        context=dict(base=base,prompt_images=(False if prompt_images is None else prompt_images) if stage=='prompts' else None)
+        def check(answer):
+            result=validate(answer)
+            return ([] if result else ['未通过结构或引用校验']) if isinstance(result,bool) else result
+        answer,_=self._continuous_bounded_json(cid,'阶段只读判断',fingerprint([stage,instruction,context]),
+            instruction,context,check,stage=stage,legacy=context)
+        return answer
 
     def _continuous_cast(self,cid):
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan')
@@ -68,6 +70,9 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         cursor=self._continuous_record(cid)['cursor']
         with connect(self.db_path) as db:
             drawing_allowed=set(self._kickoff(db,eid)['spec'].get('productDrawingReferences',[]))
+            from . import referenceops
+            reference_decisions,stale_references=referenceops.decisions(db,eid,plan)
+            product_ids=dict(db.execute('SELECT code,version_id FROM episode_product WHERE episode_id=?',(eid,)))
         pending=cursor.get('pendingProductBindings') or {}
         if pending.get('planId')!=plan_id:pending={}
         grid_ids={s['id'] for s in plan['segments'] if s['strategy']=='grid'}
@@ -93,13 +98,17 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         bycode={r['code']:r for r in catalog}
         ids={s['id'] for s in shots}
         slim_shots=[dict(id=s['id'],segment=s['segment'],scene=(s.get('origin') or {}).get('scene'),action=s.get('action',''),visibleRoles=s.get('visibleRoles',[]),propStates=s.get('propStates',{})) for s in shots]
-        materials=dict(products=[dict(code=r['code'],name=r['name']) for r in catalog],shots=slim_shots,minimum=placement_state['minimum'])
+        materials=dict(products=[dict(code=r['code'],name=r['name']) for r in catalog],shots=slim_shots,minimum=placement_state['minimum'],
+                       referenceDecisions=reference_decisions,staleReferenceDecisions=stale_references)
         pinned={(code,shot['id']) for code,product in bycode.items() for shot in shots
-                if product['name'] in dumps(shot) or any(r['code']==code and r['shot_id']==shot['id'] for r in placement_state['records'])}
+                if (product['name'] in dumps(shot) or any(r['code']==code and r['shot_id']==shot['id'] for r in placement_state['records']))
+                and referenceops.permitted(reference_decisions,product_ids.get(code),[shot['id']])}
         def valid(a):
             entries=a.get('placements') if isinstance(a,dict) else None
             if not isinstance(entries,list) or not all(isinstance(v,dict) and v.get('code') in bycode and v.get('shotId') in ids and isinstance(v.get('intent'),str) and v['intent'].strip() for v in entries):return ['须引用实际商品和镜头并说明用途']
             actual={(v['code'],v['shotId']) for v in entries}
+            if any(not referenceops.permitted(reference_decisions,product_ids.get(v['code']),[v['shotId']]) for v in entries):
+                return ['此镜用途已由专家解除，请选择符合现有决定的落点']
             if not pinned<=actual:return ['保留分镜指定的商品镜头']
             return [] if len(actual)>=materials['minimum'] else ['须覆盖规定数量的商品落点']
         def use_existing_shots():
@@ -109,6 +118,7 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                     if product['name'] in dumps(shot) or any(r['code']==code and r['shot_id']==shot['id'] for r in placement_state['records']):
                         picks.append((code,shot['id']))
             pairs=list(dict.fromkeys(picks+[(code,shot['id']) for shot in shots for code in bycode]))
+            pairs=[(code,sid) for code,sid in pairs if referenceops.permitted(reference_decisions,product_ids.get(code),[sid])]
             return dict(placements=[dict(code=code,shotId=sid,intent='此镜按独立商品图呈现'+bycode[code]['name']) for code,sid in pairs[:max(len(picks),materials['minimum'])]])
         if pending:
             answer,basis=pending['answer'],pending['basis']
@@ -198,7 +208,14 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
     def _continuous_structure(self,cid,vid,segment,issues):
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan');base=art['adopted_version_id'];plan=self._continuous_version(base)
         shots=[s for s in plan['shots'] if s['segment']==segment]
-        answer=self._continuous_json(cid,'plan','解决该段结构问题，决定简化动作或拆段。reply JSON {"action":"simplify|split","firstShotOfSecond":"拆段时第二段首镜编号，否则 null","reason":"具体改法"}。\n'+dumps(dict(segment=segment,shots=shots,issues=issues)),lambda a:isinstance(a,dict) and a.get('action') in ('simplify','split') and isinstance(a.get('reason'),str) and bool(a['reason'].strip()) and (a['action']=='simplify' or a.get('firstShotOfSecond') in {s['id'] for s in shots[1:]}),base)
+        def validate_structure(a):
+            if not isinstance(a,dict):return ['回复须为对象']
+            errors=[]
+            if a.get('action') not in ('simplify','split'):errors.append('action 只能是 simplify 或 split')
+            if not isinstance(a.get('reason'),str) or not a['reason'].strip():errors.append('reason 须写明具体改法')
+            if a.get('action')=='split' and a.get('firstShotOfSecond') not in {s['id'] for s in shots[1:]}:errors.append('firstShotOfSecond 须为本段第二镜及之后的镜号')
+            return errors
+        answer=self._continuous_json(cid,'plan','解决该段结构问题，决定简化动作或拆段。reply JSON {"action":"simplify|split","firstShotOfSecond":"拆段时第二段首镜编号，否则 null","reason":"具体改法"}。\n'+dumps(dict(segment=segment,shots=shots,issues=issues)),validate_structure,base)
         affected={segment}
         if answer['action']=='split':
             split=self.split_segment(base,segment,answer['firstShotOfSecond'],f'{cid}:split:{new_id()}')
@@ -289,6 +306,9 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         plan_art=self._continuous_art(eid,'plan')
         plan_id=plan_art['adopted_version_id']
         gate=self.adoption_gate(plan_id)
+        if gate.get('bindingPending'):
+            self._continuous_adopt(cid,'plan',plan_id)
+            gate=self.adoption_gate(plan_id)
         if gate['review'] is None and not gate.get('revisionAcceptance'):
             self._continuous_cursor(cid,stage='plan',phase='plan_review',judgmentKind=None)
             self._continuous_submit_review(cid,plan_id,f'{cid}:plan-review:{plan_id}')

@@ -37,6 +37,14 @@ class MaterialWait(Exception):
                     role=self.role,batchIds=self.batchIds,resetsAt=self.resetsAt,**self.selection)
 
 
+def image_block(error):
+    if 'insufficient_quota' in error or 'HTTP 429' in error:
+        return 'quota'
+    if any(token in error for token in ('本机Codex尚未登录', '未配置 OpenAI API Key', 'HTTP 401', 'HTTP 403')):
+        return 'auth'
+    return None
+
+
 def generated_count(attempts):
     return sum(1 for x in attempts if not x.get('edit') and not x.get('interrupted') and x.get('blockedBy')!='auth')
 
@@ -46,7 +54,117 @@ def usable(assessment,accepted=False):
     return accepted or assessment and (assessment['verdict']=='usable' or assessment['verdict']=='limited' and not assessment['critical'])
 
 
+def image_choice_decisions(answer):
+    # Accept the unambiguous envelope without changing any expert decision.
+    if isinstance(answer,dict) and set(answer)=={'decisions'}:
+        return answer['decisions']
+    return answer
+
+
+def validate_image_choices(answer,targets,candidates,grids,protected):
+    answer=image_choice_decisions(answer)
+    if not isinstance(answer,dict):return ['回复须为按本轮图版编号索引的决定对象']
+    missing=set(targets)-set(answer); extra=set(answer)-set(targets)
+    if missing or extra:
+        return ['只对 targetVersionIds 中的图版逐一作决定；缺少编号：'+dumps(sorted(missing))+
+                '；多余编号：'+dumps(sorted(extra))+'。candidates 中其余图版仅供 reuse 选择，不能作为本轮决定的键。']
+    for vid,decision in answer.items():
+        if not isinstance(decision,dict) or decision.get('action') not in ('use','repair','reuse') or not isinstance(decision.get('reason'),str) or not decision['reason'].strip():
+            return ['请写明采用、修图或换用已有图及理由：'+vid]
+        if decision['action']=='reuse' and (not isinstance(decision.get('versionId'),str) or decision['versionId'] not in candidates or decision['versionId']==vid):
+            return ['换用时选择另一张实际候选的 versionId：'+vid]
+        if decision['action']=='reuse' and (vid in grids or decision['versionId'] in grids):
+            return ['本次换用针对独立素材；九宫格沿用本段采用或编辑流程，不能跨段换用']
+        if decision['action']!='use' and vid in protected:
+            return ['这张图由导演显式指定必用，当前处理须保留原件及限定用途：'+vid]
+    return []
+
+
 class ContinuousImages(ProgressExpert):
+    def _image_choice_material(self,eid,assessments):
+        from .materialcontext import material_context
+        rows=self.asset_worksheet(eid)['rows']
+        vids={a['versionId'] for a in assessments}
+        relevant=[n for n in rows if n['adopted_version_id'] in vids or vids.intersection(n['candidates'])]
+        vids.update(v for n in relevant for v in n['candidates'])
+        with connect(self.db_path) as db:
+            products=[dict(r) for r in db.execute('SELECT code,version_id FROM episode_product WHERE episode_id=?',(eid,))]
+            if not any(n['kind'] in ('prop','product') for n in relevant):
+                products=[p for p in products if p['version_id'] in vids]
+            from .imagechoices import raw_requirements
+            protected=[r['versionId'] for r in raw_requirements(db,eid) if r.get('selectedBy')=='user']
+            vids.update(p['version_id'] for p in products)
+            refs=material_context(db,eid,[dict(assetVersionId=v,shots=[],role='本批选图候选') for v in sorted(vids)])
+        return dict(targetVersionIds=sorted({a['versionId'] for a in assessments}),
+                    assessments=assessments,candidates=[dict(versionId=v,name=self.asset_version(v)['name']) for v in sorted(vids)],
+                    products=products,directorRequired=protected,references=refs,imageIds=sorted(vids))
+
+    def _image_product_links(self, cid, eid, rows):
+        """Resolve only this worksheet's ambiguous props, in recoverable small batches."""
+        with connect(self.db_path) as db:
+            ep=self._episode_in(db,eid)
+            _, catalog=self._project_resources(db,ep['project_id'],eid)
+            saved={r['ref']:json.loads(r['detail']) for r in db.execute(
+                "SELECT ref,detail FROM ai_decision WHERE episode_id=? AND kind='choose_image' AND json_extract(detail,'$.recordKind')='asset_product_link' AND reverted_at IS NULL ORDER BY rowid",(eid,))}
+            registered=dict(db.execute('SELECT version_id,code FROM episode_product WHERE episode_id=?',(eid,)))
+            designs={n['source_version_id']:json.loads(row(db,'SELECT content FROM version WHERE id=?',n['source_version_id'])['content']) for n in rows}
+        if not catalog['products']:return
+        codes={p['code'] for p in catalog['products']}
+        pending=[]
+        for n in rows:
+            if n['kind'] not in ('prop','product') or n['decision']=='text_only':continue
+            item=next(a for a in designs[n['source_version_id']]['assets'] if a['id']==n['need_key'])
+            if asset_product_code(item):continue
+            old=saved.get(n['id'],{})
+            if old.get('sourceVersionId')==n['source_version_id']:continue
+            if n['adopted_version_id'] in registered:
+                self._continuous_checkpoint(cid)
+                self._continuous_log(cid,'assets','choose_image',n['id'],'沿用已经登记的目录原图关系',
+                    dict(recordKind='asset_product_link',sourceVersionId=n['source_version_id'],productCode=registered[n['adopted_version_id']]))
+                continue
+            # This only routes an ambiguity to the expert; it never assigns a code.
+            # Ordinary props with no catalog/source mention need no extra judgment.
+            wording=' '.join(str(item.get(k) or '') for k in ('title','description','imagePrompt')).casefold()
+            mentions=['商品','目录','productcode','catalog',*[p['name'].casefold() for p in catalog['products']]]
+            if n['kind']!='product' and not any(term in wording for term in mentions):continue
+            pending.append(n)
+        for offset in range(0,len(pending),6):
+            group=pending[offset:offset+6]; keys={n['need_key'] for n in group}
+            material=dict(items=[dict(key=n['need_key'],title=n['title'],description=n['description'],prompt=n['image_prompt']) for n in group],
+                          products=[dict(code=p['code'],name=p['name']) for p in catalog['products']])
+            def valid(a):
+                if not isinstance(a,dict) or set(a)!=keys:return ['逐条返回本批素材编号']
+                return [] if all(isinstance(v,dict) and (isinstance(v.get('productCode'),str) and v['productCode'] in codes or v.get('productCode') is None and v.get('decision') in ('generate','text_only')) and isinstance(v.get('reason'),str) and v['reason'].strip() for v in a.values()) else ['商品编号只取目录候选；非目录项须明确选择 generate 或 text_only 并说明依据']
+            answer,_=self._continuous_bounded_json(cid,'素材商品关联',group[0]['source_version_id']+':'+str(offset),
+                '核对旧素材说明是否指向本集目录中的商品。只判断本批，不凭数字猜测。'
+                'reply {"素材编号":{"productCode":"目录编号或 null","decision":"无目录匹配时明确决定 generate 或 text_only","reason":"依据及处理办法"}}。'
+                '只有明确是普通可生成道具才选 generate；来源不明且不能支持重新绘制时先选 text_only。关联目录商品表示取用其原图，不重新画商品；九宫格派生仍依本集授权执行。',material,valid,stage='asset_design')
+            for n in group:
+                self._continuous_checkpoint(cid)
+                self._continuous_log(cid,'assets','choose_image',n['id'],answer[n['need_key']]['reason'],
+                                     dict(answer[n['need_key']],recordKind='asset_product_link',sourceVersionId=n['source_version_id']))
+                if answer[n['need_key']].get('decision')=='text_only' and not answer[n['need_key']].get('productCode'):
+                    current=self._need(eid,n['need_key'])
+                    self.set_asset_need(eid,n['need_key'],current['revision'],'text_only',f'{cid}:unmapped-text:{n["id"]}:{n["source_version_id"]}',reason=answer[n['need_key']]['reason'])
+
+    def _image_catalog_reuse(self,cid,need):
+        eid=need['episode_id']; key=need['need_key']
+        if need['kind'] not in ('prop','product') or need['decision']=='text_only':return False
+        with connect(self.db_path) as db:
+            design=json.loads(row(db,'SELECT content FROM version WHERE id=?',need['source_version_id'])['content'])
+            code=next((asset_product_code(a) for a in design['assets'] if a['id']==key),None)
+            saved=db.execute("SELECT detail FROM ai_decision WHERE episode_id=? AND ref=? AND kind='choose_image' AND json_extract(detail,'$.recordKind')='asset_product_link' AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1",(eid,need['id'])).fetchone()
+            if not code and saved:
+                link=json.loads(saved[0])
+                if link.get('sourceVersionId')==need['source_version_id']:code=link.get('productCode')
+        if not code:return False
+        self._continuous_checkpoint(cid)
+        master=self.use_project_product(eid,code,f'{cid}:catalog:{code}')['versionId']
+        if need['decision']!='reuse' or need['adopted_version_id']!=master:
+            self.set_asset_need(eid,key,need['revision'],'reuse',f'{cid}:catalog-need:{key}:{need["revision"]}',product_code=code,reason='按已确认的商品身份复用目录原图',continuous_id=cid)
+        self._image_state(cid,key,selected=master)
+        return True
+
     def _image_ratio(self,eid):
         with connect(self.db_path) as db:return self._kickoff(db,eid)['spec']['aspectRatio']
 
@@ -155,16 +273,18 @@ class ContinuousImages(ProgressExpert):
                     attempts=state['attempts'];attempt=attempts[-1]
                     errors=[r.get('error') or r['state'] for r in requests]
                     interrupted=bool(errors) and all(e in (INTERRUPTED_IMAGE, TRANSPORT_FAILURE) for e in errors)
-                    auth=batch['provider']=='codex-native' and any('本机Codex尚未登录' in e for e in errors)
+                    blocked=next((kind for e in errors if (kind := image_block(e))), None)
                     attempt['result']='被打断，未出图' if interrupted else '出图失败：'+'；'.join(dict.fromkeys(errors))
                     if interrupted:attempt['interrupted']=True
-                    if auth:attempt['blockedBy']='auth'
+                    if blocked:attempt['blockedBy']=blocked
                     changes=dict(pendingBatch=None,attempts=attempts)
                     if interrupted:changes['interruptionRetries']=state.get('interruptionRetries',0)+1
                     if interrupted and attempt.get('edit'):changes['edits']=max(0,state.get('edits',0)-1)
                     self._image_state(cid,key,**changes)
-                    if any('insufficient_quota' in e for e in errors):raise MaterialWait('图片通道额度不足，等待额度恢复',kind='quota',provider=batch['provider'],role='image')
-                    if auth:raise MaterialWait('本机Codex尚未登录',kind='auth',provider='codex',role='image')
+                    if blocked:
+                        provider='codex' if blocked=='auth' and batch['provider']=='codex-native' else batch['provider']
+                        raise MaterialWait('；'.join(dict.fromkeys(errors)),kind=blocked,provider=provider,role='image',
+                                           batchIds=[batch['id']],selection=dict(model=batch['model']))
                     if interrupted and not attempt.get('edit'):
                         self._continuous_log(cid,'assets','regenerate_image',batch['id'],'上一张被打断未出图，按当前通道重出',dict(needKey=key))
                     return self._need(eid,key)
@@ -208,7 +328,12 @@ class ContinuousImages(ProgressExpert):
                 running=bool(db.execute("SELECT 1 FROM image_request WHERE batch_id=? AND state='submitted'",(batch['id'],)).fetchone())
             if batch['state'] in ('failed','partially_succeeded','cancelled'):
                 return self._image_generate(cid,self._need(eid,key))
-            raise MaterialWait('等待既有出图请求回执：'+batch['id'],running=running,
+            provider = self.image_providers_map.get(batch['provider'])
+            retryable = getattr(provider, 'cannot_retrieve', None)
+            lost = any(r['state'] == 'unknown' and not r.get('replaced') and retryable and retryable(r['local_request_id'])
+                       for r in batch['requests'])
+            reason = '图片连接已断开，正在核对本地结果；无法取回时自动补发（最多 2 次）' if lost else '等待原图片请求返回'
+            raise MaterialWait(reason,running=running,
                                kind='image_wait',role='image',batchIds=[batch['id']])
         current=self._need(eid,key);state=self._image_state(cid,key)
         attempts=state['attempts'];attempts[-1]['result']='候选已保存'
@@ -287,6 +412,25 @@ class ContinuousImages(ProgressExpert):
     def _image_channel(self,cid,eid):
         return self.episode_image_channel(eid,self._continuous_record(cid)['cursor'].get('imageOptions'))
 
+    def _replacement_image_batch(self, cid, eid, batch, request):
+        """Keep the original batch receipt, reroute only an explicitly failed item."""
+        command = f"{cid}:image-replacement:{request['id']}"
+        with connect(self.db_path) as db:
+            saved = db.execute("SELECT result FROM command WHERE command_id=?", (command,)).fetchone()
+        if saved:
+            return json.loads(saved[0])["batchId"]
+        if request['state'] not in ('failed', 'confirmed_not_executed'):
+            return None
+        selected = self.get_setting('image-channel:' + eid)
+        if not selected or (selected['provider'], selected.get('model')) == (batch['provider'], batch['model']):
+            return None
+        options = self._image_options(eid, selected)
+        if (options['provider'], options['model']) == (batch['provider'], batch['model']):
+            return None
+        item = batch['spec']['items'][request['sourceOrdinal'] - 1]
+        return self.create_batch(eid, operation=batch['operation'], items=[item],
+                                 command_id=command, **options)['batchId']
+
     def _image_parallelism(self,cid):
         eid=self._continuous_record(cid)['episode_id']
         try:provider=self._image_options(eid,self._image_channel(cid,eid))['provider']
@@ -311,6 +455,8 @@ class ContinuousImages(ProgressExpert):
                     self._continuous_cursor(cid,queue=parked)
                     self._continuous_execute(cid)
                 self._image_state(cid,key,parkedQueue=[],executionFailure=None)
+            if self._image_catalog_reuse(cid,need):return None
+            if need['adopted_version_id'] and not need['generation_requested']:return None
             if self._image_fixed_role(cid,need):return None
             if not need['candidates']:
                 self._image_library_candidates(cid,need)
@@ -319,13 +465,16 @@ class ContinuousImages(ProgressExpert):
             retired=set(state.get('retiredCandidates',[]))
             if state.get('pendingBatch') or not any(v not in retired for v in need['candidates']):
                 need=self._image_generate(cid,need)
+            self._continuous_checkpoint(cid)
+            need=self._need(eid,key)
+            if need['adopted_version_id'] and not need['generation_requested']:return None
             available=[v for v in need['candidates'] if v not in retired]
             if not available:
                 raise MaterialWait('出图未取得文件，可重试',kind='transient',role='image')
             vid=available[-1]
             entry=state.get('libraryEntries',{}).get(vid)
             if entry:self.set_asset_need(eid,key,need['revision'],'reuse',f'{cid}:ready-library:{key}:{vid}',entry_id=entry,reason='按条目用途复用已选库图')
-            else:self.adopt_asset_needs(eid,{key:dict(versionId=vid,revision=need['revision'])},f'{cid}:ready:{key}:{vid}')
+            else:self.adopt_asset_needs(eid,{key:dict(versionId=vid,revision=need['revision'])},f'{cid}:ready:{key}:{vid}',continuous_id=cid)
             self._continuous_log(cid,'assets','choose_image',vid,'为分镜选用已有图片版本',dict(needKey=key,reused=bool(entry)))
             self._image_state(cid,key,selected=vid)
             return None
@@ -347,7 +496,7 @@ class ContinuousImages(ProgressExpert):
             self._continuous_cursor(cid,queue=[])
             self._continuous_update(cid,state='running',reason=None)
             blocks=value['cursor'].get('blocks',[])
-            fields={k:blocks[0].get(k) for k in ('kind','provider','role','batchIds','resetsAt')} if blocks else {}
+            fields={k:blocks[0].get(k) for k in ('kind','provider','role','batchIds','resetsAt','model','effort') if k in blocks[0]} if blocks else {}
             with cursor_lock(cid):
                 cursor=self._continuous_record(cid)['cursor'];cursor.update(blocks=prior_blocks,wakeCounts=prior_counts);cursor.pop('pendingBlocks',None)
                 self._continuous_update(cid,cursor=cursor)
@@ -464,7 +613,8 @@ class ContinuousImages(ProgressExpert):
                 job=self.create_batch(eid,operation='generate',items=fresh,command_id=cid+':grids:'+sha256_bytes(canonical(fresh)),**opts)
                 receipts.update({item['basis']:job['batchId'] for item in fresh})
                 self._continuous_cursor(cid,gridBatches=receipts)
-            waiting=[];failed=[];interrupted=[]
+            waiting=[];failed=[];interrupted=[];blocked=[]
+            wake=self._continuous_record(cid)['cursor'].get('autoScope') or []
             for bid in dict.fromkeys(receipts[item['basis']] for item in items):
                 batch=self.batch_view(bid)
                 if not batch['authorization']:self.authorize_batches(eid,{bid:batch['summary_hash']},cid+':grid-auth:'+bid)
@@ -475,11 +625,26 @@ class ContinuousImages(ProgressExpert):
                     for r in batch['requests']:
                         if r['replaced']:continue
                         item=batch['spec']['items'][r['sourceOrdinal']-1];sid=item['segments'][0]
-                        if keys.get(sid)!=item['basis']:continue
+                        if keys.get(sid)!=item['basis'] or receipts.get(item['basis'])!=bid:continue
                         if r['state']=='succeeded':
                             owned[sid]=dict(roleInputs={role:source for role,source in owned.get(sid,{}).get('roleInputs',{}).items() if source in item['inputs']},versionId=r['asset_version_id'],basis=item['basis'],inputs=item['inputs'],prompt=item['prompt'],title='本段九宫格：'+'；'.join(str(s.get('action','')) for s in plan['shots'] if s['segment']==sid)[:120])
                         elif r['state'] in ('failed','confirmed_not_executed'):
-                            if r.get('error') in (INTERRUPTED_IMAGE, TRANSPORT_FAILURE):
+                            replacement = self._replacement_image_batch(cid,eid,batch,r)
+                            if replacement:
+                                receipts[item['basis']] = replacement
+                                self._continuous_cursor(cid,gridBatches=receipts,gridArtwork=owned)
+                                from .continuous import UserChange
+                                raise UserChange()
+                            external = image_block(r.get('error') or '')
+                            if external:
+                                provider = 'codex' if external=='auth' and batch['provider']=='codex-native' else batch['provider']
+                                block = self._recovery_block('grid:'+sid,external,provider=provider,role='image',
+                                                             model=batch['model'],batchIds=[bid])
+                                if turn==0 and block['id'] in wake:
+                                    retry.append(r['id'])
+                                else:
+                                    blocked.append(block)
+                            elif r.get('error') in (INTERRUPTED_IMAGE, TRANSPORT_FAILURE):
                                 if turn==0:retry.append(r['id'])
                                 else:interrupted.append(sid)
                             elif not r['replaces_id'] and turn==0:retry.append(r['id'])
@@ -488,6 +653,8 @@ class ContinuousImages(ProgressExpert):
                     if not retry:break
                     for rid in retry:self.resubmit_request(rid,f'{cid}:grid-resubmit:{rid}')
                 self._continuous_cursor(cid,gridArtwork=owned)
+            if blocked:
+                self._continuous_problem(cid,'九宫格出图等待额度或凭证恢复',blocks=blocked)
             if interrupted:
                 self._continuous_problem(cid,'九宫格连接中断，等待补图：'+'、'.join(interrupted),blocks=[self._recovery_block('grid:'+sid,'transient',role='image') for sid in interrupted])
             if failed:
@@ -535,16 +702,9 @@ class ContinuousImages(ProgressExpert):
         review=cursor.get('episodeImageReview',{})
         signature={n['need_key']:n['adopted_version_id'] for n in rows if n['adopted_version_id']}
         signature.update({'grid:'+sid:g['versionId'] for sid,g in (grids or {}).items()})
-        if review.get('done') and review.get('protocol')==3:
-            if review.get('current')==signature:return
-            review={}
+        purpose_signature=sha256_bytes(canonical([{k:n.get(k) for k in ('need_key','description','kind','role_id','state_id')} for n in rows]))
         if review.get('done'):
-            if review.get('protocol')==2:
-                review={}
-        if review.get('done'):
-            # A legacy 07 receipt may predate the artwork produced by 08.
-            seen=set(review.get('selected',{}).values()) | set(review.get('finalVersions',[]))
-            if all(g['versionId'] in seen for g in (grids or {}).values()):return
+            if review.get('protocol')==4 and review.get('current')==signature and review.get('purposes')==purpose_signature:return
             review={}
         if not review:
             # Only new episode artwork needs a visual pass. Preserve earlier independent assessments on resume,
@@ -567,12 +727,33 @@ class ContinuousImages(ProgressExpert):
                 except Exception:
                     return False
                 return False
-            known={r['version_id'] for r in self.image_assessments(eid) if not _is_observation_only(r)}
+            prior=[r for r in self.image_assessments(eid) if not _is_observation_only(r)]
+            known={r['version_id'] for r in prior}
+            uses={}
+            for rec in prior:
+                use=rec['body'].get('assessedUse')
+                if use is None:
+                    with connect(self.db_path) as db:
+                        stored=db.execute('SELECT manifest_relpath FROM run WHERE id=?',(rec['run_id'],)).fetchone()
+                    if stored and stored[0]:
+                        manifest,_=self.store.load_manifest(stored[0])
+                        use=next((p for p in manifest.get('imageAssessment',{}).get('purposes',[]) if p.get('needId')==rec['need_id'] and p['versionId']==rec['version_id']),None)
+                if use:uses[(rec['need_id'],rec['version_id'])]=use
             selected={}
             for n in rows:
                 vid=n['adopted_version_id']
                 state=cursor.get('images',{}).get(n['need_key'],{})
-                if vid and vid not in known and n['decision']!='reuse' and vid not in state.get('libraryEntries',{}):
+                inherited=False
+                use=uses.get((n['id'],vid),{})
+                same_use=bool(use and all(use.get(a)==n.get(b) for a,b in [('description','description'),('kind','kind'),('roleId','role_id'),('stateId','state_id')]))
+                if vid:
+                    with connect(self.db_path) as db:
+                        inherited=bool(db.execute('SELECT 1 FROM episode_role_baseline WHERE episode_id=? AND asset_version_id=?',(eid,vid)).fetchone())
+                        entry=state.get('libraryEntries',{}).get(vid)
+                        if entry:
+                            prior=db.execute("SELECT observation,usage,status FROM library_entry WHERE id=?",(entry,)).fetchone()
+                            inherited=inherited or bool(prior and prior['observation'] and prior['status'] in ('approved','limited') and prior['usage']==n['description'])
+                if vid and not same_use and not inherited:
                     selected[n['need_key']]=vid
             grid_uses=[]
             for sid,g in (grids or {}).items():
@@ -580,10 +761,10 @@ class ContinuousImages(ProgressExpert):
                     selected['grid:'+sid]=g['versionId']
                     grid_uses.append(dict(versionId=g['versionId'],title=g['title']))
             if not selected:
-                self._continuous_cursor(cid,episodeImageReview=dict(done=True,protocol=3,current=signature))
+                self._continuous_cursor(cid,episodeImageReview=dict(done=True,protocol=4,current=signature,purposes=purpose_signature))
                 return
             job=self.prepare_image_assess(eid,list(dict.fromkeys(selected.values())),cid+':whole-image-review:'+sha256_bytes(canonical(selected)),context=dict(gridPurposes=grid_uses),episode_review=True)
-            review=dict(protocol=3,runId=job['runId'],selected=selected)
+            review=dict(protocol=4,runId=job['runId'],selected=selected)
             self._continuous_cursor(cid,episodeImageReview=review)
         self._continuous_cursor(cid,stage='assets',phase='image_review')
         if 'fixes' not in review:
@@ -605,23 +786,25 @@ class ContinuousImages(ProgressExpert):
                     review.update(invalidRun=actual,runId=retry['runId'])
                     self._continuous_cursor(cid,episodeImageReview=review)
             by_id={a['versionId']:a for a in assessments}
+            choice_material=self._image_choice_material(eid,assessments)
+            candidate_ids={c['versionId'] for c in choice_material['candidates']}
+            grid_ids={v for v in candidate_ids if self.asset_version(v)['grid']}
             def validate_choices(answer):
-                if not isinstance(answer,dict) or set(answer)!=set(by_id):
-                    return ['每个本轮图版须各有一个决定']
-                for vid,decision in answer.items():
-                    if not isinstance(decision,dict) or decision.get('action') not in ('use','repair') or not str(decision.get('reason') or '').strip():
-                        return ['请写明采用或修图及理由']
-                return []
+                return validate_image_choices(answer,by_id,candidate_ids,grid_ids,choice_material['directorRequired'])
             choices,_=self._continuous_bounded_json(cid,'选图决定',review['runId'],
-                '你是本集选图最终拍板专家。阅读本轮实际图版的独立评审。reply 按每个 versionId 返回 {"action":"use 或 repair","reason":"独立评定依据或具体修法"}。'
+                '你是本集选图最终拍板专家。阅读本轮实际图版的独立评审与图片。reply 按每个 versionId 返回 {"action":"use/repair/reuse","reason":"独立评定依据或具体修法","versionId":"reuse 时选择的候选编号"}。'
+                '完整 reply 格式为 {"本轮图版编号":{"action":"use","reason":"依据"},"另一待决定编号":{"action":"reuse","reason":"依据","versionId":"替代候选编号"}}。'
+                '只对 targetVersionIds 列出的图版作决定，顶层键必须与该列表完全一致。candidates 是可换用的候选范围，未列入 targetVersionIds 的候选只可作为 reuse 的 versionId，不另行作决定。'
                 '独立评审仅作参考，不得盲目全盘接受：即使独审标出了缺陷，只要经你评定不影响镜头识别、角色身份或核心道具用途，'
                 '就有权拒绝修图、直接选 use 并写明驳回/放行理由；确需修图时选 repair 并写清具体修法。',
-                assessments, validate_choices, stage='asset_design')
+                choice_material, validate_choices, stage='asset_design')
+            choices=image_choice_decisions(choices)
             review['decisions']=choices
+            review['actionProtocol']=1
             fixes_by_vid={}
             for vid,decision in choices.items():
-                if decision['action']=='repair':
-                    fixes_by_vid[vid]=by_id[vid]['critical'] or [dict(type='other',where='画面',text=decision['reason'])]
+                if decision['action'] in ('repair','reuse'):
+                    fixes_by_vid[vid]=[dict(type='other',where='画面',text=decision['reason'])]
             for key,vid in review['selected'].items():
                 if key.startswith('grid:'):continue
                 need=self._need(eid,key)
@@ -688,10 +871,18 @@ class ContinuousImages(ProgressExpert):
                 raise Halt()
             self._image_fill_records(cid)
             self._grid_artwork(cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
+            # A newly introduced existing file still needs its own evidence. This
+            # supplements the current batch; it never resends the repaired images.
+            reused={d.get('versionId') for d in review.get('decisions',{}).values() if d.get('action')=='reuse'}
+            assessed={r['version_id'] for r in self.image_assessments(eid) if r['body'].get('recordKind')=='independent_review'}
+            extra=[n for n in self.asset_worksheet(eid)['rows'] if n['adopted_version_id'] in reused-assessed]
+            if extra:
+                self._continuous_cursor(cid,episodeImageReview={})
+                self._episode_image_review(cid,eid,extra)
         finals=self._continuous_record(cid)['cursor'].get('gridArtwork',{})
         current={n['need_key']:n['adopted_version_id'] for n in self.asset_worksheet(eid)['rows'] if n['adopted_version_id']}
         current.update({'grid:'+sid:g['versionId'] for sid,g in finals.items()})
-        self._continuous_cursor(cid,episodeImageReview=dict(review,protocol=3,done=True,current=current,finalVersions=[g['versionId'] for g in finals.values()]))
+        self._continuous_cursor(cid,episodeImageReview=dict(review,protocol=4,done=True,current=current,purposes=purpose_signature,finalVersions=[g['versionId'] for g in finals.values()]))
 
     def _repair_review_image(self,cid,eid,review,entry):
         key,issues=entry
@@ -699,6 +890,32 @@ class ContinuousImages(ProgressExpert):
         cursor=self._continuous_record(cid)['cursor']
         if original in cursor.get('reviewReplacements',{}):return
         grid=key.startswith('grid:')
+        decision=review.get('decisions',{}).get(original,{})
+        if not review.get('actionProtocol'):
+            material=self._image_choice_material(eid,[dict(versionId=original,expertInstruction=decision.get('reason'),issues=issues)])
+            allowed={c['versionId'] for c in material['candidates']}
+            decision,_=self._continuous_bounded_json(cid,'旧修图操作补齐',original,
+                '保留原专家要求，仅补齐执行动作。需要读已有文件选 reuse，确需编辑像素选 repair。'
+                'reply {"action":"reuse/repair","versionId":"reuse 时的候选编号","reason":"原要求及执行办法"}。',material,
+                lambda a: [] if isinstance(a,dict) and a.get('reason') and (a.get('action')=='repair' or a.get('action')=='reuse' and a.get('versionId') in allowed and a['versionId']!=original) else ['动作或候选无效'],stage='asset_design')
+            issues=[dict(type='other',where='画面',text=decision['reason'])]
+            with cursor_lock(cid):
+                review.setdefault('decisions',{})[original]=decision
+                self._continuous_cursor(cid,episodeImageReview=review)
+        if decision.get('action')=='reuse':
+            fixed=decision['versionId']
+            self._continuous_checkpoint(cid)
+            if grid:raise Rejected('九宫格替换须由本段九宫格修订执行')
+            need=self._need(eid,key)
+            if need['adopted_version_id'] not in (None,original,fixed):return
+            with transaction(self.db_path) as db:
+                self._episode_image(db,eid,fixed)
+                db.execute('INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)',(need['id'],fixed))
+            self.set_asset_need(eid,key,need['revision'],'reuse',f'{cid}:review-reuse:{key}:{original}:{fixed}',version_id=fixed,reason=decision['reason'],continuous_id=cid)
+            with cursor_lock(cid):
+                changes=self._continuous_record(cid)['cursor'].get('reviewReplacements',{})
+                self._continuous_cursor(cid,reviewReplacements={**changes,original:fixed})
+            return
         if grid:
             sid=key[5:]
             artwork=cursor['gridArtwork'].get(sid)
@@ -729,7 +946,6 @@ class ContinuousImages(ProgressExpert):
         revised=None
         errors=[]
         for operation in ('edit','generate'):
-            if operation not in operations or (operation=='edit' and len(inputs)>=16):continue
             try:
                 command=f'{cid}:repair-image:{original}:{operation}'
                 with connect(self.db_path) as db:
@@ -737,6 +953,7 @@ class ContinuousImages(ProgressExpert):
                 if saved:
                     job=json.loads(saved['result'])
                 else:
+                    if operation not in operations or (operation=='edit' and len(inputs)>=16):continue
                     if revised is None:
                         revised=self._reviewed_image_prompt(cid,eid,key,prompt,issues,'局部修图')
                     item=dict(target=target,prompt=revised,inputs=inputs,segments=[sid] if grid else [])
@@ -744,11 +961,17 @@ class ContinuousImages(ProgressExpert):
                         item.update(inputs=[original,*inputs],prompt='以第一张为底图。'+revised)
                     job=self.create_batch(eid,operation=operation,items=[item],command_id=command,**opts)
                 batch=self.batch_view(job['batchId'])
-                if not batch['authorization']:
-                    self.authorize_batches(eid,{batch['id']:batch['summary_hash']},cid+':repair-auth:'+batch['id'])
-                if self.batch_view(batch['id'])['state'] in ('authorized','partial'):
-                    self.execute_batch(batch['id'])
-                batch=self.batch_view(batch['id'])
+                while True:
+                    if not batch['authorization']:
+                        self.authorize_batches(eid,{batch['id']:batch['summary_hash']},cid+':repair-auth:'+batch['id'])
+                    if self.batch_view(batch['id'])['state'] in ('authorized','partial'):
+                        self.execute_batch(batch['id'])
+                    batch=self.batch_view(batch['id'])
+                    req=next(r for r in batch['requests'] if not r.get('replaced'))
+                    replacement=self._replacement_image_batch(cid,eid,batch,req)
+                    if not replacement:
+                        break
+                    batch=self.batch_view(replacement)
             except Rejected as exc:
                 errors.append(str(exc))
                 continue
@@ -759,11 +982,11 @@ class ContinuousImages(ProgressExpert):
             if req['state'] not in ('failed','confirmed_not_executed','cancelled'):
                 raise MaterialWait('修图等待原请求回执',kind='image_wait',role='image',batchIds=[batch['id']])
             error=req.get('error') or req['state']
-            external='quota' if 'insufficient_quota' in error else 'auth' if '本机Codex尚未登录' in error else None
+            external=image_block(error)
             if error in (INTERRUPTED_IMAGE, TRANSPORT_FAILURE):external='transient'
             if external and (external=='transient' or not req.get('replaces_id')):
-                provider='codex' if external=='auth' else batch['provider']
-                block=self._recovery_block('need:'+key,external,provider=provider,role='image',batchIds=[batch['id']])
+                provider='codex' if external=='auth' and batch['provider']=='codex-native' else batch['provider']
+                block=self._recovery_block('need:'+key,external,provider=provider,role='image',batchIds=[batch['id']],model=batch['model'])
                 if block['id'] in (cursor.get('autoScope') or []) or (external=='transient' and cursor.get('autoScope') is None and cursor.get('resumedAt')):
                     self.resubmit_request(req['id'],f'{cid}:repair-resume:{req["id"]}')
                     self.execute_batch(batch['id'])
@@ -775,19 +998,21 @@ class ContinuousImages(ProgressExpert):
                         raise MaterialWait('修图等待补发请求回执',kind='image_wait',role='image',batchIds=[batch['id']])
                     error=req.get('error') or req['state']
                 else:
-                    raise MaterialWait(error,kind=external,provider=provider,role='image',batchIds=[batch['id']])
+                    raise MaterialWait(error,kind=external,provider=provider,role='image',batchIds=[batch['id']],selection=dict(model=batch['model']))
             if error in (INTERRUPTED_IMAGE, TRANSPORT_FAILURE):
                 raise MaterialWait(error,kind='transient',provider=batch['provider'],role='image',batchIds=[batch['id']])
             errors.append(error)
-            if 'insufficient_quota' in error or '本机Codex尚未登录' in error:
+            if image_block(error):
                 return key,error
         else:
             return key,'；'.join(errors) or '通道没有可用的修图方式'
         if not grid:
+            self._continuous_checkpoint(cid)
+            need=self._need(eid,key)
             with transaction(self.db_path) as db:
                 db.execute('INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)',(need['id'],fixed))
             if need['adopted_version_id']==original:
-                self.adopt_asset_needs(eid,{key:dict(versionId=fixed,revision=need['revision'])},f'{cid}:repair-adopt:{key}:{fixed}')
+                self.adopt_asset_needs(eid,{key:dict(versionId=fixed,revision=need['revision'])},f'{cid}:repair-adopt:{key}:{fixed}',continuous_id=cid)
             else:
                 fixed=need['adopted_version_id']
                 if not fixed:raise Conflict('修图期间工作单采用状态已变化')
@@ -804,15 +1029,21 @@ class ContinuousImages(ProgressExpert):
         if not changes:return
         art=self._continuous_art(eid,'plan');plan_id=art['adopted_version_id']
         plan=self._continuous_version(plan_id)
-        shots=[{k:(changes.get(v,v) if k in ('startAssetId','endAssetId') else v) for k,v in shot.items()} for shot in plan['shots']]
-        if shots!=plan['shots']:
-            result=self.save_manual(art['id'],plan_id,dict(shots=shots),f'{cid}:repair-opening:{plan_id}:'+sha256_bytes(canonical(changes)),note='沿用分镜，用修正版替换原参考图')
-            plan_id=self._continuous_internal_version(cid,result['versionId'])
-            from .workflow import binding_candidate
-            if candidate:=binding_candidate.get():
-                candidate['version']=plan_id
-            else:
-                self._continuous_adopt(cid,'plan',plan_id)
+        from . import referenceops
+        self._continuous_checkpoint(cid)
+        with transaction(self.db_path) as db:
+            def apply_replacements():
+                refs=self._plan_review_refs(db,eid,plan)
+                ops=[dict(action='replace',shots=refs[old]['shots'],**{'from':old,'to':new},
+                          purpose=refs[old]['role'],reason='按专家选图决定继承修正版用途')
+                     for old,new in changes.items() if old in refs and old!=new]
+                if ops:
+                    db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',
+                        (new_id(),cid,eid,'plan','expert_judgment',plan_id,'按专家选图决定替换实际引用',
+                         dumps(dict(recordKind='image_replacement',operations=ops,shotBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']})),self.clock()))
+                return dict(ok=True)
+            self._command(db,f'{cid}:image-reference-replacements:{plan_id}:'+sha256_bytes(canonical(changes)),
+                          'image_reference_replacements',[plan_id,changes],apply_replacements)
         for r in self.cast_matrix(eid)['rows']:
             for role,cell in r['cells'].items():
                 old=cell.get('assetVersionId')
@@ -836,12 +1067,6 @@ class ContinuousImages(ProgressExpert):
                     db.execute("""INSERT OR IGNORE INTO cast_opening(episode_id,sha256,segment_id)
                                   SELECT c.episode_id,?,c.segment_id FROM cast_opening c JOIN asset_version v ON v.sha256=c.sha256
                                   WHERE c.episode_id=? AND v.id=?""",(image['sha256'],eid,old))
-                source=db.execute("SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'",(eid,old)).fetchone()
-                if not source:continue
-                target=db.execute("SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'",(eid,new)).fetchone()
-                if target:raise Conflict('修正版已有独立的必用范围，需重新匹配')
-                db.execute('UPDATE image_choice SET asset_version_id=? WHERE id=?',(new,source['id']))
-                db.execute("UPDATE required_image_details SET details=json_set(details,'$.sha256',?,'$.fitness','not_tested') WHERE choice_id=?",(self.asset_version(new,db)['sha256'],source['id']))
 
     def _continuous_images(self,cid):
         value=self._continuous_checkpoint(cid);eid=value['episode_id']
@@ -855,6 +1080,13 @@ class ContinuousImages(ProgressExpert):
             self._continuous_cursor(cid,stage='asset_design')
             self._continuous_problem(cid,'按当前06报告补齐制作提醒回应：'+'；'.join(note_errors))
         self.initialize_asset_worksheet(eid,vid,f'{cid}:worksheet:{vid}')
+        rows=self.asset_worksheet(eid)['rows']
+        self._image_product_links(cid,eid,rows)
+        for need in rows:
+            try:self._image_catalog_reuse(cid,self._need(eid,need['need_key']))
+            except (OSError,Rejected) as exc:
+                self._continuous_problem(cid,'目录原图暂时无法取用：'+str(exc),
+                    blocks=[self._recovery_block('need:'+need['need_key'],'transient',role='image')])
         waiting={}; tried=set(); held=set()
         cursor=self._continuous_record(cid)['cursor']
         if cursor.get('autoScope') is not None:
@@ -913,10 +1145,10 @@ class ContinuousImages(ProgressExpert):
             stopped=[]
             for n in pending:
                 text=self._image_state(cid,n['need_key']).get('directorText') or waiting[n['need_key']]['reason']
-                stopped.append(dict(**{k:waiting[n['need_key']].get(k) for k in ('kind','provider','role','batchIds','resetsAt')},key=n['need_key'],title=n['title'],reason=text,candidates=self._image_state(cid,n['need_key']).get('rankedCandidates') or list(n.get('candidates') or [])))
+                stopped.append(dict(**{k:waiting[n['need_key']].get(k) for k in ('kind','provider','role','batchIds','resetsAt','model','effort') if k in waiting[n['need_key']]},key=n['need_key'],title=n['title'],reason=text,candidates=self._image_state(cid,n['need_key']).get('rankedCandidates') or list(n.get('candidates') or [])))
             self._continuous_cursor(cid,stoppedNeeds=stopped)
             reasons=[f"{x['title']}：{x['reason']}" for x in stopped]
-            blocks=[self._recovery_block('need:'+n['key'],**{k:n.get(k) for k in ('kind','provider','role','batchIds','resetsAt')}) for n in stopped if n.get('kind')]
+            blocks=[self._recovery_block('need:'+n['key'],**{k:n.get(k) for k in ('kind','provider','role','batchIds','resetsAt','model','effort') if k in n}) for n in stopped if n.get('kind')]
             self._continuous_problem(cid,'；'.join(dict.fromkeys(reasons)),blocks=blocks)
 
     def _material_bottleneck(self,cid,need,wait):
@@ -1010,7 +1242,10 @@ class ContinuousImages(ProgressExpert):
                 self._continuous_cursor(cid,lockSupplements=[*supplemented,lock['id']])
                 return self._continuous_images(cid)
         with connect(self.db_path) as db:
-            unfinished=db.execute("SELECT r.id,r.batch_id FROM image_request r JOIN image_batch b ON b.id=r.batch_id WHERE b.episode_id=? AND b.state!='cancelled' AND r.state IN ('pending','submitted','unknown') LIMIT 1",(eid,)).fetchone()
+            unfinished=db.execute("""SELECT r.id,r.batch_id FROM image_request r JOIN image_batch b ON b.id=r.batch_id
+                WHERE b.episode_id=? AND b.state!='cancelled' AND r.state IN ('pending','submitted','unknown')
+                AND NOT EXISTS (SELECT 1 FROM image_request replacement WHERE replacement.replaces_id=r.id)
+                LIMIT 1""",(eid,)).fetchone()
         if unfinished:self._continuous_problem(cid,'仍有进行中或待核对的图片请求：'+unfinished[0],blocks=[self._recovery_block('run:assets:image','image_wait',role='image',batchIds=[unfinished[1]])])
         unconfirmed=[r for r in self.cast_matrix(eid)['roleStates'] if not r['confirmed'] and not r.get('textOnly')]
         if unconfirmed:self._continuous_problem(cid,'角色状态尚未完成对图：'+'、'.join(r['role']+'/'+r['stateId'] for r in unconfirmed))

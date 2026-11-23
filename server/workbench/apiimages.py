@@ -12,7 +12,9 @@ import httpx
 from .errors import Rejected
 from .images import ImageOutcome, TRANSPORT_FAILURE, image_size
 from .storage import canonical, write_atomic
-from .executors.cli import local_proxy_env
+from .local_credentials import LocalCredentials
+from .providers import OPENAI_BASE, provider_key
+from .db import connect
 
 
 
@@ -51,7 +53,8 @@ class OpenAIImageAPIProvider:
 
     def __init__(self, root, credential_path=None, transport=None):
         self.root = Path(root)
-        self.credential_path = Path(credential_path or Path.home() / "Documents/自媒体 2/tools/openai-image-mcp/.env.local")
+        self.credential_path = Path(credential_path) if credential_path else None
+        self.credentials = LocalCredentials(self.root.parent)
         self.transport = transport
         self.condition = threading.Condition()
         self.active = 0
@@ -62,12 +65,20 @@ class OpenAIImageAPIProvider:
 
     def _credentials(self):
         names = ("OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
-        config = {key: os.environ.get(key, "").strip() for key in names}
-        # Match the existing MCP configuration precedence without copying its secrets.
-        if self.credential_path.is_file():
+        config = {key: (self.credentials.get(key) or os.environ.get(key, "")).strip() for key in names}
+        # A single official chat connection may also supply the image key.
+        db_path = self.root.parent / "workbench.sqlite"
+        if not config["OPENAI_API_KEY"] and db_path.is_file():
+            with connect(db_path) as db:
+                official = db.execute("SELECT * FROM api_provider WHERE base_url=? AND auth='bearer' LIMIT 2",
+                                      (OPENAI_BASE,)).fetchall()
+            if len(official) == 1:
+                config["OPENAI_API_KEY"] = provider_key(official[0], self.credentials) or ""
+        # Explicit legacy configuration is a fallback for existing callers.
+        if self.credential_path and self.credential_path.is_file():
             for line in self.credential_path.read_text().splitlines():
                 key, sep, value = line.strip().partition("=")
-                if sep and key.strip() in names:
+                if sep and key.strip() in names and not config[key.strip()]:
                     config[key.strip()] = value.strip().strip("\"'")
         return config
 
@@ -120,8 +131,6 @@ class OpenAIImageAPIProvider:
                 return ImageOutcome("succeeded", provider_request_id=receipt.get("providerRequestId"),
                                     error="中间图片已按保留规则清理，原请求已完成")
             return ImageOutcome("succeeded", data, receipt.get("providerRequestId"))
-        if receipt["state"] == "unknown" and receipt.get("error") == "API 连接中断或超时，请核对原请求":
-            return ImageOutcome("failed", provider_request_id=receipt.get("providerRequestId"), error=TRANSPORT_FAILURE)
         return ImageOutcome(receipt["state"], provider_request_id=receipt.get("providerRequestId"),
                             error=receipt.get("error", "请求结果待核对"))
 
@@ -131,6 +140,22 @@ class OpenAIImageAPIProvider:
                 return self._submit(req)
         except SlotTimeout as exc:
             return ImageOutcome('failed',error=str(exc))
+
+    def cannot_retrieve(self, request_id):
+        """Only terminal local failures of the direct Images API can be replaced.
+
+        This says nothing about remote execution or billing. A future background
+        receipt must keep querying its original response instead.
+        """
+        job = self._job(request_id)
+        try:
+            receipt = json.loads((job / 'receipt.json').read_text())
+        except (OSError, ValueError):
+            return False
+        return (receipt.get('state') == 'unknown' and bool(receipt.get('error'))
+                and not receipt.get('responseId') and not receipt.get('background')
+                and not (job / 'result.png').is_file()
+                and not (job / 'stored-result.json').is_file())
 
     def _submit(self, req):
         config = self._credentials()
@@ -160,8 +185,7 @@ class OpenAIImageAPIProvider:
                                            "image/png" if png else "image/jpeg")))
             if req["operation"] == "edit" and not inputs:
                 raise ValueError("编辑图片需要参考图")
-            proxy = local_proxy_env().get("HTTPS_PROXY") if self.transport is None else None
-            with httpx.Client(timeout=600, transport=self.transport, proxy=proxy) as client:
+            with httpx.Client(timeout=600, transport=self.transport) as client:
                 url = "https://api.openai.com/v1/images/" + ("edits" if inputs else "generations")
                 sent = True
                 response = client.post(url, headers=headers, data=payload, files=inputs) if inputs else client.post(url, headers=headers, json=payload)
@@ -176,8 +200,10 @@ class OpenAIImageAPIProvider:
                     raise ValueError("返回图片无法解码")
                 write_atomic(job / "result.png", data)
                 outcome = ImageOutcome("succeeded", data, request_id)
-        except httpx.TransportError:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             outcome = ImageOutcome("failed", provider_request_id=request_id, error=TRANSPORT_FAILURE)
+        except httpx.TransportError:
+            outcome = ImageOutcome("unknown", provider_request_id=request_id, error="API 连接中断或超时，请核对原请求")
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             outcome = ImageOutcome("unknown" if sent else "failed", provider_request_id=request_id,
                                    error="API 返回结果无法读取" if sent else "图片输入无法读取，未发送请求")

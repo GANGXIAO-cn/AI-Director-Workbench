@@ -292,4 +292,5 @@ def test_releasing_optional_art_preserves_other_shot_bindings(tmp_path):
                            wb._continuous_image_rule(eid, vid))
     rule = wb._continuous_image_rule(eid, vid)
     assert rule['shotIds'] == ['S01'] and rule['targetSegments'] == ['G01']
-    assert set(rule['autoBindings']) == {'scene'}
+    assert {k for k,v in rule['autoBindings'].items() if not v.get('inactive')} == {'scene'}
+    assert rule['autoBindings']['worksheet']['inactive']

@@ -130,7 +130,7 @@ class PromptRepairs:
                         cited=set()
                         for e in evidence:
                             sid=e.get('segmentId');quote=e.get('quote')
-                            if sid not in ids or not isinstance(quote,str) or not quote.strip() or quote not in segments.get(sid,{}).get('txt',''):errors.append(key+' 引文不属于对应段正文')
+                            if sid not in ids or not isinstance(quote,str) or not quote.strip() or not pn.contains_quote(segments.get(sid,{}).get('txt',''),quote):errors.append(key+' 引文不属于对应段正文')
                             else:cited.add(sid)
                         if cited!=set(ids):errors.append(key+' 每个落实段须提供正文证据')
                     elif mode=='revise_segments':

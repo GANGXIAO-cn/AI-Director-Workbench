@@ -568,8 +568,9 @@ class ProjectOpsMixin(HistoryMixin):
         self.register_api_executors()
         owner = getattr(self, 'parent', self)
         for api in owner.api_providers():
-            models = [dict(id=m['id'], label=m['id'], efforts=[None], status='pending', source=api['name']) for m in api['models']]
-            catalog['api:'+api['id']] = dict(label=api['name'], models=models, effortFlag='reasoning_effort')
+            models = [dict(id=m['id'], label=m['id'], efforts=[None, *(c[7:] for c in m['categories'] if c.startswith('effort:'))],
+                           status='pending', source=api['name']) for m in api['models'] + api['customModels']]
+            catalog['api:'+api['id']] = dict(label=api['name'], models=models, effortFlag='reasoning_effort', binding=api['binding'])
         if isinstance(self.executors.get("claude"), ClaudeExecutor):
             catalog["claude"] = dict(catalog["claude"], models=[catalog["claude"]["models"][0]])
         for provider in ("claude","antigravity"):
@@ -581,8 +582,81 @@ class ProjectOpsMixin(HistoryMixin):
                 catalog[provider] = dict(catalog[provider],models=snapshot["models"],fetchedAt=snapshot["checkedAt"])
         return catalog
 
-    def model_catalog(self):
-        text = {k:dict(v,connection=self.executor_connection(k)) for k,v in self._text_catalog().items() if k in self.executors and k!='claude'}
+    def _role_model_ids(self, db, provider, binding=None):
+        key = 'role-models:' + provider + (':' + binding if binding else '')
+        record = db.execute("SELECT value FROM app_setting WHERE key=?", (key,)).fetchone()
+        return key, json.loads(record[0]) if record else []
+
+    def _initialize_role_models(self, db):
+        if db.execute("SELECT 1 FROM app_setting WHERE key='role-models:initialized'").fetchone():
+            return
+        defaults = self.get_setting('executor-defaults', {})
+        enabled = {}
+        for provider in ('codex', 'antigravity'):
+            enabled[provider] = [self.get_setting('connection:'+provider, {}).get('model')]
+        for pid, binding, models, labels in db.execute("SELECT id,binding,models,labels FROM api_provider"):
+            provider = 'api:' + pid
+            categories = json.loads(labels)
+            enabled[provider+':'+binding] = [m for m in json.loads(models) if 'language' in categories.get(m,())]
+            enabled[provider+':'+binding].extend(slot['model'] for slot in defaults.values()
+                                                if slot.get('provider') == provider and slot.get('model'))
+        for slot in defaults.values():
+            if slot.get('provider') in ('codex','antigravity'):
+                enabled[slot['provider']].append(slot.get('model'))
+        db.executemany("INSERT OR IGNORE INTO app_setting VALUES(?,?)",
+                       [('role-models:'+key,dumps(list(dict.fromkeys(ids)))) for key,ids in enabled.items()])
+        db.execute("INSERT INTO app_setting VALUES('role-models:initialized','true')")
+
+    def set_role_model_enabled(self, provider, model, enabled, binding=None):
+        if getattr(self, 'parent', None):
+            raise Rejected('请在主工作台的「我的模型服务」设置可选型号')
+        if provider=='claude' or type(enabled) is not bool:
+            raise Rejected('请选择有效的模型服务')
+        self.validate_selection(provider, model, None)
+        with transaction(self.db_path) as db:
+            current = row(db,"SELECT binding FROM api_provider WHERE id=?",provider[4:])["binding"] if provider.startswith('api:') else None
+            if current != binding:
+                raise Conflict('连接已更新，请刷新型号目录')
+            key, ids = self._role_model_ids(db, provider, binding)
+            selected = [item for item in ids if item != model]
+            if enabled:
+                selected.append(model)
+            db.execute("INSERT INTO app_setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (key, dumps(selected)))
+        return {'enabled':enabled}
+
+    def check_role_models(self, slots):
+        owner = getattr(self, 'parent', self)
+        with connect(owner.db_path) as db:
+            for slot in slots:
+                if not isinstance(slot, dict) or not isinstance(slot.get('provider'), str):
+                    raise Rejected('请选择已启用的型号')
+                provider = slot['provider']
+                binding = None
+                if provider.startswith('api:'):
+                    record = db.execute("SELECT binding FROM api_provider WHERE id=?", (provider[4:],)).fetchone()
+                    if record:
+                        binding = record[0]
+                _, enabled = self._role_model_ids(db, provider, binding)
+                if provider not in self.executors or slot.get('model') not in enabled:
+                    raise Rejected('该型号未在「我的模型服务」启用，请重新选择或先启用型号')
+
+    def model_catalog(self, management=False):
+        text = {}
+        owner = getattr(self, 'parent', self)
+        with connect(owner.db_path) as db:
+            for provider, catalog in self._text_catalog().items():
+                if provider not in self.executors or provider=='claude':
+                    continue
+                settings = self.executor_connection(provider)
+                _, ids = owner._role_model_ids(db, provider, catalog.get('binding'))
+                models = {m['id']:m for m in catalog['models']}
+                for model in ids:
+                    if model not in models:
+                        models[model] = dict(id=model, label=model, efforts=[None], status='pending', source='已配置型号')
+                choices = [dict(m,enabled=m['id'] in ids) for m in models.values() if management or m['id'] in ids]
+                if choices or management:
+                    text[provider] = dict(catalog,models=choices,connection=settings)
         return dict(text=text,
                     image=self.image_providers(),quotaRetryPolicy=self.get_setting("quota_retry_policy", "manual_cli"))
 
@@ -889,8 +963,10 @@ class ProjectOpsMixin(HistoryMixin):
                                   title=f"{s['display_code']} · {segs} {s['label']}待确认", action="去确认空间"))
             for b in db.execute("SELECT b.*, e.display_code FROM image_batch b JOIN active_episodes e ON e.id=b.episode_id WHERE "
                                 "e.project_id=? AND b.state='pending_reconcile'", (project_id,)):
+                names = [r[0] for r in db.execute('SELECT DISTINCT n.title FROM asset_need n JOIN asset_need_request nr ON nr.need_id=n.id '
+                                                'JOIN image_request r ON r.id=nr.request_id WHERE r.batch_id=?', (b['id'],))]
                 todos.append(dict(kind="reconcile", episodeId=b["episode_id"], objectId=b["id"],
-                                  title=f"{b['display_code']} 图像请求结果待核对", action="查原批次"))
+                                  title=f"{b['display_code']} {'、'.join(names) or '图片'} · 请求结果待核对", action="查原批次"))
         # 实测 124：连续制作停下或等你选择的集也列入待办，与侧栏“需要你处理”一致。
         for item in self.attention_episodes():
             if item["projectId"] != project_id:
@@ -902,7 +978,7 @@ class ProjectOpsMixin(HistoryMixin):
 
     def activity_log(self, project_id=None, offset=0, limit=40):
         with connect(self.db_path) as db:
-            return activity.page(db,project_id,offset,limit)
+            return activity.page(db,self.store.run_dir,project_id,offset,limit)
 
     def task_records(self, project_id=None, episode_id=None, stage=None, state=None):
         sql = ("SELECT t.*, e.display_code FROM task t JOIN episode e ON e.id=t.episode_id WHERE 1=1"

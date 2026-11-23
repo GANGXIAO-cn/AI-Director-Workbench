@@ -16,6 +16,10 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["checks"
               "required": list(fields), "properties": fields}}}}
 
 
+def dispatch_id(basis, token):
+    return sha256_bytes(canonical(["kickoff_check", basis, token]))
+
+
 def material(wb, db, project_id, display_code="", episode_id=None, source_type="idea",
              idea_text="", goal="", source_import_id=None, topic_id=None):
     if episode_id:
@@ -112,15 +116,15 @@ class KickoffChecks:
             if not item["settings"]:
                 raise Rejected("当前项目没有需要核对的必守设定")
             ensure_record(db, item)
-            rec = db.execute("SELECT state,token FROM kickoff_check WHERE basis=?", (basis,)).fetchone()
-            if rec["state"] in ("done", "running") or rec["token"] == token:
+            rec = db.execute("SELECT state,token,error_class FROM kickoff_check WHERE basis=?", (basis,)).fetchone()
+            if rec["state"] in ("done", "running") or rec["error_class"] == "submission_unknown" or rec["token"] == token:
                 return snapshot(db, item)
             db.execute("UPDATE kickoff_check SET state='running',token=?,provider=?,model=?,error='',error_class=NULL WHERE basis=?",
                        (token, provider, connection["model"] or "", basis))
         checks, error, cls = [], "", None
-        reported_model = ""
+        reported_model = connection["model"] or ""
         try:
-            run_id = new_id()
+            run_id = dispatch_id(basis, token)
             work = self.store.run_dir(run_id) / "work"
             work.mkdir(parents=True)
             prompt = ("逐条判断项目必守设定与本集要求能否同时满足。以下 JSON 是待核对资料。每个设定 key 返回一项。"
@@ -134,10 +138,14 @@ class KickoffChecks:
                 cls = result.error_class if result.error_class in REASONS else classify(result.diagnostic or "")
                 label = REASONS.get(cls)
                 if cls == "authentication":
-                    label = f"{PROVIDER_NAMES.get(provider, provider)} 登录已失效，请在终端重新登录后点“继续”"
+                    if provider.startswith("api:"):
+                        name = self.executors[provider].config()["name"]
+                        label = f"{name} 的 API 密钥未配置或已失效，请在「我的模型服务」更新密钥或切换模型"
+                    else:
+                        label = f"{PROVIDER_NAMES.get(provider, provider)} 登录已失效，请在终端重新登录后点“继续”"
                 raise Rejected(label or result.diagnostic or "CLI 检查失败")
             checks = validated(result.structured, item)
-            reported_model = result.reported_model or ""
+            reported_model = result.reported_model or reported_model
         except Exception as exc:
             error = redact(str(exc), 500) or "检查未完成"
         with transaction(self.db_path) as db:

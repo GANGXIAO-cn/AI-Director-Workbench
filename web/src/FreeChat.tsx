@@ -1,4 +1,4 @@
-import { ModelPick } from "./Project";
+import { ModelPick, useChatModelSave } from "./Project";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ModelReply } from "./ModelReply";
 import { useEffect, useRef, useState } from "react";
@@ -10,7 +10,7 @@ type Turn = {id:string;text:string;reply:string|null;status:string;reason:string
   methods:string[];sources:{role:string;name:string;sha256:string}[]};
 type Transcript = {threads:{id:string;title:string}[];turns:Turn[]};
 type Method = {id:string;title:string;versions:{id:string;number:number}[]};
-type Options = {assets:{id:string;name:string;version_no:number}[];providers:string[];canvases:{id:string;display_code:string;revision:number}[]};
+type Options = {selection?:{provider:string;model:string|null;effort:string|null};assets:{id:string;name:string;version_no:number}[];providers:string[];canvases:{id:string;display_code:string;revision:number}[]};
 const states:Record<string,string> = {queued:"排队中",running:"等待执行器回复",succeeded:"已回复",failed:"失败",waiting_quota:"等待额度",stopped:"已停止"};
 
 export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
@@ -21,6 +21,7 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
   const methods = library.data?.methods ?? [];
   const [chosen,setChosen] = useState<string[]|null>(null);
   const modelCatalog=useQuery<any>("model_catalog");
+  const modelSave=useChatModelSave(pid,"free_chat");
   const [chosenModel,setSelection]=useState<{model:string|null;effort:string|null}|null>(null);
   const [provider,setProvider] = useState("");
   const [selectedImages,setImages] = useState<string[]|null>(null);
@@ -40,9 +41,9 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
   const submission = useRef<{payload:string;id:string}|null>(null);
   const turns = transcript.data?.turns ?? [];
   const last = turns.at(-1);
-  const selection = chosenModel ?? {model:last?.model??null,effort:last?.effort??null};
+  const selection = chosenModel ?? options.data?.selection ?? {model:last?.model??null,effort:last?.effort??null};
   const selected = chosen ?? last?.methods ?? [];
-  const executor = provider || last?.provider || (options.data?.providers.includes("codex")?"codex":options.data?.providers[0]) || "";
+  const executor = provider || options.data?.selection?.provider || last?.provider || (options.data?.providers.includes("codex")?"codex":options.data?.providers[0]) || "";
   const pending = last?.status==="queued" || last?.status==="running";
   const canvases = options.data?.canvases ?? [];
   const stream=useRef<HTMLDivElement>(null),follow=useRef(true);
@@ -53,9 +54,10 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
     setChosen(version?[...next,version]:next);
   }
   async function send() {
+    await modelSave.flush();
     follow.current=true;
     const chosenCanvas = canvases.find(c=>c.id===canvas);
-    const payload = {project_id:pid,thread_id:thread,previous:last?.id,text,provider:executor,...selection,
+    const payload = {project_id:pid,thread_id:thread,previous:last?.id,text,model:selection.model,effort:selection.effort,provider:executor,
       images,methods:selected,canvas:chosenCanvas?.id,canvas_revision:chosenCanvas?.revision};
     const serialized = JSON.stringify(payload);
     if (submission.current?.payload !== serialized) submission.current = {payload:serialized,id:commandId()};
@@ -74,7 +76,8 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
     setNotice("已选用上传的 R"+result.number+" 版");
   }
   async function control(name:string,t:Turn) {
-    try {await cmd(name,{project_id:pid,turn_id:t.id,expected_attempt:t.attempt});} finally {await transcript.reload();}
+    await modelSave.flush();
+    try {await cmd(name,{project_id:pid,turn_id:t.id,expected_attempt:t.attempt,...(name==="retry_free_chat"?{model:selection.model,effort:selection.effort,provider:executor}:{})});} finally {await transcript.reload();}
   }
   return <section className="free-chat"><div className="spread"><h1>自由对话</h1><span className="muted small">项目对话</span></div>
     <div className="free-stream" ref={stream} onScroll={e=>{const el=e.currentTarget;follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<60;}} role="log" aria-label="自由对话消息">{turns.map(t=><article className="free-turn" key={t.id}><div className="msg user chat-prose">{t.text}</div><div className="free-reply" data-chat-kind={["failed","waiting_quota","stopped"].includes(t.status)?"action":["queued","running"].includes(t.status)?"progress":undefined}>
@@ -92,7 +95,7 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
     <div className="free-composer"><details className="free-tools"><summary>更多工具</summary><div className="row">
     <select aria-label="历史自由对话" value={thread||""} onChange={e=>route.go("#/p/"+pid+"/free"+(e.target.value?"/"+e.target.value:""))}>
       <option value="">新对话</option>{transcript.data?.threads.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}</select>
-    {thread && <a className="btn" href={"#/p/"+pid+"/free"}>新对话</a>}</div><ModelPick label="本次执行器" catalog={modelCatalog.data} provider={executor} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:modelCatalog.data?.text[p]?.models[0]?.id??null,effort:null});}}/>
+    {thread && <a className="btn" href={"#/p/"+pid+"/free"}>新对话</a>}</div><ModelPick onCommit={modelSave.commit} label="本次执行器" catalog={modelCatalog.data} provider={executor} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:null,effort:null});}}/>
       <details><summary>创作技能（{selected.length}）</summary>{methods.map(m=><label key={m.id}>{m.title} <select aria-label={m.title+"对话版本"}
         value={selected.find(v=>m.versions.some(r=>r.id===v))||""} onChange={e=>choose(m,e.target.value)}><option value="">不使用</option>
         {m.versions.map(v=><option key={v.id} value={v.id}>R{v.number}</option>)}</select></label>)}
@@ -108,6 +111,6 @@ export function FreeChat({pid,thread}:{pid:string;thread?:string}) {
       {canvases.length>0 && <label>引用画布 <select value={canvas} onChange={e=>setCanvas(e.target.value)}><option value="">不附画布</option>{canvases.map(c=><option key={c.id} value={c.id}>{c.display_code} · R{c.revision}</option>)}</select></label>}
       </details><textarea disabled={action.busy} aria-label="对话内容" placeholder="聊一个灵感，或贴一段需要修改的文字" value={text} onChange={e=>{setText(e.target.value);sessionStorage.setItem(draftKey,e.target.value);}}/>
       <button className="btn primary" disabled={!text.trim()||!executor||pending||action.busy||!transcript.data||!options.data} onClick={()=>action.run(async()=>{try {await send();} catch(e){await Promise.all([transcript.reload(),options.reload()]);throw e;}})}>发送</button>
-    </div>{notice && <p role="status">{notice}</p>}<ErrorLine error={action.error}/>{[transcript.error,library.error,options.error].filter(Boolean).map(e=><p className="error" key={e}>{e}</p>)}
+    </div>{notice && <p role="status">{notice}</p>}<ErrorLine error={action.error || modelSave.error}/>{[transcript.error,library.error,options.error].filter(Boolean).map(e=><p className="error" key={e}>{e}</p>)}
   </section>;
 }

@@ -1,4 +1,4 @@
-import { ModelPick } from "./Project";
+import { ModelPick, useChatModelSave } from "./Project";
 import { useState } from "react";
 import { ResourceBrowser, type Excerpt } from "./Resources";
 import { cmd } from "./api";
@@ -22,7 +22,7 @@ export function ResearchReference({reference,replace,clear}:{reference:Excerpt;r
 }
 
 export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePicker=false,onOriginal,onPick,referenceDraft}:{referenceDraft?:ReferenceDraft;projectId:string;poolChanged:()=>Promise<void>;initialBrowse?:boolean;hidePicker?:boolean;onOriginal?:(part:Excerpt)=>Promise<void>;onPick?:(topic:{id:string;code:string;title?:string;premise:string;runtime?:TopicRuntime})=>void}) {
-  const records=useQuery<{providers:string[];runs:Run[]}>("topic_researches",{project_id:projectId});
+  const records=useQuery<{selection?:{provider:string;model:string|null;effort:string|null};providers:string[];runs:Run[]}>("topic_researches",{project_id:projectId});
   const [browsing,setBrowsing]=useState(initialBrowse);
   const [localReference,setLocalReference]=useState<Excerpt|null>(null);
   const reference=referenceDraft ? referenceDraft.value : localReference;
@@ -31,14 +31,16 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
   const [countChoice,setCountChoice]=useState("");
   const [customCount,setCustomCount]=useState("");
   const modelCatalog=useQuery<any>("model_catalog");
-  const [selection,setSelection]=useState<{model:string|null;effort:string|null}>({model:null,effort:null});
+  const modelSave=useChatModelSave(projectId,"topic_research");
+  const [chosenModel,setSelection]=useState<{model:string|null;effort:string|null}|null>(null);
+  const selection=chosenModel ?? records.data?.selection ?? {model:null,effort:null};
   const [provider,setProvider]=useState("");
   const [codes,setCodes]=useState<Record<string,string>>({});
   const [selected,setSelected]=useState("");
   const runs=records.data?.runs ?? [];
   const run=runs.find(item=>item.id===selected) ;
   const providers=(records.data?.providers ?? []).filter(name=>name!=="claude");
-  const executor=providers.includes(provider) ? provider : providers[0] || "";
+  const executor=providers.includes(provider) ? provider : records.data?.selection?.provider || providers[0] || "";
   const send=useDirectorCommand();
   const action=useAction();
   const pending=(r:Run)=>["queued","running"].includes(r.status);
@@ -55,11 +57,12 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
       {[1,2,3,4,5,6,8,10].map(n=><option key={n} value={n}>{n} 个</option>)}
       <option value="custom">自定义</option></select></label>
       {countChoice==="custom" && <label>自定义数量 <input type="number" min="1" step="1" value={customCount} onChange={e=>setCustomCount(e.target.value)}/></label>}
-      <ModelPick label="使用的 AI" catalog={modelCatalog.data} provider={executor} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:modelCatalog.data?.text[p]?.models[0]?.id??null,effort:null});}}/>
+      <ModelPick onCommit={modelSave.commit} label="使用的 AI" catalog={modelCatalog.data} provider={executor} sel={selection} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:null,effort:null});}}/>
       <button className="btn primary" disabled={action.busy || !executor} onClick={()=>action.run(async()=>{
         const count=countChoice ? Number(countChoice==="custom" ? customCount : countChoice) : undefined;
         if (count!==undefined && (!Number.isSafeInteger(count) || count<1)) throw new Error("选题数量须为正整数");
-        const result=await send("start_topic_research",{project_id:projectId,candidate_count:count,direction:direction.trim() || (reference ? "根据所选原文片段和项目设定提出备选题，说明借鉴之处。若片段只有书目信息，请说明依据不足。" : "结合项目已有资料，自主提出不同的选题供我挑选，逐题推荐合适的篇幅和成片时长。"),provider:executor,...selection,...(reference?{reference:{path:reference.path,sha256:reference.sha256,offset:reference.offset,spanLength:Array.from(reference.text).length,reason:reference.reason}}:{})},[]);
+        await modelSave.flush();
+        const result=await send("start_topic_research",{project_id:projectId,candidate_count:count,direction:direction.trim() || (reference ? "根据所选原文片段和项目设定提出备选题，说明借鉴之处。若片段只有书目信息，请说明依据不足。" : "结合项目已有资料，自主提出不同的选题供我挑选，逐题推荐合适的篇幅和成片时长。"),model:selection.model,effort:selection.effort,provider:executor,...(reference?{reference:{path:reference.path,sha256:reference.sha256,offset:reference.offset,spanLength:Array.from(reference.text).length,reason:reference.reason}}:{})},[]);
         setSelected(result.turnId);setDirection("");await records.reload();
       })}>{reference?"参考这段内容想新题":"生成选题"}</button></div>
     {runs.length>0&&<label className="topic-history">历史研究 <select value={selected} onChange={e=>setSelected(e.target.value)}>
@@ -67,7 +70,8 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
     {run&&<><div className="msg user">{run.text}</div>
       <span role="status" className="research-status" data-chat-kind={pending(run)?"progress":run.status==="succeeded"?"status":"action"}>{states[run.status]}{run.status==="succeeded" && ` · ${run.candidates.length} 个选题`}</span>{run.reason && <p className="error">{run.reason.includes("引用")?"这次生成的选题引用了无法核对的资料，请重新研究。":run.reason}</p>}
       {run.status!=="succeeded" && <button className="btn" disabled={action.busy} onClick={()=>action.run(async()=>{
-        const result=await cmd(pending(run) ? "stop_free_chat" : "retry_free_chat",{project_id:projectId,turn_id:run.id,expected_attempt:run.attempt});if(result.turnId)setSelected(result.turnId);
+        await modelSave.flush();
+        const result=await cmd(pending(run) ? "stop_free_chat" : "retry_free_chat",{project_id:projectId,turn_id:run.id,expected_attempt:run.attempt,...(pending(run)?{}:{model:selection.model,effort:selection.effort,provider:executor})});if(result.turnId)setSelected(result.turnId);
         await records.reload();
       })}>{pending(run) ? "停止研究" : "重新研究"}</button>}
       {run.candidates.map((card,index)=>{
@@ -83,6 +87,6 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
               onPick?.({id:saved.topicId,code:saved.code,title:card.title,premise:card.premise,runtime:card.runtime});
             })}>{onPick?"保存并选用":"保存到选题池"}</button></div>}</article>;
       })}</>}
-      <ErrorLine error={action.error}/>{records.error && <p className="error">{records.error}</p>}
+      <ErrorLine error={action.error || modelSave.error}/>{records.error && <p className="error">{records.error}</p>}
   </section>;
 }

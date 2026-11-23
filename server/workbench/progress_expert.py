@@ -55,7 +55,8 @@ class ProgressExpert:
     def episode_expert(self, episode_id):
         with connect(self.db_path) as db:
             rec = db.execute('SELECT executor_plan FROM kickoff WHERE episode_id=?', (episode_id,)).fetchone()
-        plan = json.loads(rec[0]) if rec else {}
+            from .filmroles import saved_roles
+            plan = json.loads(rec[0]) if rec else saved_roles(db, episode_id)
         return self.active_selection(plan.get('expert') or self.executor_defaults()['expert'])
 
     def save_episode_expert(self, episode_id, provider, model=None, effort=None, command_id=None):

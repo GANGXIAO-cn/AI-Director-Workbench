@@ -1,3 +1,4 @@
+import {RoleModelSelect} from "./RoleModelSelect";
 import {SharedFilmProgress} from "./VideoProduction";
 import { ContinuousStatus, ContinuousChoice } from "./Continuous";
 import { StressReviewChat } from "./StressReviewChat";
@@ -15,7 +16,7 @@ import { useEffect, useLayoutEffect, useImperativeHandle, useRef, useState } fro
 import type { Ref } from "react";
 import { addDirectorFiles, clipboardFiles, DirectorFiles, useDirectorCommand } from "./DirectorFiles";
 import { cmd, q } from "./api";
-import { ErrorLine, PRODUCTION_STEPS, PROVIDER_LABEL, pickable, STAGES, Tag, rno, useAction, usePoll, useQuery } from "./ui";
+import { ErrorLine, PRODUCTION_STEPS, PROVIDER_LABEL, STAGES, Tag, executorStatusText, rno, useAction, usePoll, useQuery } from "./ui";
 
 export type Selection = { label: string; data: Record<string, any> } | null;
 
@@ -125,8 +126,9 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
     if (!art) throw new Error("本阶段还没有成果，请先试写");
     if(task?.state==="clarifying" && !files.length){await cmd("answer_clarification",{task_id:task.id,answer:text});setText("");await reload();return;}
     const options = {auto_dialogue:true,discussion_only:!!view.skippedStages[chatStage],workspace_revision:art.revision,base_version_id:basis ?? undefined,selection:sel?.data ?? null};
-    const connection = catalog.data?.text?.[plan.create.provider]?.connection;
-    if (!connection) throw new Error("请先刷新执行器连接");
+    const source = catalog.data?.text?.[plan.create.provider];
+    if (!source?.models.some((m:any)=>m.id===(plan.create.model??null))) throw new Error("请在创作角色中选择「我的模型服务」已启用的型号");
+    const connection = source.connection;
     const nextExecutor = {...plan.create,connectionRevision:connection.revision};
     if (open) {
       await submit("post_message", {task_id:task.id, text, create_executor:nextExecutor, ...options},files);
@@ -206,9 +208,8 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
           <div key={r.id} className="mcard focus" data-chat-kind="action">
             <div className="small"><Tag tone="amber">等待额度</Tag> {PROVIDER_LABEL[r.provider]} 额度用尽{r.quota_resets_at ? `，预计 ${r.quota_resets_at} 恢复` : ""}。不会自动切换。</div>
             <div className="row" style={{ marginTop: 8 }}>
-              <button className="btn" disabled={act.busy} onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>等待后重试</button>
-              {catalog.data?.quotaRetryPolicy === "manual_cli" && pickable(Object.keys(catalog.data.text)).filter(p => p !== r.provider).map((p) => (
-                <button key={p} className="btn" disabled={act.busy} onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id, provider: p }); reload(); })}>换 {PROVIDER_LABEL[p]}</button>))}
+              <button className="btn" disabled={act.busy} onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>按当前角色设置重试</button>
+
             </div>
           </div>))}
         {runs.at(-1)?.canRetry && !expertRuns.has(runs.at(-1)?.id) && runs.at(-1)?.status==="stopped" && <div className="mcard" data-chat-kind="action">
@@ -219,9 +220,8 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
           <div key={r.id} className="mcard" data-chat-kind="action"><div className="small error">{runFailureText(r)}</div>
             {/* 实测 143：失败说人话，原始信息收进技术详情；可换执行器重试 */}
             <div className="row" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
-              <button className="btn" onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>重试</button>
-              {catalog.data?.text && pickable(Object.keys(catalog.data.text)).filter(p => p !== r.provider).map(p =>
-                <button key={p} className="btn" disabled={act.busy} onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id, provider: p }); reload(); })}>换 {PROVIDER_LABEL[p] ?? p} 重试</button>)}
+              <button className="btn" onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>按当前角色设置重试</button>
+
             </div>
             {r.diagnostic && <details><summary className="small muted">查看技术详情</summary><pre className="chat-prose">{r.diagnostic}</pre></details>}</div>))}
         {art?.stage === "story" && draftV && !draftV.gate.review && !live.length && (
@@ -291,7 +291,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
                 <small>{label}</small><span>{name}</span><i aria-hidden="true">⌄</i>
               </button>
               {modelMenu===role && <div className="executor-panel">
-                <StageExecutor role={role} slot={slot} catalog={catalog.data} refreshCatalog={catalog.reload} busy={act.busy}
+                <StageExecutor role={role} slot={slot} catalog={catalog.data} busy={act.busy}
                   onChange={value=>act.run(async()=>{
                     if(role==="expert"){await cmd("save_episode_expert",{episode_id:view.episode.id,...value});await expert.reload();}
                     else await cmd("save_stage_executor",{artifact_id:art.id,role,provider:value.provider,model:value.model??null,effort:value.effort??null});
@@ -463,35 +463,16 @@ function Message({ view, scenes, m, task, reload, art, closeHistory, revise }: {
   </>}</ModelReply>;
 }
 
-export function StageExecutor({role,slot,catalog,refreshCatalog,busy,onChange}: {
-  role:"create"|"review"|"expert"; slot:any; catalog:any; refreshCatalog:()=>Promise<void>; busy:boolean; onChange:(value:any)=>void
+export function StageExecutor({role,slot,catalog,busy,onChange}: {
+  role:"create"|"review"|"expert"; slot:any; catalog:any; busy:boolean; onChange:(value:any)=>void
 }) {
   const label=role==="create"?"创作":role==="expert"?"专家":"独审";
-  const models=catalog.text[slot.provider]?.models ?? [];
-  const needsCatalog=slot.provider==="claude" && !catalog.text.claude?.fetchedAt && !models.some((m:any)=>m.id);
-  const [modelError,setModelError]=useState("");
-  useEffect(()=>{
-    let active=true;
-    setModelError("");
-    if (needsCatalog) {
-      cmd("refresh_cli_models",{provider:"claude"}).then(()=>refreshCatalog()).catch(err=>{
-        if(active) setModelError(err instanceof Error ? err.message : "无法读取 Claude 型号");
-      });
-    }
-    return ()=>{active=false;};
-  },[needsCatalog,refreshCatalog]);
-  const efforts=models.find((m:any)=>m.id===(slot.model ?? null))?.efforts ?? [];
-  const identity=useQuery<any>("executor_identity",{provider:slot.provider});
+  const provider=slot.provider;
+  const identity=useQuery<any>("executor_identity",{provider});
   const status=identity.data;
-  return <fieldset className="col" disabled={busy}><legend>{label}</legend>
-    <select aria-label={label+"执行器"} value={slot.provider} onChange={e=>onChange({provider:e.target.value,model:catalog.text[e.target.value]?.models[0]?.id??null,effort:null})}>
-      {pickable(Object.keys(catalog.text),slot.provider).map(p=><option key={p} value={p}>{catalog.text[p]?.label??PROVIDER_LABEL[p]??p}</option>)}</select>
-    <select aria-label={label+"型号"} disabled={needsCatalog && !modelError} value={slot.model??""} onChange={e=>onChange({...slot,model:e.target.value||null,effort:null})}>
-      {models.map((m:any)=><option key={m.id??"default"} value={m.id??""}>{m.label}</option>)}</select>
-    {needsCatalog && <small role="status">{modelError || "正在读取 Claude Code 型号…"}</small>}
-    {efforts.some(Boolean) && <select aria-label={label+"推理强度"} value={slot.effort??""} onChange={e=>onChange({...slot,effort:e.target.value||null})}>
-      {efforts.map((v:any)=><option key={v??"default"} value={v??""}>{v??"默认强度"}</option>)}</select>}
-    <span className="tiny">{identity.error || (!status?"正在读取登录状态…":status.unavailable?"CLI 未找到":status.simulated?"模拟执行器":status.authenticated===false?"CLI 未登录":status.authenticated===true?(status.accountLabel??"本机账号")+" · 已登录":status.lastVerifiedAccount?status.lastVerifiedAccount+" · 上次验证已登录":"尚未验证登录")}</span>
-    {(modelError || identity.error || status?.unavailable || status?.authenticated===false) && <a className="link" href="#/sys/executors">打开连接设置</a>}
+  return <fieldset className="col" disabled={busy}>
+    <RoleModelSelect label={label} slot={slot} catalog={catalog} onChange={onChange}/>
+    <span className="tiny">{identity.error || executorStatusText(provider,status)}</span>
+    {(identity.error || status?.unavailable || status?.authenticated===false) && <a className="link" href={provider.startsWith("api:")?"#/sys/settings/providers":"#/sys/executors"}>打开连接设置</a>}
   </fieldset>;
 }

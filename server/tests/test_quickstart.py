@@ -166,6 +166,8 @@ def test_E_T1_F_T3_decision_migration_preserves_existing_receipts(tmp_path):
         assert db.execute("SELECT reason FROM ai_decision WHERE id='old'").fetchone()[0]=='保留旧记录'
         # 专家 AI 第 1 步起，ai_decision 的存档表改名为 ai_decision_before_progress_expert；旧记录仍须保留。
         assert db.execute('SELECT id FROM ai_decision_before_progress_expert').fetchone()[0]=='old'
+        lookup=db.execute("EXPLAIN QUERY PLAN SELECT id FROM ai_decision WHERE kind='expert_judgment' AND reverted_at IS NULL AND ref=?",('v',))
+        assert any('USING INDEX expert_ruling_version' in row[3] for row in lookup)
         db.execute("INSERT INTO ai_decision VALUES('new','c','e','story','choose_direction','B','新方向','{}',NULL,1)")
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
     assert len(list((tmp_path/'backups').glob('*.sqlite')))==1

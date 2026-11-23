@@ -1,6 +1,5 @@
 """Episode image preparation from an adopted script-level asset list."""
 import json
-import re
 
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, row
@@ -11,10 +10,8 @@ CATEGORIES = {"character":"identity", "identity":"identity", "scene":"scene", "l
 
 
 def asset_product_code(asset):
-    if asset.get('productCode'):
-        return asset['productCode']
-    codes = set(re.findall(r"\bproductCode\s*[:：=]\s*[\"']?([A-Za-z0-9_-]+)", str(asset.get('description', ''))))
-    return next(iter(codes)) if len(codes) == 1 else None
+    # Prose is not a catalog identity. Legacy associations are resolved by the expert.
+    return asset.get('productCode') or None
 
 
 def dependency_errors(assets):
@@ -43,10 +40,23 @@ def dependency_errors(assets):
 
 
 class WorksheetMixin:
+    def _worksheet_active(self,db,eid,continuous_id):
+        if continuous_id is None:return
+        run=row(db,'SELECT episode_id,state,pause_requested FROM continuous_run WHERE id=?',continuous_id)
+        if run['episode_id']!=eid or run['state']!='running' or run['pause_requested']:
+            raise Conflict('制作已暂停，图片结果保留为候选')
+
     def _sync_asset_needs(self, db, episode_id, version_id):
         version = row(db, "SELECT content FROM version WHERE id=?", version_id)
         assets = json.loads(version["content"])["assets"]
         errors = dependency_errors(assets)
+        ep = self._episode_in(db, episode_id)
+        _, catalog = self._project_resources(db, ep['project_id'], episode_id)
+        codes = {p['code'] for p in catalog['products']}
+        for item in assets:
+            code = asset_product_code(item)
+            if code is not None and (not isinstance(code, str) or code not in codes):
+                errors.append(item['id'] + ' 的商品编号不在本集目录中')
         if errors:
             raise Rejected("；".join(errors))
         existing = {r["need_key"]:r for r in db.execute("SELECT * FROM asset_need WHERE episode_id=?", (episode_id,))}
@@ -55,6 +65,7 @@ class WorksheetMixin:
             key = item["id"]
             old = existing.pop(key, None)
             prompt = item.get("imagePrompt") or ""
+            direct_product=bool(asset_product_code(item) and item['kind'] in ('prop','product'))
             title = item.get("title") or item.get("name") or key
             fields = (item["kind"], item.get("roleId"), item.get("stateId"), dumps(item.get("sceneIds", [])),
                       title, item["description"], dumps(item.get("dependsOn", [])), version_id, position)
@@ -82,9 +93,9 @@ class WorksheetMixin:
             db.execute("""INSERT INTO asset_need(id,episode_id,need_key,kind,role_id,state_id,scene_ids,title,description,
                 depends_on,source_version_id,sort,source_prompt,image_prompt,decision,adopted_version_id,asset_id,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (new_id(), episode_id, key, *fields, prompt, prompt, "reuse" if fixed else "generate" if prompt.strip() else "pending",
+                (new_id(), episode_id, key, *fields, prompt, prompt, "reuse" if fixed else "generate" if prompt.strip() and not direct_product else "pending",
                  fixed["asset_version_id"] if fixed else None, fixed["asset_id"] if fixed else None, now, now))
-            if not fixed and prompt.strip():
+            if not fixed and prompt.strip() and not direct_product:
                 db.execute("UPDATE asset_need SET generation_requested=1 WHERE episode_id=? AND need_key=?", (episode_id, key))
         for old in existing.values():
             if not old["removed"]:
@@ -125,21 +136,24 @@ class WorksheetMixin:
         current = db.execute("""SELECT b.id AS batchId,b.state AS batchState,r.state FROM asset_need_request n
             JOIN image_request r ON r.id=n.request_id JOIN image_batch b ON b.id=r.batch_id
             WHERE n.need_id=? AND b.state!='cancelled' AND r.state IN ('pending','submitted','unknown')
+            AND NOT EXISTS (SELECT 1 FROM image_request replacement WHERE replacement.replaces_id=r.id)
             ORDER BY r.rowid DESC LIMIT 1""", (need_id,)).fetchone()
         return dict(current) if current else None
 
     def _land_asset_need(self, db, eid, key, result):
         need = row(db, "SELECT id FROM asset_need WHERE episode_id=? AND need_key=?", eid, key)
         db.execute("INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)", (need["id"], result["versionId"]))
-        db.execute("""UPDATE asset_need SET asset_id=?,generation_requested=0,revision=revision+1,updated_at=? WHERE id=?""",
+        db.execute("""UPDATE asset_need SET asset_id=?,generation_requested=0,revision=revision+1,updated_at=? WHERE id=?
+                      AND decision!='reuse' AND adopted_version_id IS NULL""",
                    (result["assetId"], self.clock(), need["id"]))
 
-    def set_asset_need(self, episode_id, need_key, revision, action, command_id, prompt=None, reason="", entry_id=None, version_id=None, product_code=None):
+    def set_asset_need(self, episode_id, need_key, revision, action, command_id, prompt=None, reason="", entry_id=None, version_id=None, product_code=None, continuous_id=None):
         with transaction(self.db_path) as db:
             def apply():
+                self._worksheet_active(db,episode_id,continuous_id)
                 self._require_stress_clearance(db,episode_id)
                 need = row(db, "SELECT * FROM asset_need WHERE episode_id=? AND need_key=? AND removed=0", episode_id, need_key)
-                if need["revision"] != revision or (self._open_need_request(db, need["id"]) and action not in ("edit_prompt","use_source","keep_prompt")):
+                if need["revision"] != revision or (self._open_need_request(db, need["id"]) and action not in ("edit_prompt","use_source","keep_prompt","reuse")):
                     raise Conflict("此项已更新或有进行中的请求，请刷新核对")
                 changes = {}
                 if action in ("edit_prompt", "use_source", "keep_prompt"):
@@ -224,6 +238,8 @@ class WorksheetMixin:
                     design=json.loads(row(db,'SELECT content FROM version WHERE id=?',r['source_version_id'])['content'])
                     product=next((asset_product_code(item) for item in design['assets'] if item['id']==key),None)
                     if product:
+                        if product not in self._kickoff(db,episode_id)['spec'].get('productDrawingReferences',[]):
+                            raise Rejected('目录商品请复用主图；本集未授权该商品派生绘制')
                         ref=db.execute('SELECT version_id FROM episode_product WHERE episode_id=? AND code=?',(episode_id,product)).fetchone()
                         if not ref:raise Rejected('请先登记本条目的商品主图')
                         if ref[0] not in inputs:inputs.append(ref[0])
@@ -238,9 +254,10 @@ class WorksheetMixin:
                 return result
             return self._command(db,command_id,"prepare_asset_batch",[episode_id,needs,provider,size,model,quality,budget_cents],prepare)
 
-    def adopt_asset_needs(self, episode_id, selections, command_id, bulk=False):
+    def adopt_asset_needs(self, episode_id, selections, command_id, bulk=False, continuous_id=None):
         with transaction(self.db_path) as db:
             def apply():
+                self._worksheet_active(db,episode_id,continuous_id)
                 self._require_stress_clearance(db,episode_id)
                 if not isinstance(selections,dict) or not selections:
                     raise Rejected("请选择要采用的候选图")

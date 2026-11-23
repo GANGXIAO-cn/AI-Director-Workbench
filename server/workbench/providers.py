@@ -11,7 +11,8 @@ import httpx
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, row
 
-CATEGORIES = ("language", "image", "vision", "video", "audio")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+CATEGORIES = ("language", "image", "vision", "video", "audio", *("effort:" + e for e in EFFORT_LEVELS))
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -39,6 +40,26 @@ def credential_var(p):
     # Changing the address or auth creates a fresh binding, including after a round trip.
     scope = dumps([p["id"], p["binding"], p["base_url"]]).encode()
     return "ADW_PROVIDER_KEY_" + hashlib.sha256(scope).hexdigest()[:32].upper()
+
+
+OPENAI_BASE = "https://api.openai.com/v1"
+
+
+def provider_key(config, credentials):
+    name = credential_var(config)
+    scoped = credentials.get(name) or os.environ.get(name)
+    if scoped or config["auth"] != "bearer":
+        return scoped
+    names = {
+        OPENAI_BASE: ("OPENAI_API_KEY",),
+        "https://api.deepseek.com": ("DEEPSEEK_API_KEY", "DeepSeek_KEY"),
+        "https://api.deepseek.com/v1": ("DEEPSEEK_API_KEY", "DeepSeek_KEY"),
+    }.get(config["base_url"].rstrip("/"), ())
+    for name in names:
+        value = credentials.get(name) or os.environ.get(name)
+        if value:
+            return value
+    return None
 
 
 def catalog_ids(base_url, key, all_pages):
@@ -100,11 +121,14 @@ class ProvidersMixin:
             providers = []
             for p in db.execute("SELECT * FROM api_provider ORDER BY name,id"):
                 models, labels = json.loads(p["models"]), json.loads(p["labels"])
+                _, enabled = self._role_model_ids(db, "api:"+p["id"], p["binding"])
+                downloaded = set(models)
                 env_name = credential_var(p)
                 providers.append(dict(id=p["id"], name=p["name"], address=p["base_url"], auth=p["auth"],
-                                      revision=p["revision"], envName=env_name,
-                                      keyConfigured=p["auth"] == "bearer" and bool(self.credentials.get(env_name) or os.environ.get(env_name)),
+                                      revision=p["revision"], binding=p["binding"], envName=env_name,
+                                      keyConfigured=p["auth"] == "bearer" and bool(provider_key(p, self.credentials)),
                                       models=[dict(id=m, categories=labels.get(m, [])) for m in models],
+                                      customModels=[dict(id=m, categories=labels.get(m, [])) for m in enabled if m not in downloaded],
                                       checkedAt=p["checked_at"], syncedAt=p["synced_at"], diagnostic=p["diagnostic"]))
         return providers
 
@@ -141,6 +165,8 @@ class ProvidersMixin:
             if p["revision"] != revision or p["auth"] != "bearer":
                 raise Conflict("服务商配置已变更，请刷新")
             self.credentials.set(credential_var(p), key)
+            db.execute("INSERT OR REPLACE INTO app_setting(key,value) VALUES(?,?)",
+                       ("api-key-change:" + provider_id, dumps(p["revision"] + 1)))
             db.execute("UPDATE api_provider SET revision=revision+1,checked_at=NULL,diagnostic=NULL WHERE id=?", (provider_id,))
         return {"configured": True, "savedToConfig": True}
 
@@ -153,7 +179,7 @@ class ProvidersMixin:
             db.execute("UPDATE api_provider SET probe_seq=? WHERE id=?", (seq, provider_id))
             key = None
             if p["auth"] == "bearer":
-                key = self.credentials.get(credential_var(p)) or os.environ.get(credential_var(p))
+                key = provider_key(p, self.credentials)
         try:
             if p["auth"] == "bearer" and not key:
                 raise Rejected("密钥未配置")
@@ -177,7 +203,8 @@ class ProvidersMixin:
         with transaction(self.db_path) as db:
             p = row(db, "SELECT * FROM api_provider WHERE id=?", provider_id)
             labels = json.loads(p["labels"])
-            if revision != p["revision"] or model not in json.loads(p["models"]) or labels.get(model, []) != prior:
+            _, enabled = self._role_model_ids(db, "api:"+provider_id, p["binding"])
+            if revision != p["revision"] or (model not in json.loads(p["models"]) and model not in enabled) or labels.get(model, []) != prior:
                 raise Conflict("型号或分类已更新，请刷新")
             labels[model] = [category for category in CATEGORIES if category in categories]
             db.execute("UPDATE api_provider SET labels=? WHERE id=?", (dumps(labels), provider_id))

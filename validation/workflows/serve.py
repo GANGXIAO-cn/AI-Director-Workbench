@@ -146,6 +146,12 @@ if __name__ == "__main__":
         for i in range(5):
             image = env.image(pid,eid,"站台参考"+str(i+1),"scene",rgb=(50,10+i,60))
             env.wb.submit_reuse(image["versionId"],"站台空间")
+    elif os.environ.get("ADW_TEST_ROLE_MODELS"):
+        if not env.wb.list_projects():
+            env.new_episode(name="型号范围验收",plan={"create":{"provider":"codex"},"review":{"provider":"codex"}})
+            pid=env.wb.save_provider("验收 API","http://localhost/v1","local")["id"]
+            with env.db() as db:
+                db.execute("UPDATE api_provider SET models=? WHERE id=?", ('["selected-chat","other-chat"]',pid))
     elif os.environ.get("ADW_TEST_EMPTY_PROJECT"):
         env.wb.create_project("_template","新建空项目")
     elif os.environ.get("ADW_TEST_GRID_CELLS"):

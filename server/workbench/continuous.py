@@ -12,6 +12,7 @@ from .quickstart import QuickStartMixin
 from .continuous_supplements import ContinuousSupplements
 from .continuous_images import ContinuousImages
 from .continuous_finishing import ContinuousFinishing
+from .continuous_judgments import fingerprint
 from .continuous_delivery import ContinuousDelivery
 from .continuous_fixes import ContinuousFixes
 from .storycheck import check_story
@@ -193,7 +194,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 deliveries.append(record["cursor"]["deliveryId"])
             all_ids = [r[0] for r in db.execute("SELECT id FROM delivery WHERE episode_id=?", (eid,)).fetchall()]
         from .videoqueue import VideoQueue
-        queue = VideoQueue(self.store.root)
+        queue = VideoQueue(self.store.root,self.credentials)
         if (queue.root / "queue.sqlite").is_file() and all_ids:
             with queue.db() as qdb:
                 marks = ",".join("?" * len(all_ids))
@@ -249,6 +250,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         run=self._continuous_record(cid);c=run['cursor'];r=c.get('nextRepair')
         if not r:return
         stage=r['stage'];eid=run['episode_id']
+        # Old cursors can contain a storage conflict incorrectly queued as a creative repair.
+        # Keep completed drafts and real expert rulings; only cancel this system-generated instruction.
+        if r['reason'].startswith('同一基版多次发生写入冲突：') and not r.get('repairDecision'):
+            self._continuous_cursor(cid,nextRepair=None,conflictRecovery=None)
+            return
         # Older cursors dispatched exhausted format retries as manuscript repairs.
         if r['reason'].startswith('本轮已') and '仍未通过：' in r['reason'] and not r.get('repairDecision'):
             with connect(self.db_path) as db:
@@ -265,6 +271,22 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if requested_base and requested_base not in valid_ids:
             requested_base=None
         base=requested_base or (art['versions'][-1]['id'] if art and art['versions'] else None)
+        reference_order=None
+        if stage=='plan' and r.get('repairDecision'):
+            with connect(self.db_path) as db:
+                record=db.execute('SELECT detail FROM ai_decision WHERE id=?',(r['repairDecision'],)).fetchone()
+                reference_order=json.loads(record[0]) if record else None
+            if reference_order and reference_order.get('referenceOps') and not reference_order.get('manuscriptChange',True):
+                from . import referenceops
+                try:
+                    referenceops.apply(self,cid,base,r['repairDecision'])
+                except (Conflict,Rejected):
+                    base=self._continuous_art(eid,'plan')['adopted_version_id'] or base
+                    self._continuous_reference_after_writing(cid,base,r['repairDecision'],text_revised=False)
+                self._continuous_cursor(cid,nextRepair=None,stage='plan',phase='reference_acceptance')
+                self._continuous_adopt(cid,'plan',base)
+                self._continuous_cursor(cid,finishingReceipt=None,promptCandidate=None)
+                return
         directions={'patch':'只修复被指出的字段或引用，保留其余原稿。',
                     'simplify':'换用更简单可拍的方案表达同一事件，减少非必要动作及依赖。',
                     'rebuild':'基于当前版本逐项修复仍未解决的问题，保留其他字段和已经通过的内容。'}
@@ -277,7 +299,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 lambda a: [] if isinstance(a,dict) and isinstance(a.get('instruction'),str) and a['instruction'].strip() else ['缺少实际改法'],stage=stage)
             r=dict(r,reason=r['reason']+'。专家指定改法：'+guidance['instruction'])
         directions['expert']=directions['guided']='执行本轮指定的改法，只修对应问题。'
-        self._continuous_cursor(cid,stage=stage,phase='repair',nextRepair=None)
+        # Binding images and locating the affected segments may suspend the run.
+        # Keep the original instruction and base until the writing step takes over.
+        prepare_prompts = stage == 'prompts' and not r.get('retryRunId')
+        self._continuous_cursor(cid,stage=stage,phase='repair',
+                                nextRepair=dict(c['nextRepair'],baseVersionId=base) if prepare_prompts else None)
         if r.get('retryRunId'):
             failed=r['retryRunId']
             with connect(self.db_path) as db:
@@ -290,10 +316,13 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._grid_artwork(cid,eid,plan['adopted_version_id'])
         if stage=='prompts' and base:
             scope=set(r.get('segments') or ([] if r.get('notesOnly') else self._prompt_problem_segments(cid,base,r['reason'])))
+            self._continuous_cursor(cid,nextRepair=None)
             version=self._continuous_prompt_revision(cid,base,scope,r['reason'],**({'notes_only':True} if r.get('notesOnly') else {}))
             self._continuous_adopt(cid,stage,version)
             self._continuous_cursor(cid,finishingReceipt=None,promptCandidate=version)
             return
+        if prepare_prompts:
+            self._continuous_cursor(cid,nextRepair=None)
         plan_segments=None
         if stage=='plan' and base:
             from .planwriting import mentioned_plan_segments
@@ -306,6 +335,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             directions[mode]+'保留已定角色、事件因果和导演要求。具体问题：'+r['reason'],
             base=base,format_repair=True,plan_segments=plan_segments,repair_decision=r.get("repairDecision"))
         version=self._continuous_art(eid,stage)['versions'][-1]['id']
+        if reference_order and reference_order.get('referenceOps'):
+            self._continuous_reference_after_writing(cid,version,r['repairDecision'])
         self._continuous_adopt(cid,stage,version)
         if stage!='publish':
             self._continuous_cursor(cid,finishingReceipt=None,promptCandidate=None)
@@ -364,7 +395,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 block.update(at=old.get('at',block['at']),lastTry=old.get('lastTry'))
                 cursor.update(queue=[],formatRound=cursor.get('formatRound',0)+1,blocks=[block],autoScope=None,
                               wakeCounts={block['id']:cursor.get('wakeCounts',{}).get(block['id'],0)})
-                cursor.pop('nextRepair',None)
+                if (cursor.get('nextRepair') or {}).get('stage') != 'prompts':
+                    cursor.pop('nextRepair',None)
                 self._continuous_update(cid,state='waiting_external',reason='核对或判断未拿到有效格式回复，等待自动重试（不派发内容返修）：'+reason,cursor=cursor,choice=None)
             else:
                 self._continuous_update(cid,state='failed',reason='无法产出通过校验的阶段稿：'+reason,cursor=cursor,choice=None)
@@ -525,6 +557,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                         self._finish(rid,'stopped',reason='旧09总体独审已退出流程，由提示词本步检查接续',db=db)
                 self._continuous_cursor(cid,queue=[item for item in cursor['queue'] if item!=rid],runId=None)
                 continue
+            if run.get('reason') == 'submission_unknown':
+                self._continuous_update(cid, state='failed', reason=run['diagnostic'])
+                raise Halt()
             restart=self._restart_retry(cid,run)
             if restart:
                 cursor=self._continuous_record(cid)['cursor']
@@ -607,6 +642,26 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                      blocks=[self._recovery_block('review:'+version_id, 'transient', role='review')])
         self._continuous_execute(cid, job['runId'])
 
+    def _continuous_reference_after_writing(self,cid,vid,order_id,*,text_revised=True):
+        from . import referenceops
+        eid=self._continuous_record(cid)['episode_id'];plan=self._continuous_version(vid)
+        with connect(self.db_path) as db:
+            order=db.execute('SELECT * FROM ai_decision WHERE id=?',(order_id,)).fetchone();detail=json.loads(order['detail'])
+            shot_ids={s for op in detail['referenceOps'] for s in op['shots']}
+            present={s['id'] for s in plan['shots']}
+            material,candidates=referenceops.material(self,db,eid,plan,shot_ids & present)
+        material.update(originalReferenceOps=detail['referenceOps'],originalInstruction=order['reason'],
+                        shots=[s for s in plan['shots'] if s['id'] in shot_ids])
+        answer,_=self._continuous_bounded_json(cid,'正文后引用对齐',vid+':'+order_id,
+            '只将原引用修订对齐到当前镜头和导演要求，不扩大改稿范围。原操作与导演要求冲突时可以 action=adopt、referenceOps=[] 撤回原引用操作并说明理由。'+referenceops.INSTRUCTION,
+            material,lambda a: referenceops.validate(a,material) or ([] if not a.get('manuscriptChange') and (a.get('referenceOps') or a.get('action')=='adopt' and a.get('reason')) else ['本次只落实引用操作']),stage='plan')
+        ops=referenceops.resolve(answer,candidates,plan)
+        detail.update(referenceOps=ops,referenceBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']},manuscriptChange=False,textRevised=text_revised,
+                      textBaseVersion=order['ref'] if text_revised else None,
+                      referencePlanBase=self._continuous_record(cid)['cursor']['base'].get('plan'),supersedesOrder=order_id)
+        new_order=referenceops.record_order(self,cid,vid,answer.get('reason') or order['reason'],detail)
+        referenceops.apply(self,cid,vid,new_order)
+
     def _stage_ruling(self,cid,stage,version,gate,revision=None):
         vid=version['id']
         review=gate.get('review')
@@ -657,6 +712,18 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 material=dict(version=vid,stage=stage,planSummary=plan_summary,issueDetails=issue_details,upstream=upstream_slice,settings=settings,review=review,issues=issues)
             else:
                 material=dict(version=vid,stage=stage,content=version['content'],upstream=source,settings=settings,review=review,issues=issues)
+            reference_material=None;reference_candidates={}
+            if stage=='plan':
+                from . import referenceops
+                plan_doc=version['content']
+                if revision:
+                    selected={s['id'] for s in plan_doc['shots'] if s['segment'] in acceptance['checked']}
+                elif 'issueDetails' in material:
+                    selected={s['id'] for s in material['issueDetails']['shots']}
+                else:selected={s['id'] for s in plan_doc['shots']}
+                reference_material,reference_candidates=referenceops.material(self,db,eid,plan_doc,selected)
+                material['referenceCorrection']=reference_material
+                material['imageIds']=list(dict.fromkeys(material.get('imageIds',[])+reference_material['imageIds']))
             if stage=='prompts':
                 # Legacy 09 reviews may contain outstanding findings. Only present their locations.
                 locations={json.loads(i['loc']).get('objectId') for i in issues}
@@ -683,6 +750,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 scope=answer.get('segments')
                 if not isinstance(scope,list) or not scope or not all(isinstance(s,str) and s in ids for s in scope):
                     return ['请在 segments 数组列出需要改动的实际段号']
+            if stage=='plan':
+                errors=referenceops.validate(answer,reference_material)
+                if errors:return errors
             return []
         instruction=(
             '你是本步最终拍板专家。请阅读本步候选、独审意见与问题列表，独立评定决定采用（adopt）或退回写稿人（revise）。'
@@ -694,7 +764,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if stage in workflow.MANUSCRIPT_REVIEW_STAGES:
             instruction += '若退回故事或剧本，请在 anchors 数组附上涉及的场号或对应的简短原文。每项必改写清不改的具体后果、最少改哪一处、改到什么效果即可采用。一镜能解决就只派那一镜所在段。'
         if stage=='plan':
-            instruction += revisionreview.PLAN_THRESHOLD
+            instruction += revisionreview.PLAN_THRESHOLD+referenceops.INSTRUCTION
+        from . import productionnotes
+        if stage in productionnotes.STAGES:
+            # Also changes the judgment basis, so a cached old deletion order is not reused.
+            instruction += productionnotes.MODEL_BOUNDARY
+            material = productionnotes.model_value(material)
         actions = {'adopt','revise'}
         kind = '采用决定'
         if revision:
@@ -732,10 +807,17 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
 
         reason=answer['reason']
         detail=dict(versionId=vid,review=review,decision=answer['action'],segments=answer.get('segments',[]))
+        if stage=='plan' and answer.get('referenceOps'):
+            detail.update(referenceOps=referenceops.resolve(answer,reference_candidates,version['content']),
+                          referenceBasis={s['id']:referenceops.shot_basis(s) for s in version['content']['shots']},
+                          manuscriptChange=answer['manuscriptChange'],referencePlanBase=self._continuous_record(cid)['cursor']['base'].get('plan'))
         if stage in ('story','script') and isinstance(answer.get('anchors'),list):
             detail['anchors']=[a for a in answer['anchors'] if isinstance(a,str) and a.strip()]
         if revision:detail['acceptance']=acceptance
-        decision_id=self._continuous_log(cid,stage,'expert_judgment',vid,reason,detail)
+        if stage=='plan' and (detail.get('referenceOps') or (detail.get('acceptance') or {}).get('bindingExecution')):
+            decision_id=referenceops.record_order(self,cid,vid,reason,detail)
+        else:
+            decision_id=self._continuous_log(cid,stage,'expert_judgment',vid,reason,detail)
         if answer['action']=='revise':
             self._continuous_problem(cid,reason,stage=stage,repair_base=vid,segments=answer.get('segments') if ids else None,
                                      notes_only=stage=='prompts' and bool(issues) and all(re.search(r'(?<![A-Za-z_])notes(?![A-Za-z_])',json.loads(i['loc']).get('anchor',''),re.I) for i in issues),expert_revision=True,repair_decision=decision_id)
@@ -787,12 +869,16 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             working=dict(episode=eid,version=vid,base=art['adopted_version_id'])
             token=workflow.binding_candidate.set(working)
             try:
-                self._continuous_cast(cid)
-                self._continuous_required_bindings(cid)
-                self._continuous_empty_scene_bindings(cid)
-                self._continuous_products(cid)
-                grids=self._grid_artwork(cid,eid,working['version'])
-                self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'],grids)
+                with connect(self.db_path) as db:
+                    edit=db.execute("SELECT o.detail FROM ai_decision e JOIN ai_decision o ON o.id=json_extract(e.detail,'$.orderId') WHERE e.ref=? AND json_extract(e.detail,'$.recordKind')='reference_edit' AND e.reverted_at IS NULL ORDER BY e.rowid DESC LIMIT 1",(vid,)).fetchone()
+                    binding_only=bool(edit and not json.loads(edit[0]).get('textRevised'))
+                if not binding_only:
+                    self._continuous_cast(cid)
+                    self._continuous_required_bindings(cid)
+                    self._continuous_empty_scene_bindings(cid)
+                    self._continuous_products(cid)
+                    grids=self._grid_artwork(cid,eid,working['version'])
+                    self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'],grids)
                 vid=working['version']
                 from .promptdraft import draft
                 bound=draft(self,eid,bindings_only=True)['segments']
@@ -815,7 +901,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_cursor(cid,stage=stage,phase='repair')
             self._continuous_problem(cid,'；'.join(gate['formatErrors']),repair_base=vid)
         revision=None
-        if needs_review and gate['review'] is None and not gate.get('revisionAcceptance'):
+        if needs_review and not gate.get('revisionAcceptance'):
             revision=revisionreview.prepare(self,cid,stage,vid)
         if needs_review and gate['review'] is None and not gate.get('revisionAcceptance') and revision is None:
             self._continuous_cursor(cid,stage=stage,phase='plan_review' if stage=='plan' else 'review',judgmentKind=None)
@@ -829,7 +915,13 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         cursor=self._continuous_checkpoint(cid)['cursor']
         user_change=stage in cursor.get('userDrafts',{})
         previous=cursor['base'].get(stage)
-        result=self._adopt(art['id'],vid,previous,f'{cid}:adopt:{vid}',False,actor='ai',continuous_id=cid)
+        if stage=='plan' and art['adopted_version_id']==vid:
+            checked=self.adoption_gate(vid)
+            if not checked.get('revisionAcceptance') or not checked['adoptable']:
+                raise Rejected('当前分镜的引用修订尚未验收完成')
+            result=dict(adoptedVersionId=vid)
+        else:
+            result=self._adopt(art['id'],vid,previous,f'{cid}:adopt:{vid}',False,actor='ai',continuous_id=cid)
         if user_change:
             self._continuous_log(cid,stage,'apply_user_change',vid,'按你的修改要求采用新稿',dict(previousVersionId=previous,versionId=vid))
         if stage=='story' and value['target_stage']=='delivery':
@@ -843,7 +935,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
 
         self._continuous_confirm_supplements(cid,stage)
 
-    def _continuous_create(self,cid,stage,goal=None,base=None,auto=False,readonly=False,prompt_images=None,format_repair=False,rebuild=False,prompt_segments=None,prompt_notes_only=False,plan_segments=None,repair_decision=None):
+    def _continuous_create(self,cid,stage,goal=None,base=None,auto=False,readonly=False,prompt_images=None,format_repair=False,rebuild=False,prompt_segments=None,prompt_notes_only=False,plan_segments=None,repair_decision=None,command_id=None):
         value=self._continuous_checkpoint(cid); eid=value['episode_id']
         art=self._continuous_art(eid,stage)
         with connect(self.db_path) as db:
@@ -859,7 +951,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         job=self.create_task(eid,stage,instruction,auto_revise=auto,executor=executor,
                              repair_decision=repair_decision,creation_role='expert' if readonly and stage=='stress' else 'review' if stage=='stress' else None,
                              base_version_id=base,**({"prompt_segments":prompt_segments,"prompt_notes_only":prompt_notes_only} if prompt_segments or prompt_notes_only else {}),**({"plan_segments":plan_segments} if plan_segments else {}),prompt_images=((not readonly) if prompt_images is None else prompt_images) if stage=='prompts' else None,discussion_only=readonly,workspace_revision=art['revision'] if art and readonly else None,
-                             command_id=(f'{cid}:ordered-repair:{repair_decision}' if repair_decision else f'{cid}:create:{new_id()}'),**({'rebuild':True} if rebuild else {}))
+                             command_id=command_id or (f'{cid}:ordered-repair:{repair_decision}' if repair_decision else f'{cid}:create:{new_id()}'),**({'rebuild':True} if rebuild else {}))
         self._continuous_cursor(cid,taskId=job['taskId'])
         self._continuous_execute(cid,job['runId'])
         return job
@@ -946,8 +1038,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_settle_report_impacts(cid)
             self._continuous_execute(cid)
             if not self._image_feedback(cid):return self._continuous_record(cid)
-            if value['cursor'].get('planId'):
-                self._continuous_repair(cid,value['cursor']['planId'])
+            if self._continuous_record(cid)['cursor'].get('pendingStressDecision') or value['cursor'].get('planId'):
+                self._continuous_stress(cid)
             for stage in STAGES:
                 self._continuous_checkpoint(cid)
                 art=self._continuous_art(eid,stage)
@@ -996,13 +1088,16 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_checkpoint(cid)
             cursor=self._continuous_record(cid)['cursor']
             stamp=cursor.get('userStamp',[])
-            prior=cursor.get('conflictRecovery',{})
-            count=prior.get('count',0)+1 if prior.get('stamp')==stamp and prior.get('base')==cursor.get('base') else 1
+            prior=cursor.get('conflictRecovery') or {}
+            scope=dict(stamp=stamp,base=cursor.get('base'),stage=cursor.get('stage'),
+                       phase=cursor.get('phase'),reason=str(exc))
+            count=prior.get('count',0)+1 if all(prior.get(k)==v for k,v in scope.items()) else 1
+            self._continuous_cursor(cid,conflictRecovery=dict(**scope,count=count))
             if count>=3:
-                try:self._continuous_problem(cid,'同一基版多次发生写入冲突：'+str(exc))
-                except Halt:pass
+                self._continuous_update(cid,state='failed',reason='保存状态核对后仍有冲突（未派发改稿）：'+str(exc),choice=None)
             else:
-                self._continuous_cursor(cid,pendingUserChange=True,publishOnlyChange=False,conflictRecovery=dict(stamp=stamp,base=cursor.get('base'),count=count))
+                # Reread state and retry the operation without discarding model receipts or
+                # pretending a director edit occurred. Real changes are handled by checkpoint.
                 raise UserChange()
         except ExecutorUnavailable as exc:
             try:self._continuous_problem(cid,str(exc),blocks=[self._recovery_block('dispatch','transient')])
@@ -1025,10 +1120,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         while True:
             value=self._continuous_checkpoint(cid); eid=value['episode_id']; cursor=value['cursor']
             work=self.stress_worklist(eid)
+            if self._resume_stress_decision(cid,work):continue
             issues=[b for b in work['blockers'] if b['type']=='issue']
             if not issues:
                 if any(b['type']=='impact' for b in work['blockers']):
-                    job=self.start_repair_plan(eid,'upstream',f'{cid}:upstream:{new_id()}')
+                    with connect(self.db_path) as db: change_basis=fingerprint([pending_changes(db,eid),upstream_basis(db,eid)])
+                    job=self.start_repair_plan(eid,'upstream',f'{cid}:upstream:{change_basis}')
                     self._continuous_repair(cid,job['planId'])
                     continue
                 art=self._continuous_art(eid,'stress')
@@ -1066,87 +1163,130 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                   '常规返修次数用完或现有方案均改变核心时，需改的条目交回候选选稿流程。'
                   'reply 为 JSON 数组，每项 issueId、waive（布尔）、optionIndex（整数或 null）、newProposal（字符串或 null）、reason（一句话）。'
                   +dumps(dict(issues=list(issue_by_id.values()),options=options,attempts=cursor['attempts'],chooseCandidates=choose_candidates)))
-            selected=None
-            waived_items={}
-            with connect(self.db_path) as db:
-                saved=db.execute("SELECT detail FROM ai_decision WHERE continuous_id=? AND ref=? AND kind='choose_option' AND reverted_at IS NULL ORDER BY created_at DESC LIMIT 1",(cid,report['id'])).fetchone()
-            pending=all(cursor['attempts'].get(k) and cursor['attempts'][k][-1]['result']=='待复核' for k in keys)
-            cached=json.loads(saved['detail']).get('choices') if saved and pending else None
-            for attempt in range(2):
-                if cached and attempt==0:
-                    result={'reply':dumps(cached)}
-                else:
-                    self._continuous_create(cid,'stress',goal,readonly=True)
-                    result=json.loads((self.store.run_dir(self._continuous_record(cid)['cursor']['runId'])/'result.json').read_text())
-                try:
-                    answer=json.loads(result['reply'])
-                    if not isinstance(answer,list) or sorted(x['issueId'] for x in answer)!=sorted(keys):
-                        raise ValueError('方案须覆盖全部必须修正的问题')
-                    selected={}
-                    waived_items={}
-                    for x in answer:
-                        key=x['issueId']; index=x.get('optionIndex'); proposal=x.get('newProposal'); do_waive=x.get('waive',False)
-                        if not isinstance(do_waive,bool):raise ValueError('waive 须为布尔值')
-                        if not isinstance(x.get('reason'),str) or not x['reason'].strip(): raise ValueError('缺少推荐理由')
-                        if do_waive:
-                            waived_items[key]=x['reason'].strip()
-                            x['method']='专家评定放行'
-                            continue
-                        if choose_candidates:
-                            selected[key]=None
-                            continue
-                        if index is None and isinstance(proposal,str) and proposal.strip():
-                            choice=dict(proposal=proposal.strip()); method=proposal.strip()
-                        elif type(index) is int and 0<=index<len(options[key]) and options[key][index].get('changesCore',True) is False:
-                            choice=index; method=options[key][index]['proposal']
-                        else: raise ValueError('方案编号不存在或改变核心')
-                        history=cursor['attempts'].get(key,[])
-                        if cursor['rounds'].get(key,0) and history and history[-1]['result']!='待复核' and history[-1]['method']==method:
-                            raise ValueError('第二轮须换一种修法')
-                        selected[key]=choice
-                        x['method']=method
-                    break
-                except (ValueError,KeyError,TypeError) as exc:
-                    selected=None
-                    waived_items={}
-                    goal+='\n上次回包错误：'+str(exc)+'；请只修正格式和选择。'
-            if selected is None:
-                selected={};answer=[];waived_items={}
-                for key in sorted(keys):
-                    if choose_candidates:
-                        selected[key]=None
+            def validate(answer):
+                if not isinstance(answer,list) or any(not isinstance(x,dict) for x in answer):return ['决定须为对象数组']
+                if sorted(x.get('issueId','') for x in answer)!=sorted(keys):return ['逐一处理本轮问题：'+dumps(sorted(keys))]
+                errors=[]
+                for x in answer:
+                    key=x['issueId'];index=x.get('optionIndex');proposal=x.get('newProposal')
+                    if type(x.get('waive',False)) is not bool:errors.append(key+' waive 须为布尔值')
+                    if not isinstance(x.get('reason'),str) or not x['reason'].strip():errors.append(key+' 缺少具体理由')
+                    if x.get('waive') or choose_candidates:continue
+                    if index is None and isinstance(proposal,str) and proposal.strip():method=proposal.strip()
+                    elif type(index) is int and 0<=index<len(options[key]) and options[key][index].get('changesCore',True) is False:method=options[key][index]['proposal']
+                    else:
+                        errors.append(key+' optionIndex 不存在或改变核心；或填写 newProposal')
                         continue
-                    previous={v['method'] for v in cursor['attempts'].get(key,[])}
-                    pick=next(((i,o) for i,o in enumerate(options[key]) if o.get('changesCore',True) is False and o['proposal'] not in previous),None)
-                    if pick is None:return self._continuous_choices(cid,'repair',issue_stage(next(v['stage'] for v in content['issues'] if v['id']==key)) or 'script',None)
-                    i,o=pick;selected[key]=i
-                    answer.append(dict(issueId=key,optionIndex=i,method=o['proposal'],reason='采用未试过且保留核心的现有修法'))
-            for key,reason in waived_items.items():
-                with transaction(self.db_path) as db:
-                    if adopted(db,eid).get('stress')!=report['id']:raise UserChange()
-                    self._resolve_stress(db,report['id'],key,'expert_accepted',reason,'本版专家决定',upstream_basis(db,eid))
-                self._continuous_log(cid,'stress','waive',key,reason,dict(versionId=report['id'],issue=issue_by_id.get(key)))
-            if not selected:
-                return
-            if choose_candidates:
-                stage=min((issue_stage(issue_by_id[k]['stage']) for k in selected),key=STAGES.index)
-                return self._continuous_choices(cid,'repair',stage,None)
+                    history=cursor['attempts'].get(key,[])
+                    if cursor['rounds'].get(key,0) and history and history[-1]['result']!='待复核' and history[-1]['method']==method:errors.append(key+' 第二轮须换一种修法')
+                return errors
+            with connect(self.db_path) as db:
+                basis=upstream_basis(db,eid)
+                saved=db.execute("SELECT id,detail FROM ai_decision WHERE continuous_id=? AND ref=? AND kind='choose_option' AND reverted_at IS NULL ORDER BY created_at DESC LIMIT 1",(cid,report['id'])).fetchone()
+            cached=json.loads(saved['detail']).get('choices') if saved and all(cursor['attempts'].get(k) and cursor['attempts'][k][-1]['result']=='待复核' for k in keys) else None
+            legacy_choice=saved['id'] if cached and not validate(cached) else None
+            if legacy_choice:answer=cached
+            else:
+                answer,_=self._continuous_bounded_json(cid,'故事审查处理决定',
+                    fingerprint([report['id'],sorted(keys),cursor['rounds']]),goal,
+                    dict(report=report['id'],basis=basis,issues=list(issue_by_id.values()),options=options,
+                         attempts=cursor['attempts'],chooseCandidates=choose_candidates),validate,stage='stress')
+            selected={};waived={};methods={}
             for x in answer:
                 key=x['issueId']
-                if key not in selected: continue
-                if cached and attempt==0: continue
-                cursor['attempts'].setdefault(key,[]).append(dict(round=cursor['rounds'].get(key,0)+1,method=x['method'],result='待复核'))
-            self._continuous_update(cid,cursor={**self._continuous_record(cid)['cursor'], 'attempts':cursor['attempts']})
-            if not cached or attempt!=0:
-                self._continuous_log(cid,'stress','choose_option',report['id'],'按不改变核心的方案返修',dict(choices=answer))
-            job=self.start_repair_plan(eid,'report',f'{cid}:repair:{new_id()}',report['id'],selected,max_rounds=2)
-            state=self._continuous_repair(cid,job['planId'])
-            cursor=self._continuous_record(cid)['cursor']
-            for key in selected:
-                cursor['rounds'][key]=cursor['rounds'].get(key,0)+1
-                cursor['attempts'][key][-1]['result']=state
-            cursor['planId']=None
-            self._continuous_update(cid,cursor=cursor)
+                if x.get('waive'):waived[key]=x['reason'];continue
+                if choose_candidates:selected[key]=None;continue
+                index=x.get('optionIndex')
+                selected[key]=dict(proposal=x['newProposal'].strip()) if index is None else index
+                methods[key]=x['newProposal'].strip() if index is None else options[key][index]['proposal']
+            ident=fingerprint([report['id'],basis,sorted(keys),cursor['rounds'],answer])
+            self._continuous_cursor(cid,pendingStressDecision=dict(decisionId=ident,reportId=report['id'],basis=basis,
+                issueIds=sorted(keys),answer=answer,selected=selected,waived=waived,methods=methods,
+                chooseCandidates=choose_candidates,stage=min((issue_stage(issue_by_id[k]['stage']) for k in selected),key=STAGES.index) if selected else None,
+                commandId=f'{cid}:stress-repair:{ident}',planId=None,legacyChoiceId=legacy_choice))
+
+    def _settle_stress_plan(self,cid,plan,state):
+        """Commit settlement and clearing the resume pointer in one transaction."""
+        with transaction(self.db_path) as db:
+            run=row(db,'SELECT cursor FROM continuous_run WHERE id=?',cid);c=json.loads(run['cursor'])
+            pending=c.get('pendingStressDecision') or {}
+            belongs=pending.get('planId')==plan['id']
+            for issue in (i for i in plan['issues'] if 'option' in i):
+                key=issue['id'];entries=c.get('attempts',{}).get(key,[])
+                entry=next((v for v in entries if v.get('planId')==plan['id'] or belongs and v.get('decisionId')==pending.get('decisionId')),None)
+                # Legacy cursors predate decisionId/planId. Match the actual saved repair method.
+                if entry is None:
+                    method=issue.get('option',{}).get('proposal')
+                    entry=next((v for v in reversed(entries) if not v.get('planId') and v.get('result')=='待复核' and v.get('method')==method),None)
+                if entry and not entry.get('settled'):
+                    entry.update(result=state,settled=True,planId=plan['id'])
+                    c.setdefault('rounds',{})[key]=max(c.get('rounds',{}).get(key,0),entry['round'])
+            if c.get('planId')==plan['id']:c['planId']=None
+            if belongs:c['pendingStressDecision']=None
+            db.execute('UPDATE continuous_run SET cursor=?,updated_at=? WHERE id=?',(dumps(c),self.clock(),cid))
+
+    def _resume_stress_decision(self,cid,work):
+        value=self._continuous_checkpoint(cid);c=value['cursor'];eid=value['episode_id']
+        pending=c.get('pendingStressDecision')
+        pid=(pending or {}).get('planId') or c.get('planId')
+        if not pid and pending:
+            with connect(self.db_path) as db:
+                prior=self._existing_command(db,pending['commandId'],'start_repair_plan',
+                    [eid,'report',pending['reportId'],pending['selected'],False,2])
+            if prior:
+                pid=prior['planId'];pending['planId']=pid
+                self._continuous_cursor(cid,pendingStressDecision=pending)
+        plan=next((p for p in work['plans'] if p['id']==pid),None)
+        if not plan:plan=next((p for p in work['plans'] if p['state']=='open'),None)
+        if not plan and not pending:
+            # A pre-upgrade plan may have finished before its last attempt was settled.
+            plan=next((p for p in work['plans'] if any('option' in i for i in p['issues']) and p['state'] in ('done','unresolved') and any(
+                a.get('result')=='待复核' and (a.get('planId')==p['id'] or not a.get('planId') and a.get('method')==i.get('option',{}).get('proposal'))
+                for i in p['issues'] for a in c.get('attempts',{}).get(i['id'],[]))),None)
+        if plan:
+            state=self._continuous_repair(cid,plan['id']) if plan['state']=='open' else plan['state']
+            self._settle_stress_plan(cid,plan,state)
+            return True
+        if not pending:return False
+        with connect(self.db_path) as db:
+            current=adopted(db,eid);basis=upstream_basis(db,eid)
+            own_candidate_progress=pending.get('candidateProgress') and all(
+                pending['basis'].get(stage)==vid or db.execute('SELECT source_run_id FROM version WHERE id=?',(vid,)).fetchone()[0] in c['ownedRuns']
+                for stage,vid in basis.items())
+        if pending['reportId']!=current.get('stress') or pending['basis']!=basis and not own_candidate_progress:
+            self._continuous_cursor(cid,pendingStressDecision=None)
+            return True
+        # Resolution and its log are one command; a crash cannot separate the two.
+        with transaction(self.db_path) as db:
+            def apply():
+                if upstream_basis(db,eid)!=pending['basis'] or adopted(db,eid).get('stress')!=pending['reportId']:raise UserChange()
+                live=json.loads(row(db,'SELECT cursor FROM continuous_run WHERE id=?',cid)['cursor'])
+                for key,reason in pending['waived'].items():
+                    self._resolve_stress(db,pending['reportId'],key,'expert_accepted',reason,'本版专家决定',pending['basis'])
+                    db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',(new_id(),cid,eid,'stress','waive',key,reason,dumps(dict(versionId=pending['reportId'],decisionId=pending['decisionId'])),self.clock()))
+                if pending['selected'] and not pending['chooseCandidates']:
+                    for key,method in pending['methods'].items():
+                        entries=live.setdefault('attempts',{}).setdefault(key,[])
+                        existing=next((a for a in reversed(entries) if a.get('decisionId')==pending['decisionId'] or not a.get('decisionId') and a.get('result')=='待复核' and a.get('method')==method),None)
+                        if existing:existing['decisionId']=pending['decisionId']
+                        else:entries.append(dict(round=live.get('rounds',{}).get(key,0)+1,method=method,result='待复核',decisionId=pending['decisionId'],planId=None,settled=False))
+                    if not pending.get('legacyChoiceId'):
+                        db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',(new_id(),cid,eid,'stress','choose_option',pending['reportId'],'按专家方案返修',dumps(dict(choices=pending['answer'],decisionId=pending['decisionId'])),self.clock()))
+                db.execute('UPDATE continuous_run SET cursor=?,updated_at=? WHERE id=?',(dumps(live),self.clock(),cid))
+                return dict(ok=True)
+            self._command(db,f'{cid}:stress-decision:'+pending['decisionId'],'stress_decision',
+                          [pending['reportId'],pending['basis'],pending['answer'],pending['decisionId']],apply)
+        if not pending['selected']:
+            self._continuous_cursor(cid,pendingStressDecision=None)
+            return True
+        if pending['chooseCandidates']:
+            # Keep the decision until candidate selection has durably handed off.
+            return self._continuous_choices(cid,'repair',pending['stage'],None)
+        job=self.start_repair_plan(eid,'report',pending['commandId'],pending['reportId'],pending['selected'],max_rounds=2)
+        pending['planId']=job['planId']
+        self._continuous_cursor(cid,pendingStressDecision=pending,planId=job['planId'])
+        return True
+
 
 
     def _continuous_discuss(self,cid,stage,goal,base=None,prompt_images=None):
@@ -1173,12 +1313,20 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         self._continuous_checkpoint(cid)
         self._continuous_log(cid,stage,'expert_judgment',vid,answer['reason'],dict(decision=answer['action'],issues=[i['id'] for i in relevant]))
         if answer['action']=='revise':
-            self._continuous_problem(cid,answer['reason'],stage=stage,repair_base=vid,expert_revision=True)
+            try:
+                self._continuous_problem(cid,answer['reason'],stage=stage,repair_base=vid,expert_revision=True)
+            except UserChange:
+                if self._continuous_record(cid)['cursor'].get('nextRepair'):
+                    self._continuous_cursor(cid,pendingStressDecision=None)
+                raise
         with transaction(self.db_path) as db:
             if basis!=upstream_basis(db,eid) or adopted(db,eid).get('stress')!=report['id']:
                 raise UserChange()
             for issue in relevant:
                 self._resolve_stress(db,report['id'],issue['id'],'expert_accepted',answer['reason'],'本版专家决定',basis)
+            cursor=json.loads(row(db,'SELECT cursor FROM continuous_run WHERE id=?',cid)['cursor'])
+            cursor['pendingStressDecision']=None
+            db.execute('UPDATE continuous_run SET cursor=?,updated_at=? WHERE id=?',(dumps(cursor),self.clock(),cid))
 
     def _continuous_choices(self,cid,kind,stage,version_id):
         value=self._continuous_checkpoint(cid); eid=value['episode_id']
@@ -1189,15 +1337,25 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         blockers=self.stress_worklist(eid)['blockers'] if report else []
         keys={b['id'] for b in blockers if b['type']=='issue'}
         issues=[i for i in report['content']['issues'] if i['id'] in keys] if report else []
+        pending=value['cursor'].get('pendingStressDecision')
+        progress=None
+        if pending and pending.get('chooseCandidates'):
+            progress=pending.setdefault('candidateProgress',dict(base=base,keys=sorted(keys),issues=issues,candidates={},instructions={}))
+            base=progress['base'];keys=set(progress['keys']);issues=progress['issues']
+            self._continuous_cursor(cid,pendingStressDecision=pending)
         candidates=[]
         rejected=[]
         for key in ('A','B'):
+            if progress and key in progress['candidates']:
+                candidates.append(progress['candidates'][key]);continue
             if kind=='story':
                 instruction='保留原故事核心，按第三种表现方式修订。' if key=='A' else '允许调整引发问题的情节元素，保留主题和主要角色。'
             else:
                 options=[o for o in report['content']['options'] if o['issueId'] in keys and o.get('changesCore',True)==(key=='B')] if report else []
                 instruction='采用以下方案修改：'+dumps(options) if options else ('提出并落实一个不改变目标、结局、核心看点的新方案。' if key=='A' else '调整引发问题的情节元素，保留主题和主要角色。')
-                if key=='A' and not options:
+                if progress and key in progress['instructions']:
+                    instruction=progress['instructions'][key]
+                elif key=='A' and not options:
                     proposal=self._continuous_discuss(cid,stage,'针对这些问题提出不改变目标、结局、核心看点的 newProposal。reply 只写具体方案，不改稿。'+dumps(issues),base)
                     instruction='落实此新方案：'+proposal
                 elif key=='A':
@@ -1206,11 +1364,17 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 instruction += (' 所有待解决问题如下，逐项考虑；在本阶段落实本阶段的修订，'
                                 '并为后续阶段保留必要条件。没有对应备选方案的问题也须处理。'
                                 +dumps(issues))
+            if progress:
+                # Save the exact prompt before creating the idempotent child task.
+                instruction=progress['instructions'].setdefault(key,instruction)
+                self._continuous_cursor(cid,pendingStressDecision=pending)
             for retry in range(2):
                 token=candidate_scope.set(cid)
                 try:
-                    self._continuous_create(cid,stage,instruction+' 提交完整阶段稿。'+('本候选上次不合格，请换另一种表现方式。' if retry else ''),base)
-                    candidate=self._continuous_art(eid,stage)['versions'][-1]
+                    job=self._continuous_create(cid,stage,instruction+' 提交完整阶段稿。'+('本候选上次不合格，请换另一种表现方式。' if retry else ''),base,
+                        **({'command_id':f'{cid}:stress-candidate:{pending["decisionId"]}:{key}:{retry}'} if progress else {}))
+                    versions=self._continuous_art(eid,stage)['versions']
+                    candidate=next((v for v in versions if v.get('source_run_id')==job['runId']),versions[-1])
                     if stage=='story':
                         self._continuous_submit_review(cid,candidate['id'],f'{cid}:candidate-review:{candidate["id"]}')
                         candidate=self._continuous_art(eid,stage)['versions'][-1]
@@ -1221,6 +1385,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                         continue
                     summary=self._continuous_discuss(cid,stage,'概括本候选与原采用版相比改了什么，最多三句，用给导演看的白话。只写摘要。',candidate['id'])
                     candidates.append(dict(key=key,label=('保留核心，换一种呈现' if key=='A' else '调整问题情节的版本'),stage=stage,versionId=candidate['id'],summary=summary,recommended=key=='A',check='结构检查通过',reviews=candidate.get('reviews',[])))
+                    if progress:
+                        progress['candidates'][key]=candidates[-1]
+                        self._continuous_cursor(cid,pendingStressDecision=pending)
                     break
                 except CandidateRejected as exc:
                     rejected.append(str(exc))
@@ -1243,7 +1410,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         answer,_=self._continuous_bounded_json(cid,'返修选稿',base,
             '代导演从已通过检查的实际稿件中选最合适的一份。优先保留原故事方向、结局、角色目标和核心看点，'
             '比较具体动作能否解决审查问题，选择改动最小而有效的版本。直接决定。reply 为 {"key":"候选编号","reason":"具体理由"}。',
-            materials,validate,stage=stage,fallback=lambda:dict(key=next((c['key'] for c in candidates if c.get('recommended')),candidates[0]['key']),reason='选用已经通过检查、优先保留原故事方向的候选'))
+            materials,validate,stage=stage)
         candidate=next(c for c in candidates if c['key']==answer['key'])
         self._continuous_log(cid,stage,'expert_judgment',candidate['versionId'],answer['reason'],dict(choice=answer,base=base))
         cursor=self._continuous_record(cid)['cursor']
@@ -1275,5 +1442,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 fresh=self._continuous_art(eid,'stress')['versions'][-1]
                 self._continuous_adopt(cid,'stress',fresh['id'])
                 self._continuous_cursor(cid,stressReports=1,planId=None)
+        # Candidate execution has durably adopted/verified its result before releasing the decision.
+        self._continuous_cursor(cid,pendingStressDecision=None)
         # Restart the stage walk under the existing worker lock.
         raise UserChange()

@@ -96,8 +96,8 @@ COMMANDS = {
     "kickoff_check_view", "kickoff_check_run", "kickoff_check_decide",
     "revise_baseline", "follow_baseline",
     "start_topic_research", "accept_research_topic",
-    "add_reply_to_canvas","send_free_chat","stop_free_chat","retry_free_chat",
-    "refresh_cli_models", "verify_executor_identity", "save_executor_connection", "set_quota_retry_policy", "save_provider", "read_provider_models", "label_provider_model",
+    "add_reply_to_canvas","send_free_chat","stop_free_chat","retry_free_chat","save_chat_selection",
+    "refresh_cli_models", "verify_executor_identity", "save_executor_connection", "set_quota_retry_policy", "set_role_model_enabled", "save_provider", "read_provider_models", "label_provider_model",
     "start_story_comparison", "preview_acting",
     "add_script_document", "refresh_script_index", "restore_step_revision",
     "use_fixed_role", "import_historical_episode", "episode_contact_sheet", "save_contact_options", "export_episode_contact_sheet", "historical_contact_sheet", "export_historical_contact_sheet", "save_product_placement", "set_project_sections", "use_project_product", "mount_resource", "restore_version", "set_stage_methods", "sync_project_methods", "adopt_project_stage_methods", "set_custom_methods", "save_palettes", "add_palette", "set_episode_palettes", "save_step_config",
@@ -145,7 +145,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
     token = token or secrets.token_urlsafe(24)
     from .videoqueue import VideoQueue
     from .videoapi import router as video_router
-    videos = VideoQueue(wb.store.root)
+    videos = VideoQueue(wb.store.root,wb.credentials)
     from .folderserver import FolderServers
     folders = None if external else FolderServers(wb)
     @asynccontextmanager
@@ -355,6 +355,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     @app.post("/api/episodes/{eid}/start")
     def start(eid: str, body: dict = Body(...)):
+        wb.check_role_models(body["executorPlan"].values())
         return wb.start_episode(eid, body["sourceType"], body["executorPlan"], body.get("sourceImportId"),
                                 body.get("ideaText"), body.get("topicId"), body.get("goal", ""),
                                 body.get("relation", "independent"), body.get("predecessorIds", []),
@@ -369,6 +370,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     @app.post("/api/episodes/{eid}/tasks")
     def create_task(eid: str, body: dict = Body(...)):
+        if body.get("executor"):
+            wb.check_role_models(body["executor"].values())
         return queued(wb.create_task(eid, body["stage"], body["goal"], body.get("autoRevise", False),
                                      body.get("executor"), body.get("commandId")))
 
@@ -379,6 +382,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     @app.post("/api/runs/{rid}/retry")
     def retry(rid: str, body: dict = Body(default={})):
+        if body.get("provider"):
+            wb.check_role_models([body])
         return queued(wb.retry_run(rid, body.get("provider"), body.get("model"), body.get("effort"),
                                    body.get("commandId")))
 
@@ -393,6 +398,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     @app.post("/api/versions/{vid}/reviews")
     def review(vid: str, body: dict = Body(...)):
+        if body.get("provider"):
+            wb.check_role_models([body])
         return queued(wb.submit_review(vid, body["commandId"], body.get("taskId"), body.get("provider"),
                                        body.get("model"), body.get("effort")))
 
@@ -415,6 +422,26 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
             args = {k: v for k, v in args.items() if k != "command_id"}   # the UI always sends one
         guard = args.pop("editor_guard", None)
         check_call_args(signature, args)
+        # Validate choices submitted by a director. Workers and original request
+        # receipts continue to use the existing dispatch and recovery rules.
+        slots = []
+        if name == "save_executor_defaults":
+            slots = args["plan"].values() if isinstance(args["plan"], dict) else []
+        elif name == "start_episode":
+            slots = args["executor_plan"].values()
+        elif name == "quick_start":
+            chosen = args.get("selections") or {}
+            slots = {**wb.executor_defaults(), **chosen.get("executor_plan",chosen.get("executorPlan",{}))}.values()
+        elif name == "create_task":
+            slots = (args.get("executor") or {}).values()
+        elif name == "post_message" and args.get("create_executor"):
+            slots = [args["create_executor"]]
+        elif name in ("save_chat_selection","save_stage_executor","set_task_executor","save_episode_expert",
+                      "save_film_executor","start_topic_research","retry_run","retry_free_chat","submit_review",
+                      "kickoff_check_run") or (name == "send_free_chat" and not args.get("episode_id")):
+            slots = [args] if args.get("provider") else []
+        if slots:
+            wb.check_role_models(slots)
         token = EDITOR_GUARD.set(guard)
         try:
             result = fn(**args)
@@ -468,6 +495,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
             return call(name,body)
         if name in ASYNC:
             check_call_args(inspect.signature(getattr(wb, name)), body)
+            if name == "ask_cut":
+                wb.check_role_models([body])
             if hasattr(wb, name + "_precheck"):
                 getattr(wb, name + "_precheck")(**body)       # refusals reach the UI before the run is queued
             if worker.inline:

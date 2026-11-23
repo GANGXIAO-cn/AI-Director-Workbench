@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { cmd } from "./api";
-import { ErrorLine, PROVIDER_LABEL, pickable, rno, useAction, usePoll, useQuery } from "./ui";
+import { ErrorLine, PROVIDER_LABEL, rno, useAction, usePoll, useQuery } from "./ui";
 import { FILM_STAGES } from "./workflow";
 
 const names=Object.fromEntries(FILM_STAGES);
@@ -32,7 +32,6 @@ export function RepairProgress({view,stage,reload}:{view:any;stage:string;reload
   const open=plans.find((p:any)=>p.state==="open");
   const step=open?.steps.find((s:any)=>s.state!=="done");
   const paused=step?.state==="running" && step.runStatus==="waiting_quota";
-  const catalog=useQuery<any>(paused && stage==="stress"?"model_catalog":null);
   usePoll(!!step && ["queued","running"].includes(step.runStatus),work.reload);
   const reportArt=view.artifacts.find((a:any)=>a.stage==="stress");
   const report=reportArt?.versions.find((v:any)=>v.id===reportArt.adopted_version_id);
@@ -50,7 +49,7 @@ export function RepairProgress({view,stage,reload}:{view:any;stage:string;reload
   const three=Object.keys(selected).some(key=>plans.filter((p:any)=>p.report_version_id===report?.id && p.steps.some((s:any)=>s.findings?.some((f:any)=>f.id===key && f.status==="仍存在"))).length>=3);
   const target=view.artifacts.find((a:any)=>a.stage===step?.stage);
   const run=target?.tasks.flatMap((t:any)=>t.runs).find((r:any)=>r.id===step?.runId);
-  const retry=(provider?:string)=>act.run(()=>next("retry_run",{run_id:step.runId,provider}));
+  const retry=()=>act.run(()=>next("retry_run",{run_id:step.runId}));
   const provider=PROVIDER_LABEL[run?.provider] ?? run?.provider ?? "当前执行器";
   const reset=resetTime(run);
   const shown=!open && report ? report.content.issues.filter((issue:any)=>unresolved.some((b:any)=>b.id===issue.id) || report.content.options.some((o:any)=>o.issueId===issue.id)) : [];
@@ -67,9 +66,8 @@ export function RepairProgress({view,stage,reload}:{view:any;stage:string;reload
       <header className="repair-toolbar"><h3>返修与核对</h3><span className="repair-count">{status}</span></header>
     {open && <><ol>{open.steps.map((s:any)=><li key={s.stage}>{names[s.stage]} · {actions[s.action]} · {(s.state==="running" && ({waiting_quota:"等待额度",failed:"执行失败",stopped:"已停止",queued:"已排队"} as Record<string,string>)[s.runStatus]) || states[s.state]} {s.versionId && rno(view.artifacts.find((a:any)=>a.stage===s.stage)?.versions.find((v:any)=>v.id===s.versionId)?.display_no)} {s.note}</li>)}</ol>
       {paused ? <div role="status"><p>{provider} 额度已用尽，{names[step.stage]}核对已暂停。{reset && <>服务商预计 {reset} 恢复额度。</>}</p>
-        <div className="row wrap"><button className="btn" disabled={act.busy} onClick={()=>retry()}>额度恢复后重试</button>
-          {run && catalog.data?.quotaRetryPolicy==="manual_cli" && pickable(Object.keys(catalog.data.text)).filter(p=>p!==run.provider).map(p=>
-            <button key={p} className="btn" disabled={act.busy} onClick={()=>retry(p)}>换 {PROVIDER_LABEL[p] ?? p} 继续</button>)}
+        <div className="row wrap"><button className="btn" disabled={act.busy} onClick={()=>retry()}>按当前角色设置重试</button>
+
         </div></div> : step?.state==="adopt" ? <button className="btn primary" disabled={act.busy} onClick={()=>act.run(()=>next("adopt",{artifact_id:target.id,version_id:step.versionId,expected_adopted_version_id:target.adopted_version_id}))}>采用 {rno(target.versions.find((v:any)=>v.id===step.versionId)?.display_no)} 并继续</button> :
        step && (step.state==="pending"||["failed","stopped","waiting_quota"].includes(step.runStatus)) && <button className="btn primary" disabled={act.busy} onClick={()=>act.run(()=>next("advance_repair_plan",{plan_id:open.id}))}>继续{actions[step.action]}</button>}
       {step?.versionId && <a className="btn" href={`#/e/${eid}/${step.stage}?v=${step.versionId}`}>查看返修稿</a>}

@@ -10,15 +10,31 @@ from .storage import canonical, sha256_bytes, write_atomic
 from .custommethods import edition
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, NotFound, Rejected, row
-from .executors.base import ExecRequest
+from .executors.base import ExecRequest, supports_images
+from .executors.chat_api import UNKNOWN_REPLY, unresolved_dispatch
 from .prompts import prompt_from
-from . import topicresearch, filmedit
+from . import topicresearch, topicsummary, filmedit
 from .stages import WRITABLE
 
 REPLY_SCHEMA = {"type":"object", "properties":{"reply":{"type":"string"}}, "required":["reply"], "additionalProperties":False}
 
 
 class FreeChatMixin(topicresearch.TopicResearchMixin):
+    def save_chat_selection(self, project_id, purpose, provider, model=None, effort=None):
+        if purpose not in ("free_chat", "topic_research"):
+            raise Rejected("未知对话入口")
+        self.validate_selection(provider, model, effort)
+        with transaction(self.db_path) as db:
+            row(db, "SELECT id FROM project WHERE id=?", project_id)
+            self._store_chat_selection(db, project_id, purpose, provider, model, effort)
+        return {"saved": True}
+
+    @staticmethod
+    def _store_chat_selection(db, project_id, purpose, provider, model, effort):
+        slot = dict(provider=provider, model=model, effort=effort)
+        db.execute("INSERT OR REPLACE INTO app_setting(key,value) VALUES(?,?)",
+                   (f"chat-selection:{project_id}:{purpose}", dumps(slot)))
+
     def _chat_project_context(self, db, project_id):
         overview = self.project_overview(project_id)
         project = overview["project"]
@@ -68,10 +84,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     if digest != t["input_hash"]:
                         raise Rejected("自由对话输入清单指纹不符")
                     connection = manifest.get("executorConnection") or manifest.get("creator") or {}
-                    if episode_id:
-                        sent = self.store.run_dir(t["attempt"]) / "dispatch.json"
-                        if sent.is_file():
-                            connection = json.loads(sent.read_bytes())
+                    sent = self.store.run_dir(t["attempt"]) / "dispatch.json"
+                    if sent.is_file():
+                        connection = json.loads(sent.read_bytes())
                     t["model"], t["effort"] = connection.get("model"), connection.get("effort")
                     t["methods"] = manifest["methodVersions"]
                     if stage == "finecut":
@@ -90,7 +105,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                       "ON a.id=v.asset_id WHERE a.project_id=? AND a.kind='image' ORDER BY a.name,v.version_no DESC",(project_id,))]
             canvases = [dict(r) for r in db.execute("SELECT e.id,e.display_code,coalesce(c.revision,0) AS revision FROM episode e LEFT JOIN canvas c "
                         "ON c.episode_id=e.id JOIN kickoff k ON k.episode_id=e.id WHERE e.project_id=? ORDER BY e.display_code",(project_id,))]
-        return dict(assets=assets,canvases=canvases,providers=[p for p in self.executors if p!='claude'])
+        return dict(assets=assets,canvases=canvases,selection=self.get_setting(f"chat-selection:{project_id}:free_chat"),providers=[p for p in self.executors if p!='claude'])
 
     def film_chat_context(self, episode_id, stage, delivery_id=None):
         if stage not in ("package","finecut"):
@@ -110,7 +125,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
         context = dict(集号=ep["display_code"],标题=ep["title"],阶段=name,自动开工=start["state"] if start else None,
                        开工说明=start["error"] if start else "",规则="能剪就采用。每段可首发一次，另可返工最多三次。整集返工上限为分段数的三倍，首发另计。BGM一首直接使用。")
         if d:
-            status = VideoQueue(self.store.root).view(d["id"])
+            status = VideoQueue(self.store.root,self.credentials).view(d["id"])
             jobs = {j["segment"]:j for j in status["jobs"]}
             context.update(分段=[dict(段=s,进度=jobs.get(s,{}).get("state","待派发"),
                                 当前动作=jobs.get(s,{}).get("action") or jobs.get(s,{}).get("state"),返工=jobs.get(s,{}).get("round",0),审片=jobs.get(s,{}).get("review"),
@@ -173,7 +188,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
         for ids in (methods, images):
             if not isinstance(ids,(tuple,list)) or not all(isinstance(i,str) for i in ids) or len(set(ids))!=len(ids):
                 raise Rejected("引用列表含无效或重复版本")
-        if len(images)>6 or images and not self.executors[provider].reads_images:
+        if len(images)>6 or images and not supports_images(self.executors[provider], model):
             raise Rejected("最多可附六张原图，请选择支持图片的执行器")
         payload = dict(project=project_id,thread=thread_id,previous=previous,text=text,methods=methods,images=images,
                        canvas=canvas,canvasRevision=canvas_revision,provider=provider)
@@ -214,7 +229,8 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                         stage_header, stage_entries = self._stage_chat_inputs(db, episode_id, stage, source_version, tid)
                     if provider != stage_header["creator"]["provider"]:
                         raise Conflict("本集执行器已变化，请刷新")
-                    if any("data" in e for e in stage_entries) and not self.executors[provider].reads_images:
+                    self.check_role_models([stage_header["creator"]])
+                    if any("data" in e for e in stage_entries) and not supports_images(self.executors[provider], stage_header["creator"].get("model")):
                         raise Rejected("本次参考图需要支持图片的执行器")
                 elif thread_id and db.execute("SELECT 1 FROM episode_stage_thread WHERE thread_id=?", (tid,)).fetchone():
                     raise Rejected("请在对应单集阶段继续这段对话")
@@ -272,6 +288,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 turn, attempt = new_id(), new_id()
                 header = dict(projectId=project_id,threadId=tid,purpose="free_chat",provider=provider,methodVersions=list(methods),
                               assetVersions=list(images),canvasEpisode=canvas,canvasRevision=canvas_revision, **stage_header)
+                if not episode_id and baseline is None:
+                    self.validate_selection(provider, model, effort)
+                    self._store_chat_selection(db, project_id, "free_chat", provider, model, effort)
                 choice = header.get("creator",dict(model=model, effort=effort))
                 header["executorConnection"] = self.run_connection(provider,choice.get("model"),choice.get("effort"))
                 digest, rel = self.store.freeze(turn,header,entries)
@@ -281,9 +300,13 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 return dict(threadId=tid,turnId=turn,attemptId=attempt)
             return self._command(db,command_id,"send_free_chat",payload,create)
 
-    def retry_free_chat(self, project_id, turn_id, expected_attempt, command_id=None):
+    def retry_free_chat(self, project_id, turn_id, expected_attempt, command_id=None, provider=None, model=None, effort=None):
+        if provider is not None:
+            self.validate_selection(provider, model, effort)
         with connect(self.db_path) as db:
             turn = self._free_turn(db,project_id,turn_id)
+            if unresolved_dispatch(self.store.run_dir(turn["attempt"])):
+                raise Conflict(UNKNOWN_REPLY)
             if db.execute("SELECT 1 FROM topic_research WHERE thread_id=?",(turn["thread_id"],)).fetchone():
                 if turn["attempt"] != expected_attempt or turn["status"] not in ("failed","waiting_quota","stopped"):
                     raise Conflict("请选择已失败或停止的研究")
@@ -292,19 +315,25 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     raise Rejected("无法核对原研究资料")
                 note = next((e for e in self.store.manifest_texts(manifest) if e["role"]=="reference_note"),None)
                 reference = json.loads(note["text"]) if note else None
-                return self.start_topic_research(project_id,turn["text"],turn["provider"],command_id,reference,manifest.get("chosenCount"))
+                slot = (dict(provider=provider, model=model, effort=effort) if provider else
+                        self.get_setting(f"chat-selection:{project_id}:topic_research") or
+                        dict(manifest.get("executorConnection", {}), provider=manifest["provider"]))
+                return self.start_topic_research(project_id,turn["text"],slot["provider"],command_id,reference,
+                                                 manifest.get("chosenCount"),slot.get("model"),slot.get("effort"))
         with transaction(self.db_path) as db:
             def retry():
                 turn = self._free_turn(db,project_id,turn_id)
                 latest = row(db,"SELECT id FROM free_turn WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",turn["thread_id"])
                 if turn["attempt"]!=expected_attempt or latest["id"]!=turn_id or turn["status"] not in {"failed","waiting_quota","stopped"}:
                     raise Conflict("仅可重试对话末尾已停止或失败的那次请求")
+                if provider:
+                    self._store_chat_selection(db, project_id, "free_chat", provider, model, effort)
                 attempt = new_id()
                 db.execute('UPDATE storage_chat SET ended_at=? WHERE turn_id=? AND ended_at IS NULL', (self.clock(),turn_id))
                 db.execute("UPDATE free_turn SET status='queued',reason=NULL,attempt=? WHERE id=?",(attempt,turn_id))
                 db.execute('INSERT INTO storage_chat VALUES(?,?,?,NULL)', (attempt,turn_id,self.clock()))
                 return dict(turnId=turn_id,attemptId=attempt)
-            return self._command(db,command_id,"retry_free_chat",[project_id,turn_id,expected_attempt],retry)
+            return self._command(db,command_id,"retry_free_chat",[project_id,turn_id,expected_attempt]+([provider,model,effort] if provider else []),retry)
 
     @staticmethod
     def _free_turn(db,project_id,turn_id):
@@ -370,32 +399,44 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 if manifest.get("chosenCount") is not None:
                     guidance += "导演已在数量选项中确认本次数量，以该选项为准。"
                 guidance += f"本次必须恰好生成 {count} 张新选题卡，参考故事不计入数量。"
+                entries = topicsummary.filter_history(self, manifest["projectId"], entries)
                 history = [json.loads(e["text"])["premise"] for e in entries
                            if e["role"] == "research_source" and e["name"].startswith(("已发布作品 · ", "已拍作品 · ", "正式候选 · "))]
-                entries, citations = topicresearch.research_inputs(entries)
-            prompt = prompt_from(entries, guidance, purpose)
-            choice = manifest.get("executorConnection",manifest.get("creator",{}))
-            provider = t["provider"]
-            if manifest.get("episodeId"):
+            def dispatch(request):
                 from .filmroles import saved_roles
-                role = "expert" if manifest.get("stage") in ("package", "finecut") else "create"
+                choice = manifest.get("executorConnection", manifest.get("creator", {}))
+                provider = manifest["provider"]
                 with transaction(self.db_path) as db:
-                    slot = saved_roles(db, manifest["episodeId"]).get(role)
+                    if manifest.get("episodeId"):
+                        role = "expert" if manifest.get("stage") in ("package", "finecut") else "create"
+                        slot = saved_roles(db, manifest["episodeId"]).get(role)
+                    elif not any(e["role"] == "baseline" for e in manifest["inputs"]):
+                        slot = self.get_setting(f"chat-selection:{manifest['projectId']}:{purpose}")
+                    else:
+                        slot = None
                     if slot:
                         slot = self.active_selection(slot)
                         provider = slot["provider"]
                         choice = self.run_connection(provider, slot.get("model"), slot.get("effort"))
                     if not db.execute("UPDATE free_turn SET provider=? WHERE id=? AND attempt=? AND status='running'",
                                       (provider, turn_id, attempt)).rowcount:
-                        return
-                if images and not self.executors[provider].reads_images:
-                    raise ValueError("当前选择的模型无法读取本次对话所需图片")
-                write_atomic(work.parent / "dispatch.json", canonical(dict(provider=provider, model=choice.get("model"),
-                                                                          effort=choice.get("effort"))))
-            request = ExecRequest(attempt,purpose,purpose,prompt,schema,"new",work,
-                                  model=choice.get("model"), effort=choice.get("effort"),connection=choice,
+                        raise Conflict("本次请求已停止")
+                if request.images and not supports_images(self.executors[provider], choice.get("model")):
+                    raise Rejected("当前选择的模型无法读取本次对话所需图片")
+                receipt = canonical(dict(provider=provider, model=choice.get("model"), effort=choice.get("effort")))
+                write_atomic(request.workdir.parent / f"dispatch-{request.attempt}.json", receipt)
+                write_atomic(request.workdir.parent / "dispatch.json", receipt)
+                return self.executors[provider].start(replace(request, model=choice.get("model"),
+                                                              effort=choice.get("effort"), connection=choice))
+
+            request = ExecRequest(attempt,purpose,purpose,"",schema,"new",work,
                                   timeout=int(self.get_setting("executor_timeout",600)),images=images)
-            out = self.executors[provider].start(request)
+            if research:
+                entries = topicsummary.research_entries(self, manifest["projectId"], entries, request, dispatch)
+                entries, citations = topicresearch.research_inputs(entries)
+            prompt = prompt_from(entries, guidance, purpose)
+            request = replace(request, prompt=prompt)
+            out = dispatch(request)
             if research and out.ok and isinstance(out.structured,dict):
                 cards = out.structured.get("candidates")
                 if isinstance(cards,list) and len(cards) <= count:
@@ -409,7 +450,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                         return
                     extra = replace(request, attempt=2, schema=topicresearch.result_schema(missing),
                         prompt=prompt + f"\n本次为补充，已有 {len(cards)} 个选题，只返回另外 {missing} 个。避开这些标题和故事：" + dumps(cards))
-                    out = self.executors[t["provider"]].start(extra)
+                    out = dispatch(extra)
                     if out.ok:
                         topicresearch.research_reply(out.structured, citations, missing)
                         combined = cards + out.structured["candidates"]
@@ -438,6 +479,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
             else:
                 status = "waiting_quota" if out.error_class=="quota" else "failed"
                 reason = out.diagnostic or out.error_class
+        except topicsummary.SummaryFailure as exc:
+            status = "waiting_quota" if exc.outcome.error_class == "quota" else "failed"
+            reason = str(exc)[:500]
         except Exception as exc:
             reason = str(exc)[:500]
         with transaction(self.db_path) as db:

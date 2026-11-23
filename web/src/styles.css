@@ -338,11 +338,117 @@ kbd { border-radius: 4px; background: var(--card2); padding: 2px 5px; }
 .story-candidates > * { min-width: 0; overflow-wrap: anywhere; }
 .story-candidates .field { white-space: pre-wrap; }
 
-.providers {max-width: 1000px;}
-.providers > .card, .provider-config {margin-top: 1rem;}
-.provider-config {border-top: 1px solid var(--line); padding-top: 1rem;}
-.providers label {display: inline-flex; align-items: center; flex-wrap: wrap; gap: .4rem; margin: .3rem .5rem .3rem 0;}
-.provider-card .mono, .provider-card td, .provider-card code {overflow-wrap: anywhere;}
+.providers { max-width: 1120px; display: flex; flex-direction: column; gap: 16px; }
+.providers-page-head h1 { margin-bottom: 6px; }
+.providers-page-head p { margin: 0; line-height: 1.5; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: 0; inset: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; pointer-events: none; }
+.model-enable-check { position: relative; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; margin: 0; }
+.provider-search-input { position: relative; flex: 1 1 240px; display: flex; margin: 0; }
+
+/* 默认分工顶部卡片 */
+.role-defaults-card { background: var(--panel); padding: 18px 20px; border-color: var(--line); }
+.role-defaults-head { margin-bottom: 14px; }
+.role-defaults-head h2 { margin: 0 0 4px; font-size: 1.08rem; }
+.role-defaults-head p { margin: 0; }
+.role-plan-wrap { display: flex; flex-direction: column; gap: 14px; }
+.role-plan-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.role-plan-slot { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+.role-plan-slot-head { display: flex; flex-direction: column; gap: 2px; }
+.role-plan-slot-head strong { color: var(--white); font-size: 0.95rem; }
+.role-plan-slot .row { width: 100%; }
+.role-plan-slot label { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; margin: 0; font-size: 0; }
+.role-plan-slot select { width: 100%; font-size: 13px; background: var(--card2); border-color: var(--btn-line); }
+.role-plan-status { margin-top: auto; padding-top: 4px; color: var(--ink2); font-size: 0.85rem; }
+.role-plan-actions { display: flex; justify-content: flex-end; }
+@media (max-width: 920px) { .role-plan-grid { grid-template-columns: 1fr; } }
+
+/* 分区标题栏 */
+.providers-section-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+.providers-section-head h2 { margin: 0 0 4px; font-size: 1.08rem; }
+.providers-section-head p { margin: 0; }
+.cli-policy-picker { display: inline-flex; align-items: center; gap: 8px; margin: 0; }
+
+/* 本机 CLI 卡片网格 */
+.local-providers-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 14px; }
+.provider-card { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; background: var(--panel); border-color: var(--line); }
+.provider-card-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.provider-title-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.provider-title-group h2 { margin: 0; font-size: 1.12rem; color: var(--white); }
+.provider- title-group p { margin: 0; }
+.provider-meta-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 0.86rem; line-height: 1.4; }
+.provider-meta-line .meta-sep { color: var(--muted); }
+.provider-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.provider-head-actions .btn.on { background: var(--acc-soft); border-color: var(--acc-line); color: var(--acc-ink); }
+
+/* 搜索与操作工具栏 */
+.provider-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.provider-search-input { flex: 1 1 240px; display: flex; margin: 0; }
+.provider-search-input input { width: 100%; background: var(--card); border-color: var(--btn-line); }
+.provider-filter-select { display: inline-flex; align-items: center; gap: 8px; margin: 0; }
+
+/* 本机 CLI 下拉选择与已启用型号列表 */
+.local-model-picker-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.local-model-picker-bar .btn.on { background: var(--acc-soft); border-color: var(--acc-line); color: var(--acc-ink); }
+.local-model-select-wrap { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; margin: 0; }
+.local-model-select-wrap span { white-space: nowrap; flex-shrink: 0; }
+.local-model-select-wrap select { flex: 1; min-width: 0; width: 100%; background: var(--card); border-color: var(--btn-line); text-overflow: ellipsis; }
+.local-enabled-list { display: flex; flex-direction: column; gap: 6px; }
+.local-enabled-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--line); }
+.local-enabled-row:hover { border-color: var(--btn-line-hover); background: var(--card2); }
+.local-enabled-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.local-enabled-label { color: var(--white); font-weight: 600; font-size: 0.92rem; }
+.model-chip-id { font-size: 0.82rem; color: var(--ink2); background: rgba(0,0,0,.28); padding: 2px 6px; border-radius: 4px; }
+.local-enabled-efforts { font-size: 0.8rem; color: var(--muted); }
+.local-disable-btn { flex-shrink: 0; padding: 4px 10px; min-height: 26px; color: var(--ink2); }
+.local-disable-btn:hover:enabled { color: var(--red); background: var(--red-bg); }
+.local-empty-note { padding: 12px; border-radius: 8px; background: var(--card); border: 1px dashed var(--line); text-align: center; }
+.local-conn-drawer > .col { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.local-conn-drawer > .col > label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.local-conn-drawer .connection-result { width: 100%; }
+
+/* API 服务商抽屉与表单 */
+.provider-drawer { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border-radius: 10px; background: var(--card); border: 1px solid var(--line); }
+.provider-drawer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.provider-key-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: 1; }
+.provider-key-label { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 320px; margin: 0; }
+.provider-key-label span { white-space: nowrap; font-weight: 500; }
+.provider-key-label input { flex: 1; min-width: 180px; background: var(--panel); }
+.provider-edit-form { background: var(--panel); padding: 16px 18px; }
+.provider-edit-form h3 { margin: 0 0 12px; }
+.provider-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+.provider-form-grid label { display: flex; flex-direction: column; align-items: stretch; gap: 6px; margin: 0; }
+.provider-warn-note { margin: 10px 0 0; padding: 8px 12px; border-radius: 6px; background: var(--amber-bg); color: var(--amber); font-size: 0.88rem; }
+
+/* API 服务商统一型号表格 */
+.api-providers-list { display: flex; flex-direction: column; gap: 16px; }
+.provider-model-section { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.provider-table-wrap { border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; }
+.provider-unified-table { display: table !important; width: 100%; border-collapse: collapse; }
+.provider-unified-table th { background: var(--card2); padding: 10px 12px; font-size: 0.86rem; color: var(--ink2); border-bottom: 1px solid var(--line); }
+.provider-unified-table td { padding: 10px 12px; vertical-align: middle; border-bottom: 1px solid var(--line); }
+.provider-unified-table tbody tr:last-child td { border-bottom: 0; }
+.provider-unified-table tr.model-row-enabled { background: rgba(76, 110, 245, 0.05); }
+.provider-unified-table tr.model-row-disabled { opacity: 0.78; }
+.provider-unified-table tr:hover { opacity: 1; background: var(--card2); }
+.model-enable-check { display: inline-flex; align-items: center; justify-content: center; cursor: pointer; margin: 0; }
+.model-enable-check input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--acc); cursor: pointer; margin: 0; }
+.model-id-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.model-id-cell strong { font-size: 0.92rem; color: var(--white); }
+
+/* 推理档位与用途胶囊按钮 */
+.cat-pill-group { display: flex; flex-wrap: wrap; gap: 6px; position: relative; }
+.cat-pill { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 6px;
+  font-size: 0.82rem; font-weight: 500; background: var(--panel); border: 1px solid var(--line);
+  color: var(--muted); cursor: pointer; user-select: none; transition: all .12s; margin: 0; }
+.cat-pill:hover { border-color: var(--btn-line-hover); color: var(--ink); }
+.cat-pill input[type="checkbox"] { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.cat-pill.effort-pill.on { background: var(--acc-soft); border-color: var(--acc); color: var(--acc-ink); }
+.cat-pill.use-pill.on { background: var(--green-bg); border-color: #1f5c48; color: var(--green); }
+
+.provider-empty-models { padding: 18px; border-radius: 8px; background: var(--card); border: 1px dashed var(--line); text-align: center; }
+.provider-empty-models p { margin: 0; }
+.provider-card-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.provider-card .mono, .provider-card td, .provider-card code { overflow-wrap: anywhere; }
 
 .method-changes {margin: 1rem 0;}
 .method-changes details {padding: .55rem 0; border-top: 1px solid var(--line);}

@@ -73,10 +73,10 @@ def safe_id(name):
 
 
 class VideoQueue:
-    def __init__(self, data):
+    def __init__(self, data, credentials=None):
         self.data = Path(data).resolve()
         self.root = self.data / "video-production"
-        self.credentials = LocalCredentials(self.data)
+        self.credentials = credentials or LocalCredentials(self.data)
         self.running = {}
         self.wake = threading.Event()
         self.stop = threading.Event()
@@ -177,6 +177,7 @@ class VideoQueue:
         value = (
             self.credentials.get(env)
             or os.getenv(env)
+            or self.credentials.get("RUNNINGHUB_API_KEY")
             or os.getenv("RUNNINGHUB_API_KEY", "")
         )
         return (

@@ -19,12 +19,19 @@ PLAN_THRESHOLD = (
 def assessment(db, vid):
     row = db.execute(
         """SELECT detail,reason FROM ai_decision WHERE ref=? AND kind='expert_judgment'
-                        AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1""",
+                        AND reverted_at IS NULL AND json_extract(detail,'$.recordKind') IS NULL ORDER BY rowid DESC LIMIT 1""",
         (vid,),
     ).fetchone()
     if row:
         detail = json.loads(row["detail"])
         if detail.get("acceptance"):
+            evidence=detail['acceptance']
+            latest=db.execute("SELECT id FROM ai_decision WHERE ref=? AND kind='expert_judgment' AND json_extract(detail,'$.recordKind')='reference_edit' AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1",(vid,)).fetchone()
+            if latest and evidence.get('bindingExecution',{}).get('decisionId')!=latest[0]:return None
+            if evidence.get('bindingBasis'):
+                from . import referenceops
+                version=db.execute('SELECT v.content,a.episode_id FROM version v JOIN artifact a ON a.id=v.artifact_id WHERE v.id=?',(vid,)).fetchone()
+                if referenceops.binding_basis(db,version['episode_id'],json.loads(version['content']),evidence['checked'])!=evidence['bindingBasis']:return None
             receipt = dict(detail["acceptance"], reason=row["reason"], decision=detail["decision"])
             receipt.pop("sourceBasis", None)
             return receipt
@@ -269,6 +276,31 @@ def prepare(wb, cid, stage, vid):
     eid = run["episode_id"]
     with connect(wb.db_path) as db:
         version = db.execute("SELECT * FROM version WHERE id=?", (vid,)).fetchone()
+        if stage=='plan':
+            bound=db.execute("SELECT * FROM ai_decision WHERE ref=? AND kind='expert_judgment' AND json_extract(detail,'$.recordKind')='reference_edit' AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1",(vid,)).fetchone()
+            if bound:
+                from . import referenceops
+                binding=json.loads(bound['detail'])
+                order=db.execute('SELECT * FROM ai_decision WHERE id=?',(binding['orderId'],)).fetchone()
+                detail=json.loads(order['detail'])
+                root=(detail.get('acceptance') or {}).get('firstReviewId') or (detail.get('review') or {}).get('id')
+                first=db.execute('SELECT r.*,v.display_no FROM review r JOIN version v ON v.id=r.version_id WHERE r.id=?',(root,)).fetchone()
+                if first:
+                    new=json.loads(version['content'])
+                    requested=[s['id'] for s in new['segments'] if any(sh['segment']==s['id'] and sh['id'] in binding['execution']['shots'] for sh in new['shots'])]
+                    base=db.execute('SELECT * FROM version WHERE id=?',(detail.get('textBaseVersion') or vid,)).fetchone()
+                    old=json.loads(base['content'])
+                    if detail.get('textRevised'):requested=list(dict.fromkeys(requested+detail.get('segments',[])))
+                    payload,record=plan_changes(wb,db,eid,old,new,requested,first['run_id'],(detail.get('acceptance') or {}).get('sourceBasis'))
+                    payload.update(version=vid,stage=stage,repairInstruction=order['reason'],bindingExecution=binding['execution'],
+                                   directorDecisions=[json.loads(e['text']) for e in decision_entries(db,eid,stage)],requirements=wb._kickoff(db,eid).get('settings_snapshot'))
+                    before_refs=list(binding['execution']['before'].values())
+                    payload['previousReferences']=material_context(db,eid,before_refs)
+                    payload['imageIds']=list(dict.fromkeys(payload['imageIds']+[r['assetVersionId'] for r in before_refs]))
+                    record.update(baseVersionId=base['id'],baseNumber=base['display_no'],orderId=order['id'],firstReviewId=first['id'],
+                                  firstNumber=first['display_no'],firstVersionId=first['version_id'],instruction=order['reason'],
+                                  bindingExecution=binding['execution'],bindingBasis=referenceops.binding_basis(db,eid,new,record['checked']))
+                    return payload,record
         order_info = repair_order(wb, db, version, run["cursor"])
         if not order_info:
             return None

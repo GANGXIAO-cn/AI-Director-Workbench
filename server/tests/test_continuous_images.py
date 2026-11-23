@@ -269,7 +269,7 @@ def test_H_no_visual_choice_api_or_fabricated_director_decision(tmp_path):
 
 def test_H_product_catalog_input_and_actual_main_image_in_generation(tmp_path):
     from helpers import Env
-    env=Env(tmp_path);pid,eid=env.new_episode(config='puggy');env.adopt_story(eid);script=env.script(eid)
+    env=Env(tmp_path);pid,eid=env.new_episode(config='puggy',spec_overrides=dict(productDrawingReferences=['15']));env.adopt_story(eid);script=env.script(eid)
     env.drain(env.wb.submit_review(script,'script-review-before-images')['runId'])
     assert env.wb.product_placements(eid)['minimum']>0
     env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=[dict(id='room',kind='scene',title='门厅商品入景',description='商品自然放在门厅边桌',imagePrompt='门厅边桌商品自然入景，保留主图图案',sceneIds=['场01'],productCode='15')]),'product-design')

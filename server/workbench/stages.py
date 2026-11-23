@@ -5,7 +5,6 @@ import re
 from . import timeline, readable, rhythm, acting, shotrefs
 from .storycheck import STORY_FIELDS, check_story, render_story
 from . import workflow, supplements
-from .worksheet import asset_product_code
 
 DOCUMENT_STAGES = {"characters", "world", "treatment", "script", "asset_design", "acting", "plan", "prompts", "publish"}
 
@@ -49,12 +48,6 @@ def normalize(stage, field, value):
                 literal = item[key].strip().lower()
                 if literal in ('true','false'):
                     item[key] = literal == 'true'
-    if stage == 'asset_design' and field == 'assets' and isinstance(value, list):
-        for asset in value:
-            if isinstance(asset, dict) and not asset.get('productCode'):
-                code = asset_product_code(asset)
-                if code:
-                    asset['productCode'] = code
     return value
 
 

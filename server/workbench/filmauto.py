@@ -20,7 +20,7 @@ def register(db, episode, publish):
 def resume_delivery(wb, delivery):
     """Entering production resumes only the current adopted full delivery."""
     from .videoqueue import VideoQueue
-    if VideoQueue(wb.store.root).is_ended(delivery):
+    if VideoQueue(wb.store.root,wb.credentials).is_ended(delivery):
         return {"state": "已结束", "error": ""}
     with transaction(wb.db_path) as db:
         row=db.execute("SELECT d.episode_id,a.adopted_version_id FROM delivery d JOIN artifact a "

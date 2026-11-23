@@ -3,7 +3,7 @@ import json
 from .db import connect,dumps,new_id
 from .errors import Rejected
 from .stressrepairs import pending_changes
-from .productionnotes import same_handoff
+from .productionnotes import same_handoff, model_value, contains_quote
 from .workflow import needs_manuscript_review
 
 
@@ -226,18 +226,28 @@ class ContinuousDelivery:
                     if (isinstance(answer,dict) and type(answer.get('needsRevision')) is bool
                             and isinstance(answer.get('reason'),str) and answer['reason'].strip()
                             and isinstance(answer.get('quote'),str) and answer['quote'].strip()
-                            and any(answer['quote'] in text for text in _text_fields(content))):return []
+                            and any(contains_quote(text, answer['quote']) for text in _text_fields(content))):return []
                     return ['给出是否须改发布稿、具体理由和当前发布稿的逐字引文']
                 answer,_=self._continuous_bounded_json(cid,'提示词变动对发布稿的影响',vid,
                     '对照发布稿采用时与当前提示词的实际差异，只判断发布文案和配乐对位是否仍成立。'
                     '回复 {"needsRevision":true或false,"reason":"具体依据","quote":"当前发布稿中的逐字引文"}。',
                     dict(publication=content,**changes),check,stage='publish')
             elif stage=='prompts':
-                instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文","segments":["受影响段号"]}。不受影响则保留，不得凭空宣称已修复；如须修改，segments 仅列确实受影响的段号（只改备注可留空数组），禁止整批重写。\n'+dumps(dict(impact=impact,current=content,context=self._fix_context(eid)))
+                instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文","segments":["受影响段号"]}。不受影响则保留，不得凭空宣称已修复；如须修改，segments 仅列确实受影响的段号（只改备注可留空数组），禁止整批重写。\n'+dumps(model_value(dict(impact=impact,current=content,context=self._fix_context(eid))))
             else:
-                instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文"}。不受影响则保留，不得凭空宣称已修复。\n'+dumps(dict(impact=impact,current=content,context=self._fix_context(eid)))
+                instruction='核对当前上游变化是否影响该阶段采用稿。reply JSON {"needsRevision":true|false,"reason":"具体依据","quote":"当前稿中的逐字引文"}。不受影响则保留，不得凭空宣称已修复。\n'+dumps(model_value(dict(impact=impact,current=content,context=self._fix_context(eid))))
             if changes is None:
-                answer=self._continuous_json(cid,stage,instruction,lambda a:isinstance(a,dict) and type(a.get('needsRevision')) is bool and isinstance(a.get('reason'),str) and bool(a['reason'].strip()) and isinstance(a.get('quote'),str) and bool(a['quote'].strip()) and any(a['quote'] in text for text in _text_fields(content)),base=vid)
+                def validate_impact(a):
+                    if not isinstance(a,dict):return ['回复须为对象']
+                    errors=[]
+                    if type(a.get('needsRevision')) is not bool:errors.append('needsRevision 须为布尔值')
+                    if not isinstance(a.get('reason'),str) or not a['reason'].strip():errors.append('reason 缺少具体依据')
+                    if not any(contains_quote(text,a.get('quote')) for text in _text_fields(content)):errors.append('quote 须引用当前稿中的原文')
+                    if stage=='prompts' and 'segments' in a:
+                        ids=a['segments']
+                        if not isinstance(ids,list) or any(not isinstance(v,str) or v not in content.get('segments',{}) for v in ids):errors.append('segments 含不存在的段号：'+dumps(ids))
+                    return errors
+                answer=self._continuous_json(cid,stage,instruction,validate_impact,base=vid)
             self._continuous_checkpoint(cid)
             if answer['needsRevision']:
                 run=self._continuous_record(cid)
@@ -246,14 +256,14 @@ class ContinuousDelivery:
                     seg_map=content.get('segments') or {}
                     raw_segs=answer.get('segments')
                     explicit_segs=[s for s in raw_segs if isinstance(s,str) and s in seg_map] if isinstance(raw_segs,list) else []
-                    quote_hits=[sid for sid,seg in seg_map.items() if any(answer['quote'] in text for text in _text_fields(seg))]
+                    quote_hits=[sid for sid,seg in seg_map.items() if any(contains_quote(text, answer['quote']) for text in _text_fields(seg))]
                     if explicit_segs:
                         target_segments=list(dict.fromkeys(explicit_segs))
                     elif quote_hits:
                         target_segments=quote_hits
-                    if target_segments and quote_hits and all(answer['quote'] not in str((seg_map.get(sid) or {}).get('txt') or '') for sid in target_segments):
+                    if target_segments and quote_hits and all(not contains_quote(str((seg_map.get(sid) or {}).get('txt') or ''), answer['quote']) for sid in target_segments):
                         notes_only=True
-                    if not target_segments and answer['quote'] in str(content.get('notes') or ''):
+                    if not target_segments and contains_quote(str(content.get('notes') or ''), answer['quote']):
                         mentioned=[sid for sid in seg_map if sid in answer['quote'] or sid in answer['reason']]
                         if mentioned:
                             target_segments=mentioned
@@ -264,7 +274,7 @@ class ContinuousDelivery:
                         # The expert quoted a top-level record (such as productionNoteResponses).
                         # Route the quoted field itself, even in a fix run with older segment scope.
                         fields = [key for key,value in content.items() if key != 'segments'
-                                  and any(answer['quote'] in text for text in _text_fields(value))]
+                                  and any(contains_quote(text, answer['quote']) for text in _text_fields(value))]
                         if fields:
                             self._fix_stage(cid, stage, dict(instruction=answer['reason'], targets=fields,
                                             segments=[], scenes=[], needKeys=[]))

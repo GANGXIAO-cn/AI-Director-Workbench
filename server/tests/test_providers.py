@@ -70,3 +70,40 @@ def test_inflight_sync_does_not_replace_reconfigured_catalog(tmp_path, monkeypat
     with pytest.raises(Conflict):
         wb.read_provider_models(pid, 1, True)
     assert wb.api_providers()[0]["models"] == []
+
+
+def test_model_range_upgrades_existing_choices_and_survives_restart(tmp_path):
+    import sqlite3
+    from workbench.db import initialize
+
+    path = tmp_path / "data" / "workbench.sqlite"
+    initialize(path)
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO api_provider(id,name,base_url,auth,binding,models,labels) VALUES(?,?,?,?,?,?,?)",
+                   ("local","测试目录","http://localhost/v1","local","v1",'["chat","other"]','{"chat":["language"]}'))
+        db.execute("INSERT INTO app_setting VALUES('executor-defaults',?)",
+                   (json.dumps({"create":{"provider":"codex","model":"old-native"}}),))
+    wb = Env(tmp_path).wb
+    api = "api:local"
+    def choices(wb, provider):
+        return {m["id"] for m in wb.model_catalog()["text"].get(provider,{}).get("models",[])}
+    assert choices(wb, api) == {"chat"}
+    assert "old-native" in choices(wb,"codex")
+    wb.set_role_model_enabled(api, "chat", False, "v1")
+    assert not choices(wb, api)
+    wb.set_role_model_enabled(api, "other", True, "v1")
+    wb.set_role_model_enabled(api, "custom-api", True, "v1")
+    wb.label_provider_model("local",1,"custom-api",["effort:medium"],[])
+    wb.set_role_model_enabled("codex", "custom-local", True)
+    wb = Env(tmp_path).wb
+    assert choices(wb, api) == {"other","custom-api"}
+    assert {m['id']:m['efforts'] for m in wb.model_catalog()['text'][api]['models']}['custom-api'] == [None,'medium']
+    assert "custom-api" not in [m["id"] for m in wb.api_providers()[0]["models"]]
+    assert "custom-local" in choices(wb, "codex")
+    wb.check_role_models([dict(provider=api,model="other")])
+    with pytest.raises(Rejected, match="未在"):
+        wb.check_role_models([dict(provider=api,model="chat")])
+    wb.save_provider("新地址", "http://localhost:8001/v1", "local", "local", 1)
+    assert not choices(wb, api)
+    with pytest.raises(Conflict):
+        wb.set_role_model_enabled(api,"other",True,"v1")

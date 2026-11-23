@@ -9,14 +9,19 @@ from .errors import Conflict, Rejected, row
 from .methodpack import load_pack, method_entries
 from .prompts import render_settings
 from .topicruntime import RUNTIME_SCHEMA, save_runtime, validate_runtime
+from . import topicsummary
 
 FIELDS = ("title", "premise", "mechanism", "motivation", "difference", "reference_id")
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["candidates"],
           "properties": {"candidates": {"type": "array", "items": {
               "type": "object", "additionalProperties": False, "required": [*FIELDS, "runtime"],
-              "properties": {**{key: {"type": "string"} for key in FIELDS}, "runtime": RUNTIME_SCHEMA}}}}}
+              "properties": {**{key: {"type": "string"} for key in FIELDS}, "summary": topicsummary.SUMMARY_FIELD,
+                             "runtime": RUNTIME_SCHEMA}}}}}
 INSTRUCTIONS = ("按本项目的选题研究方法和导演要求，按本轮指定数量提出可独立选择的备选卡。写明故事前提、"
-                "角色动机、推动事件的机制及相对最相似旧题的实质差异。逐一对照全部候选、已拍及已发布作品和本轮其余选题。即使标题、道具或动机不同，若主要事件推进和收尾仍重合，先换故事再交付。差异说明点名最接近的旧题编号及关键场面，不能只比较最近五条，也不能把候选称为已拍。没有旧题时如实说明。"
+                "角色动机、推动事件的机制及相对最相似旧题的实质差异。逐一对照全部候选、已拍及已发布作品的摘要和本轮其余选题。"
+                + topicsummary.COMPARISON_RULE +
+                "差异说明点名最接近的旧题编号并比较核心创意与主要情节，不能只比较最近五条，也不能把候选称为已拍。没有旧题时如实说明。"
+                "每张新卡同时填写 summary，通常100～200字，简单故事更短，最多260字：只概括核心处境与目标、主要冲突与推进方式、大致结局或核心反转，省略动作、道具和镜头细节。该摘要保存后供后续查重复用。"
                 "导演指定的篇幅与时长是构思起点，先选信息容量适合的事件，再按目标设计剧情；只够短篇的点子不可拉长，应换合适的题。固定片长上下限相同，明确给出的范围照录。只指定下限或上限时另一端填 null，自主推荐给出具体时长或范围。"
                 "导演未指定的部分，由你逐题根据剧情的信息容量判断。两种情况都不得为填满时长硬凑剧情。正文讲清理解关键选择与后果所需的因果，"
                 "考虑观众要理解的线索、选择、后果与回收。不按字数、场次数或统一秒数划分长短篇。runtime 的 minSeconds 和 maxSeconds 是整片时长，以秒为单位。"
@@ -58,7 +63,9 @@ def requested_count(direction):
 
 
 def result_schema(count):
-    candidates = dict(SCHEMA["properties"]["candidates"], minItems=count, maxItems=count)
+    base = SCHEMA["properties"]["candidates"]
+    candidates = dict(base, minItems=count, maxItems=count,
+                      items=dict(base["items"], required=[*base["items"]["required"], "summary"]))
     return dict(SCHEMA, properties={"candidates":candidates})
 
 
@@ -105,6 +112,8 @@ def research_reply(body, citations, count):
     for index, card in enumerate(cards, 1):
         if not all(card[k].strip() for k in FIELDS):
             raise Rejected(f"第 {index} 张备选卡缺少故事内容或依据")
+        if "summary" in card and not card["summary"].strip():
+            raise Rejected(f"第 {index} 张备选卡缺少查重摘要")
         validate_runtime(card["runtime"])
         ref = card["reference_id"].strip()
         if ref not in citations:
@@ -136,11 +145,9 @@ class TopicResearchMixin:
 
                 if db.execute("SELECT 1 FROM project_archive WHERE project_id=? AND archived",(project_id,)).fetchone():
                     raise Rejected("该项目已归档，恢复后可以研究新题")
-                for t in db.execute("SELECT code,premise,mechanism,motivation,status,id,id IN (SELECT id FROM expert_filmed_topics) AS filmed FROM topic_comparisons WHERE project_id=? ORDER BY code",(project_id,)):
-                    published = db.execute("SELECT platform,title,published_at FROM topic_publication WHERE topic_id=? ORDER BY published_at",(t["id"],)).fetchall()
-                    if not published and not t["filmed"] and t["status"]=="已制作":continue
-                    label = "已发布作品" if published else "已拍作品" if t["filmed"] else "正式候选"
-                    source(label + " · " + t["code"], dumps(dict(premise=t["premise"],mechanism=t["mechanism"],motivation=t["motivation"],publication=[dict(r) for r in published])))
+                for t in topicsummary.comparison_topics(db, project_id):
+                    label = "已发布作品" if t["published"] else "已拍作品" if t["filmed"] else "正式候选"
+                    source(label + " · " + t["code"], dumps(topicsummary.source(t)))
                 if reference is not None:
                     if (not isinstance(reference, dict) or not isinstance(reference.get("path"), str)
                             or not isinstance(reference.get("sha256"), str) or len(reference["sha256"]) != 64
@@ -162,6 +169,8 @@ class TopicResearchMixin:
                               candidateCount=count, methodPack=pack["id"], provider=provider, sourceCodes=catalog_codes)
                 if candidate_count is not None:
                     header["chosenCount"] = candidate_count
+                self.validate_selection(provider, model, effort)
+                self._store_chat_selection(db, project_id, "topic_research", provider, model, effort)
                 header["executorConnection"] = self.run_connection(provider,model,effort)
                 digest, rel = self.store.freeze(turn, header, entries)
                 db.execute("INSERT INTO free_thread VALUES(?,?,?)", (thread,project_id,direction.strip()[:48]))
@@ -187,7 +196,7 @@ class TopicResearchMixin:
             for run in runs:
                 cards = json.loads(run.pop("reply") or "[]")
                 run["candidates"] = [dict(c, savedCode=saved.get(f"research:{run['id']}:{i}")) for i,c in enumerate(cards)]
-            return dict(runs=runs, providers=list(self.executors))
+            return dict(runs=runs, providers=list(self.executors),selection=self.get_setting(f"chat-selection:{project_id}:topic_research"))
 
     def accept_research_topic(self, project_id, turn_id, index, code, command_id):
         if type(index) is not int or index < 0 or not isinstance(code,str):
@@ -221,6 +230,8 @@ class TopicResearchMixin:
                 card, tid = cards[index], new_id()
                 db.execute("INSERT INTO topic VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (tid,project_id,chosen_code,card["premise"],card["mechanism"],card["motivation"],"候选",None,origin,self.clock()))
+                if card.get("summary"):
+                    topicsummary.save(db, project_id, chosen_code, card["summary"])
                 if card.get("runtime"):
                     save_runtime(db, tid, card["runtime"])
                 snapshot = dict(id=chosen_code, **card, researchTurn=turn_id, inputFingerprint=turn["input_hash"])

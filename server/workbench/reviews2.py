@@ -1,6 +1,7 @@
 """Two-pass prompt review per segment (cold read → comparison) with partial re-review."""
 import json
 
+from .executors.base import supports_images
 from .decisions import decision_entries
 from . import supplements, prompts, timeline, acting, imagechoices, shotrefs, promptsignals
 from .db import connect, dumps, new_id, transaction
@@ -217,7 +218,7 @@ class PromptReviewMixin(ImageAssessmentMixin):
         prov = provider or review_slot["provider"]
         if prov not in self.executors:
             raise Rejected("所选独审执行器未配置")
-        if refs and not getattr(self.executors[prov], "reads_images", True):
+        if refs and not supports_images(self.executors[prov], model or review_slot.get("model")):
             raise Rejected(f"{prov} 在当前隔离配置下不能读图，请选择能读图的审核执行器")
         images = [image_attachment(r["label"], self.store.read_blob(r["sha256"])) for r in refs if r["kind"] == "image"]
         txt = dict(role="segment_txt", name=f"{segment}.txt", text=entry.get("txt", ""))

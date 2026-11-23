@@ -1,7 +1,7 @@
 """Deterministic draft for the user-facing '从方案起草提示词' action."""
 import json
 import re
-from . import timeline, readable, acting, imagechoices, shotrefs
+from . import timeline, readable, acting, imagechoices, shotrefs, referenceops
 from .db import connect
 from .errors import Rejected
 from .delivery import fmt
@@ -13,6 +13,11 @@ def draft(wb, eid, *, bindings_only=False):
         if not plan: raise Rejected("请先采用本集制作方案")
         files = {r["role"]:r["text"] for r in wb._source_entries(db,eid,"prompts")}
         choices = [dict(r) for r in db.execute("SELECT * FROM image_choice WHERE episode_id=? AND mark IN ('required','adopted') ORDER BY created_at,id",(eid,))]
+        rules=imagechoices.requirements(db,eid,plan)
+        effective={r['versionId']:r for r in rules}
+        choices=[c for c in choices if c['mark']!='required']+[
+            dict(asset_version_id=r['versionId'],shot_ids=json.dumps(r['shotIds']),mark='required') for r in rules]
+        operations,_=referenceops.decisions(db,eid,plan)
     blocks=json.loads(files.get("promptStandard","{}")).get("blocks",{})
     standards=json.loads(files.get("characterStandard","{}"))
     roles=standards.get("roles",{})
@@ -46,6 +51,8 @@ def draft(wb, eid, *, bindings_only=False):
         sid=seg["id"]; grid=seg["strategy"]=="grid"
         refs={}; identities=[]; lines=[]; role_ids=set(); bound_text={}
         def add(vid, use, shot_ids=(), usage=None, subjects=()):
+            shot_ids=referenceops.permitted(operations,vid,list(shot_ids) or seg['shots'])
+            if not shot_ids:return
             if vid not in assets: raise Rejected(f"{sid} 的{use}不是本集可用图片")
             if vid in refs:
                 if use not in refs[vid]["role"].split("、"): refs[vid]["role"] += "、"+use
@@ -60,6 +67,10 @@ def draft(wb, eid, *, bindings_only=False):
             if shot_ids:
                 target = refs[vid].setdefault("shots", [])
                 target.extend(s for s in shot_ids if s not in target)
+        segment=next(s for s in plan['segments'] if s['id']==sid)
+        for ref in segment.get('referenceImages',[]):
+            if isinstance(ref,dict) and ref.get('imageId'):
+                add(ref['imageId'],ref.get('purpose') or '分镜指定参考',seg['shots'])
         for s in seg["shots"]:
             shot=byid[s]; t=lay["shots"][s]
             if not grid:
@@ -101,7 +112,7 @@ def draft(wb, eid, *, bindings_only=False):
                 role_ids.add(next(k for k,v in roles.items() if v is std))
         for c in choices:
             vid=c["asset_version_id"]; shots=set(json.loads(c["shot_ids"]))
-            requirement = assets.get(vid, {}).get("requirement", {}) if c["mark"]=="required" else {}
+            requirement = effective.get(vid,{}) if c["mark"]=="required" else {}
             wanted = sid in requirement.get("targetSegments", [])
             if requirement and not requirement["targetSegments"] and not shots and len(lay["segments"]) == 1:
                 wanted = True
@@ -110,10 +121,10 @@ def draft(wb, eid, *, bindings_only=False):
             if vid in assets and bool(assets[vid]["grid"])==grid and (wanted or shots.intersection(seg["shots"])):
                 if wanted:
                     vid = next((bound for bound in refs if assets[bound]["sha256"] == assets[vid]["sha256"]), vid)
-                add(vid,"本段九宫格" if grid else "镜头参考",[s for s in seg["shots"] if s in shots or (wanted and grid and not shots)])
+                add(vid,"本段九宫格" if grid else "镜头参考",[s for s in seg["shots"] if s in shots or (wanted and not shots)])
         if not refs:
             candidates=[a for a in assets.values() if bool(a["grid"])==grid and a["category"] != "product_reference"
-                        and a["origin"] != "kickoff_reference"]
+                        and a["origin"] != "kickoff_reference" and referenceops.permitted(operations,a['id'],seg['shots'])]
             if shotrefs.plan_enabled(plan):
                 identity_ids = {info["assetVersionId"] for info in matrix["roster"].values() if info.get("assetVersionId")}
                 present_ids = {binding.get("assetVersionId") for binding in cast.get(sid,{}).values() if binding["status"]=="ok"}

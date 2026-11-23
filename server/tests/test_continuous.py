@@ -197,7 +197,8 @@ def test_B_T9_B_T10_B_T11_B_T28_B_T29_repair_choices(tmp_path,case):
     env,eid,counts=repair_fixture(tmp_path,core=case in ('B-T10','B-T28','B-T29'),forbidden=case=='B-T29',reject_a=case in ('B-T28','B-T29'),reject_b=case=='B-T29',invalid_selection=case=='B-T11',unresolved=case=='B-T9')
     value=env.wb.start_continuous(eid,command_id='start')
     if case=='B-T11':
-        assert value['state']=='done' and counts['selection']==2 and counts['verify']==1,value
+        assert value['state']=='waiting_external' and counts['selection']==2 and counts['verify']==0,value
+        assert not env.wb.stress_worklist(eid)['plans']
         return
     if case in ('B-T9','B-T29'):
         assert value['state']=='done',value['reason']
@@ -282,6 +283,12 @@ def test_B_T26_choice_resets_report_counter_preserves_history(tmp_path):
         cursor=value['cursor'];cursor.update(stressReports=3,attempts={'I01':[dict(round=1,method='历史修法',result='unresolved')]},base=adopted(db,eid))
         cursor['userStamp']=env.wb._continuous_user_stamp(db,eid,cursor['ownedRuns'])
         db.execute("UPDATE continuous_run SET state='paused',cursor=? WHERE id=?",(dumps(cursor),value['id']))
+    def choose(req):
+        manifest=env.wb.run_manifest(req.run_id)['manifest']
+        if manifest.get('judgmentKind')=='返修选稿':
+            return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(key='A',reason='保留原方向并解决问题')))
+        return directed(req,'codex')
+    env.codex.script=[choose]*40
     done=env.wb.resume_continuous(value['id'],'resume')
     assert done['state']=='done',done['reason']
     assert done['cursor']['stressReports']==1
@@ -421,13 +428,13 @@ def test_B47_unlock_and_spec_changes_reconcile_automatically(tmp_path,change):
     assert env.art(eid,'world')['adopted_version_id']==art['adopted_version_id']
 
 
-def test_product_code_explicit_description_compatibility():
+def test_product_code_uses_explicit_field_not_prose():
     from workbench.worksheet import asset_product_code
     from workbench.stages import normalize
     old = dict(id='bedroom', kind='scene', description='床头杯。productCode: 02。')
-    assert asset_product_code(old) == '02'
+    assert asset_product_code(old) is None
     assert 'productCode' not in old
-    assert normalize('asset_design', 'assets', json.dumps([old]))[0]['productCode'] == '02'
+    assert 'productCode' not in normalize('asset_design', 'assets', json.dumps([old]))[0]
     assert asset_product_code(dict(description='商品02，两个杯子')) is None
     assert asset_product_code(dict(description='productCode: 02; productCode: 03')) is None
     assert asset_product_code(dict(old, productCode='03')) == '03'
@@ -444,6 +451,9 @@ def test_mixed_repair_choices_both_receive_all_issues(tmp_path):
     def respond(req):
         manifest=wb.run_manifest(req.run_id)['manifest']
         meta=manifest.get('repairStep',{})
+        if manifest.get('judgmentKind')=='故事审查处理决定':
+            from test_stress_repairs import discussion
+            return discussion(req,[dict(issueId=k,waive=False,reason='需修改后比较候选') for k in ('I01','I02')])
         if meta.get('action')=='verify':
             from test_stress_repairs import discussion
             assert set(meta['keys'])=={'I01','I02'}

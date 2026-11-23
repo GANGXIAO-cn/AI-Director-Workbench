@@ -682,9 +682,6 @@ def write_plan_segments(wb, run, task, manifest, entries):
         n["id"] for n in assignment_rows
         if isinstance(n, dict) and n.get("id") and n.get("owner") in ("plan", "acting") and n.get("status") != "applied"
     ))
-    document = wb._document_mode(run, task)
-    if document:
-        entries = prompts.document_entries(entries)
 
     saved_by_seg: dict[str, dict] = {}
     outcome = ExecOutcome(ok=True)
@@ -744,49 +741,53 @@ def write_plan_segments(wb, run, task, manifest, entries):
         remaining_decisions = [c for c in decisions_required if c not in applied_decisions] if is_last_batch and decisions_required else None
         remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required else None
 
-        scoped = _scoped_entries(
-            entries, script, all_segments, unsaved_batch, batch_num, len(batches),
-            _compact_handoff(prev_part), silent_roles_list, base_plan,
-            applied_decisions, applied_notes, remaining_decisions, remaining_notes,
-        )
-        trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes")
-        seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
-        trailer += (
-            f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
-            "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
-            "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
-            "每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数，各段内窗口合计必须精确等于该段预算。"
-            "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
-            "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
-            "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
-            "\n不要重复输出其他批次的段或镜头。"
-        )
-        if remaining_notes:
-            trailer += f"\n这是最后一批：以下制作提醒尚未在前面批次标记落实，请在本批 productionNoteResponses 中给出最终回应（applied 或 reassign）：{'、'.join(remaining_notes)}。"
-        if remaining_decisions:
-            trailer += f"\n这是最后一批：以下导演决定尚未在前面批次标记落实，请在本批 decisionNotes 中给出最终回应（applied 或 not_applicable）：{'、'.join(remaining_decisions)}。"
-
-        prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
-        repair = manifest.get("segmentRepair", {})
-        if repair.get("segment") == batch_label:
-            prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
-
-        work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
-        work.mkdir(parents=True, exist_ok=True)
-        request = ExecRequest(
-            rid, run["purpose"], "draft", prompt, None if document else contracts.writing_schema(),
-            run["session_mode"], work, run["requested_model"], run["requested_effort"],
-            int(wb.get_setting("executor_timeout", 600)), [], manifest.get("executorConnection", {}),
-        )
-
+        repair_error = None
         per_seg_result = None
         batch_meta: dict = {}
         for attempt in (1, 2):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
+            slot = wb._current_run_slot(run, task, manifest) or {}
+            document = wb._document_mode(run, task, slot)
+            scoped = _scoped_entries(
+                prompts.document_entries(entries) if document else entries, script, all_segments, unsaved_batch, batch_num, len(batches),
+                _compact_handoff(prev_part), silent_roles_list, base_plan,
+                applied_decisions, applied_notes, remaining_decisions, remaining_notes,
+            )
+            trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes")
+            seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
+            trailer += (
+                f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
+                "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
+                "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
+                "每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数，各段内窗口合计必须精确等于该段预算。"
+                "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
+                "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
+                "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
+                "\n不要重复输出其他批次的段或镜头。"
+            )
+            if remaining_notes:
+                trailer += f"\n这是最后一批：以下制作提醒尚未在前面批次标记落实，请在本批 productionNoteResponses 中给出最终回应（applied 或 reassign）：{'、'.join(remaining_notes)}。"
+            if remaining_decisions:
+                trailer += f"\n这是最后一批：以下导演决定尚未在前面批次标记落实，请在本批 decisionNotes 中给出最终回应（applied 或 not_applicable）：{'、'.join(remaining_decisions)}。"
+
+            prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
+            repair = manifest.get("segmentRepair", {})
+            if repair.get("segment") == batch_label:
+                prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+
+            work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
+            work.mkdir(parents=True, exist_ok=True)
+            request = ExecRequest(
+                rid, run["purpose"], "draft", prompt, None if document else contracts.writing_schema(),
+                run["session_mode"], work, run["requested_model"], run["requested_effort"],
+                int(wb.get_setting("executor_timeout", 600)), [], manifest.get("executorConnection", {}),
+            )
+            if repair_error is not None:
+                request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             request.attempt = attempt
-            outcome = wb._send_run_request(run, task, manifest, request)
+            outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(
                     rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
@@ -825,7 +826,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                         rid, "failed", reason="分段分镜校验失败",
                         diagnostic=f"{batch_label}：{exc}", outcome=outcome,
                     )
-                request.prompt = wb._format_repair_prompt(prompt, previous, [str(exc)])
+                repair_error = str(exc)
 
         # Persist each validated segment immediately for checkpoint/resume.
         with transaction(wb.db_path) as db:

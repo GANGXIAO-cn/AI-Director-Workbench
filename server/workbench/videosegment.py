@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 
+from .executors.base import supports_images
 from .production_steps import step
 from .cloudtask import fetch_output
 from .h3online import RunningHub, overrides, prompt_for_segment
@@ -200,11 +201,11 @@ def review(
     rework_round = None
     if out.name.startswith("round-") and out.name.removeprefix("round-").isdigit():
         rework_round = int(out.name.removeprefix("round-"))
-    expert_executor, _, _, _ = episode_expert(data, delivery, "expert")
+    expert_executor, expert_slot, _, _ = episode_expert(data, delivery, "expert")
     work_frames = sorted(
         (out / "expert/work").glob("frames-*.jpg"),
         key=lambda p: int(p.stem.split("-")[-1]),
-    ) if getattr(expert_executor, "reads_images", False) else []
+    ) if supports_images(expert_executor, expert_slot.get("model")) else []
     expert_images = [*source_images, *work_frames] if work_frames else []
     decision_payload = dict(
         segment=segment,

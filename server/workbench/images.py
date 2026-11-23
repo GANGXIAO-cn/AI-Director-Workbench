@@ -1,7 +1,7 @@
 """Assets, reuse library and paid image batches.
 
 Paid-batch guard: a batch is authorised against a summary hash; each request is persisted before it
-is sent; a request whose outcome is unknown is never re-sent automatically.
+is sent; unresolved requests retain their receipts when an authorised recovery creates a replacement.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -361,7 +361,7 @@ class ImagesMixin:
         for v in out:
             if v["id"] in rules:
                 v["requirement"] = rules[v["id"]]
-            v["marks"] = marks.get(v["id"], [])
+            v["marks"] = [mark for mark in marks.get(v['id'],[]) if mark!='required' or v['id'] in rules]
         return out
 
     # ============================================================ library
@@ -738,6 +738,9 @@ class ImagesMixin:
 
     def _land(self, batch_id, request_id, out, b, item):
         with transaction(self.db_path) as db:
+            # A late original result must not overwrite a replacement's candidate.
+            if db.execute('SELECT 1 FROM image_request WHERE replaces_id=?',(request_id,)).fetchone():
+                return False
             current = row(db, "SELECT state FROM image_request WHERE id=? AND batch_id=?", request_id, batch_id)
             if current["state"] not in ("submitted", "unknown"):
                 return False
@@ -842,7 +845,8 @@ class ImagesMixin:
 
     def settle_unknown_requests(self, batch_ids=None):
         with connect(self.db_path) as db:
-            requests=[dict(r) for r in db.execute("SELECT * FROM image_request WHERE state='unknown'")
+            requests=[dict(r) for r in db.execute("SELECT * FROM image_request WHERE state='unknown' AND id NOT IN "
+                                                "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)")
                       if batch_ids is None or r['batch_id'] in batch_ids]
         for req in requests:
             # A portable copy has no authority over work still running in the source workbench.
@@ -969,6 +973,9 @@ class ImagesMixin:
                             source, basis_hash, reason, expected, command_id=None, need_key=None):
         """Update one AI contribution without replacing director or other uses."""
         with transaction(self.db_path) as db:
+            payload=[episode_id,version_id,shot_ids,plan_version_id,source,basis_hash,reason,expected,need_key]
+            if command_id and db.execute('SELECT 1 FROM command WHERE command_id=?',(command_id,)).fetchone():
+                return self._command(db,command_id,'bind_required_image',payload,lambda: None)
             art = row(db, "SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'", episode_id)
             from .workflow import binding_candidate
             working=binding_candidate.get()
@@ -989,12 +996,15 @@ class ImagesMixin:
                 raise Conflict('素材用途已变化，请按当前绑定重新匹配')
             plan = self._adopted_content(db, episode_id, 'plan')
             shots = {s['id']: s['segment'] for s in plan['shots']}
-            release = (not shot_ids and (source == 'worksheet' or source.startswith('grid:'))
-                       and source in (current or {}).get('autoBindings', {}))
+            release = (not shot_ids and (source in ('worksheet','material') or source.startswith('grid:'))
+                       and (source in (current or {}).get('autoBindings', {}) or
+                            source=='material' and (current or {}).get('selectedBy')=='agent' and
+                            not (current or {}).get('shotIds') and not (current or {}).get('targetSegments')))
             if (not shot_ids and not release) or len(set(shot_ids)) != len(shot_ids) or set(shot_ids) - shots.keys():
                 raise Rejected('素材用途须指定当前方案中不重复的镜头')
             def apply():
-                old = current or dict(shotIds=[], targetSegments=[], selectedBy='agent',
+                raw=next((r for r in imagechoices.raw_requirements(db,episode_id,include_inactive=True) if r['versionId']==version_id),None)
+                old = raw or dict(shotIds=[], targetSegments=[], selectedBy='agent',
                                       reason=reason, fitness='not_tested', limitations='', sha256=asset['sha256'])
                 details = {k: v for k, v in old.items() if k not in ('versionId', 'name', 'shotIds')}
                 sources = dict(details.get('autoBindings', {}))
@@ -1008,20 +1018,18 @@ class ImagesMixin:
                 kept = set(base['shotIds'])
                 targets = set(base['targetSegments'])
                 for key, value in sources.items():
-                    if key != source:
+                    if key != source and not value.get('inactive'):
                         kept.update(value.get('shotIds', []))
                         targets.update(value.get('targetSegments', []))
                 added = set(shot_ids) - kept
                 derived = {shots[s] for s in shot_ids}
                 if release:
-                    sources.pop(source)
-                    if not sources and not kept and not targets and old['selectedBy'] == 'agent':
-                        db.execute("DELETE FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'", (episode_id, version_id))
-                        return dict(ok=True)
+                    sources[source] = dict(sources.get(source,{}),inactive=True,releasedBy=basis_hash)
                 else:
                     sources[source] = dict(basisHash=basis_hash, shotIds=list(shot_ids), targetSegments=sorted(derived),
                                            addedShotIds=sorted(added), addedSegments=sorted(derived-targets), reason=reason, needKey=need_key)
-                details.update(autoBindings=sources, targetSegments=sorted(targets | derived))
+                details.update(autoBindings=sources, targetSegments=sorted(targets | derived),
+                               inactive=not kept and not targets and not shot_ids and old['selectedBy']=='agent')
                 choice = db.execute("SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'", (episode_id,version_id)).fetchone()
                 choice_id = choice['id'] if choice else new_id()
                 db.execute("INSERT INTO image_choice VALUES(?,?,?,?,?,?) ON CONFLICT(episode_id,asset_version_id,mark) DO UPDATE SET shot_ids=excluded.shot_ids",
@@ -1029,7 +1037,7 @@ class ImagesMixin:
                 db.execute("INSERT INTO required_image_details VALUES(?,?) ON CONFLICT(choice_id) DO UPDATE SET details=excluded.details", (choice_id,dumps(details)))
                 return dict(ok=True)
             return self._command(db, command_id, 'bind_required_image',
-                                 [episode_id,version_id,shot_ids,plan_version_id,source,basis_hash,reason,expected,need_key], apply)
+                                 payload, apply)
 
     def redraw_cells(self, episode_id, base_version_id, cells, reference_version_ids, prompt, provider, size,
                      budget_cents=None, command_id=None, quality=None, segments=None, model=None):

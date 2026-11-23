@@ -9,6 +9,7 @@ from .specs import validate_spec
 from .methodpack import load_pack, method_entries
 from .executors.base import ExecRequest
 from . import workflow
+from . import topicsummary
 
 DIRECTION_CONTRACT = """你是本集写稿人。先读懂创意、选题卡和导演要求。分析本集最值得看的是什么，
 主角主动做什么、哪一处因果最薄弱。提出两到三种实质不同的讲法，说明人物选择、事件怎样升级、
@@ -51,7 +52,7 @@ def read_proposal(reply):
 class QuickStartMixin:
     def similar_topics(self, project_id, text, limit=5):
         with connect(self.db_path) as db:
-            candidates = [dict(code=t['code'],title=t['code'],premise=t['premise'],mechanisms=[t['mechanism']] if t['mechanism'] else []) for t in db.execute('SELECT * FROM topic_comparisons WHERE project_id=?',(project_id,))]
+            candidates = [dict(code=t['code'],title=t['code'],premise=t['premise'],mechanisms=[t['mechanism']] if t['mechanism'] else []) for t in topicsummary.comparison_topics(db, project_id)]
         query=bigrams(text); result={}
         for item in candidates:
             terms=bigrams(item['premise']);score=len(query & terms)/max(1,len(query | terms))
@@ -106,7 +107,7 @@ class QuickStartMixin:
             with transaction(self.db_path) as connection:
                 return self._start_continuous_prekickoff(episode_id,start_args,db=connection,frozen_files=frozen_files,image_options=image_options)
         cid=new_id()
-        cursor=dict(imageOptions=image_options or {},phase='kickoff',startArgs=start_args,frozenFiles=list(frozen_files),base={},attempts={},rounds={},stressReports=0,queue=[],ownedRuns=[],userStamp=[],enableDirections=True)
+        cursor=dict(imageOptions=image_options or {},phase='kickoff',startDefaults=self.executor_defaults(),startArgs=start_args,frozenFiles=list(frozen_files),base={},attempts={},rounds={},stressReports=0,queue=[],ownedRuns=[],userStamp=[],enableDirections=True)
         db.execute('INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,created_at,updated_at) VALUES(?,?,\'delivery\',\'running\',?,?,?)',(cid,episode_id,dumps(cursor),self.clock(),self.clock()))
         return cid
 
@@ -119,11 +120,27 @@ class QuickStartMixin:
         with connect(self.db_path) as db:ep=self._episode_in(db,args['episode_id'])
         return dict(project_id=ep['project_id'],episode_id=ep['id'],**{k:args.get(k) for k in ('source_type','idea_text','goal','source_import_id','topic_id')})
 
+    def _kickoff_plan(self, episode_id, cursor):
+        from .filmroles import saved_roles
+        initial = cursor["startArgs"]["executor_plan"]
+        defaults = self.executor_defaults()
+        baseline = cursor.get("startDefaults")
+        plan = dict(initial)
+        changed = (self.get_setting("executor-defaults", {}) if baseline is None else
+                   {role for role in defaults if defaults[role] != baseline.get(role)})
+        for role, current in defaults.items():
+            if role in changed:
+                plan[role] = current
+        with connect(self.db_path) as db:
+            plan.update(saved_roles(db, episode_id))
+        return plan
+
     def _continuous_kickoff(self,cid):
         value=self._continuous_record(cid);cursor=value['cursor'];args=cursor['startArgs'];source=self._kickoff_source(args)
         check=self.kickoff_check_view(source)
         if check['settings']:
-            slot=args['executor_plan'].get('expert') or args['executor_plan']['create']
+            plan=self._kickoff_plan(value['episode_id'],cursor)
+            slot=plan.get('expert') or plan['create']
             # 实测 111：上次核对失败时换新的核对令牌，导演重新登录后点“继续”会真正重跑核对。
             retry=cursor.setdefault('attempts',{}).get('kickoff',0)
             if check['state']=='failed':
@@ -131,7 +148,11 @@ class QuickStartMixin:
             check=self.kickoff_check_run(source,check['basis'],slot['provider'],slot.get('model'),slot.get('effort'),cid+':kickoff:'+check['basis']+(f':{retry}' if retry else ''))
             self._continuous_checkpoint(cid)  # The director may have cancelled during the external call.
             if check['state']!='done':
-                external=self._run_blocks(dict(check,role='kickoff'))
+                if check.get('errorClass') == 'submission_unknown':
+                    from .continuous import Halt
+                    self._continuous_update(cid,state='failed',reason=check['error'])
+                    raise Halt()
+                external=self._run_blocks(dict(check,role='kickoff',requested_effort=slot.get('effort')))
                 if external:self._continuous_problem(cid,check['error'] or '开工核对等待通道',blocks=external)
                 if check['state']=='running':
                     self._continuous_problem(cid,'开工核对正在执行',blocks=[self._recovery_block('run:kickoff:check','transient',role='kickoff')])
@@ -154,7 +175,7 @@ class QuickStartMixin:
         with connect(self.db_path) as db:started=db.execute('SELECT 1 FROM kickoff WHERE episode_id=?',(value['episode_id'],)).fetchone()
         if not started:
             files=[(f['name'],self.store.read_blob(f['sha256'])) for f in cursor.get('frozenFiles',[])]
-            self.start_episode(**args,files=files,command_id=cid+':start')
+            self.start_episode(**dict(args,executor_plan=self._kickoff_plan(value['episode_id'],cursor)),files=files,command_id=cid+':start')
         cursor.update(phase='direction',userStamp=[],base={})
         self._continuous_update(cid,cursor=cursor,choice=None)
         if cursor.get('originalRequest'):
@@ -194,6 +215,8 @@ class QuickStartMixin:
                 plan['creationRole']='expert'
             label = '专家定案并交给写稿人' if expert else '写稿人分析创意并提出讲法'
             tid,thread=self._draft_thread(db,ep['project_id'],eid,art['id'],'story',label,plan)
+        context = self._compact_direction_history(cid, context, plan['create'])
+        instruction += '\n' + topicsummary.COMPARISON_RULE
         for hit in ([] if expert else context['knowledge']):
             self.cite(tid,hit['id'],'AI 自动检索：与想法相似',cid+':cite:'+tid+':'+hit['id'])
         with transaction(self.db_path) as db:
@@ -206,6 +229,44 @@ class QuickStartMixin:
             db.execute('UPDATE continuous_run SET cursor=json_set(cursor,?,?) WHERE id=?',('$.'+run_key,rid,cid))
         self._continuous_execute(cid,rid)
         return json.loads((self.store.run_dir(self._continuous_record(cid)['cursor']['runId'])/'result.json').read_text())['reply']
+
+    def _compact_direction_history(self, cid, context, slot):
+        """The writer and expert also receive summaries when discussing a selected direction."""
+        value = self._continuous_checkpoint(cid)
+        with connect(self.db_path) as db:
+            pid = self._episode_in(db, value['episode_id'])['project_id']
+            allowed = {t['code']:dict(t) for t in topicsummary.comparison_topics(db, pid)}
+        groups = {key:[t for t in context.get(key, []) if t['code'] in allowed]
+                  if isinstance(context.get(key), list) else [] for key in ('topics', 'recent')}
+        codes = list(dict.fromkeys(t['code'] for group in groups.values() for t in group))
+        slot = self.active_selection(slot)
+        connection = self.run_connection(slot['provider'], slot.get('model'), slot.get('effort'))
+        work = self.store.run_dir(cid) / 'direction-summary' / 'work'
+        request = ExecRequest(cid, 'topic_summary', 'topic_summary', '', None, 'ephemeral', work,
+                              connection['model'], connection['effort'],
+                              timeout=int(self.get_setting('executor_timeout', 600)), connection=connection)
+        def dispatch(req):
+            self._continuous_checkpoint(cid)
+            (req.workdir.parent / 'dispatch.json').write_text(dumps(dict(purpose='topic_summary', **slot)))
+            outcome = self.executors[slot['provider']].start(req)
+            self._continuous_checkpoint(cid)
+            return outcome
+        try:
+            compact = topicsummary.summaries(self, pid, [allowed[c] for c in codes], request, dispatch)
+        except topicsummary.SummaryFailure as exc:
+            if exc.outcome.error_class == 'submission_unknown':
+                from .continuous import Halt
+                self._continuous_update(cid, state='failed', reason=str(exc))
+                raise Halt()
+            blocks = self._run_blocks(dict(slot, role='create', errorClass=exc.outcome.error_class))
+            if blocks:
+                self._continuous_problem(cid, str(exc), blocks=blocks)
+            raise
+        by_code = dict(zip(codes, compact))
+        return dict(context,
+                    topics=[dict(code=t['code'], summary=by_code[t['code']]) for t in groups['topics']],
+                    recent=[dict(code=t['code'], story=by_code[t['code']], date=t.get('date'))
+                            for t in groups['recent']] or '无')
 
     def _continuous_direction(self,cid):
         value=self._continuous_record(cid);cursor=value['cursor'];eid=value['episode_id']
@@ -234,16 +295,36 @@ class QuickStartMixin:
         return True
 
     def _adjust_kickoff(self,cid,args,cursor,check,conflicts):
-        old=check['request'];slot=args['executor_plan'].get('expert') or self.executor_defaults()['expert']
+        old=check['request']
+        plan=self._kickoff_plan(args['episode_id'],cursor)
+        slot=plan.get('expert') or plan['create']
         new=None
         if not cursor.get('kickoffAdjustment'):
             connection=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
-            rid=new_id();work=self.store.run_dir(rid)/'work';work.mkdir(parents=True)
+            from .executors.chat_api import UNKNOWN_REPLY, unresolved_dispatch
+            from .storage import canonical, sha256_bytes
+            rid=sha256_bytes(canonical([cid, 'kickoff_adjust', check['basis']]))
+            work=self.store.run_dir(rid)/'work'
+            work.mkdir(parents=True,exist_ok=True)
+            if unresolved_dispatch(work):
+                from .continuous import Halt
+                self._continuous_update(cid,state='failed',reason=UNKNOWN_REPLY)
+                raise Halt()
             prompt='只改写与必守设定冲突的部分，保留原事件、时长和交付要求。返回 JSON 的 idea 字段。\n'+dumps(dict(idea=old,conflicts=conflicts))
             schema=dict(type='object',additionalProperties=False,required=['idea'],properties=dict(idea=dict(type='string')))
+            (work.parent / 'dispatch.json').write_text(dumps(dict(purpose='kickoff_adjust', **slot)))
             outcome=self.executors[slot['provider']].start(ExecRequest(rid,'kickoff_adjust','kickoff_adjust',prompt,schema,'ephemeral',work,connection['model'],connection['effort'],connection=connection))
             self._continuous_checkpoint(cid)
-            if outcome.ok and isinstance(outcome.structured,dict):new=outcome.structured.get('idea')
+            if not outcome.ok:
+                if outcome.error_class == 'submission_unknown':
+                    from .continuous import Halt
+                    self._continuous_update(cid,state='failed',reason=UNKNOWN_REPLY)
+                    raise Halt()
+                blocks=self._run_blocks(dict(slot, role='kickoff', errorClass=outcome.error_class))
+                if blocks:
+                    self._continuous_problem(cid,outcome.diagnostic,blocks=blocks)
+            elif isinstance(outcome.structured,dict):
+                new=outcome.structured.get('idea')
         if not isinstance(new,str) or not new.strip() or new==old:
             new=old
             for item in conflicts:
