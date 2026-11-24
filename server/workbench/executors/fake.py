@@ -179,6 +179,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
             usableStart=None,
             usableEnd=None,
             cutAdvice="",
+            **({"confirmedCarryForward": []} if "confirmedCarryForward" in req.schema["properties"] else {}),
         )
     if req.purpose in ("finecut_review","finecut_decision"):
         return dict(action=req.schema["properties"]["action"]["enum"][0],reason="已对照此版实际画面及剪辑意见。")

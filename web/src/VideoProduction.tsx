@@ -29,7 +29,7 @@ function TaskElapsed({task,local=false}:{task?:Timing;local?:boolean}) {
 
 type Ref = {name:string;protected:boolean};
 type Binding = {source:string; slot:number; seconds:number|null; note:string};
-type Job = {action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
+type Job = {canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null};
 type CutInputs = {clips:{segment:string;review:{usableStart:number;usableEnd:number;cutAdvice?:string}}[]};
@@ -86,7 +86,7 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
     {!ended && cut?.error && <p>{cut.error}</p>}
     <div className="row continuous-actions">
       {!ended && cut?.state!=="已出片" && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused)}>{status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
-      {!ended && !status.paused && working.filter(j=>["待核对","需处理"].includes(j.state)).map(j=><button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+"/retry")}>恢复 {j.segment} 原任务</button>)}
+      {!ended && !status.paused && working.filter(j=>["待核对","需处理"].includes(j.state)).map(j=><button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{j.canRetryExpert?`重试 ${j.segment} 专家确认`:`恢复 ${j.segment} 原任务`}</button>)}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
       {!ended && cut?.state==="修改受阻" && cut?.hasUserChanges && <button className="btn" disabled={busy} onClick={()=>run("finecut/undo")}>撤销上一条修改并重试</button>}
     </div>

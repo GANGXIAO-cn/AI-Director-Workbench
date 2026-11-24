@@ -51,7 +51,7 @@ INPUT_GROUPS = (
 )
 
 
-def retryable_attempts(runs):
+def retryable_attempts(runs, *, include_unknown=False):
     """Resolve recorded retry links, including older runs retried more than once."""
     order = {run["id"]: index for index, run in enumerate(runs)}
     parents = {child: run["id"] for index, run in enumerate(runs)
@@ -65,7 +65,7 @@ def retryable_attempts(runs):
         groups.setdefault(root, []).append(run)
     return {group[-1]["id"] for group in groups.values()
             if group[-1]["status"] in ("waiting_quota", "failed", "stopped")
-            and group[-1]["reason"] != "submission_unknown"
+            and (include_unknown or group[-1]["reason"] != "submission_unknown")
             and not any(run["status"] in ("queued", "running", "succeeded") for run in group)}
 
 
@@ -296,11 +296,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 "(SELECT count(*) FROM setting_entry s WHERE s.project_id=p.id AND retired_revision IS NULL) AS settingsCount,"
                 "(SELECT v.sha256 FROM asset a JOIN asset_version v ON v.asset_id=a.id WHERE a.project_id=p.id AND a.kind='image' "
                 "ORDER BY v.grid,v.created_at DESC LIMIT 1) AS cover FROM project p LEFT JOIN project_recent pr ON pr.project_id=p.id WHERE NOT EXISTS(SELECT 1 FROM project_archive a WHERE a.project_id=p.id AND a.archived) ORDER BY p.created_at DESC")}
+            from .completion import episode_progress
             for r in db.execute("SELECT e.id,e.project_id,e.title,e.display_code,e.created_at,e.state FROM active_episodes e JOIN kickoff k "
                                 "ON k.episode_id=e.id ORDER BY e.created_at DESC"):
                 recent = projects[r["project_id"]]["recent"]
                 if len(recent)<5:
-                    recent.append(dict(r))
+                    prog = episode_progress(self, db, r["id"])
+                    recent.append(dict(r, currentStage=prog["currentStage"], currentStageLabel=prog["currentStageLabel"]))
             for r in db.execute("SELECT d.id,d.episode_id,d.scope,d.created_at,e.title,e.display_code,e.project_id "
                                 "FROM delivery d JOIN active_episodes e ON e.id=d.episode_id ORDER BY d.created_at DESC"):
                 projects[r["project_id"]]["deliveries"].append(dict(r))
@@ -1224,23 +1226,53 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
         return run_id
 
-    def retry_run(self, run_id, provider=None, model=None, effort=None, command_id=None, use_selected_defaults=False):
+    def _unknown_resubmission(self, db, run):
+        """Only a finished, latest compatible request can be explicitly replaced.
+
+        Keep the original unknown receipt intact. Responses background requests
+        retain their existing retrieval path and are never replaced here.
+        """
+        if run['status'] not in ('failed', 'stopped') or run['reason'] != 'submission_unknown':
+            return None
+        attempts = db.execute('SELECT id,status,reason FROM run WHERE task_id=? ORDER BY created_at,rowid',
+                              (run['task_id'],)).fetchall()
+        if run['id'] not in retryable_attempts(attempts, include_unknown=True):
+            return None
+        receipts = [json.loads(p.read_bytes()) for p in self.store.run_dir(run['id']).rglob('api-dispatch-*.json')]
+        pending = [r for r in receipts if r.get('state') == 'submitted']
+        if not pending or any(r.get('background') or r.get('api') == 'responses'
+                              or not str(r.get('provider', '')).startswith('api:') for r in pending):
+            return None
+        return dict(sourceRunId=run['id'], originalState='submission_unknown',
+                    clientRequestIds=[r.get('clientRequestId') for r in pending], policy='explicit_resubmission')
+
+    def retry_run(self, run_id, provider=None, model=None, effort=None, command_id=None, use_selected_defaults=False,
+                  resubmit_unknown=False):
         """Explicit retry (e.g. after waiting for quota or switching executor). Never automatic."""
         payload = dict(run_id=run_id, provider=provider, model=model, effort=effort)
+        if type(resubmit_unknown) is not bool:
+            raise Rejected('补发选择须为布尔值')
+        if resubmit_unknown:
+            payload['resubmit_unknown'] = True
         if use_selected_defaults:
             payload["useSelectedDefaults"] = True
         with transaction(self.db_path) as db:
             def run():
                 old = _row(db, "SELECT * FROM run WHERE id=?", run_id, missing="运行不存在")
-                if unresolved_dispatch(self.store.run_dir(run_id)):
+                resubmission = self._unknown_resubmission(db, old) if resubmit_unknown else None
+                if resubmit_unknown and not resubmission:
+                    raise Conflict('本请求不能补发，请刷新后查看最新任务；后台任务须沿原任务取回结果')
+                if not resubmission and unresolved_dispatch(self.store.run_dir(run_id)):
                     raise Conflict(UNKNOWN_REPLY)
                 if old["status"] not in ("failed", "waiting_quota", "stopped"):
                     raise Rejected("只有失败、等待额度或已停的运行可以重试")
                 attempts = db.execute("SELECT id,status,reason FROM run WHERE task_id=? ORDER BY created_at,rowid",
                                       (old["task_id"],)).fetchall()
-                if run_id not in retryable_attempts(attempts):
+                if run_id not in retryable_attempts(attempts, include_unknown=bool(resubmission)):
                     raise Conflict("本次请求已有后续执行，请刷新后查看最新结果")
                 header, entries = self._snapshot_parts(old)
+                if resubmission:
+                    header['unknownResubmission'] = dict(resubmission, confirmedAt=self.clock())
                 if old["purpose"]=="review" and header["stage"]=="prompts":
                     raise Rejected("此旧任务为09整稿审核。当前提示词按段核对。")
                 scope_file = self.store.run_dir(run_id) / "prompt-scope.json"
@@ -1630,10 +1662,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 )
                 entries = [*entries, dict(role="cold_read_retelling", name="冷读复述（仅依据剧本正文）.txt", text=cold_retelling)]
         images = []
-        for n, e in enumerate(x for x in entries if x.get("binary")):
-            path = workdir / f"{n + 1:02d}_{e['name']}"
-            self.store.materialize_blob(e["sha256"], path)
-            images.append(path)
+        if task['stage'] == 'plan' and (run['purpose'] == 'review' or manifest.get('judgmentKind') == '返修独审复看'):
+            from .planreview import prepare_review_images
+            entries, images = prepare_review_images(self, entries, workdir)
+        else:
+            for n, e in enumerate(x for x in entries if x.get("binary")):
+                path = workdir / f"{n + 1:02d}_{e['name']}"
+                self.store.materialize_blob(e["sha256"], path)
+                images.append(path)
         local_review = manifest.get("judgmentKind") == "返修独审复看"
         def request_for_selection():
             slot = self._current_run_slot(run, task, manifest) or {}

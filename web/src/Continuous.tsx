@@ -13,6 +13,12 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
   const [showAdjustment,setShowAdjustment]=useState(false);
   if(!data) return error?<ErrorLine error={{message:error}}/>:null;
   const run=data.run;
+  const resubmitUnknown=run?.state==="failed" && data.execution?.canResubmitUnknown;
+  const resubmit=()=>act.run(async()=>{
+    await cmd("retry_run",{run_id:data.execution.id,resubmit_unknown:true,command_id:`resubmit-unknown:${data.execution.id}`});
+    await cmd("resume_continuous",{continuous_id:run.id});
+    await reload();
+  });
   const execute=(name:string,target_stage="stress")=>act.run(async()=>{await cmd(name,run && name!=="start_continuous"?{continuous_id:run.id}:{episode_id:data.episodeId,target_stage});await reload();});
   const stage=({assets:"07 出图",delivery:"交付核验",publish:"发布文案",package:"H3 出包"} as Record<string,string>)[run?.cursor?.stage]??FILM_STAGES.find(([s])=>s===run?.cursor?.stage)?.[1]??"01 故事方向";
   const progress=run?.cursor?.progress;
@@ -58,7 +64,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
       <p>专家自动推进 · {stage} · {action} · 本步已用 {clock}</p>
       <div className="row continuous-actions"><button className="btn" disabled={act.busy || !!run.pause_requested} onClick={()=>execute("pause_continuous")}>{run.pause_requested?"本次调用结束后暂停":"暂停"}</button>{endButton}</div>
     </>:<>
-      <p>{run.reason}</p><ContinuousRecoveryNote run={run} all/><div className="row continuous-actions">{run.state==="failed" && <button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>从已有稿件恢复</button>}{run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>恢复我的任务</button>}{endButton}</div>
+      <p>{resubmitUnknown?"连接中断，未取得完整回包。当前接口无法查询原请求；已保存的分段会继续沿用。补发会创建新请求，原请求是否计费仍未知。":run.reason}</p><ContinuousRecoveryNote run={run} all/><div className="row continuous-actions">{run.state==="failed" && <button className="btn primary" disabled={act.busy} onClick={resubmitUnknown?resubmit:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}{run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>恢复我的任务</button>}{endButton}</div>
     </>}
     {run?.cursor.kickoffAdjustment && <>
       <button className="btn ghost" onClick={()=>setShowAdjustment(true)}>查看开工调整</button>

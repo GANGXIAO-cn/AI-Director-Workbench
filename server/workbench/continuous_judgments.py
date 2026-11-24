@@ -123,9 +123,13 @@ class ContinuousJudgments:
         old = (expected or {}).get('autoBindings', {}).get(source, {})
         if old.get('basisHash') == basis and old.get('shotIds') == shots and set(shots) <= set((expected or {}).get('shotIds', [])):
             return
-        self.bind_required_image(self._continuous_record(cid)['episode_id'], vid, shots, plan_id,
+        # Materials and the prior binding can recur across plan revisions while
+        # the chosen shots differ. Identify the complete persisted operation,
+        # so a previous success cannot collide with a new binding intent.
+        payload = [eid, vid, shots, plan_id, source, basis, reason, expected, need_key]
+        self.bind_required_image(eid, vid, shots, plan_id,
             source, basis, reason, expected,
-            command_id=f'{cid}:bind:{vid}:{source}:{basis}:{fingerprint(expected)}',need_key=need_key)
+            command_id=f'{cid}:bind:{vid}:{source}:v2:{fingerprint(payload)}',need_key=need_key)
         self._continuous_log(cid,'plan','fill_observation',vid,f'已匹配 {len(shots)} 个素材参考镜头',dict(source=source,shotIds=shots,reason=reason,basisHash=basis))
 
     def _continuous_empty_scene_bindings(self,cid):

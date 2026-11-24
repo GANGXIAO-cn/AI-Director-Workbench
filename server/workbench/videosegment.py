@@ -19,6 +19,10 @@ sys.path.insert(0, str(ROOT / "resources/h3-packager"))
 import packager
 
 
+class UploadRetryPending(Exception):
+    """A reference upload failed before any video submission was attempted."""
+
+
 def frozen_delivery(data, delivery):
     with sqlite3.connect(
         (data / "workbench.sqlite").resolve().as_uri() + "?mode=ro", uri=True
@@ -223,6 +227,9 @@ def review(
         decision_payload["omit"] = brief["omit"]
     if brief.get("continuity"):
         decision_payload["continuity"] = brief["continuity"]
+    if brief.get("future"):
+        decision_payload["future"] = brief["future"]
+        decision_payload["pictureSets"] = brief["pictureSets"]
     round_note = (
         f"当前为本段{'首发' if rework_round == 0 else f'第 {rework_round} 次返工'}（每段最多返工 3 次，剩余 {max(0, 3 - rework_round)} 次返工名额）。"
         if rework_round is not None
@@ -258,6 +265,19 @@ def review(
         required=["action", "reason", "affectedShots", "localChange", "usableStart", "usableEnd", "cutAdvice"],
         additionalProperties=False,
     )
+    if future or opinion.get("carryForward"):
+        decision_prompt += (
+            "\n独审 carryForward 只是后段补图建议，逐条由你裁决，可保留、收窄或拒绝。"
+            "只在后段实际引用和用途确实需要时保留；不要因同一道具或同一场景就传播引用。"
+            "confirmedCarryForward 只填写最终同意的建议，全部拒绝填 []。"
+            "target 只能取 future 中目标，slot 保留必要图位，seconds 须在你最终采用的可用时间内。"
+            "不改已派发段，不重拍已采用段；本段决定返工时填 []。"
+        )
+        fields = dict(target={"type": "string"}, slot={"type": "integer"},
+                      seconds={"type": "number"}, note={"type": "string", "minLength": 1})
+        video_decision_schema["properties"]["confirmedCarryForward"] = dict(type="array", items=dict(
+            type="object", properties=fields, required=list(fields), additionalProperties=False))
+        video_decision_schema["required"].append("confirmedCarryForward")
     verdict = media_verdict(
         data,
         delivery,
@@ -270,6 +290,9 @@ def review(
     )
     v = verdict["result"]
     chosen = dict(opinion, decision=v["action"], reason=v["reason"])
+    # Preserve the independent opinion in its own receipt; only the expert list executes.
+    chosen["confirmedCarryForward"] = v.get("confirmedCarryForward", []) if v["action"] != "局部返工" else []
+    chosen["carryForward"] = chosen["confirmedCarryForward"]
     if chosen["decision"] == "局部返工":
         shots_n = len(brief["shots"])
         raw_shots = v.get("affectedShots")
@@ -422,7 +445,18 @@ def generate(
             for aid, a in assets.items():
                 if aid not in state["files"]:
                     step("工作台正在上传参考素材")
-                    state["files"][aid] = hub.upload(a["name"], inputs[a["path"]])
+                    state["status"] = "uploading"
+                    save()
+                    try:
+                        uploaded = hub.upload(a["name"], inputs[a["path"]])
+                    except httpx.TransportError as exc:
+                        raise UploadRetryPending("参考素材上传连接超时或中断，保留已上传素材") from exc
+                    except httpx.HTTPStatusError as exc:
+                        code = exc.response.status_code
+                        if code not in (408, 425, 429) and not 500 <= code < 600:
+                            raise
+                        raise UploadRetryPending(f"参考素材上传暂不可用（HTTP {code}），保留已上传素材") from exc
+                    state["files"][aid] = uploaded
                     save()
             nodes = compile_nodes(state["files"])
             step("正在向 H3 提交，本轮接单待确认")
@@ -520,6 +554,15 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     frame_paths = {}
     bindings = []
     skipped = []
+    missing_required = []
+
+    def missing(dep, reason):
+        item = dict(source=dep["source"], slot=dep["slot"], note=dep["note"], reason=reason)
+        item.update({k: dep[k] for k in ("shots", "insufficient", "impact") if k in dep})
+        skipped.append(item)
+        if dep.get("required"):
+            missing_required.append(item)
+
     for dep in sorted(dependencies, key=lambda d: d["slot"]):
         src = accepted[dep["source"]]
         media = src / "result.mp4"
@@ -528,8 +571,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
         if report["evidence"]["sha256"] != file_sha256(media):
             raise ValueError("承接来源与采用视频不一致")
         if result["usableEnd"] <= result["usableStart"]:
-            skipped.append(dict(source=dep["source"], slot=dep["slot"], note=dep["note"],
-                                reason="来源已出片，可用区间内没有可取的帧"))
+            missing(dep, "来源已出片，可用区间内没有可取的帧")
             continue
         seconds = dep["seconds"]
         if seconds is None:
@@ -537,16 +579,14 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
                                        f"专家正在为图 {dep['slot']} 从 {dep['source']} 选承接帧")
             if seconds is None:
                 # A planned reference is provisional until a visible state is found.
-                skipped.append(dict(source=dep["source"], slot=dep["slot"], note=dep["note"],
-                                    reason="来源原片未辨清所需状态，沿用本段采用稿"))
+                missing(dep, "来源原片未辨清所需状态")
                 continue
         if not result["usableStart"] <= seconds <= result["usableEnd"]:
             raise ValueError("来源帧超出本段审定的可用区间")
         step(f"工作台正在取 {dep['source']} 第 {seconds:g} 秒的承接帧")
         frame = state_frame(media, src, seconds, result["usableStart"], result["usableEnd"])
         if frame is None:
-            skipped.append(dict(source=dep["source"], slot=dep["slot"], note=dep["note"],
-                                reason="采用区间内没有可提取的原帧"))
+            missing(dep, "采用区间内没有可提取的原帧")
             continue
         slot = dep["slot"]
         if slot > original_count:
@@ -595,8 +635,13 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
         seg["prompt"] = submitted_prompt(saved)
     elif out.name.startswith("round-") and int(out.name.removeprefix("round-")) > 0:
         seg["prompt"] = confirmed_rework(data, delivery, segment, out, changes[-1] if changes else "", bindings, frame_paths=frame_paths)
-    elif bindings:
-        seg["prompt"] = compile_revision(data, delivery, seg["prompt"], [], bindings, out.parent, frame_paths=frame_paths)
+    else:
+        if bindings:
+            seg["prompt"] = compile_revision(data, delivery, seg["prompt"], [], bindings, out.parent, frame_paths=frame_paths)
+        if missing_required:
+            from .videojoin import resolve_missing
+            seg["prompt"] = resolve_missing(data, delivery, segment, out, seg["prompt"], missing_required, accepted,
+                                            bindings, frame_paths)
     out.mkdir(parents=True, exist_ok=True)
     write_atomic(
         out / "bindings.json", canonical(dict(bindings=bindings, skipped=skipped, changes=list(changes)))

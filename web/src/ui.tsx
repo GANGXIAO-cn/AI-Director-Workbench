@@ -96,7 +96,14 @@ export const STAGES: [string,string][] = [...FILM_STAGES,...MATERIAL_TABS.slice(
 export const fmtMs = (ms: number) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 export const rno = (n?: number) => `R${String(n ?? 0).padStart(2, "0")}`;
 
-export function SegBar({ total, done, now }: { total: number; done: number; now?: boolean }) {
+export type ProgressStep = { key: string; label: string; state: "done" | "skipped" | "now" | "pending" };
+
+export function SegBar({ total, done, now, steps }: { total: number; done: number; now?: boolean; steps?: ProgressStep[] }) {
+  if (steps?.length) {
+    return <div className="segbar">{steps.map((s) => (
+      <i key={s.key} title={`${s.label} · ${{ done: "已完成", skipped: "已跳过", now: "进行中", pending: "未开始" }[s.state]}`}
+        className={s.state === "done" || s.state === "skipped" ? "done" : s.state === "now" ? "now" : ""} />))}</div>;
+  }
   return <div className="segbar">{Array.from({ length: total }, (_, i) => (
     <i key={i} className={i < done ? "done" : i === done && now ? "now" : ""} />))}</div>;
 }

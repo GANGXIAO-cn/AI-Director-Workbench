@@ -1228,7 +1228,7 @@ class ContinuousImages(ProgressExpert):
                         if not isinstance(answer.get('reason'),str) or not answer['reason'].strip():raise ValueError()
                         selection=answer;break
                     except (ValueError,TypeError,AttributeError):instruction+='\n请修正回包格式。'
-                if selection is None:self._continuous_problem(cid,'空间锁定选图回复格式不合格')
+                if selection is None:self._continuous_problem(cid,'空间锁定选图回复格式不合格',stage='space',allow_content_repair=False)
             if selection and selection['versionId']:
                 self.confirm_space_item(lock['id'],selection['versionId'],command_id=f'{cid}:lock:{lock["id"]}:{selection["versionId"]}')
                 self._continuous_log(cid,'assets','confirm_lock',lock['id'],selection['reason'],dict(versionId=selection['versionId']))

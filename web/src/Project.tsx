@@ -41,8 +41,8 @@ export default function Project({ id }: { id: string }) {
   }, [hash]);
   if (!o.data) return <div className="page">{o.error ?? "读取中…"}</div>;
   const { project, episodes, settings, todos } = o.data;
-  const activeEpisode=[...episodes].filter(e=>e.kickoff_id && e.state!=="delivered").sort((a,b)=>b.created_at-a.created_at)[0];
-  const inProduction = episodes.filter((e: any) => e.label !== "待开工" && !e.label.startsWith("图文已交付")).length;
+  const activeEpisode=[...episodes].filter(e=>e.kickoff_id && !e.filmCompleted).sort((a,b)=>b.created_at-a.created_at)[0];
+  const inProduction = episodes.filter((e: any) => e.kickoff_id && !e.filmCompleted).length;
   const nextCode = () => {
     const nums = project.reservedEpisodeCodes.map((code: string) => parseInt(code.replace(/\D/g, ""), 10)).filter((n: number) => !isNaN(n));
     const prefix = project.reservedEpisodeCodes[0]?.replace(/\d+/g, "") || "E";
@@ -99,7 +99,7 @@ export default function Project({ id }: { id: string }) {
         <ErrorLine error={act.error} />
       </div>
       {kick && <Kickoff projectId={id} prefill={kick} onClose={() => { setKick(null); o.reload(); }} />}
-      {activeEpisode && <a className="chip project-assistant-link" href={`#/e/${activeEpisode.id}/story`}>导演助手 · {activeEpisode.display_code}</a>}
+      {activeEpisode && <a className="chip project-assistant-link" href={`#/e/${activeEpisode.id}/${activeEpisode.currentStage || "story"}`}>导演助手 · {activeEpisode.display_code}</a>}
     </div>
   );
 }
@@ -126,24 +126,25 @@ function EpisodeCard({ e, projectId, onKick, reload }: { e: any; projectId: stri
   const act = useAction();
   // 实测 124：封面用本集已采用的主场景等图；没有图时显示集号与一句话故事。
   const cover = blob(e.cover);
-  const delivered = e.deliveries.some((d: any) => d.scope === "full");
+  const delivered = Boolean(e.currentDelivered || e.deliveries.some((d: any) => d.scope === "full"));
+  const targetStage = e.currentStage || e.aiStage || "story";
   return (
     <div className="epcard">
       <div className={"thumb"+(cover?"":" thumb-text")} style={{ backgroundImage: cover ? `url(${cover})` : undefined }}>{cover ? "" : <><b>{e.display_code}</b><span>{e.oneline || (e.kickoff_id ? "故事构思中" : "尚未开工")}</span></>}</div>
       <div style={{ flex: 1, minWidth: 0 }}>
         <Tag tone={e.tone}>{e.label}</Tag>
         <div style={{ fontWeight: 700, margin: "6px 0 4px" }}>{e.display_code} · {e.title || "未命名"}</div>
-        <div className="muted small">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}` : e.kickoff_id ? "故事阶段" : "尚未开工"} · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></div>
+        <div className="muted small">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"} · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></div>
         {editing && <div className="row" style={{ marginTop: 6 }}><textarea style={{ minHeight: 40, flex: 1 }} value={facts} onChange={(x) => setFacts(x.target.value)} placeholder="每行一条遗留事实" />
           <button className="btn" onClick={() => act.run(async () => { await cmd("record_leftovers", { episode_id: e.id, facts: facts.split("\n").map((x: string) => x.trim()).filter(Boolean), expected_revision: e.revision }); setEditing(false); reload(); })}>保存遗留</button></div>}
         <ErrorLine error={act.error} />
-        <div style={{ margin: "10px 0" }}><SegBar total={11} done={e.progress} now={!delivered && !!e.kickoff_id} /></div>
+        <div style={{ margin: "10px 0" }}><SegBar total={e.progressTotal ?? 13} done={e.progress} now={!e.filmCompleted && !!e.kickoff_id} steps={e.progressSteps} /></div>
         <div className="row actions-end">
           {!e.kickoff_id && <button className="btn primary" onClick={onKick}>开工</button>}
-          {e.kickoff_id && !delivered && <a className="btn primary" href={`#/e/${e.id}/${e.aiStage || (e.adopted.story ? (e.adopted.plan ? "assets" : "script") : "story")}`}>继续</a>}
-          {delivered && <a className="btn" href={`#/e/${e.id}/delivery`}>图文页</a>}
-          {delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn primary" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
-          {delivered && !e.closure && <a className="btn primary" href={`#/e/${e.id}/delivery`}>交付页</a>}
+          {delivered && <a className="btn" href={`#/e/${e.id}/delivery`}>交付页</a>}
+          {delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
+          {e.kickoff_id && !e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>继续</a>}
+          {e.kickoff_id && e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>查看成片</a>}
         </div>
       </div>
     </div>

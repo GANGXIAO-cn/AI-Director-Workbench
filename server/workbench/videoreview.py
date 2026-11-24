@@ -339,7 +339,17 @@ class MediaCallError(RuntimeError):
     """The selected executor did not return a result."""
 
 
+class MediaSubmissionUnknown(MediaCallError):
+    """No safe automatic resubmission or remote retrieval is available."""
+
+
 def media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=()):
+    from .mediarequests import request_lock
+    with request_lock(folder, purpose):
+        return _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images)
+
+
+def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=()):
     from .videosegment import episode_expert
     from .storage import sha256_bytes
     stage = "finecut" if purpose.startswith("finecut_") else "package"
@@ -354,13 +364,18 @@ def media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=
     if images and not supports_images(executor, slot.get("model")):
         raise ValueError("本集独立评审无法读取成片画面")
     labels = {"prompt_confirmation":"专家正在确认本轮返工提示词", "prompt_scope":"专家正在定位本轮返工镜头",
+              "continuity_resolution":"专家正在确定缺少承接帧时的接法",
               "video_decision":"专家正在决定采用、剪辑或重拍", "finecut_plan":"写稿 AI 正在拟剪辑表",
               "finecut_review":"独立评审正在看成片画面", "finecut_decision":"专家正在决定是否交片"}
     if purpose in labels:
         step(labels[purpose])
+    from .mediarequests import attempt
     result = executor.start(ExecRequest(purpose+"-"+basis[:16], purpose, "review" if role=="review" else "draft",
-        prompt, schema, "ephemeral", folder, slot.get("model"), slot.get("effort"), images=list(images), connection=connection, independent_review=role=="review"))
+        prompt, schema, "ephemeral", folder, slot.get("model"), slot.get("effort"), images=list(images), connection=connection,
+        independent_review=role=="review", attempt=attempt(folder, purpose)))
     if not result.ok:
+        if result.error_class == "submission_unknown":
+            raise MediaSubmissionUnknown(purpose + " 请求结果未知，已停止自动重试；保留视频与已有审片意见")
         raise MediaCallError(purpose+" 调用失败："+str(result.diagnostic))
     from jsonschema import ValidationError
     try:

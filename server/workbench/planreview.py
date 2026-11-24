@@ -13,6 +13,25 @@ MAX_SINGLE_PASS_IMAGES = 8
 MAX_REVIEW_BATCH_SEGMENTS = 4
 
 
+def prepare_review_images(wb, entries, work):
+    """Create transport copies after checkpoint matching; frozen sources stay intact."""
+    from .imageassess import assess_attachment
+    prepared, images = [], []
+    for entry in entries:
+        if not entry.get('binary'):
+            prepared.append(entry)
+            continue
+        name = f"review-{len(images)+1:02d}-{Path(entry['name']).stem}"
+        attachment = assess_attachment(name, wb.store.read_blob(entry['sha256']), preserve_detail=True)
+        path = work / attachment['name']
+        path.write_bytes(attachment['data'])
+        images.append(path)
+        # The prompt names the actual attachment; source hashes still refer to
+        # the frozen originals, so transport compression cannot invalidate progress.
+        prepared.append(dict(entry, name=attachment['name']))
+    return prepared, images
+
+
 def _plan_segments_with_scenes(plan: dict, script: dict | None) -> list[dict]:
     script_scene_by_seg = {}
     if isinstance(script, dict):
@@ -357,6 +376,9 @@ def review_plan_segments(wb, run, task, manifest, entries):
             continue
 
         scoped = _scoped_review_entries(entries, plan, all_segments, batch, batch_num, len(batches), script)
+        work = wb.store.run_dir(rid) / f"review-batch-{batch_num:02d}" / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        scoped, images = prepare_review_images(wb, scoped, work)
         trailer = prompts.review_trailer(required_keys, stage="plan")
         trailer += (
             f"\n本次分批独审 08 分镜（第 {batch_num}/{len(batches)} 批），仅核查以下段号：{'、'.join(batch_ids)}。"
@@ -370,15 +392,6 @@ def review_plan_segments(wb, run, task, manifest, entries):
         repair = manifest.get("segmentRepair", {})
         if repair.get("segment") == batch_label:
             prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
-
-        work = wb.store.run_dir(rid) / f"review-batch-{batch_num:02d}" / "work"
-        work.mkdir(parents=True, exist_ok=True)
-        images = []
-        for e in scoped:
-            if e.get("binary"):
-                img_path = work / Path(e["name"]).name
-                wb.store.materialize_blob(e["sha256"], img_path)
-                images.append(img_path)
 
         request = ExecRequest(
             rid, "review", "review", prompt, review_schema,

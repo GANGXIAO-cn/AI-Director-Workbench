@@ -1006,12 +1006,13 @@ class ProjectOpsMixin(HistoryMixin):
     # ============================================================ overview for the project home (J16)
     def project_overview(self, project_id):
         from . import timeline
+        from .completion import episode_progress
         p = self.project_view(project_id)
         out = []
         with connect(self.db_path) as db:
             for ep in p["episodes"]:
-                adopted = {r["stage"]: r["adopted_version_id"] for r in db.execute(
-                    "SELECT stage, adopted_version_id FROM artifact WHERE episode_id=?", (ep["id"],))}
+                prog = episode_progress(self, db, ep["id"])
+                adopted = prog["adopted"]
                 drafts = {r["stage"]: r["n"] for r in db.execute(
                     "SELECT a.stage, count(v.id) AS n FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? "
                     "GROUP BY a.stage", (ep["id"],))}
@@ -1022,23 +1023,33 @@ class ProjectOpsMixin(HistoryMixin):
                 closure = db.execute("SELECT id, state FROM closure WHERE episode_id=?", (ep["id"],)).fetchone()
                 plan = self._adopted_content(db, ep["id"], "plan")
                 lay = timeline.layout(plan) if plan else None
-                done = sum(1 for s in ("story", "script", "plan") if adopted.get(s))
-                if plan:
-                    done += 3 if self._space_ok(ep["id"]) else 2
-                if adopted.get("prompts"):
-                    done += 2
-                if adopted.get("publish"):
-                    done += 1
                 full = [d for d in deliveries if d["scope"] == "full"]
-                if full:
-                    done = 11
+                current_delivered = bool(prog["currentDeliveries"])
+                _, film_ready, film_finished = prog["film"]
+                run_state = prog["runState"]
                 if (full or deliveries) and (full or deliveries)[-1]["state"] == "needs_recheck":
                     label, tone = "交付待复核", "amber"
-                elif full:
-                    label = "图文已交付" + (" · 待收尾" if closure and closure["state"] in ("open", "staged") else "")
+                elif prog["allCompleted"]:
+                    label = "已成片" + (" · 待收尾" if closure and closure["state"] in ("open", "staged") else "")
                     tone = "blue" if closure and closure["state"] in ("open", "staged") else "green"
+                elif current_delivered:
+                    if film_ready:
+                        label = "已暂停 · 精剪中" if run_state == "paused" else "精剪中"
+                        tone = "amber" if run_state == "paused" else "blue"
+                    elif prog["videoStarted"]:
+                        label = "已暂停 · 视频制作中" if run_state == "paused" else "视频制作中"
+                        tone = "amber" if run_state == "paused" else "blue"
+                    else:
+                        label = "图文已交付 · 待收尾" if closure and closure["state"] in ("open", "staged") else "图文已交付 · 待生成视频"
+                        tone = "blue" if closure and closure["state"] in ("open", "staged") else "green"
+                elif run_state == "paused" and ep.get("kickoff_id"):
+                    label, tone = "已暂停", "amber"
+                elif run_state in ("waiting_external", "blocked") and ep.get("kickoff_id"):
+                    label, tone = ("等候外部服务" if run_state == "waiting_external" else "制作受阻"), "amber"
+                elif any(adopted.get(s) for s in ("characters", "treatment", "script", "asset_design", "plan", "prompts", "publish")):
+                    label, tone = "制作中", "green"
                 elif adopted.get("story"):
-                    label, tone = ("制作中" if adopted.get("script") else "故事已成稿"), "green"
+                    label, tone = "故事已成稿", "green"
                 elif reviewed:
                     label, tone = "故事稿待审", "amber"
                 elif drafts.get("story"):
@@ -1057,10 +1068,12 @@ class ProjectOpsMixin(HistoryMixin):
                 kick = db.execute("SELECT idea_text FROM kickoff WHERE episode_id=?", (ep["id"],)).fetchone()
                 oneline = str(story.get("synopsis") or (kick["idea_text"] if kick and kick["idea_text"] else "")).strip()
                 oneline = oneline.split("\n")[0].split("。")[0][:60]
-                run = db.execute("SELECT state,cursor FROM continuous_run WHERE episode_id=? ORDER BY rowid DESC LIMIT 1", (ep["id"],)).fetchone()
-                ai_stage = json.loads(run["cursor"] or "{}").get("stage") if run and run["state"] not in ("done", "cancelled") else None
-                out.append(dict(ep, adopted=adopted, progress=done, label=label, tone=tone, deliveries=deliveries,
-                                cover=cover["sha256"] if cover else None, oneline=oneline, aiStage=ai_stage,
+                out.append(dict(ep, adopted=adopted, progress=prog["doneCount"], progressTotal=prog["total"],
+                                progressSteps=prog["steps"], currentStage=prog["currentStage"],
+                                currentStageLabel=prog["currentStageLabel"], currentDelivered=current_delivered,
+                                filmCompleted=prog["allCompleted"], continuousState=run_state,
+                                label=label, tone=tone, deliveries=deliveries,
+                                cover=cover["sha256"] if cover else None, oneline=oneline, aiStage=prog["aiStage"],
                                 closure=dict(closure) if closure else None,
                                 segments=len(lay["segments"]) if lay else 0, totalMs=lay["total_ms"] if lay else 0))
         required = sum(1 for s in p["settings"] if s["strength"] == "required")

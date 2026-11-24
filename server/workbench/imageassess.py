@@ -11,10 +11,21 @@ from .worksheet import CATEGORIES
 ASSESS_EDGE=1280
 
 
-def assess_attachment(name,data):
+def assess_attachment(name,data,*,preserve_detail=False):
     """实测 136：看图评估只需判断能否用，先把长边缩到 1280 再传，减少上传量与断线。"""
     try:
         with Image.open(BytesIO(data),formats=('PNG','JPEG')) as source:
+            if preserve_detail:
+                # Storyboard review needs the original pixel resolution (including
+                # small props/text and multi-view sheets). Never resize or flatten
+                # transparency; keep already compressed JPEGs without another pass.
+                if source.format == 'JPEG' or source.mode not in ('RGB', 'L') or source.info.get('transparency') is not None:
+                    return image_attachment(name,data)
+                out=BytesIO()
+                source.save(out,'JPEG',quality=95,subsampling=0,optimize=True,
+                            icc_profile=source.info.get('icc_profile'),exif=source.info.get('exif',b''))
+                compressed=out.getvalue()
+                return image_attachment(name,compressed if len(compressed)<len(data) else data)
             if max(source.size)<=ASSESS_EDGE:return image_attachment(name,data)
             image=source.convert('RGB');image.thumbnail((ASSESS_EDGE,ASSESS_EDGE),Image.LANCZOS)
             out=BytesIO();image.save(out,'JPEG',quality=90)
@@ -126,6 +137,10 @@ class ImageAssessmentMixin:
                 contract=COARSE if episode_review else CONTRACT
                 if episode_review and (context or {}).get("correction"):
                     contract+="\n前轮结果无法读取，请按本契约补交完整结果："+context["correction"]
+                if not episode_review and (context or {}).get("formatRetry"):
+                    contract+="\n前轮回包格式不合格（"+str(context["formatRetry"])+"）。请保留已有观察内容，只返回符合上述契约的 JSON 数组，不要用自然语言替代 JSON 数组。"
+                    if (context or {}).get("previousReply"):
+                        contract+="\n上一轮原回复：\n"+str(context["previousReply"])[:3000]
                 if episode_review:
                     purpose_rows=[{k:v for k,v in dict(versionId=p['versionId'],title=p['title'],kind=p.get('kind'),description=p.get('description',''),roleId=p.get('roleId'),stateId=p.get('stateId'),moment=p.get('moment'),shotIds=p.get('shotIds')).items() if v not in (None,'',[])} for p in purposes]
                     entries=[dict(role='request',name='基础用途',text=dumps(purpose_rows)),dict(role='request',name='整集一次评图',text=contract)]
@@ -178,12 +193,52 @@ class ImageAssessmentMixin:
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
         spec=manifest['imageAssessment']
         reply=json.loads((self.store.run_dir(run_id)/'result.json').read_text())['reply']
-        if spec.get('coarse') and isinstance(reply,str):
+        raw_reply=reply
+        if isinstance(reply,str):
             stripped=reply.strip()
             if stripped.startswith(('```json\n','```\n')) and stripped.endswith('```'):
                 reply=stripped.split('\n',1)[1][:-3].strip()
-        try:values=(coarse_results if spec.get("coarse") else validate_assessments)(json.loads(reply),spec["versionIds"])
-        except ValueError as exc:raise Rejected('图片评估 reply 须为 JSON 数组') from exc
+        try:
+            parsed=json.loads(reply)
+        except ValueError as exc:
+            # Pure observation for a single already-adopted image: only accept non-JSON plain text,
+            # never structured or fenced JSON payloads (even malformed ones).
+            raw_text = raw_reply.strip() if isinstance(raw_reply, str) else ''
+            text = reply.strip() if isinstance(reply, str) else ''
+            if (
+                spec.get('observationOnly')
+                and not spec.get('coarse')
+                and len(spec.get('versionIds') or []) == 1
+                and text
+                and not raw_text.startswith('```')
+                and not text.startswith(('[', '{'))
+            ):
+                vid = spec['versionIds'][0]
+                with connect(self.db_path) as db:
+                    is_adopted = bool(db.execute(
+                        'SELECT 1 FROM asset_need WHERE episode_id=? AND adopted_version_id=? AND removed=0',
+                        (manifest['episodeId'], vid),
+                    ).fetchone())
+                if is_adopted:
+                    values = [dict(
+                        versionId=vid,
+                        verdict='observation',
+                        observation=text,
+                        recordKind='observation',
+                        value='',
+                        fitness='',
+                        critical=[],
+                        minor=[],
+                        props={},
+                        recommendRequired=False,
+                        reason='',
+                    )]
+                else:
+                    raise Rejected('图片评估 reply 须为 JSON 数组') from exc
+            else:
+                raise Rejected('图片评估 reply 须为 JSON 数组') from exc
+        else:
+            values=(coarse_results if spec.get("coarse") else validate_assessments)(parsed,spec["versionIds"])
         record_kind = 'observation' if spec.get('observationOnly') else 'independent_review' if spec.get('coarse') else None
         if record_kind:
             values = [dict(item, recordKind=record_kind) for item in values]
@@ -197,22 +252,104 @@ class ImageAssessmentMixin:
                         db.execute('INSERT INTO image_assessment VALUES(?,?,?,?,?,?,?,?)',(new_id(),manifest['episodeId'],need,item['versionId'],run_id,item['verdict'],dumps(saved),self.clock()))
         return values
 
+    def _prior_image_assess_state(self, command_id, exclude_prefix=None):
+        """Reuse an already-saved assessment from an earlier round, or recover the last raw reply from prior rounds."""
+        with connect(self.db_path) as db:
+            rows = db.execute(
+                "SELECT command_id, result FROM command WHERE kind='prepare_image_assess' AND command_id LIKE ? ORDER BY created_at DESC, rowid DESC",
+                (command_id + ":%",),
+            ).fetchall()
+            last_reply = None
+            for item in rows:
+                try:
+                    rid = json.loads(item['result']).get('runId')
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                if not rid:
+                    continue
+                if db.execute('SELECT 1 FROM image_assessment WHERE run_id=? LIMIT 1', (rid,)).fetchone():
+                    return rid, None
+                if exclude_prefix and item['command_id'].startswith(exclude_prefix + ':'):
+                    continue
+                if last_reply is None:
+                    r = db.execute('SELECT status FROM run WHERE id=?', (rid,)).fetchone()
+                    if r and r['status'] == 'succeeded':
+                        res_path = self.store.run_dir(rid) / 'result.json'
+                        if res_path.is_file():
+                            try:
+                                text = json.loads(res_path.read_text()).get('reply')
+                                if isinstance(text, str) and text.strip():
+                                    last_reply = text.strip()
+                            except (ValueError, OSError):
+                                pass
+            return None, last_reply
+
+    def _existing_assess_run(self, cmd_id):
+        with connect(self.db_path) as db:
+            saved = db.execute(
+                "SELECT result FROM command WHERE kind='prepare_image_assess' AND command_id=?",
+                (cmd_id,),
+            ).fetchone()
+        if not saved:
+            return None
+        try:
+            return json.loads(saved['result']).get('runId')
+        except (ValueError, TypeError, AttributeError):
+            return None
+
     def assess_images(self,episode_id,version_ids,command_id,need_key=None,context=None,continuous_id=None):
+        round_prefix = command_id
+        if continuous_id:
+            format_round = self._continuous_record(continuous_id)['cursor'].get('formatRound', 0)
+            if format_round:
+                round_prefix = f'{command_id}:r{format_round}'
+            saved_rid, prior_reply = self._prior_image_assess_state(command_id, exclude_prefix=round_prefix)
+            if saved_rid:
+                return self.finish_image_assess(saved_rid)
+            if format_round and prior_reply and not (context or {}).get('previousReply'):
+                context = dict(context or {}, formatRetry='前轮图片评估格式不合格', previousReply=prior_reply)
         for attempt in range(2):
-            job=self.prepare_image_assess(episode_id,version_ids,f'{command_id}:format:{attempt}',need_key,context)
-            rid=job['runId']
+            cmd_id = f'{round_prefix}:format:{attempt}'
+            existing_rid = self._existing_assess_run(cmd_id)
+            if existing_rid:
+                rid = existing_rid
+            else:
+                job = self.prepare_image_assess(episode_id, version_ids, cmd_id, need_key, context)
+                rid = job['runId']
             from .continuous_images import parallel_worker
             if continuous_id and parallel_worker():
-                rid=self._continuous_run_direct(continuous_id,rid)
+                rid = self._continuous_run_direct(continuous_id, rid)
             elif continuous_id:
-                self._continuous_execute(continuous_id,rid)
-                rid=self._continuous_record(continuous_id)["cursor"]["runId"]
-            else:self.execute_run(rid)
-            try:return self.finish_image_assess(rid)
+                self._continuous_execute(continuous_id, rid)
+                rid = self._continuous_record(continuous_id)["cursor"]["runId"]
+            else:
+                with connect(self.db_path) as db:
+                    st = row(db, 'SELECT status FROM run WHERE id=?', rid)['status']
+                if st != 'succeeded':
+                    self.execute_run(rid)
+            try:
+                return self.finish_image_assess(rid)
             except Rejected as exc:
-                with connect(self.db_path) as db:status=row(db,'SELECT status FROM run WHERE id=?',rid)['status']
-                if status!='succeeded':raise
+                with connect(self.db_path) as db:
+                    status = row(db, 'SELECT status FROM run WHERE id=?', rid)['status']
+                if status != 'succeeded':
+                    raise
                 if attempt:
-                    if continuous_id and not parallel_worker():self._continuous_problem(continuous_id,'图片评估格式重试后仍不合格：'+str(exc))
+                    if continuous_id and not parallel_worker():
+                        self._continuous_problem(
+                            continuous_id,
+                            '图片评估格式重试后仍不合格：'+str(exc),
+                            stage='assets',
+                            allow_content_repair=False,
+                        )
                     raise Rejected('图片评估格式重试后仍不合格：'+str(exc)) from exc
-                context=dict(context or {},formatRetry=str(exc))
+                prev_reply = None
+                res_path = self.store.run_dir(rid) / 'result.json'
+                if res_path.is_file():
+                    try:
+                        text = json.loads(res_path.read_text()).get('reply')
+                        if isinstance(text, str) and text.strip():
+                            prev_reply = text.strip()
+                    except (ValueError, OSError):
+                        pass
+                context = dict(context or {}, formatRetry=str(exc), **({'previousReply': prev_reply} if prev_reply else {}))

@@ -120,9 +120,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         execution=None
         if value and value['cursor'].get('runId'):
             with connect(self.db_path) as db:
-                current=db.execute('SELECT id,task_id,purpose,status,provider,requested_model,reported_model,base_version_id FROM run WHERE id=?',(value['cursor']['runId'],)).fetchone()
+                current=db.execute('SELECT id,task_id,purpose,status,reason,provider,requested_model,reported_model,base_version_id FROM run WHERE id=?',(value['cursor']['runId'],)).fetchone()
                 if current:
                     execution=dict(current)
+                    execution['canResubmitUnknown'] = bool(self._unknown_resubmission(db, current))
                     prog=db.execute('SELECT basis,current_segment,total FROM prompt_segment_progress WHERE run_id=?',(current['id'],)).fetchone()
                     if prog:
                         saved_count=db.execute('SELECT count(*) FROM prompt_segment_result WHERE task_id=? AND basis=?',(current['task_id'],prog['basis'])).fetchone()[0]
@@ -255,6 +256,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if r['reason'].startswith('同一基版多次发生写入冲突：') and not r.get('repairDecision'):
             self._continuous_cursor(cid,nextRepair=None,conflictRecovery=None)
             return
+        # Old cursors dispatched image-assessment or space-lock format failures as manuscript repairs.
+        if not r.get('repairDecision') and (
+            r['reason'].startswith('图片评估格式重试后仍不合格：') or r['reason'] == '空间锁定选图回复格式不合格'
+        ):
+            self._continuous_cursor(cid,nextRepair=None)
+            return
         # Older cursors dispatched exhausted format retries as manuscript repairs.
         if r['reason'].startswith('本轮已') and '仍未通过：' in r['reason'] and not r.get('repairDecision'):
             with connect(self.db_path) as db:
@@ -271,6 +278,17 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if requested_base and requested_base not in valid_ids:
             requested_base=None
         base=requested_base or (art['versions'][-1]['id'] if art and art['versions'] else None)
+        if stage=='publish' and r.get('repairDecision'):
+            from . import publishreview
+            with connect(self.db_path) as db:
+                order=db.execute("SELECT detail FROM ai_decision WHERE id=? AND stage='publish' AND kind='expert_judgment'",
+                                 (r['repairDecision'],)).fetchone()
+            if order and json.loads(order['detail']).get('publishReviewProtocol') != publishreview.PROTOCOL:
+                # Rejudge a legacy order under the publication boundary before
+                # dispatching any writer. Keep the latest completed draft.
+                self._continuous_cursor(cid,nextRepair=None,stage='publish',phase='judgment')
+                self._continuous_adopt(cid,'publish',art['versions'][-1]['id'])
+                return
         reference_order=None
         if stage=='plan' and r.get('repairDecision'):
             with connect(self.db_path) as db:
@@ -547,7 +565,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             if rid not in cursor['ownedRuns']: cursor['ownedRuns'].append(rid)
             self._continuous_update(cid,cursor=cursor)
             with connect(self.db_path) as db:
-                run=dict(row(db,'SELECT r.*,t.stage AS task_stage FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?',rid))
+                run=dict(row(db,'SELECT r.*,t.stage AS task_stage,t.goal AS task_goal FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?',rid))
             if run['purpose'] in ('cold_read','comparison') or (run['purpose']=='review' and run['task_stage']=='prompts'):
                 if run['status'] in ('running','preparing'):
                     self._continuous_cursor(cid,waitingRun=rid)
@@ -556,6 +574,16 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     with transaction(self.db_path) as db:
                         self._finish(rid,'stopped',reason='旧09总体独审已退出流程，由提示词本步检查接续',db=db)
                 self._continuous_cursor(cid,queue=[item for item in cursor['queue'] if item!=rid],runId=None)
+                continue
+            if (
+                run['task_stage'] == 'asset_design'
+                and run['purpose'] in ('create', 'revise')
+                and run['status'] == 'queued'
+                and any(tok in (run.get('task_goal') or '') for tok in ('具体问题：图片评估格式重试后仍不合格：', '具体问题：空间锁定选图回复格式不合格'))
+            ):
+                with transaction(self.db_path) as db:
+                    self._finish(rid, 'stopped', reason='旧版图片评估格式错误误派的素材改稿任务已取消，沿用当前已采用版本继续', db=db)
+                self._continuous_cursor(cid, queue=[item for item in cursor['queue'] if item != rid], runId=None)
                 continue
             if run.get('reason') == 'submission_unknown':
                 self._continuous_update(cid, state='failed', reason=run['diagnostic'])
@@ -667,7 +695,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         review=gate.get('review')
         with connect(self.db_path) as db:
             eid=self._continuous_record(cid)['episode_id']
-            upstream={'characters':'story','world':'story','treatment':'story','script':'treatment','stress':'script','asset_design':'script','plan':'script','prompts':'plan','publish':'script'}.get(stage)
+            upstream={'characters':'story','world':'story','treatment':'story','script':'treatment','stress':'script','asset_design':'script','plan':'script','prompts':'plan'}.get(stage)
             source=self._adopted_content(db,eid,upstream) if upstream else None
             settings=self._kickoff(db,eid).get('settings_snapshot')
             if review:
@@ -733,10 +761,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 material=dict(version=vid,stage=stage,issues=issues,
                               segments={sid:entry for sid,entry in segments.items() if sid in locations})
             if stage=='publish':
-                try:material['publishBasis']=self._publish_basis(db,eid)
-                except Exception:pass
+                from . import publishreview
+                material=publishreview.material(self,db,cid,eid,version,settings)
         history=self._continuous_record(cid)['cursor'].get('repairHistory',{}).get(stage+':采用决定',[])
-        if not revision:material['revisionHistory']=dict(completedRounds=len(history),recentReasons=[a['reason'] for a in history[-3:]])
+        if not revision and stage!='publish':material['revisionHistory']=dict(completedRounds=len(history),recentReasons=[a['reason'] for a in history[-3:]])
         ids=(set(s['id'] for s in version['content']['segments']) if stage=='plan'
              else set(version['content']['segments']) if stage=='prompts' else set())
         def validate(answer):
@@ -753,6 +781,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             if stage=='plan':
                 errors=referenceops.validate(answer,reference_material)
                 if errors:return errors
+            if stage=='publish':
+                return publishreview.validate_fixes(answer,version['content'])
             return []
         instruction=(
             '你是本步最终拍板专家。请阅读本步候选、独审意见与问题列表，独立评定决定采用（adopt）或退回写稿人（revise）。'
@@ -765,6 +795,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             instruction += '若退回故事或剧本，请在 anchors 数组附上涉及的场号或对应的简短原文。每项必改写清不改的具体后果、最少改哪一处、改到什么效果即可采用。一镜能解决就只派那一镜所在段。'
         if stage=='plan':
             instruction += revisionreview.PLAN_THRESHOLD+referenceops.INSTRUCTION
+        if stage=='publish':
+            instruction += publishreview.INSTRUCTION
         from . import productionnotes
         if stage in productionnotes.STAGES:
             # Also changes the judgment basis, so a cached old deletion order is not reused.
@@ -805,8 +837,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                                     material,validate,stage=stage)
             acceptance['localReview']=opinions
 
-        reason=answer['reason']
+        reason=publishreview.repair_reason(answer) if stage=='publish' and answer['action']=='revise' else answer['reason']
         detail=dict(versionId=vid,review=review,decision=answer['action'],segments=answer.get('segments',[]))
+        if stage=='publish':
+            detail.update(publishReviewProtocol=publishreview.PROTOCOL,fixes=answer.get('fixes',[]))
         if stage=='plan' and answer.get('referenceOps'):
             detail.update(referenceOps=referenceops.resolve(answer,reference_candidates,version['content']),
                           referenceBasis={s['id']:referenceops.shot_basis(s) for s in version['content']['shots']},

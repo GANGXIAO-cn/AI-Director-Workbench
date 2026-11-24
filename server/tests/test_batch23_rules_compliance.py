@@ -155,7 +155,7 @@ def test_finecut_undo_last_edit_clears_blocked_state(tmp_path):
     assert filmedit.status(handoff_dir).get("state") != "修改受阻"
 
 
-def test_stage_ruling_for_publish_includes_publish_basis_and_goals_cleaned(tmp_path):
+def test_stage_ruling_for_publish_inherits_context_without_reopening_shots_and_goals_cleaned(tmp_path):
     from test_continuous_finishing import finishing_fixture
     env, case, cid, _ = finishing_fixture(tmp_path)
     wb, eid = env.wb, case["eid"]
@@ -169,8 +169,13 @@ def test_stage_ruling_for_publish_includes_publish_basis_and_goals_cleaned(tmp_p
     pub_vid, _ = env.save_adopt(eid, "publish", {"title": "T", "body": "B", "tags": ["#a"]}, "pub-v1")
     pub_ver = next(v for v in env.art(eid, "publish")["versions"] if v["id"] == pub_vid)
     wb._stage_ruling(cid, "publish", pub_ver, {"blocking": []})
-    assert "publishBasis" in captured["material"]
-    assert "segments" in captured["material"]["publishBasis"]
+    material = captured["material"]
+    assert material["content"] == pub_ver["content"]
+    assert "publishBasis" not in material
+    assert "upstream" not in material
+    segments = material["adoptedContext"]["segments"]
+    assert segments
+    assert all(set(segment) <= {"segment", "at", "nativeBgm", "silent"} for segment in segments)
     assert "待导演选择" not in workflow.CONTINUOUS_GOALS["stress"]
 
     # Enhancement catalog maps 08-* to plan instead of legacy acting

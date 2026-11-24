@@ -239,7 +239,13 @@ def _scoped_entries(
         if role == "base_version" and base_plan:
             base_segs = [s for s in base_plan.get("segments", []) if s.get("id") in batch_id_set]
             base_shots = [s for s in base_plan.get("shots", []) if s.get("segment") in batch_id_set]
-            result.append(dict(e, name="本批原分镜.json", text=dumps(dict(segments=base_segs, shots=base_shots))))
+            base_slice = dict(segments=base_segs, shots=base_shots)
+            # These records are episode-wide, even though the prose is scoped.
+            # A replacement must be able to retain valid evidence outside this batch.
+            for key in ("productionNoteResponses", "decisionNotes"):
+                if key in base_plan:
+                    base_slice[key] = base_plan[key]
+            result.append(dict(e, name="本批原分镜.json", text=dumps(base_slice)))
             continue
         result.append(e)
 
@@ -512,7 +518,6 @@ def normalize_and_validate_batch(
         meta["decisionNotes"] = fixed_decisions
     if isinstance(fields.get("productionNoteResponses"), list) and fields["productionNoteResponses"]:
         fixed_responses = []
-        valid_batch_ids = set(spec_by_id) | {s["id"] for s in normalized_shots}
         for resp in fields["productionNoteResponses"]:
             if not isinstance(resp, dict):
                 continue
@@ -530,11 +535,9 @@ def normalize_and_validate_batch(
                 ))
             if isinstance(item.get("where"), str) and item["where"] in batch_alias_map and item["where"] not in spec_by_id:
                 item["where"] = batch_alias_map[item["where"]]
-            if item.get("status") == "applied":
-                locs = item.get("whereIds") if isinstance(item.get("whereIds"), list) else ([item["where"]] if isinstance(item.get("where"), str) else [])
-                if not any(loc in valid_batch_ids for loc in locs):
-                    item["whereIds"] = list(batch_ids)
-                    item.pop("where", None)
+            # Outside-batch evidence may refer to unchanged segments. Preserve it;
+            # substituting the current batch invents an implementation location.
+            # Invalid locations remain subject to the normal full-plan checks.
             fixed_responses.append(item)
         meta["productionNoteResponses"] = fixed_responses
 
@@ -578,6 +581,17 @@ def _merge_production_note_responses(all_responses: list[dict]) -> list[dict]:
     return merge_segment_responses(filtered)
 
 
+def _replace_revised_records(previous: list[dict], submitted: list[dict], key: str) -> list[dict]:
+    """Replace a named record, including its status and evidence, not just its location.
+
+    Only current batches may be unioned. Mixing prior-version records into that
+    union resurrects removed locations/quotes and can override a new status.
+    Omitted records remain untouched, matching the local-revision contract.
+    """
+    replaced = {item[key] for item in submitted if isinstance(item, dict) and isinstance(item.get(key), str)}
+    return [item for item in previous if not isinstance(item, dict) or item.get(key) not in replaced] + submitted
+
+
 def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], base_plan: dict | None = None) -> dict:
     """Assemble full plan in exact script shootingSegments order with system-owned global orders."""
     base_segs = {s["id"]: dict(s) for s in (base_plan or {}).get("segments", []) if isinstance(s, dict) and s.get("id")}
@@ -599,8 +613,6 @@ def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], 
         for item in base_plan.get("supplements") or []:
             if item not in supplements_out:
                 supplements_out.append(item)
-        decisions_out.extend(base_plan.get("decisionNotes") or [])
-        prod_notes_out.extend(base_plan.get("productionNoteResponses") or [])
 
     global_shot_order = 0
     seen_shot_ids: set[str] = set()
@@ -640,10 +652,13 @@ def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], 
         fields["notes"] = "\n".join(notes_list)
     if supplements_out:
         fields["supplements"] = supplements_out
-    if decisions_out:
-        fields["decisionNotes"] = _merge_decision_notes(decisions_out)
-    if prod_notes_out:
-        fields["productionNoteResponses"] = _merge_production_note_responses(prod_notes_out)
+    for field, key, submitted in (
+        ("decisionNotes", "decision", _merge_decision_notes(decisions_out)),
+        ("productionNoteResponses", "id", _merge_production_note_responses(prod_notes_out)),
+    ):
+        records = _replace_revised_records((base_plan or {}).get(field) or [], submitted, key)
+        if records:
+            fields[field] = records
     return fields
 
 
@@ -767,6 +782,12 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
                 "\n不要重复输出其他批次的段或镜头。"
             )
+            if scope:
+                trailer += (
+                    "\n局部返修的 productionNoteResponses 按提醒 id、decisionNotes 按 decision 编号替换旧记录。"
+                    "只提交本轮需要修正的编号；每个编号提交完整的新记录，保留仍正确的落点，移除错误落点并更新理由或引文。"
+                    "没有提交的编号由系统原样保留；不因此重写其他段或重新审核已完成部分。"
+                )
             if remaining_notes:
                 trailer += f"\n这是最后一批：以下制作提醒尚未在前面批次标记落实，请在本批 productionNoteResponses 中给出最终回应（applied 或 reassign）：{'、'.join(remaining_notes)}。"
             if remaining_decisions:

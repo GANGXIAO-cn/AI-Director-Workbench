@@ -148,7 +148,7 @@ def test_adoption_adds_missed_binding_only_to_unsent_automatic_targets(setup):
     report = dict(
         usableStart=0,
         usableEnd=4,
-        carryForward=[dict(target="B", **note), dict(target="C", **note)],
+        confirmedCarryForward=[dict(target="B", **note), dict(target="C", **note)],
     )
     q.finish(dict(delivery="d", segment="A"), q.directory("d", "A", 0), report, future)
     jobs = q.view("d")["jobs"]
@@ -436,7 +436,7 @@ def test_expert_film_start_recovers_from_planning_failure(tmp_path, monkeypatch,
         assert "阿福发现抽屉" in req.prompt and "G02" in req.prompt
         if len(calls) == 1:
             return ExecOutcome(False, error_class=failure, diagnostic=failure)
-        return ExecOutcome(True, structured={"dependencies": []})
+        return ExecOutcome(True, structured={"decisions": [dict(target=s, decision="独立生成", reason="已有参考足够", dependencies=[]) for s in ("G01", "G02")]})
     monkeypatch.setattr(videoplan, "episode_expert", lambda *_: (SimpleNamespace(start=request), {}, {}, None))
     clock = [1000]
     monkeypatch.setattr(filmauto, "time", SimpleNamespace(time=lambda: clock[0]))
@@ -580,7 +580,7 @@ def test_late_multiple_appends_and_existing_reservations(setup):
         dict(source="A", slot=3, note="已预排")]), automatic=True)])
     future = q.future_refs("d", "B")
     assert future["C"]["planned"][0]["slot"] == 3
-    review = dict(usableStart=0, usableEnd=2, carryForward=[
+    review = dict(usableStart=0, usableEnd=2, confirmedCarryForward=[
         dict(target="C", slot=n, seconds=1, note="状态") for n in (5, 4, 3)])
     q.finish(dict(delivery="d", segment="B"), q.directory("d", "B", 0), review, future)
     deps = q.view("d")["jobs"][-1]["deps"]
@@ -592,10 +592,12 @@ def test_planner_asks_expert_once_for_invalid_slot_then_reuses_reply(tmp_path, m
     calls = []
     def reply(req):
         calls.append(req)
-        return SimpleNamespace(ok=True, structured={"dependencies":[
-            dict(source="A",target="B",slot=2 if len(calls)==2 else 4,note="门") ]})
+        return SimpleNamespace(ok=True, structured={"decisions": [
+            dict(target="A", decision="独立生成", reason="开场", dependencies=[]),
+            dict(target="B", decision="等待来源", reason="门状态", dependencies=[
+                dict(source="A", slot=2 if len(calls)==2 else 4, note="门", shots=["S2"], insufficient="没有实际开度", impact="接点错误")])]})
     monkeypatch.setattr(videoplan, "material", lambda *_: ({"A":[],"B":[dict(name="grid",protected=True)]},
-        lambda _: dict(shootingSegments=[],shots=[])))
+        lambda _: dict(shootingSegments=[],shots=[dict(id="S2",segment="B")],segments=[])))
     monkeypatch.setattr(videoplan, "episode_expert", lambda *_: (SimpleNamespace(start=reply),{}, {},None))
     for _ in range(2):
         assert videoplan.plan(tmp_path,"d",tmp_path)[0]["slot"]==2

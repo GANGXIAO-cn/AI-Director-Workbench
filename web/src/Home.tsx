@@ -300,7 +300,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
           </div>
         </div>
         {attention.length > 0 && <section aria-label="正在等候外部服务" className="attention-list"><h2>正在等候外部服务</h2><div className="home-project-grid">{attention.map(a =>
-          <a key={a.episodeId} className="epcard col attention-card" href={`#/e/${a.episodeId}/story`}>
+          <a key={a.episodeId} className="epcard col attention-card" href={`#/e/${a.episodeId}/${a.stage || "story"}`}>
             <strong>{a.displayCode}{a.title && " · " + a.title} <AttentionTag item={a}/></strong>
             <span className="muted small">{a.projectName} · {a.reason}</span>
           </a>)}</div></section>}
@@ -310,8 +310,8 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
           {list.filter(p => p.recentVisible).sort((a,b)=>b.recentAt-a.recentAt).map((p) => <ProjectCard key={p.id} p={p} />)}
         </div>
         {recent.length > 0 && <section aria-label="最近剧集"><h2>最近剧集</h2><div className="home-project-grid">{recent.map(({episode, project}) =>
-          <a key={episode.id} className="epcard col" href={`#/e/${episode.id}/${episode.state === "delivered" ? "delivery" : "story"}`}>
-            <strong>{episode.display_code}{episode.title && " · " + episode.title} <AttentionTag item={attention.find(a=>a.episodeId===episode.id)}/></strong><span className="muted small">{project.name} · {episode.state === "delivered" ? "查看交付" : "打开故事稿"}</span>
+          <a key={episode.id} className="epcard col" href={`#/e/${episode.id}/${episode.currentStage || (episode.state === "delivered" ? "delivery" : "story")}`}>
+            <strong>{episode.display_code}{episode.title && " · " + episode.title} <AttentionTag item={attention.find(a=>a.episodeId===episode.id)}/></strong><span className="muted small">{project.name} · {episode.currentStageLabel || (episode.state === "delivered" ? "查看交付" : "打开故事稿")}</span>
           </a>)}</div></section>}
       </main>
     </div>

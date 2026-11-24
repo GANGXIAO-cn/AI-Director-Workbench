@@ -141,7 +141,8 @@ def test_system_assigns_unique_ids_orders_and_rewrites_index_refs(tmp_path):
     assert wb.adoption_gate(art["versions"][-1]["id"])["formatErrors"] == []
 
 
-def test_checkpoint_resume_skips_completed_batches_and_passes_handoff(tmp_path):
+@pytest.mark.parametrize('failure', ['timeout', 'submission_unknown'])
+def test_checkpoint_resume_skips_completed_batches_and_passes_handoff(tmp_path, failure):
     specs = [
         dict(id="SEG01", order=1, sceneId="S01", duration_ms=5000, action="第一段"),
         dict(id="SEG02", order=2, sceneId="S02", duration_ms=5000, action="第二段"),
@@ -169,7 +170,13 @@ def test_checkpoint_resume_skips_completed_batches_and_passes_handoff(tmp_path):
         )
 
     # Batch 1 succeeds, Batch 2 times out!
-    env.codex.script = [ok_batch, lambda req: ExecOutcome(False, error_class="timeout", diagnostic="print_timeout")]
+    def interrupted(req):
+        if failure == 'submission_unknown':
+            (req.workdir / 'api-dispatch-1.json').write_text(json.dumps(dict(
+                state='submitted', provider='api:test', clientRequestId='original',
+                transportError='RemoteProtocolError', errorPhase='response_body')))
+        return ExecOutcome(False, error_class=failure, diagnostic='connection interrupted')
+    env.codex.script = [ok_batch, interrupted]
     job = wb.create_task(eid, "plan", "分段分镜", command_id="plan-ckpt")
     wb.execute_run(job["runId"])
 
@@ -181,7 +188,11 @@ def test_checkpoint_resume_skips_completed_batches_and_passes_handoff(tmp_path):
 
     # Retry resumes from SEG02 without re-running SEG01, and passes SEG01's ending handoff!
     env.codex.script = [ok_batch, ok_batch]
-    retry = wb.retry_run(job["runId"], command_id="plan-ckpt-retry")
+    if failure == 'submission_unknown':
+        from workbench.errors import Conflict
+        with pytest.raises(Conflict):
+            wb.retry_run(job['runId'])
+    retry = wb.retry_run(job["runId"], command_id="plan-ckpt-retry", resubmit_unknown=failure == 'submission_unknown')
     wb.execute_run(retry["runId"])
 
     assert seen_batches == [["SEG01"], ["SEG02"], ["SEG03"]]
@@ -322,8 +333,10 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path):
     assert plan["decisionNotes"][0]["where"] == "SEG01_S01"
 
 
-def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path):
+def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path, monkeypatch):
     from workbench.images import png_bytes
+    from test_plan_review_images import detailed_png
+    from workbench import imageassess
     specs = [
         dict(id="SEG01", order=1, sceneId="S01", duration_ms=5000, action="S01 第一段"),
         dict(id="SEG02", order=2, sceneId="S01", duration_ms=5000, action="S01 第二段"),
@@ -341,7 +354,7 @@ def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path):
 
     # Register two distinct images: img_s01 bound only to SEG01_S01, img_s03 bound only to SEG05_S01.
     img_s01 = wb.register_asset(pid, "场景一参考", png_bytes(16, 16, (200, 50, 50)), "scene", episode_id=eid)["versionId"]
-    img_s03 = wb.register_asset(pid, "场景三参考", png_bytes(16, 16, (50, 50, 200)), "scene", episode_id=eid)["versionId"]
+    img_s03 = wb.register_asset(pid, "场景三参考", detailed_png(), "scene", episode_id=eid)["versionId"]
     wb.mark_image(eid, img_s01, "required", enabled=True, requirement=dict(reason="S01参考"), shot_ids=["SEG01_S01"], command_id="mark1")
     wb.mark_image(eid, img_s03, "required", enabled=True, requirement=dict(reason="S03参考"), shot_ids=["SEG05_S01"], command_id="mark3")
 
@@ -353,6 +366,12 @@ def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path):
         segs = rev_doc["reviewedSegments"]
         seen_batches.append(segs)
         seen_images[segs[0]] = [p.name for p in req.images]
+        if 'SEG05' in segs:
+            from PIL import Image
+            image_path = next(p for p in req.images if img_s03 in p.name)
+            assert image_path.suffix == '.jpg' and image_path.name in req.prompt
+            with Image.open(image_path) as image:
+                assert image.size == (1600, 800)
         # Intentionally omit versionId / send wrong runId to verify system-owned enforcement.
         issues = []
         if "SEG03" in segs:
@@ -371,7 +390,11 @@ def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path):
     # Batch 1 passes, Batch 2 times out; retry skips Batch 1 and finishes Batches 2 & 3!
     env.codex.script = [batch_reviewer, lambda req: ExecOutcome(False, error_class="timeout", diagnostic="timeout")]
     rev_job = wb.submit_review(plan_vid, "plan-rev-1")
-    wb.execute_run(rev_job["runId"])
+    # Simulate a pre-fix request, then resume with the new compression policy.
+    # Saved batches must retain the same basis and must not be reviewed again.
+    with monkeypatch.context() as before_fix:
+        before_fix.setattr(imageassess, 'assess_attachment', lambda name, data, **kw: imageassess.image_attachment(name, data))
+        wb.execute_run(rev_job["runId"])
     assert seen_batches == [["SEG01", "SEG02"]]
 
     env.codex.script = [batch_reviewer, batch_reviewer]

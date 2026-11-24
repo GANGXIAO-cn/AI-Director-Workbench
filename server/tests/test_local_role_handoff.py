@@ -160,7 +160,7 @@ def test_video_preparation_pause_restart_and_source_release(tmp_path, monkeypatc
             revised=h3rework.compile_revision(data,delivery,text,['[Shot 1] [Shot 4] 保留桶身字'],[],out.parent)
             assert revised==text.replace('The jug reads','The blue jug reads').replace('The pail reads','The blue pail reads')
             if not paused:
-                assert q.view("d")["jobs"][1]["action"]=="等待 seg-05 采用"
+                assert q.view("d")["jobs"][1]["action"].startswith("等待 seg-05：")
                 paused.append(True)
                 q.pause("d",True)
         else:

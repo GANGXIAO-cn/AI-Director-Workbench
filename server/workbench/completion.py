@@ -28,25 +28,197 @@ def current_deliveries(db, eid, versions):
     return [row["id"] for row in rows if all(versions.get(k)==v for k,v in json.loads(row["versions"]).items())]
 
 
+PROGRESS_STEPS = (
+    ("story", "01 故事方向"),
+    ("characters", "02 角色"),
+    ("world", "03 世界规则"),
+    ("treatment", "04 分场"),
+    ("script", "05 剧本"),
+    ("stress", "06 故事审查"),
+    ("asset_design", "07 素材"),
+    ("plan", "08 分镜"),
+    ("prompts", "09 提示词"),
+    ("publish", "发布文案"),
+    ("delivery", "交付核验"),
+    ("package", "生成视频 + BGM"),
+    ("finecut", "精剪"),
+)
+STAGE_LABELS = {
+    **dict(PROGRESS_STEPS),
+    "worksheet": "备图工作单",
+    "shot_assets": "按镜头补图",
+    "assets": "全部图片",
+    "space": "空间锁定",
+    "review": "分镜审核",
+}
+_ROUTE_TO_STEP = {
+    **{k: k for k, _ in PROGRESS_STEPS},
+    "worksheet": "asset_design",
+    "shot_assets": "asset_design",
+    "assets": "asset_design",
+    "space": "asset_design",
+    "review": "plan",
+}
+
+
+def _queue_has_delivery(root, deliveries):
+    path = root / "video-production/queue.sqlite"
+    if not deliveries or not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as queue:
+        tables = {r[0] for r in queue.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("soundtrack", "job"):
+            if table in tables and any(
+                queue.execute(f"SELECT 1 FROM {table} WHERE delivery=?", (d,)).fetchone() for d in deliveries
+            ):
+                return True
+    return False
+
+
 def film_progress(wb, db, eid, deliveries):
     from .filmedit import progress
-    start = db.execute("SELECT delivery FROM film_start WHERE episode_id=?", (eid,)).fetchone()
-    did = start[0] if start else next(iter(deliveries), None)
+    start = db.execute("SELECT state, delivery, publish FROM film_start WHERE episode_id=?", (eid,)).fetchone()
+    started_current = start["delivery"] if start and start["delivery"] in deliveries else None
+    did = started_current or next(iter(deliveries), None)
     if did and did in deliveries:
         ready, finished = progress(wb.store.root, db, did)
         if ready:
             return True, True, finished
-    if start:
+    if started_current:
         return True, False, None
-    # Historical film runs may predate automatic kickoff.
-    path = wb.store.root/"video-production/queue.sqlite"
-    if path.is_file():
-        episode_ids = [r[0] for r in db.execute("SELECT id FROM delivery WHERE episode_id=?", (eid,))]
-        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as queue:
-            if queue.execute("SELECT 1 FROM sqlite_master WHERE name='soundtrack'").fetchone():
-                if any(queue.execute("SELECT 1 FROM soundtrack WHERE delivery=?", (d,)).fetchone() for d in episode_ids):
-                    return True, False, None
+    if start and not start["delivery"] and start["state"] in ("待开工", "等待自动重试", "开工受阻"):
+        pub = db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='publish'", (eid,)).fetchone()
+        if pub and pub[0] and start["publish"] == pub[0]:
+            return True, False, None
+    # Historical or manual film runs for a current delivery may predate film_start.
+    if _queue_has_delivery(wb.store.root, deliveries):
+        return True, False, None
     return False, False, None
+
+
+def video_started(wb, db, eid, deliveries, film=None):
+    if not deliveries:
+        return False
+    if film and film[1]:
+        return True
+    start = db.execute("SELECT state, delivery FROM film_start WHERE episode_id=?", (eid,)).fetchone()
+    if start and start["delivery"] in deliveries and start["state"] == "已开工":
+        return True
+    return _queue_has_delivery(wb.store.root, deliveries)
+
+
+def episode_progress(wb, db, eid):
+    """Compute the unified progress and current entry route matching the workspace catalog and workflow entry."""
+    kickoff = bool(db.execute("SELECT 1 FROM kickoff WHERE episode_id=?", (eid,)).fetchone())
+    entry = db.execute("SELECT source_intent, initial_stage FROM workflow_entry WHERE episode_id=?", (eid,)).fetchone()
+    step_keys = [k for k, _ in PROGRESS_STEPS]
+    start_stage = entry["initial_stage"] if entry and entry["initial_stage"] in step_keys else "story"
+    applicable_steps = PROGRESS_STEPS[step_keys.index(start_stage):]
+    adopted = {
+        r["stage"]: r["adopted_version_id"]
+        for r in db.execute("SELECT stage, adopted_version_id FROM artifact WHERE episode_id=?", (eid,))
+    }
+    skipped = {
+        r["stage"]: r["reason"]
+        for r in db.execute(
+            "SELECT stage, reason FROM optional_stage_choice WHERE episode_id=? AND reason IS NOT NULL AND reason<>''",
+            (eid,),
+        )
+    }
+    needs = db.execute(
+        "SELECT count(*), count(CASE WHEN adopted_version_id IS NOT NULL OR decision='text_only' THEN 1 END) "
+        "FROM asset_need WHERE episode_id=? AND removed=0",
+        (eid,),
+    ).fetchone()
+    materials_confirmed = bool(needs[0] and needs[0] == needs[1])
+    spaces = [r[0] for r in db.execute("SELECT status FROM space_item WHERE episode_id=?", (eid,))]
+    space_pending = bool(spaces) and any(s != "confirmed" for s in spaces)
+    adopted_versions = {k: v for k, v in adopted.items() if v}
+    deliveries_cur = current_deliveries(db, eid, adopted_versions)
+    film = film_progress(wb, db, eid, deliveries_cur)
+    vid_started = video_started(wb, db, eid, deliveries_cur, film)
+    run = db.execute(
+        "SELECT state, reason, cursor FROM continuous_run WHERE episode_id=? ORDER BY rowid DESC LIMIT 1",
+        (eid,),
+    ).fetchone()
+    run_state = run["state"] if run else None
+    run_cursor = json.loads(run["cursor"] or "{}") if run else {}
+    run_active = bool(run and run_state in ("running", "waiting_external", "paused", "blocked"))
+    run_stage = run_cursor.get("stage") if run and run_state not in ("done", "cancelled") else None
+    run_phase = run_cursor.get("phase") if run_active else None
+
+    states = {}
+    for key, _ in applicable_steps:
+        if key in OPTIONAL:
+            states[key] = "done" if adopted.get(key) else ("skipped" if skipped.get(key) else "pending")
+        elif key == "asset_design":
+            states[key] = "done" if (adopted.get("asset_design") and materials_confirmed) else "pending"
+        elif key == "delivery":
+            states[key] = "done" if deliveries_cur else "pending"
+        elif key == "package":
+            states[key] = "done" if film[1] else "pending"
+        elif key == "finecut":
+            states[key] = "done" if film[2] else "pending"
+        else:
+            states[key] = "done" if adopted.get(key) else "pending"
+
+    first_pending = next((k for k, _ in applicable_steps if states[k] == "pending"), None)
+    all_completed = first_pending is None
+    current_step = None
+    current_route = start_stage
+
+    if kickoff:
+        mapped_route = None
+        if run_active and not all_completed and run_stage in _ROUTE_TO_STEP and _ROUTE_TO_STEP[run_stage] in states:
+            if run_stage == "assets" or (run_stage == "asset_design" and run_phase in ("images", "image_review", "image_fix")):
+                mapped_route = "worksheet" if not materials_confirmed else "assets"
+            elif run_stage == "asset_design" and adopted.get("asset_design") and not materials_confirmed and run_phase not in ("draft", "review", "repair", "judgment"):
+                mapped_route = "worksheet"
+            else:
+                mapped_route = run_stage
+        if mapped_route:
+            current_route = mapped_route
+            current_step = _ROUTE_TO_STEP[mapped_route]
+        elif all_completed:
+            current_route = "finecut"
+            current_step = None
+        else:
+            current_step = first_pending
+            if first_pending == "asset_design":
+                if not adopted.get("asset_design"):
+                    current_route = "asset_design"
+                elif not materials_confirmed:
+                    current_route = "worksheet"
+                elif space_pending:
+                    current_route = "space"
+                else:
+                    current_route = "worksheet"
+            else:
+                current_route = first_pending
+
+    if current_step and states.get(current_step) == "pending":
+        states[current_step] = "now"
+
+    steps = [dict(key=k, label=label, state=states[k]) for k, label in applicable_steps]
+    done_count = sum(1 for s in steps if s["state"] in ("done", "skipped"))
+    return dict(
+        kickoff=kickoff,
+        adopted=adopted,
+        skipped=skipped,
+        materialsConfirmed=materials_confirmed,
+        spacePending=space_pending,
+        currentDeliveries=deliveries_cur,
+        film=film,
+        videoStarted=vid_started,
+        runState=run_state,
+        aiStage=run_stage,
+        steps=steps,
+        doneCount=done_count,
+        total=len(applicable_steps),
+        currentStage=current_route,
+        currentStageLabel="已成片" if (kickoff and all_completed) else (STAGE_LABELS.get(current_route, current_route) if kickoff else "尚未开工"),
+        allCompleted=kickoff and all_completed,
+    )
 
 
 def current(wb, db, eid, film=None):

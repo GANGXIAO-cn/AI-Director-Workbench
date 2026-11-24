@@ -216,6 +216,11 @@ def router(queue, external, wb=None):
         call(queue.retry, delivery, segment)
         return call(queue.view, delivery)
 
+    @api.post("/{delivery}/{segment}/expert-retry")
+    def retry_expert(delivery: str, segment: str):
+        call(queue.retry, delivery, segment, resubmit_expert=True)
+        return call(queue.view, delivery)
+
     @api.post("/{delivery}/{segment}/adopt/{round_no}")
     def adopt(delivery: str, segment: str, round_no: int):
         call(queue.adopt_round, delivery, segment, round_no)

@@ -12,7 +12,8 @@ import time
 
 from . import production_steps
 from .cloudtask import PollInterrupted, timing
-from .videoreview import MediaCallError
+from .videoreview import MediaCallError, MediaSubmissionUnknown
+from . import mediarequests
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 from .local_credentials import LocalCredentials
 from .h3rework import WriterRevisionError
@@ -70,6 +71,19 @@ def safe_id(name):
     ):
         raise ValueError("无效的交付或分段名称")
     return name
+
+
+def interrupted_upload(folder, error):
+    """Recognize legacy upload timeouts, never an ambiguous video submission."""
+    if error not in ("The write operation timed out", "The read operation timed out"):
+        return False
+    progress = production_steps.read_step(folder)
+    if progress.get("label") != "工作台正在上传参考素材":
+        return False
+    path = folder / "trial.json"
+    receipt = json.loads(path.read_bytes()) if path.is_file() else {}
+    return (not receipt.get("task") and not receipt.get("nodeInfoList")
+            and receipt.get("status") in (None, "uploading"))
 
 
 class VideoQueue:
@@ -234,6 +248,8 @@ class VideoQueue:
         items = []
         for r in rows:
             item = dict(r)
+            item["canRetryExpert"] = (item["state"] in ("需处理", "待核对") and bool(mediarequests.pending_expert(
+                self.directory(delivery, item["segment"], item["round"]) / "expert")))
             for k in ("deps", "changes"):
                 item[k] = json.loads(item[k])
             folder = (
@@ -275,9 +291,11 @@ class VideoQueue:
             if item["state"] == "排队中":
                 waiting = [by_segment.get(dep["source"], {}) for dep in item["deps"]
                            if by_segment.get(dep["source"], {}).get("state") not in ("已采用", "已出片待选剪")]
-                sources = list(dict.fromkeys(j["segment"] + ("（" + j["error"] + "）" if j["error"] else "")
-                                             for j in waiting if j))
-                item["action"] = "等待 " + "、".join(sources) + " 采用" if sources else item["error"] or "等待派发"
+                pending = {j["segment"] for j in waiting if j}
+                reasons = [dep["source"] + "：" + dep["note"]
+                           + ("（" + by_segment[dep["source"]]["error"] + "）" if by_segment[dep["source"]]["error"] else "")
+                           for dep in item["deps"] if dep["source"] in pending]
+                item["action"] = "等待 " + "；".join(reasons) if reasons else item["error"] or "等待派发"
         if music:
             music = dict(music, cloud=timing(self.root / delivery / "music"))
             music["audioReady"] = bool(music.get("audio") and music["state"] == "已就绪")
@@ -619,6 +637,11 @@ class VideoQueue:
                 )
             }
             for job in jobs:
+                if (job["delivery"] not in paused and job["state"] == "需处理"
+                        and interrupted_upload(self.directory(job["delivery"], job["segment"], job["round"]), job["error"])):
+                    job.update(state="排队中", error="上传超时，接续未完成素材，保留已上传结果")
+                    db.execute("UPDATE job SET state=?,error=? WHERE delivery=? AND segment=?",
+                               (job["state"], job["error"], job["delivery"], job["segment"]))
                 if (job["delivery"] not in paused and job["state"] == "需处理" and (job["error"] or "").startswith("写稿人补修后仍未通过：")
                         and not (self.directory(job["delivery"], job["segment"], job["round"]) / "trial.json").exists()):
                     job.update(state="排队中", error="等待写稿 AI 接续本轮局部返修")
@@ -866,7 +889,7 @@ class VideoQueue:
                     (delivery, segment),
                 )
                 return
-            for suggestion in sorted(review.get("carryForward", []), key=lambda d: d["slot"]):
+            for suggestion in sorted(review.get("confirmedCarryForward", []), key=lambda d: d["slot"]):
                 target = suggestion["target"]
                 if (
                     target not in future
@@ -1009,6 +1032,13 @@ class VideoQueue:
                     self.decide_final_version(job,reason)
             else:
                 self.finish(job, out, review, future)
+        except videosegment.UploadRetryPending as exc:
+            # No video request was sent. Reuse this round and its per-file receipts.
+            with self.db() as db:
+                videobudget.mark(db, delivery, segment, job["round"], "failed")
+            self.defer_media(job, "排队中", exc)
+        except MediaSubmissionUnknown as exc:
+            self.update(job, "需处理", error=str(exc))
         except WriterRevisionError as exc:
             self.defer_media(job, "排队中", exc)
         except MediaCallError as exc:
@@ -1097,17 +1127,27 @@ class VideoQueue:
         finally:
             self.wake.set()
 
-    def retry(self, delivery, segment):
+    def retry(self, delivery, segment, *, resubmit_expert=False):
         with self.db() as db:
             if self._ended_in(db, delivery):
                 raise ValueError("本集制作已结束，无法恢复原任务")
             row = db.execute(
                 "SELECT * FROM job WHERE delivery=? AND segment=?", (delivery, segment)
             ).fetchone()
-            if not row or row["state"] not in ("待核对", "需处理"):
+            if not row or row["state"] not in (("待核对", "需处理", "审片中") if resubmit_expert else ("待核对", "需处理")):
                 raise ValueError("该段没有可恢复的任务")
             path = self.directory(delivery, segment, row["round"]) / "trial.json"
             r = json.loads(path.read_bytes()) if path.exists() else {}
+            expert = path.parent / "expert"
+            if resubmit_expert:
+                if (r.get("status") != "downloaded" or not (expert / "independent-review.json").is_file()
+                        or file_sha256(path.parent / "result.mp4") != r.get("sha256")):
+                    raise ValueError("须保留已下载视频和原独审意见，才能只恢复专家确认")
+                mediarequests.authorize_expert_retry(expert)
+                db.execute("UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?",
+                           (delivery, segment, row["round"]))
+            elif mediarequests.pending_expert(expert):
+                raise ValueError("专家请求结果未知，请使用重试专家确认；不会重新生成视频")
             if r.get("status") == "submitting" and not r.get("task"):
                 raise ValueError("云端可能已接单，请先核对原任务号")
             if r.get("status") in ("rejected", "cloud_failed"):
