@@ -247,8 +247,8 @@ def review(
         "只要本版主因果成立、观众能看懂，且独审挑出的主要是次要道具动作、分镜允许省略的过程、AI 生成难以同时完美兑现的微观物理细节，或精剪可以通过剪点与下段承接化解的问题，"
         "就应果断拒绝返工，选「采用」或「采用并附剪点」，将瑕疵写成给精剪的备注（cutAdvice），并在 usableStart / usableEnd 填你认定的实际可用时段（保留全段可填 0 和原片总时长）。"
         "只有当画面会导致观众看错核心事件、主转折缺失或跨段承接彻底无法剪接，且整段重抽的收益明显大于抽坏已有好镜头的风险时，才判「局部返工」；"
-        "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄），在 localChange 写仅针对这些镜头的具体改法，usableStart/usableEnd 填 null、cutAdvice 填 \"\"。"
-        "若决定采用或采用并附剪点，affectedShots 填 []、localChange 填 \"\"；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间则填 null。"
+        "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄），在 localChange 写仅针对这些镜头的具体改法（剪点字段可省略）。"
+        "若决定采用或采用并附剪点，affectedShots 与 localChange 可省略；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间可省略或填 null。"
         + json.dumps(decision_payload, ensure_ascii=False)
     )
     video_decision_schema = dict(
@@ -262,22 +262,21 @@ def review(
             usableEnd={"type": ["number", "null"]},
             cutAdvice={"type": "string"},
         ),
-        required=["action", "reason", "affectedShots", "localChange", "usableStart", "usableEnd", "cutAdvice"],
+        required=["action", "reason"],
         additionalProperties=False,
     )
     if future or opinion.get("carryForward"):
         decision_prompt += (
             "\n独审 carryForward 只是后段补图建议，逐条由你裁决，可保留、收窄或拒绝。"
             "只在后段实际引用和用途确实需要时保留；不要因同一道具或同一场景就传播引用。"
-            "confirmedCarryForward 只填写最终同意的建议，全部拒绝填 []。"
+            "confirmedCarryForward 只填写最终同意的建议，全部拒绝可省略或填 []。"
             "target 只能取 future 中目标，slot 保留必要图位，seconds 须在你最终采用的可用时间内。"
-            "不改已派发段，不重拍已采用段；本段决定返工时填 []。"
+            "不改已派发段，不重拍已采用段；本段决定返工时可省略或填 []。"
         )
         fields = dict(target={"type": "string"}, slot={"type": "integer"},
                       seconds={"type": "number"}, note={"type": "string", "minLength": 1})
         video_decision_schema["properties"]["confirmedCarryForward"] = dict(type="array", items=dict(
             type="object", properties=fields, required=list(fields), additionalProperties=False))
-        video_decision_schema["required"].append("confirmedCarryForward")
     verdict = media_verdict(
         data,
         delivery,

@@ -303,6 +303,42 @@ def recoverable_direct_batch(tmp_path):
     return env,eid,cid,bid
 
 
+@pytest.mark.parametrize('previous_state', ['submitted', 'unknown'])
+@pytest.mark.parametrize('saved_result', [False, True])
+def test_restart_recovers_interrupted_direct_image_receipt(tmp_path, previous_state, saved_result):
+    from workbench.apiimages import OpenAIImageAPIProvider
+    from workbench.images import png_bytes
+
+    env, _, cid, bid = recoverable_direct_batch(tmp_path)
+    wb = env.wb
+    provider = OpenAIImageAPIProvider(wb.store.root / 'image-api')
+    wb.image_providers_map[provider.name] = provider
+    batch = wb.batch_view(bid)
+    request, = batch['requests']
+    job = provider.root / request['local_request_id']
+    job.mkdir(parents=True)
+    (job / 'receipt.json').write_text(dumps(dict(state='unknown')))
+    if saved_result:
+        (job / 'result.png').write_bytes(png_bytes(*map(int, batch['size'].split('x'))))
+
+    with transaction(wb.db_path) as db:
+        db.execute('UPDATE image_batch SET provider=? WHERE id=?', (provider.name, bid))
+        db.execute('UPDATE image_request SET state=?,error=?,ended_at=NULL WHERE id=?',
+                   (previous_state, 'interrupted' if previous_state == 'unknown' else None, request['id']))
+    wb.mark_interrupted_requests()
+    original, = wb.batch_view(bid)['requests']
+    assert original['state'] == 'unknown' and original['ended_at'] is not None
+    assert wb.changed_continuous_runs(original['ended_at'] + 29) == ([cid] if saved_result else [])
+    assert wb.changed_continuous_runs(original['ended_at'] + 31) == ([] if saved_result else [cid])
+    requests = wb.batch_view(bid)['requests']
+    if saved_result:
+        assert len(requests) == 1 and requests[0]['state'] == 'succeeded'
+    else:
+        original, replacement = requests
+        assert original['state'] == 'unknown' and original['error'] == 'interrupted'
+        assert replacement['state'] == 'pending' and replacement['replaces_id'] == original['id']
+
+
 def test_lost_image_replacement_wakes_once_and_keeps_original(tmp_path):
     env,eid,cid,bid=recoverable_direct_batch(tmp_path);wb=env.wb
     old=wb.batch_view(bid)['requests'][0]

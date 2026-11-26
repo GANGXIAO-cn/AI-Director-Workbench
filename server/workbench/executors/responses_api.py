@@ -59,13 +59,53 @@ def finish(body, request, receipt):
                            diagnostic=reason)
     if not text.strip():
         return ExecOutcome(False, error_class="empty_response", diagnostic="所选 API 返回了空回复")
+    return decode_output(text, body.get("model"))
+
+
+def decode_output(text, model):
     raw = text.strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw.split("\n", 1)[-1][:-3].strip()
     result = json.loads(raw)
     if not isinstance(result, dict):
         raise ValueError("需要 JSON 对象")
-    return ExecOutcome(True, structured=result, reported_model=body.get("model"))
+    return ExecOutcome(True, structured=result, reported_model=model)
+
+
+def retrieve_background(request, receipt, key):
+    """Check a previously accepted Responses job once, without resubmitting the input."""
+    from ..providers import OPENAI_BASE
+
+    response_id = receipt["responseId"]
+    if not re.fullmatch(r"resp_[A-Za-z0-9_-]+", response_id):
+        return ExecOutcome(False, error_class="submission_unknown", diagnostic="原任务编号无效，未重新提交")
+    marker = request.workdir / f"api-dispatch-{request.attempt}.json"
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    receipt["retrievalCount"] = receipt.get("retrievalCount", 0) + 1
+    try:
+        with httpx.Client(follow_redirects=False, trust_env=False, timeout=min(30, request.timeout)) as client:
+            response = client.get(OPENAI_BASE + "/responses/" + response_id, headers=headers)
+        receipt["retrieveStatus"] = response.status_code
+        if response.status_code == 200:
+            body = response.json()
+            if body.get("id") != response_id:
+                return ExecOutcome(False, error_class="submission_unknown", diagnostic="返回任务编号不符，已保留原回执")
+            response_metadata(receipt, body)
+            if body.get("status") in TERMINAL:
+                receipt.update(waitingResult=False, retrieved=True, recovered=True)
+                return finish(body, request, receipt)
+        elif 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+            return ExecOutcome(False, error_class="submission_unknown",
+                               diagnostic=f"原任务查询返回 HTTP {response.status_code}，未重新提交")
+    except httpx.TransportError as exc:
+        receipt["retrieveError"] = type(exc).__name__
+    except (ValueError, TypeError, AttributeError):
+        receipt["retrieveParseError"] = True
+        if receipt.get("state") == "returned":
+            return ExecOutcome(False, error_class="schema", diagnostic="原任务已结束，但回包缺少有效 JSON 对象")
+    finally:
+        write_atomic(marker, canonical(receipt))
+    return ExecOutcome(False, error_class="pending", diagnostic="原任务暂未取回，稍后继续按原编号查询")
 
 
 def start_background(request, config, key, content):
@@ -75,7 +115,8 @@ def start_background(request, config, key, content):
         return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
     receipt = dict(provider="api:" + config["id"], binding=config["binding"], model=request.model,
                    effort=request.effort, state="submitted", clientRequestId=str(uuid4()),
-                   startedAt=time(), streaming=False, background=True, api="responses")
+                   startedAt=time(), streaming=False, background=True, api="responses",
+                   purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
     headers = {"X-Client-Request-Id": receipt["clientRequestId"]}
     if key:
         headers["Authorization"] = "Bearer " + key

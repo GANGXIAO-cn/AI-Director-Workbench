@@ -99,9 +99,7 @@ def test_queue_only_recovers_expert_and_keeps_video_review_and_other_segments(se
     assert q.view("d")["jobs"][0]["canRetryExpert"]
     q.dispatch()
     assert len(expert) == 1  # It no longer spins every time the queue wakes up.
-    with pytest.raises(ValueError, match="重试专家确认"):
-        q.retry("d", "A")
-    q.retry("d", "A", resubmit_expert=True)
+    q.retry("d", "A")  # The director's ordinary retry is explicit authorization too.
     with pytest.raises(ValueError):
         q.retry("d", "A", resubmit_expert=True)
     q.execute(job, None, [], {})
@@ -126,3 +124,198 @@ def test_failed_replacement_requires_new_authorization(tmp_path, monkeypatch):
     assert calls == [2] and mediarequests.attempt(tmp_path, "video_decision") == 2
     assert (tmp_path / "api-dispatch-1.json").is_file()
     assert (tmp_path / "api-dispatch-2.json").is_file()
+
+
+@pytest.mark.parametrize('entry', ['pause_resume', 'pause_resume_api', 'segment_retry'])
+def test_manual_resume_resubmits_only_unknown_independent_review(setup, monkeypatch, entry):
+    q = setup
+    q.enqueue_batch('d', [body('A'), body('B')])
+    folder = q.directory('d', 'A', 0)
+    work = folder/'expert/work'
+    work.mkdir(parents=True)
+    (folder/'result.mp4').write_bytes(b'original video')
+    (folder/'trial.json').write_bytes(canonical(dict(status='downloaded', task='original-h3',
+                                                   sha256=sha256_bytes(b'original video'))))
+    with q.db() as db:
+        db.execute("UPDATE job SET state='审片中' WHERE segment='A'")
+        db.execute("UPDATE job SET state='已采用' WHERE segment='B'")
+        job = dict(db.execute("SELECT * FROM job WHERE segment='A'").fetchone())
+    submissions = []
+    def start(req):
+        marker = req.workdir/f'api-dispatch-{req.attempt}.json'
+        if marker.is_file():
+            return ExecOutcome(False, error_class='submission_unknown')
+        submissions.append(req.attempt)
+        if req.attempt == 1:
+            unknown_receipt(req.workdir, purpose='video_review')
+            return ExecOutcome(False, error_class='submission_unknown')
+        marker.write_bytes(canonical(dict(state='returned', purpose='video_review')))
+        return ExecOutcome(True, structured=dict(decision='采用', reason='actual clip is usable',
+            observations=['actual clip'], usableStart=0, usableEnd=1, localChange='', stateSecond=0.5))
+    executor = SimpleNamespace(start=start, reads_images=True)
+    monkeypatch.setattr(videoreview, 'frame_sheets', lambda *_: (
+        dict(format=dict(duration='1'), streams=[dict(codec_type='video')]), [0.0, 0.5], []))
+    monkeypatch.setattr(videosegment, 'prepare', lambda *_: (({}, {}, {}), []))
+    monkeypatch.setattr(videosegment, 'generate', lambda *a, **k: pytest.fail('must not resubmit H3'))
+    monkeypatch.setattr(videosegment, 'review', lambda *a: videoreview.visual_review(
+        folder/'result.mp4', folder/'expert', executor, dict(model='test'), {}, {},
+        receipt_name='independent-review.json'))
+    q.execute(job, None, [], {})
+    assert q.view('d')['jobs'][0]['state'] == '需处理'
+    with q.db() as db:
+        assert db.execute('SELECT count(*) FROM media_retry').fetchone()[0] == 0
+    q.dispatch()
+    assert submissions == [1]
+    preserved = {p: p.read_bytes() for p in (folder/'result.mp4', folder/'trial.json', work/'api-dispatch-1.json')}
+    if entry == 'pause_resume':
+        q.pause('d', True)
+        q.pause('d', False)
+        q.pause('d', False)  # Repeated resume is not another submission authorization.
+    elif entry == 'pause_resume_api':
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from workbench.videoapi import router
+        app = FastAPI()
+        app.include_router(router(q, False))
+        with TestClient(app) as client:
+            assert client.post('/api/video/d/pause/true').status_code == 200
+            assert client.post('/api/video/d/pause/false').status_code == 200
+            assert client.post('/api/video/d/pause/false').status_code == 200
+    else:
+        q.retry('d', 'A')
+    assert mediarequests.attempt(work, 'video_review') == 2
+    q.execute(job, None, [], {})
+    assert submissions == [1, 2]
+    assert [j['state'] for j in q.view('d')['jobs']] == ['已采用', '已采用']
+    assert all(p.read_bytes() == original for p, original in preserved.items())
+    q.execute(job, None, [], {})
+    assert submissions == [1, 2]  # Successful opinion is reused.
+
+
+def test_authorized_review_attempt_does_not_revert_to_older_unknown_receipt(tmp_path):
+    unknown_receipt(tmp_path, purpose='video_review')
+    mediarequests.authorize_retry(tmp_path, 'video_review')
+    assert mediarequests.next_attempt(tmp_path, 'video_review') == 2
+    (tmp_path/'api-dispatch-2.json').write_bytes(canonical(dict(state='returned', purpose='video_review')))
+    assert mediarequests.next_attempt(tmp_path, 'video_review') == 3
+    assert mediarequests.pending_media(tmp_path) == []
+
+
+def test_manual_resume_cannot_resubmit_unknown_h3_submission(setup):
+    q = setup
+    q.enqueue_batch('d', [body('A')])
+    folder = q.directory('d', 'A', 0)
+    (folder/'expert/work').mkdir(parents=True)
+    unknown_receipt(folder/'expert/work', purpose='video_review')
+    (folder/'trial.json').write_bytes(canonical(dict(status='submitting', task=None)))
+    with q.db() as db:
+        db.execute("UPDATE job SET state='待核对' WHERE segment='A'")
+    q.pause('d', True)
+    with pytest.raises(ValueError, match='原视频'):
+        q.pause('d', False)
+    assert mediarequests.attempt(folder/'expert/work', 'video_review') == 1
+    assert q.view('d')['paused']
+
+
+def test_unknown_final_expert_decision_stops_automatic_loop(setup, monkeypatch):
+    q = setup
+    q.enqueue_batch('d', [body('A')])
+    with q.db() as db:
+        job = dict(db.execute("SELECT * FROM job WHERE segment='A'").fetchone())
+    job['limitReason'] = 'review existing rounds'
+    def unknown(*_):
+        raise videoreview.MediaSubmissionUnknown('final expert result unknown')
+    monkeypatch.setattr(q, 'decide_final_version', unknown)
+    monkeypatch.setattr(q, 'defer_media', lambda *_: pytest.fail('unknown call must not automatically retry'))
+    q.resume_final_decision(job)
+    assert q.view('d')['jobs'][0]['state'] == '需处理'
+
+
+def test_pre_submission_unknown_rework_and_state_frame_halt_and_recover_cleanly(setup, monkeypatch):
+    from workbench import h3rework
+    q = setup
+    q.enqueue_batch('d', [body('A'), dict(segment='B', dependencies=[dict(source='A', slot=2, seconds=None, note='继承窗台状态')])])
+    src = q.directory('d', 'A', 0)
+    (src / 'expert/work').mkdir(parents=True)
+    video = b'adopted source clip'
+    (src / 'result.mp4').write_bytes(video)
+    (src / 'trial.json').write_bytes(canonical(dict(status='downloaded', task='h3-a', sha256=sha256_bytes(video))))
+    (src / 'expert/visual-review.json').write_bytes(canonical(dict(
+        evidence=dict(sha256=sha256_bytes(video)),
+        media=dict(format=dict(duration='4')),
+        frameTimes=[0.5, 1.5],
+        visualReview=dict(decision='采用', usableStart=0.0, usableEnd=4.0, stateSecond=None, reason='ok'),
+    )))
+    with q.db() as db:
+        db.execute("UPDATE job SET state='已采用',adopted=? WHERE segment='A'", (str(src.relative_to(q.data)),))
+        db.execute("UPDATE job SET state='生成中' WHERE segment='B'")
+        job_b = dict(db.execute("SELECT * FROM job WHERE segment='B'").fetchone())
+
+    state_calls, revise_calls = [], []
+
+    def state_start(req):
+        state_calls.append(req.attempt)
+        if req.attempt == 1:
+            unknown_receipt(req.workdir, req.attempt, purpose='video_state')
+            return ExecOutcome(False, error_class='submission_unknown')
+        (req.workdir / f'api-dispatch-{req.attempt}.json').write_bytes(canonical(dict(state='returned', purpose='video_state')))
+        return ExecOutcome(True, structured=dict(seconds=1.5))
+
+    def revise_start(req):
+        revise_calls.append(req.attempt)
+        if req.attempt == 1:
+            unknown_receipt(req.workdir, req.attempt, purpose='revise')
+            return ExecOutcome(False, error_class='submission_unknown')
+        (req.workdir / f'api-dispatch-{req.attempt}.json').write_bytes(canonical(dict(state='returned', purpose='revise')))
+        return ExecOutcome(True, structured=dict(edits=[dict(shot=1, before='MILO sits.', after='<Picture 2> MILO sits still.')]))
+
+    def fake_state_frame(media, folder, sec, *_):
+        (folder / 'state-1.png').write_bytes(b'png')
+        return dict(file='state-1.png', seconds=sec, imageHash='ih1', sourceHash=sha256_bytes(video))
+
+    monkeypatch.setattr(videosegment, 'load_segment', lambda *_: (
+        dict(prompt='subject_definitions: <Picture 1> <Picture 2>\ndetailed_description:\n[Shot 1] (0-5s) MILO sits.\noverall_soundscape: quiet room', refs=[dict(label='图片1', assetId='a1'), dict(label='图片2', assetId='a2')],
+             params=dict(seed=1, instanceType='default')),
+        dict(a1=dict(id='a1', name='1.png', path='1.png', kind='image'), a2=dict(id='a2', name='2.png', path='2.png', kind='image')),
+        {'1.png': b'1', '2.png': b'2'},
+    ))
+    monkeypatch.setattr(videoreview, 'state_frame', fake_state_frame)
+    monkeypatch.setattr(videosegment, 'episode_expert', lambda data, delivery, role='expert', stage='package': (
+        (SimpleNamespace(start=revise_start, reads_images=False), dict(model='test'), {}, q.root)
+        if role == 'create'
+        else (SimpleNamespace(start=state_start, reads_images=False), dict(model='test'), {}, q.root)
+    ))
+    monkeypatch.setattr(videosegment, 'generate', lambda *a, **k: (_ for _ in ()).throw(videosegment.CloudCapacity('stop before cloud')))
+
+    # 1) Unknown pick_source_time halts without auto-retry
+    q.execute(job_b, dict(name='acc', key='k', site='s', pool=''), json.loads(job_b['deps']), {'A': src})
+    assert q.view('d')['jobs'][1]['state'] == '需处理'
+    assert state_calls == [1] and revise_calls == []
+    with q.db() as db:
+        assert db.execute('SELECT count(*) FROM media_retry').fetchone()[0] == 0
+
+    # Manual retry unlocks pick_source_time -> next hits unknown h3rework and halts again
+    q.retry('d', 'B')
+    with q.db() as db:
+        job_b = dict(db.execute("SELECT * FROM job WHERE segment='B'").fetchone())
+        assert job_b['state'] == '排队中'
+        db.execute("UPDATE job SET state='生成中' WHERE segment='B'")
+        job_b['state'] = '生成中'
+    q.execute(job_b, dict(name='acc', key='k', site='s', pool=''), json.loads(job_b['deps']), {'A': src})
+    seen = q.view('d')['jobs'][1]
+    assert state_calls == [1, 2] and revise_calls == [1], (seen['state'], seen['error'])
+    assert seen['state'] == '需处理'
+
+    # Manual pause -> resume unlocks h3rework -> reaches generate cleanly!
+    q.pause('d', True)
+    q.pause('d', False)
+    with q.db() as db:
+        job_b = dict(db.execute("SELECT * FROM job WHERE segment='B'").fetchone())
+        assert job_b['state'] == '排队中'
+        db.execute("UPDATE job SET state='生成中' WHERE segment='B'")
+        job_b['state'] = '生成中'
+    job_b['workflow'] = 'wf'
+    q.execute(job_b, dict(name='acc', key='k', site='s', pool=''), json.loads(job_b['deps']), {'A': src})
+    assert state_calls == [1, 2] and revise_calls == [1, 2]
+    final = q.view('d')['jobs'][1]
+    assert final['state'] == '排队中', final['error']  # Reached CloudCapacity cleanly after prepare!

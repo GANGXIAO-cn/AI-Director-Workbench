@@ -23,7 +23,11 @@ def document_to_internal(run, task, reply, dialogue=None, writable=()):
                                 value=v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
                            for k, v in reply["fields"].items()])
     if dialogue:
-        result.update(reply=reply.get("reply", ""), directorRequest=reply.get("directorRequest", ""))
+        is_draft = result.get("kind") == "draft"
+        result.update(
+            reply=reply.get("reply", ""),
+            directorRequest=(reply.get("directorRequest") or dialogue.get("request", "")) if is_draft else "",
+        )
         if dialogue.get("auto"):
             result["removedIds"] = reply.get("removedIds", [])
     return result

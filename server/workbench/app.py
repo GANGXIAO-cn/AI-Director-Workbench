@@ -89,6 +89,8 @@ def default_image_providers():
 
 
 COMMANDS = {
+    "apply_project_profile",
+    "repair_plan_order",
     "storage_scan", "set_storage_cleanup", "save_executor_defaults", "save_episode_expert", "save_film_executor", "save_episode_image_channel", "accept_material_issue",
     "quick_start", "start_continuous", "pause_continuous", "resume_continuous", "cancel_continuous",
     "carry_stress_issue", "start_repair_plan", "advance_repair_plan", "initialize_asset_worksheet", "set_asset_need", "prepare_asset_batch", "adopt_asset_needs",
@@ -100,7 +102,7 @@ COMMANDS = {
     "refresh_cli_models", "verify_executor_identity", "save_executor_connection", "set_quota_retry_policy", "set_role_model_enabled", "save_provider", "read_provider_models", "label_provider_model",
     "start_story_comparison", "preview_acting",
     "add_script_document", "refresh_script_index", "restore_step_revision",
-    "use_fixed_role", "import_historical_episode", "episode_contact_sheet", "save_contact_options", "export_episode_contact_sheet", "historical_contact_sheet", "export_historical_contact_sheet", "save_product_placement", "set_project_sections", "use_project_product", "mount_resource", "restore_version", "set_stage_methods", "sync_project_methods", "adopt_project_stage_methods", "set_custom_methods", "save_palettes", "add_palette", "set_episode_palettes", "save_step_config",
+    "use_fixed_role", "import_historical_episode", "episode_contact_sheet", "save_contact_options", "export_episode_contact_sheet", "historical_contact_sheet", "export_historical_contact_sheet", "save_product_placement", "set_project_sections", "use_project_product", "use_uploaded_product", "mount_resource", "restore_version", "set_stage_methods", "sync_project_methods", "adopt_project_stage_methods", "set_custom_methods", "save_palettes", "add_palette", "set_episode_palettes", "save_step_config",
     "set_cooperation_mode", "set_stage_edit", "set_optional_stage", "export_project_folder", "create_project", "rename_project", "set_topic_intent", "set_archived", "set_recent_visibility", "visit_project", "create_episode", "record_leftovers", "start_episode", "create_task", "post_message", "retry_run",
     "save_manual", "submit_review", "waive_stress_issue", "waive", "adopt", "answer_clarification", "abandon_task", "stop_run", "open_stage", "save_canvas", "combine", "split_segment",
     "resolve_impact", "create_pack", "edit_cuts", "add_beat", "bookmark", "save_pack", "adapt_from_pack",
@@ -373,7 +375,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
         if body.get("executor"):
             wb.check_role_models(body["executor"].values())
         return queued(wb.create_task(eid, body["stage"], body["goal"], body.get("autoRevise", False),
-                                     body.get("executor"), body.get("commandId")))
+                                     body.get("executor"), body.get("commandId"), base_version_id=body.get("baseVersionId"),
+                                     local_edit=body.get("localEdit")))
 
     @app.post("/api/tasks/{tid}/messages")
     def message(tid: str, body: dict = Body(...)):

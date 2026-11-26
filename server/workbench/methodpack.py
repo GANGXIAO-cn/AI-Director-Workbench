@@ -105,6 +105,26 @@ def method_entries(pack, stage, profile=None):
     return items
 
 
+def dedupe_method_entries(entries: list[dict]) -> list[dict]:
+    """Deduplicate identical method/project_method payloads within one request.
+
+    Preserves first-seen order and keeps entries whose role or content differ
+    (for example same-named files from distinct method assemblies).
+    """
+    seen: set[tuple[str, str]] = set()
+    result: list[dict] = []
+    for entry in entries:
+        role = entry.get("role")
+        text = entry.get("text")
+        if role in ("method", "project_method") and isinstance(text, str):
+            key = (role, text)
+            if key in seen:
+                continue
+            seen.add(key)
+        result.append(entry)
+    return result
+
+
 def pack_changes(original, candidate, profile=None):
     def catalog(pack):
         return {**pack["files"], **pack.get("projectFiles", {}).get(profile, {})}

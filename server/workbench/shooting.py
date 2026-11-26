@@ -2,6 +2,41 @@
 from . import timeline
 
 
+def restore_plan_order(content, script):
+    """Correct system-owned ordering only; never invent or rewrite a shot."""
+    import copy
+    specs=(script or {}).get('shootingSegments') or []
+    ids=[s.get('id') for s in specs]
+    segments=content.get('segments') or []
+    if not ids or len(ids)!=len(set(ids)) or len(segments)!=len(ids) or {s.get('id') for s in segments}!=set(ids):
+        return content
+    if any(s.get('segment') not in ids for s in content.get('shots', [])):
+        return content
+    result=copy.deepcopy(content)
+    byid={s['id']:s for s in result['segments']}
+    result['segments']=[dict(byid[sid],order=i) for i,sid in enumerate(ids,1)]
+    shots=[]
+    for sid in ids:
+        shots.extend(sorted((s for s in result['shots'] if s['segment']==sid),key=lambda s:s.get('order',0)))
+    result['shots']=[dict(s,order=i) for i,s in enumerate(shots,1)]
+    return result
+
+
+def repair_plan_order(wb, episode_id, version_id, command_id):
+    from .db import connect
+    with connect(wb.db_path) as db:
+        version=wb._version_of(db,version_id,db.execute("SELECT id FROM artifact WHERE episode_id=? AND stage='plan'",(episode_id,)).fetchone()[0])
+        import json
+        original=json.loads(version['content'])
+        result=restore_plan_order(original,wb._adopted_content(db,episode_id,'script'))
+    if result==original:
+        return dict(versionId=version_id,changed=False)
+    saved=wb.save_manual(version['artifact_id'],version_id,
+        dict(segments=result['segments'],shots=result['shots']),command_id,
+        origin='combined',note='工作台纠正系统段序与镜序；所有镜头正文、时长、图号及已完成分批原样保留')
+    return dict(saved,changed=True)
+
+
 def writing_problems(stage, content, script=None):
     """Feedback for the existing writing retry, not a new adoption/approval gate.
 

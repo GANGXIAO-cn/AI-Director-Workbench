@@ -1,5 +1,5 @@
 """Director-facing video controls on the existing authenticated local API."""
-from fastapi import APIRouter
+from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -184,10 +184,36 @@ def router(queue, external, wb=None):
         from . import filmedit
         return call(filmedit.undo_last_edit, wb, queue, call(safe_id, delivery))
 
+    @api.post("/{delivery}/finecut/retry")
+    def retry_finecut(delivery: str):
+        from . import filmedit
+        did = call(safe_id, delivery)
+        if call(queue.is_ended, did):
+            raise Rejected("本集制作已结束，无法恢复精剪")
+        call(filmedit.authorize_recovery, queue.root / did / "finecut")
+        queue.wake.set()
+        return status(did)
+
+    @api.post("/{delivery}/start/retry")
+    def retry_start(delivery: str):
+        from . import filmauto
+        did = call(safe_id, delivery)
+        if wb is None:
+            raise Rejected("当前未连接工作台，无法恢复开工承接")
+        if call(queue.is_ended, did):
+            raise Rejected("本集制作已结束，无法恢复开工承接")
+        call(filmauto.resume_delivery, wb, did, authorize_unknown=True)
+        return status(did)
+
     @api.post("/{delivery}/pause/{value}")
     def pause(delivery: str, value: bool):
-        call(queue.pause, delivery, value)
-        return status(delivery)
+        did = call(safe_id, delivery)
+        call(queue.pause, did, value)
+        if not value and wb is not None:
+            from . import filmauto, mediarequests
+            if mediarequests.pending_media(queue.root / did / "planning"):
+                call(filmauto.resume_delivery, wb, did, authorize_unknown=True)
+        return status(did)
 
     @api.post("/{delivery}/end")
     def end_production(delivery: str):
@@ -225,6 +251,18 @@ def router(queue, external, wb=None):
     def adopt(delivery: str, segment: str, round_no: int):
         call(queue.adopt_round, delivery, segment, round_no)
         return call(queue.view, delivery)
+
+    @api.post('/{delivery}/{segment}/import')
+    def import_video(delivery: str, segment: str, file: UploadFile = File(...)):
+        from .videoimports import import_clip
+        call(import_clip, queue, delivery, segment, file.file, file.filename)
+        return status(delivery)
+
+    @api.post('/{delivery}/{segment}/keep-join')
+    def keep_import_join(delivery: str, segment: str):
+        from .videoimports import keep_join
+        call(keep_join, queue, delivery, segment)
+        return status(delivery)
 
     @api.get("/{delivery}/{segment}/reference/{slot}")
     def frame(delivery: str, segment: str, slot: int):

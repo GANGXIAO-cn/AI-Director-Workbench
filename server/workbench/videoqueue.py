@@ -17,7 +17,7 @@ from . import mediarequests
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 from .local_credentials import LocalCredentials
 from .h3rework import WriterRevisionError
-from . import filmedit, productionmusic, videosegment, videobudget, onlineworkflows
+from . import filmedit, productionmusic, videosegment, videobudget, onlineworkflows, videoimports
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account(
@@ -102,7 +102,7 @@ class VideoQueue:
         db = sqlite3.connect(self.root / "queue.sqlite", timeout=20)
         db.row_factory = sqlite3.Row
         try:
-            db.executescript(SCHEMA + productionmusic.SCHEMA + videobudget.SCHEMA)
+            db.executescript(SCHEMA + productionmusic.SCHEMA + videobudget.SCHEMA + videoimports.SCHEMA)
             cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
             if "ended" not in cols:
                 db.execute("ALTER TABLE episode_control ADD COLUMN ended INTEGER NOT NULL DEFAULT 0")
@@ -243,11 +243,14 @@ class VideoQueue:
             control = db.execute(
                 "SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)
             ).fetchone()
+            source_changes = videoimports.pending(db, delivery)
+            imported = [dict(r) for r in db.execute('SELECT * FROM video_import WHERE delivery=? ORDER BY created_at', (delivery,))]
         paused = bool(control and control["paused"])
         ended = bool(control and control["ended"])
         items = []
         for r in rows:
             item = dict(r)
+            item['canImport'] = not videoimports.busy(self, r)
             item["canRetryExpert"] = (item["state"] in ("需处理", "待核对") and bool(mediarequests.pending_expert(
                 self.directory(delivery, item["segment"], item["round"]) / "expert")))
             for k in ("deps", "changes"):
@@ -279,6 +282,12 @@ class VideoQueue:
             if report.is_file():
                 item["review"] = json.loads(report.read_bytes())["visualReview"]
             item["reworks"] = []
+            item['sourceChanges'] = [r['source'] for r in source_changes if r['segment'] == item['segment']]
+            item['imports'] = [dict(id=r['id'], filename=r['filename'], duration=r['duration'],
+                                    createdAt=r['created_at'], selected=r['folder'] == item['adopted'])
+                               for r in imported if r['segment'] == item['segment']]
+            item['onlineVersions'] = [n for n in range(item['round'] + 1)
+                                      if (self.directory(delivery, item['segment'], n) / 'result.mp4').is_file()]
             for number, change in enumerate(item["changes"], start=1):
                 source = self.directory(delivery, item["segment"], number-1)
                 receipt = source / "expert/visual-review.json"
@@ -296,6 +305,8 @@ class VideoQueue:
                            + ("（" + by_segment[dep["source"]]["error"] + "）" if by_segment[dep["source"]]["error"] else "")
                            for dep in item["deps"] if dep["source"] in pending]
                 item["action"] = "等待 " + "；".join(reasons) if reasons else item["error"] or "等待派发"
+            if item['sourceChanges']:
+                item['action'] = '承接来源已替换，请查看本段与新来源是否接得上：' + '、'.join(item['sourceChanges'])
         if music:
             music = dict(music, cloud=timing(self.root / delivery / "music"))
             music["audioReady"] = bool(music.get("audio") and music["state"] == "已就绪")
@@ -488,6 +499,11 @@ class VideoQueue:
             return self.data / row["adopted"]
         if version.isdecimal() and 0 <= int(version) <= row["round"]:
             return self.directory(delivery, segment, int(version))
+        with self.db() as db:
+            imported = db.execute('SELECT folder FROM video_import WHERE delivery=? AND segment=? AND id=?',
+                                  (delivery, segment, version)).fetchone()
+        if imported:
+            return self.data / imported['folder']
         raise ValueError("没有这个版本")
 
     def reference_frame(self, delivery, segment, slot):
@@ -546,17 +562,71 @@ class VideoQueue:
     def pause(self, delivery, value):
         safe_id(delivery)
         with self.db() as db:
-            ctrl = db.execute("SELECT ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+            ctrl = db.execute("SELECT paused,ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
             if ctrl and ctrl["ended"]:
                 if not value:
                     raise ValueError("本集制作已结束，无法继续派发")
                 return
+            if not value and ctrl and ctrl['paused']:
+                for job in db.execute('SELECT * FROM job WHERE delivery=?', (delivery,)).fetchall():
+                    if job['state'] not in ('需处理', '待核对', '审片中'):
+                        continue
+                    folder = self.directory(delivery, job['segment'], job['round'])
+                    resumed = self._authorize_segment_recovery(db, job, folder)
+                    if resumed:
+                        db.execute("UPDATE job SET state=?,error='' WHERE delivery=? AND segment=?",
+                                   (resumed, delivery, job['segment']))
+                        db.execute('UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?',
+                                   (delivery, job['segment'], job['round']))
+                finecut_dir = self.root / delivery / 'finecut'
+                if mediarequests.pending_media(finecut_dir):
+                    filmedit.authorize_recovery(finecut_dir)
             db.execute(
                 "INSERT INTO episode_control(delivery,paused,ended) VALUES(?,?,0) "
                 "ON CONFLICT(delivery) DO UPDATE SET paused=excluded.paused",
                 (delivery, int(value)),
             )
         self.wake.set()
+
+    def _segment_pre_submit_pending(self, db, job, folder):
+        items = []
+        for target in (folder / 'rework-confirmation', folder / 'missing-continuity', folder.parent / 'prompt-revisions'):
+            items.extend(mediarequests.pending_media(target))
+        for dep in json.loads(job['deps']):
+            src = db.execute("SELECT adopted FROM job WHERE delivery=? AND segment=?",
+                             (job['delivery'], dep['source'])).fetchone()
+            if src and src['adopted']:
+                for target, purpose in mediarequests.pending_media(self.data / src['adopted'] / 'expert'):
+                    if purpose == 'video_state':
+                        items.append((target, purpose))
+        return items
+
+    def _authorize_segment_recovery(self, db, job, folder):
+        """Called only by a director retry/resume, never by the dispatcher."""
+        pending_expert = mediarequests.pending_media(folder / 'expert')
+        pending_pre = self._segment_pre_submit_pending(db, job, folder)
+        if not pending_expert and not pending_pre:
+            return None
+        worker = self.running.get((job['delivery'], job['segment']))
+        if worker and worker.is_alive():
+            return None
+        receipt = folder / 'trial.json'
+        saved = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
+        if pending_expert:
+            if saved.get('status') in ('submitting', 'submitted', 'query_error'):
+                raise ValueError('须先找回原视频，不能把未知的视频生成请求当作审片重新提交')
+            if any(purpose != 'limit_decision' for _, purpose in pending_expert):
+                if saved.get('status') != 'downloaded' or file_sha256(folder / 'result.mp4') != saved.get('sha256'):
+                    raise ValueError('须先找回原视频，不能把未知的视频生成请求当作审片重新提交')
+                mediarequests.authorize_media_retries(folder / 'expert')
+                return '审片中'
+            mediarequests.authorize_media_retries(folder / 'expert')
+            return '排队中'
+        if saved.get('task') or saved.get('status') in ('submitting', 'submitted', 'query_error', 'downloaded'):
+            raise ValueError('须先找回原视频，不能把未知的视频生成请求当作审片重新提交')
+        for target, purpose in pending_pre:
+            mediarequests.authorize_retry(target, purpose)
+        return '排队中'
 
     def end(self, delivery):
         safe_id(delivery)
@@ -699,6 +769,9 @@ class VideoQueue:
                 for j in jobs
                 if j["adopted"]
             }
+            changed_joins = {(r['delivery'], r['segment']) for r in db.execute(
+                'SELECT delivery,segment FROM video_source_change WHERE resolved=0')}
+            adopted = {key: path for key, path in adopted.items() if key not in changed_joins}
             cooldown = {
                 r["name"]
                 for r in db.execute(
@@ -711,6 +784,8 @@ class VideoQueue:
             for job in jobs:
                 ident = (job["delivery"], job["segment"])
                 if ident[0] in paused or (ident[0],ident[1],job.get("round")) in deferred or ident in self.running or job["state"] not in ("排队中", "生成中", "审片中"):
+                    continue
+                if job['state'] == '排队中' and ident in changed_joins:
                     continue
                 # If a source produced video but has no usable frame, keep the target's original reference.
                 deps = json.loads(job["deps"])
@@ -834,6 +909,8 @@ class VideoQueue:
     def resume_final_decision(self,job):
         try:
             self.decide_final_version(job,job["limitReason"])
+        except MediaSubmissionUnknown as exc:
+            self.update(job, '需处理', error=str(exc))
         except (MediaCallError,TimeoutError,ConnectionError) as exc:
             self.defer_media(job,"排队中",exc)
         except (ValueError,OSError) as exc:
@@ -1134,11 +1211,12 @@ class VideoQueue:
             row = db.execute(
                 "SELECT * FROM job WHERE delivery=? AND segment=?", (delivery, segment)
             ).fetchone()
-            if not row or row["state"] not in (("待核对", "需处理", "审片中") if resubmit_expert else ("待核对", "需处理")):
+            if not row or row["state"] not in ("待核对", "需处理", "审片中"):
                 raise ValueError("该段没有可恢复的任务")
             path = self.directory(delivery, segment, row["round"]) / "trial.json"
             r = json.loads(path.read_bytes()) if path.exists() else {}
             expert = path.parent / "expert"
+            resumed_state = None
             if resubmit_expert:
                 if (r.get("status") != "downloaded" or not (expert / "independent-review.json").is_file()
                         or file_sha256(path.parent / "result.mp4") != r.get("sha256")):
@@ -1146,8 +1224,12 @@ class VideoQueue:
                 mediarequests.authorize_expert_retry(expert)
                 db.execute("UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?",
                            (delivery, segment, row["round"]))
-            elif mediarequests.pending_expert(expert):
-                raise ValueError("专家请求结果未知，请使用重试专家确认；不会重新生成视频")
+            elif mediarequests.pending_media(expert) or self._segment_pre_submit_pending(db, row, path.parent):
+                resumed_state = self._authorize_segment_recovery(db, row, path.parent)
+                if not resumed_state:
+                    raise ValueError('原审片请求仍在处理中，请等待原请求结束')
+                db.execute('UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?',
+                           (delivery, segment, row['round']))
             if r.get("status") == "submitting" and not r.get("task"):
                 raise ValueError("云端可能已接单，请先核对原任务号")
             if r.get("status") in ("rejected", "cloud_failed"):
@@ -1162,7 +1244,9 @@ class VideoQueue:
                 videosegment.reset_failed(path.parent)
                 r = json.loads(path.read_bytes())
             state = (
-                "审片中"
+                resumed_state
+                if resumed_state
+                else "审片中"
                 if r.get("status") == "downloaded"
                 else "生成中"
                 if r.get("task")

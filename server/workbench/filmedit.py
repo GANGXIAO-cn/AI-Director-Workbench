@@ -199,8 +199,33 @@ def progress(data, db, delivery):
     return True, completed_at
 
 
+def authorize_recovery(folder):
+    """Authorize explicit resubmission of ended unknown finecut text calls and clear blocked state."""
+    from . import mediarequests
+    if not folder.is_dir() or not mediarequests.pending_media(folder):
+        return False
+    records = mediarequests.authorize_media_retries(folder)
+    if not records:
+        return False
+    receipt = status(folder)
+    if receipt and receipt.get("state") in ("精剪待恢复", "修改受阻", "等待自动重试"):
+        write_atomic(
+            folder / "render.json",
+            canonical(
+                dict(
+                    receipt,
+                    state="等待恢复精剪",
+                    error="",
+                    retryAt=0,
+                    endedAt=time.time(),
+                )
+            ),
+        )
+    return True
+
+
 def advance(wb, queue):
-    from .videoreview import verify_movie, media_verdict, MediaCallError
+    from .videoreview import verify_movie, media_verdict, MediaCallError, MediaSubmissionUnknown
     from .bundledfinecut import FeedbackMismatch
     with queue.db() as db:
         ready = db.execute("SELECT delivery,handoff FROM soundtrack s WHERE handoff IS NOT NULL AND NOT EXISTS (SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1))").fetchall()
@@ -213,7 +238,10 @@ def advance(wb, queue):
                                "JOIN project p ON p.id=e.project_id WHERE d.id=?", (delivery,)).fetchone()
         revision=revision_for(source,changes)
         previous=status(folder)
-        blocked_stuck = previous.get("state")=="修改受阻" and (bool(changes) or previous.get("recoveryVersion")==2)
+        blocked_stuck = (
+            previous.get("state") == "精剪待恢复"
+            or (previous.get("state") == "修改受阻" and (bool(changes) or previous.get("recoveryVersion") == 2))
+        )
         if previous.get("revision")==revision and (blocked_stuck or previous.get("retryAt",0)>time.time() or
                 previous["state"]=="已出片" and (folder/"final.mp4").is_file()):
             continue
@@ -283,6 +311,11 @@ def advance(wb, queue):
                 record("已结束", published=last, action="已结束制作")
             else:
                 record("等待恢复精剪", published=last)
+        except MediaSubmissionUnknown as exc:
+            if queue.is_ended(delivery):
+                record("已结束", published=last, action="已结束制作")
+            else:
+                record("精剪待恢复", error=str(exc)[:500], published=last)
         except (MediaCallError, TimeoutError, ConnectionError, subprocess.TimeoutExpired) as exc:
             if queue.is_ended(delivery):
                 record("已结束", published=last, action="已结束制作")

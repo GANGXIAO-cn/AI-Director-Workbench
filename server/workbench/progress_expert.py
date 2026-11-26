@@ -148,12 +148,17 @@ class ProgressExpert:
         props['action']['enum']=actions
         props['issueKeys']={'type':'array','items':{'type':'string'}}
         schema=dict(type='object',additionalProperties=False,required=list(props),properties=props)
+        from .shortcodes import build_map, resolve_id
+        cand_ids = [a['versionId'] for a in assessments if isinstance(a, dict) and a.get('versionId')]
+        cand_code_to_id, cand_id_to_code = build_map(cand_ids, prefix='C')
+        if cand_code_to_id and isinstance(evidence, dict):
+            evidence = dict(evidence, candidateCodeMap=cand_code_to_id)
         prompt=('你只处理素材制作卡点，不重新创作或审稿。只选 actions 中实际可执行的动作。'
                 '小问题直接沿用候选，不追求精确复刻。外观基准的细刻度、指针角度、微小文字或装饰偏差不触发 edit；已有此类 critical 时选 provisional 保留说明继续，不再反复校准。'
-                'provisional 必须选择 candidates 的 versionId，并逐条列出该图所有 critical 的 类型:位置；'
+                'provisional 必须选择候选的短代号（如 C1）或 versionId，并逐条列出该图所有 critical 的 类型:位置；'
                 '没有 critical 时用 verdict:结论。fill_input 补写 imagePrompt，text_only 仅用于可文字降级项。'
                 'wait 只在 waitFor 非空时可选，summary 必须写出 waitFor 中实际等待的对象。'
-                'edit 只用于局部、可描述的错误（整体构图或身份错误不要选 edit）：versionId 选要修的候选，instruction 写成“只修改……，其余保持不变”。'
+                'edit 只用于局部、可描述的错误（整体构图或身份错误不要选 edit）：versionId 选要修的候选短代号（如 C1）或 versionId，instruction 写成“只修改……，其余保持不变”。'
                 'target 必须为当前 target；instruction 只用于补写、降级或局部修图。'
                 'summary 用白话说明发生什么、试过什么和下一步；不宣称问题已解决。以下是资料：\n'+dumps(evidence))
         answer=None; error=''
@@ -171,6 +176,10 @@ class ProgressExpert:
                 if not isinstance(out,dict) or any(k not in out for k in props):raise ValueError('字段不完整')
                 if any(not isinstance(out[k],str) for k in props if k!='issueKeys'):raise ValueError('文字字段格式不合格')
                 if out['action'] not in actions or out['target']!=need['need_key'] or not out['summary'].strip() or not out['reason'].strip():raise ValueError('动作、对象或说明不合格')
+                if out['action'] in ('provisional', 'edit') and out.get('versionId'):
+                    resolved_vid = resolve_id(out['versionId'], cand_code_to_id, set(cand_ids))
+                    if resolved_vid:
+                        out = dict(out, versionId=resolved_vid)
                 if out['action']=='provisional':
                     candidate=next((a for a in assessments if a['versionId']==out['versionId']),None)
                     expected={i['type']+':'+i['where'] for i in candidate['critical']} or {'verdict:'+candidate['verdict']} if candidate else set()
@@ -198,12 +207,15 @@ class ProgressExpert:
         """按文字挑出可能适用于本条目的库图，最多两张；判断不了就不用库图，直接出图。"""
         if not entries:return []
         slot=self.episode_expert(need['episode_id'])
-        listing=[dict(id=e['id'],name=e['name'],usage=e.get('usage'),limits=e.get('limits'),aspect=e.get('aspect')) for e in entries]
+        from .shortcodes import build_map, resolve_id
+        lib_ids = [e['id'] for e in entries]
+        lib_code_to_id, lib_id_to_code = build_map(lib_ids, prefix='L')
+        listing=[dict(code=lib_id_to_code[e['id']],id=e['id'],name=e['name'],usage=e.get('usage'),limits=e.get('limits'),aspect=e.get('aspect')) for e in entries]
         need_info=dict(target=need['need_key'],title=need['title'],description=need['description'],scenes=need.get('scene_ids'))
         schema=dict(type='object',additionalProperties=False,required=['ids','reason'],
                     properties=dict(ids=dict(type='array',items=dict(type='string')),reason=dict(type='string')))
         prompt=('从项目图库中挑出能直接充当本素材条目的图（同一地点、同一物件或同一角色），最多两张；'
-                '只是同类或沾边的不选，没有合适的返回空数组。只依据名称与用途说明判断。reply JSON {"ids":[库图 id],"reason":"一句话理由"}。\n'
+                '只是同类或沾边的不选，没有合适的返回空数组。只依据名称与用途说明判断。reply JSON {"ids":[库图短代号如 L1],"reason":"一句话理由"}。\n'
                 +dumps(dict(need=need_info,library=listing)))
         rid=new_id(); picked=[]; error=''; actual=None; connection=slot
         try:
@@ -212,9 +224,10 @@ class ProgressExpert:
             result=self.executors[slot['provider']].start(ExecRequest(rid,'progress_expert','assets',prompt,schema,'ephemeral',work,connection['model'],connection['effort'],connection=connection))
             if not result.ok:raise Rejected(result.diagnostic or '专家不可用')
             actual=result.reported_model
-            out=result.structured; known={e['id'] for e in entries}
+            out=result.structured; known=set(lib_ids)
             if not isinstance(out,dict) or not isinstance(out.get('ids'),list):raise ValueError('回包格式不合格')
-            picked=[i for i in dict.fromkeys(out['ids']) if i in known][:2]
+            resolved_ids = [resolve_id(i, lib_code_to_id, known) for i in out['ids']]
+            picked=[i for i in dict.fromkeys(resolved_ids) if i in known][:2]
             reason=str(out.get('reason') or '')
         except (Rejected,ValueError,TypeError,KeyError,OSError) as exc:
             error=redact(str(exc),500); reason='库图挑选未完成，本条目直接出图'

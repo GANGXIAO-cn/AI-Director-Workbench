@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import contracts, prompts
+from . import contracts, formatrepair, prompts
 from .decisions import check_decision_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
@@ -62,9 +62,8 @@ def requested_scope(reply, entries, manifest):
     dialogue = manifest.get("stageDialogue")
     if dialogue:
         schema = contracts.stage_dialogue_schema(dialogue.get("auto"))
-        if (not contracts.Draft202012Validator(schema).is_valid(reply)
-                or reply.get("directorRequest") != dialogue["request"] or reply.get("removedIds")):
-            raise ValueError("改稿须给出本条导演要求原文及有效段号")
+        if not contracts.Draft202012Validator(schema).is_valid(reply) or reply.get("removedIds"):
+            raise ValueError("改稿须给出有效段号")
     elif contracts.validate(reply):
         raise ValueError("段号选择回包不符合本次写稿格式")
     scope = json.loads(changes[0]["value"])
@@ -214,12 +213,36 @@ def write_segments(wb, run, task, manifest, entries):
         work = wb.store.run_dir(rid) / f"segment-{number:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         images = []
-        for e in scoped:
-            if e.get("binary"):
-                image = work / Path(e["name"]).name
-                wb.store.materialize_blob(e["sha256"], image)
-                images.append(image)
+        images_loaded = False
+        def load_segment_images():
+            nonlocal images_loaded
+            if images_loaded:
+                return
+            images_loaded = True
+            for e in scoped:
+                if e.get("binary"):
+                    image = work / Path(e["name"]).name
+                    wb.store.materialize_blob(e["sha256"], image)
+                    images.append(image)
+
+        repair = manifest.get("segmentRepair", {})
+        cross_run_format_only = (
+            repair.get("segment") == sid
+            and bool(repair.get("formatOnly"))
+            and formatrepair.can_repair_format_only(
+                repair.get("previousResponse"),
+                failure_origin="envelope",
+                kind="draft",
+                stage="prompts",
+                target_segment_id=sid,
+                notes_only=notes_only,
+                writable=WRITABLE["prompts"],
+            )
+        )
+        if not cross_run_format_only:
+            load_segment_images()
         repair_error = None
+        repair_format_only = False
         for attempt in (1,2):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
@@ -236,19 +259,38 @@ def write_segments(wb, run, task, manifest, entries):
                     trailer += '历史备注没有分段记录，notes 请写含 before、after 的 JSON 文本，逐字引用本段需替换的原句及其修正。'
 
             prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
-            repair = manifest.get("segmentRepair", {})
+            req_images = list(images)
             if repair.get("segment") == sid:
-                prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+                if attempt == 1 and cross_run_format_only:
+                    req_images = []
+                    prompt = formatrepair.build_format_only_prompt(
+                        trailer, repair.get("previousResponse"), [repair["error"]]
+                    )
+                elif not cross_run_format_only:
+                    prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
             request = ExecRequest(rid,run["purpose"],"draft",prompt,None if document else contracts.writing_schema(),
                                   run["session_mode"],work,run["requested_model"],run["requested_effort"],
-                                  int(wb.get_setting("executor_timeout",600)),images,manifest.get("executorConnection",{}))
+                                  int(wb.get_setting("executor_timeout",600)),req_images,manifest.get("executorConnection",{}))
             if repair_error is not None:
-                request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
+                if repair_format_only:
+                    request.images = []
+                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error])
+                else:
+                    load_segment_images()
+                    request.images = list(images)
+                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             request.attempt = attempt
+            from .usageaccounting import record_dispatch_breakdown
+            record_dispatch_breakdown(
+                work, f"{sid}-a{attempt}", scoped,
+                prompt=request.prompt, images=request.images,
+                is_format_repair=bool(repair_error is not None or repair.get("segment") == sid),
+            )
             outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
                                   reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
+            failure_stage = "schema" if not outcome.ok else "envelope"
             try:
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
@@ -265,6 +307,7 @@ def write_segments(wb, run, task, manifest, entries):
                     if key not in WRITABLE["prompts"] or key in fields or c["targetId"] != task["artifact_id"]:
                         raise ValueError("稿件字段或目标不符")
                     fields[key] = normalize("prompts",key,c["value"])
+                failure_stage = "content"
                 if report and isinstance(fields.get("productionNoteResponses"), list):
                     fields["productionNoteResponses"] = [dict(item, reportVersionId=report) if isinstance(item, dict) else item
                                                          for item in fields["productionNoteResponses"]]
@@ -301,11 +344,21 @@ def write_segments(wb, run, task, manifest, entries):
                     raw = work.parent / f"raw-response-{attempt}.txt"
                     if raw.is_file():
                         previous = raw.read_text(encoding="utf-8")
+                format_ok = formatrepair.can_repair_format_only(
+                    previous,
+                    failure_origin=failure_stage,
+                    kind="draft",
+                    stage="prompts",
+                    target_segment_id=sid,
+                    notes_only=notes_only,
+                    writable=WRITABLE["prompts"],
+                )
                 if attempt == 2:
-                    receipt = dict(segment=sid, error=str(exc), previousResponse=previous)
+                    receipt = dict(segment=sid, error=str(exc), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(rid,"failed",reason="分段提示词校验失败",diagnostic=f"{sid}：{exc}",outcome=outcome)
                 repair_error = str(exc)
+                repair_format_only = format_ok
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []

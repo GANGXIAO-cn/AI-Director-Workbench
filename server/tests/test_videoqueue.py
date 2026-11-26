@@ -971,3 +971,37 @@ def test_unified_end_aligns_frontend_continuous_and_backend_video_queue(tmp_path
     r_bgm = client.post("/api/video/d2/bgm/retry", headers=headers)
     assert r_bgm.status_code == 422 and "已结束" in r_bgm.json()["error"]
     assert client.post("/api/video/d2/continue", headers=headers).json()["state"] == "已结束"
+
+
+def test_filmauto_resumes_after_delivery_succeeds_for_same_publish_in_advanced_mode(tmp_path):
+    from helpers import Env
+    from workbench import filmauto
+    from workbench.db import transaction
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01": [8000]}, deliver=False)
+    eid = case["eid"]
+    publish = env.art(eid, "publish")["adopted_version_id"]
+    queue = VideoQueue(env.wb.store.root)
+
+    # Simulate an earlier failed auto-start before full delivery was ready (delivery=NULL).
+    with transaction(env.wb.db_path) as db:
+        db.execute(
+            "INSERT INTO film_start(episode_id,publish,state,delivery,error) VALUES(?,?,'开工受阻',NULL,'结构阻断：交付核验未通过') "
+            "ON CONFLICT(episode_id) DO UPDATE SET publish=excluded.publish,state='开工受阻',delivery=NULL,error=excluded.error",
+            (eid, publish),
+        )
+        db.execute(
+            "INSERT INTO film_start_recovery(episode_id,publish,delivery,attempts,retry_at) VALUES(?,?,NULL,1,NULL) "
+            "ON CONFLICT(episode_id) DO UPDATE SET publish=excluded.publish,delivery=NULL,attempts=1,retry_at=NULL",
+            (eid, publish),
+        )
+
+    delivery = env.wb.deliver(eid, "full", "final-deliver")["deliveryId"]
+    resumed = filmauto.resume_delivery(env.wb, delivery)
+    assert resumed["state"] == "待开工" and resumed["error"] == ""
+
+    filmauto.advance(env.wb, queue)
+    with env.db() as db:
+        row = db.execute("SELECT state, error, delivery FROM film_start WHERE episode_id=?", (eid,)).fetchone()
+    assert tuple(row) == ("已开工", "", delivery)

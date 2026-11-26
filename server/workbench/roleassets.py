@@ -1,6 +1,7 @@
 """Named, project-configured character baselines. File checks make no visual quality claim."""
 from pathlib import Path
 import json
+import re
 
 from .db import connect, transaction, dumps
 from .errors import Rejected
@@ -51,6 +52,84 @@ class RoleAssetMixin:
         with connect(self.db_path) as db:
             prod = production(db, project_id)
         return check_assets(prod["assetRoot"], prod["roleAssets"], prod if "_files" in prod else None) if prod.get("roleAssets") else {"roles":[]}
+
+    def _resolve_fixed_role_id(self, db, episode_id, role_id, title="", description=""):
+        """Match a role to a project fixed role strictly by id, explicit aliases, or exact character name.
+        Never guess identity by scanning titles or appearance descriptions."""
+        from .sourcefiles import production
+        ep = self._episode_in(db, episode_id)
+        prod = production(db, ep["project_id"])
+        if not prod.get("roleAssets"):
+            return None
+        try:
+            catalog = check_assets(prod["assetRoot"], prod["roleAssets"], prod if "_files" in prod else None)
+        except Rejected:
+            return None
+        roles = catalog.get("roles") or []
+        if not roles:
+            return None
+        norm = lambda s: re.sub(r"\s+", "", str(s or "")).lower()
+        target_id = norm(role_id)
+        if not target_id:
+            return None
+
+        # Collect explicit names/aliases registered in roleAssets and characterStandard.
+        explicit_map = {}
+        for item in roles:
+            rid = item.get("id")
+            if not rid:
+                continue
+            explicit_map[norm(rid)] = rid
+            if item.get("name"):
+                explicit_map.setdefault(norm(item["name"]), rid)
+            for alias in item.get("aliases") or []:
+                if isinstance(alias, str) and alias.strip():
+                    explicit_map.setdefault(norm(alias), rid)
+
+        source = db.execute(
+            "SELECT * FROM episode_source WHERE episode_id=? AND kind='characterStandard'",
+            (episode_id,),
+        ).fetchone()
+        if source:
+            try:
+                standards = json.loads(self._effective_bytes(db, episode_id, source)).get("roles", {})
+            except (ValueError, TypeError, Rejected):
+                standards = {}
+            valid_ids = {item["id"] for item in roles if item.get("id")}
+            for key, spec in standards.items():
+                if key not in valid_ids or not isinstance(spec, dict):
+                    continue
+                if spec.get("name"):
+                    explicit_map.setdefault(norm(spec["name"]), key)
+                for alias in spec.get("aliases") or []:
+                    if isinstance(alias, str) and alias.strip():
+                        explicit_map.setdefault(norm(alias), key)
+
+        if target_id in explicit_map:
+            return explicit_map[target_id]
+
+        # Exact-name normalization from this episode's characters artifact (e.g. legacy id='owner', name='女主人').
+        art = db.execute(
+            "SELECT adopted_version_id, id FROM artifact WHERE episode_id=? AND stage='characters'",
+            (episode_id,),
+        ).fetchone()
+        ver = None
+        if art and art["adopted_version_id"]:
+            ver = db.execute("SELECT content FROM version WHERE id=?", (art["adopted_version_id"],)).fetchone()
+        elif art:
+            ver = db.execute("SELECT content FROM version WHERE artifact_id=? ORDER BY rowid DESC LIMIT 1", (art["id"],)).fetchone()
+        if ver:
+            try:
+                data = json.loads(ver["content"])
+            except (ValueError, TypeError):
+                data = {}
+            for ch in data.get("characters") or []:
+                if isinstance(ch, dict) and norm(ch.get("id")) == target_id:
+                    char_name = norm(ch.get("name"))
+                    if char_name and char_name in explicit_map:
+                        return explicit_map[char_name]
+                    break
+        return None
 
     def _use_fixed_role_db(self, db, episode_id, role):
         from .sourcefiles import production

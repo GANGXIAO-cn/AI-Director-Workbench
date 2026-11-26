@@ -46,13 +46,16 @@ class ContinuousDelivery:
 
     def _continuous_delivery_problem(self,cid,problem):
         value=self._continuous_record(cid);eid=value['episode_id'];stage=problem['stage'];reason=problem['problem']
+        if problem.get('localImpact'):
+            from . import localrevision
+            return localrevision.recheck_impact(self,cid,problem['localImpact'])
         if stage=='publish':
             art=self._continuous_art(eid,'publish')
             if art and art['adopted_version_id']:
                 self._continuous_create(cid,'publish','按当前采用材料修订发布文案和配乐说明：'+reason,art['adopted_version_id'])
             self._continuous_stage(cid,'publish')
             return True
-        if reason.endswith(' 尚未采用') or stage=='spec':self._continuous_problem(cid,reason)
+        if reason.endswith(' 尚未采用') or stage=='spec':self._continuous_problem(cid,reason,stage=stage)
         if stage=='space':
             self._continuous_confirm_supplements(cid,'prompts')
             return self._image_fill_records(cid)
@@ -114,7 +117,7 @@ class ContinuousDelivery:
             self._continuous_create(cid,stage,'修复交付核验问题：'+reason,base=art['adopted_version_id'])
             self._continuous_adopt(cid,stage,self._continuous_art(eid,stage)['versions'][-1]['id'])
             return True
-        self._continuous_problem(cid,reason)
+        self._continuous_problem(cid,reason,stage=stage)
 
     def _continuous_repair_delivery_assets(self,cid,problem):
         eid=self._continuous_record(cid)['episode_id']
@@ -141,8 +144,12 @@ class ContinuousDelivery:
             problems,_=self.delivery_problems(eid,'full')
             if not problems:break
             problem=problems[0];cursor=self._continuous_record(cid)['cursor']
-            key=dumps({k:problem.get(k) for k in ('stage','kind','segment','file')});attempts=cursor.get('deliveryAttempts',{})
-            if attempts.get(key,0)>=2:self._continuous_problem(cid,problem['problem'],segments=problem.get('affectedSegments') or ([problem['segment']] if problem.get('segment') else None))
+            if problem.get('localImpact'):
+                if not self._continuous_delivery_problem(cid,problem):return False
+                self._continuous_checkpoint(cid)
+                continue
+            key=dumps({k:problem.get(k) for k in ('stage','kind','segment','file','impactId') if k!='impactId' or problem.get('impactId') is not None});attempts=cursor.get('deliveryAttempts',{})
+            if attempts.get(key,0)>=2:self._continuous_problem(cid,problem['problem'],stage=problem['stage'],segments=problem.get('affectedSegments') or ([problem['segment']] if problem.get('segment') else None))
             attempts[key]=attempts.get(key,0)+1
             self._continuous_cursor(cid,deliveryAttempts=attempts,stage=problem['stage'],phase='repair')
             if not self._continuous_delivery_problem(cid,problem):return False

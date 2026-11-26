@@ -166,7 +166,7 @@ def repair_fixture(tmp_path, *, core=False, forbidden=False, reject_a=False, rej
     counts=dict(selection=0,verify=0)
     def reply(req):
         manifest=env.wb.run_manifest(req.run_id)['manifest']
-        if manifest.get('judgmentKind') in ('采用决定','返修取舍'):return directed(req,'codex')
+        if manifest.get('judgmentKind') in ('采用决定','返修取舍','返修验收'):return directed(req,'codex')
         meta=manifest.get('repairStep')
         if req.kind=='review':return review(req)
         def discussion(answer):
@@ -272,7 +272,8 @@ def test_B_T19_restart_continues_pending_draft(tmp_path):
     assert len(env.art(eid,'story')['versions'])==1
     assert env.art(eid,'story')['adopted_version_id']==draft_id
 
-def test_B_T26_choice_resets_report_counter_preserves_history(tmp_path):
+@pytest.mark.parametrize('director_edit',[False,True])
+def test_B_T26_only_director_change_resets_report_counter(tmp_path,director_edit):
     from workbench.db import transaction,dumps
     env=Env(tmp_path);_,eid=env.new_episode()
     value=env.wb.start_continuous(eid,command_id='start')
@@ -283,15 +284,14 @@ def test_B_T26_choice_resets_report_counter_preserves_history(tmp_path):
         cursor=value['cursor'];cursor.update(stressReports=3,attempts={'I01':[dict(round=1,method='历史修法',result='unresolved')]},base=adopted(db,eid))
         cursor['userStamp']=env.wb._continuous_user_stamp(db,eid,cursor['ownedRuns'])
         db.execute("UPDATE continuous_run SET state='paused',cursor=? WHERE id=?",(dumps(cursor),value['id']))
-    def choose(req):
-        manifest=env.wb.run_manifest(req.run_id)['manifest']
-        if manifest.get('judgmentKind')=='返修选稿':
-            return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(key='A',reason='保留原方向并解决问题')))
-        return directed(req,'codex')
-    env.codex.script=[choose]*40
+    if director_edit:
+        content['notes']='导演明确要求修改后的剧本'
+        env.save_adopt(eid,'script',content,'director-edit')
     done=env.wb.resume_continuous(value['id'],'resume')
     assert done['state']=='done',done['reason']
-    assert done['cursor']['stressReports']==1
+    assert done['cursor']['stressReports']==(1 if director_edit else 3)
+    if not director_edit:
+        assert done['cursor']['stressFinalBasis']['report']==env.art(eid,'stress')['adopted_version_id']
     assert done['cursor']['attempts']['I01'][0]['method']=='历史修法'
 
 def test_B_T19_restart_continues_open_repair(tmp_path):
@@ -329,15 +329,19 @@ def test_B_T16_edit_while_waiting_for_choice_continues(tmp_path):
     art=env.art(eid,'world')
     assert next(v for v in art['versions'] if v['id']==art['adopted_version_id'])['content'].get('notes')=='用户新要求'
 
-def test_B_T7_repair_story_gets_independent_review(tmp_path):
+def test_B_T7_repair_story_uses_revision_acceptance(tmp_path):
     env,eid,_=repair_fixture(tmp_path)
     report=env.art(eid,'stress');content=dict(next(v['content'] for v in report['versions'] if v['id']==report['adopted_version_id']))
     content['issues'][0]['stage']='story'
     env.save_adopt(eid,'stress',content,'story-target')
     value=env.wb.start_continuous(eid,command_id='start')
     assert value['state']=='done',value['reason']
-    story=env.art(eid,'story');adopted=next(v for v in story['versions'] if v['id']==story['adopted_version_id'])
-    assert adopted['reviews'] and adopted['gate']['adoptable']
+    story=env.art(eid,'story')
+    original,adopted=story['versions']
+    assert adopted['id']==story['adopted_version_id']
+    assert adopted['reviews']==[]
+    assert adopted['gate']['revisionAcceptance']['firstReviewId']==original['gate']['review']['id']
+    assert adopted['gate']['adoptable']
 
 
 def test_B47_api_write_wakes_active_run_without_resume(tmp_path):

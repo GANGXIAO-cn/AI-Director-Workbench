@@ -471,10 +471,14 @@ def test_whole_review_fixes_serious_issue_without_reviewing_again(tmp_path):
     vid=rows[0]['adopted_version_id']
     repaired='木门正中固定着一只完整的铜门铃，铃身清晰可见。'
     from workbench.executors.fake import directed
+    prompt_attempts=[]
     def handle(req):
         if req.purpose=='image_assess':
             return reply([dict(versionId=vid,verdict='blocked',defect='门铃主体缺失')])(req)
         if 'image_prompt_revision' in env.wb.run_manifest(req.run_id)['manifest'].get('judgmentKind',''):
+            prompt_attempts.append(req)
+            if len(prompt_attempts)==1:
+                return reply(dict(prompt=''))(req)
             return reply(dict(prompt=repaired))(req)
         return directed(req,'codex')
     env.codex.script=[handle]*8
@@ -488,6 +492,9 @@ def test_whole_review_fixes_serious_issue_without_reviewing_again(tmp_path):
     result=env.wb._continuous_record(result['id'])
     assert result['cursor']['episodeImageReview']['done'],result['reason']
     assert len([r for r in env.codex.calls if r.purpose=='image_assess'])==1
+    first, correction = prompt_attempts
+    assert first.run_id == correction.run_id and correction.attempt == 2
+    assert 'prompt 为空' in correction.prompt and '门铃主体缺失' in correction.prompt
     assert len(env.wb.episode_batches(eid))==2
     need=env.wb.asset_worksheet(eid)['rows'][0]
     assert need['adopted_version_id']!=result['cursor']['episodeImageReview']['selected']['bell']
@@ -495,3 +502,33 @@ def test_whole_review_fixes_serious_issue_without_reviewing_again(tmp_path):
         spec=json.loads(db.execute("SELECT spec FROM image_batch WHERE episode_id=? ORDER BY rowid DESC LIMIT 1",(eid,)).fetchone()[0])
     assert spec['items'][0]['prompt'].endswith(repaired)
     assert '门铃主体缺失' not in spec['items'][0]['prompt']
+
+
+def test_resume_corrects_legacy_empty_image_prompt_once(tmp_path, monkeypatch):
+    from workbench import imageassess
+    from workbench.executors.fake import sections
+    from test_continuous_wake import run_record
+
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid)
+    source = '门边空处，保留墙面。'
+    feedback = [dict(text='移除错误的回收筐，保留墙边空位。')]
+    arguments = (cid, eid, 'bell', source, feedback, '局部修图')
+    with monkeypatch.context() as legacy:
+        legacy.setattr(imageassess, 'image_prompt_body', lambda _: '')
+        env.codex.script = [reply(dict(prompt=''))]
+        assert wb._reviewed_image_prompt(*arguments) == ''
+
+    def correct(request):
+        material = json.loads(sections(request.prompt)['judgment_materials'])
+        assert material['previousReply'] == '{"prompt": ""}'
+        assert material['source'] == source and material['review'] == feedback
+        assert 'prompt 为空' in material['formatErrors'][0]
+        return reply(dict(prompt=source))(request)
+
+    env.codex.script = [correct]
+    before = len(env.codex.calls)
+    assert wb._reviewed_image_prompt(*arguments) == source
+    assert wb._reviewed_image_prompt(*arguments) == source
+    assert len(env.codex.calls) == before + 1

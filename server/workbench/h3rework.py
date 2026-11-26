@@ -235,40 +235,45 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
     )
     if slots:
         request += "\n新绑定的承接图必须在对应镜头的 after 中逐字写出这些 H3 图号：" + "、".join(f"<Picture {n}>" for n in slots)
+    from .mediarequests import request_lock, run_call
     from .production_steps import step
     correction = ""
-    for attempt in range(2):
-        executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
-        attachments = sorted((frame_paths or {}).items()) if supports_images(executor, slot.get("model")) else []
-        legend = "\n".join(f"附件 {i} 对应 H3 图号 <Picture {n}>" for i,(n,_) in enumerate(attachments, 1))
-        if frame_paths and not attachments:
-            legend = "本次连接仅支持文字，按所附承接帧说明写作。"
-        req = ExecRequest(
-            "h3-edit-" + key[:16],
-            "revise",
-            "draft",
-            request + "\n" + legend + correction,
-            SCHEMA,
-            "ephemeral",
-            work,
-            slot.get("model"),
-            slot.get("effort"),
-            images=[path for _,path in attachments], connection=connection, attempt=attempt+1,
-        )
-        step("写稿 AI 正在局部修改镜头提示词")
-        result = executor.start(req)
-        if not result.ok:
-            from .videoreview import MediaCallError
-            raise MediaCallError("本段提示词改写未完成：" + str(result.error_class) + " " + str(result.diagnostic or "")[:300])
-        try:
-            validate(result.structured, SCHEMA)
-            edits = result.structured["edits"]
-            revised = checked(edits)
-            break
-        except (ValueError, ValidationError) as exc:
-            if attempt:
-                raise WriterRevisionError("写稿人补修后仍未通过：" + str(exc)) from exc
-            correction = "\n上次答复：" + json.dumps(result.structured, ensure_ascii=False) + "\n仅纠正以下校验问题：" + str(exc)
+    with request_lock(work, "revise"):
+        for attempt in range(2):
+            executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
+            attachments = sorted((frame_paths or {}).items()) if supports_images(executor, slot.get("model")) else []
+            legend = "\n".join(f"附件 {i} 对应 H3 图号 <Picture {n}>" for i,(n,_) in enumerate(attachments, 1))
+            if frame_paths and not attachments:
+                legend = "本次连接仅支持文字，按所附承接帧说明写作。"
+            req = ExecRequest(
+                "h3-edit-" + key[:16],
+                "revise",
+                "draft",
+                request + "\n" + legend + correction,
+                SCHEMA,
+                "ephemeral",
+                work,
+                slot.get("model"),
+                slot.get("effort"),
+                images=[path for _,path in attachments], connection=connection,
+            )
+            step("写稿 AI 正在局部修改镜头提示词")
+            result, _ = run_call(
+                executor,
+                req,
+                base_attempt=attempt + 1,
+                error_prefix="本段提示词改写未完成：",
+                unknown_message="本段提示词局部改写请求结果未知，已停止自动重试；手动恢复可重新提交未完成改写",
+            )
+            try:
+                validate(result.structured, SCHEMA)
+                edits = result.structured["edits"]
+                revised = checked(edits)
+                break
+            except (ValueError, ValidationError) as exc:
+                if attempt:
+                    raise WriterRevisionError("写稿人补修后仍未通过：" + str(exc)) from exc
+                correction = "\n上次答复：" + json.dumps(result.structured, ensure_ascii=False) + "\n仅纠正以下校验问题：" + str(exc)
     write_atomic(record, canonical(dict(edits=edits, writer=slot)))
     return revised
 

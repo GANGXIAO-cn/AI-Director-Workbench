@@ -11,6 +11,21 @@ from .worksheet import CATEGORIES
 ASSESS_EDGE=1280
 
 
+def image_prompt_body(reply):
+    try:
+        answer = json.loads(reply)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('修图回包须为包含 prompt 的 JSON 对象') from exc
+    prompt = answer.get('prompt') if isinstance(answer, dict) else None
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError('修图回包的 prompt 为空，须补齐可直接生成的画面描述')
+    prompt = prompt.strip()
+    if (prompt.startswith(('{', '[', '```')) or
+            any(label in prompt for label in ('上一轮实际评估，修正指出的问题：', '按原用途修正明显缺陷：'))):
+        raise ValueError('修图回包的 prompt 须直接写画面描述，去掉包裹格式与评估说明')
+    return prompt
+
+
 def assess_attachment(name,data,*,preserve_detail=False):
     """实测 136：看图评估只需判断能否用，先把长边缩到 1280 再传，减少上传量与断线。"""
     try:
@@ -48,11 +63,32 @@ props 是道具 ID 到实际可见状态的对象，ID 只用小写字母开头�
 COARSE = """按每张图声明的用途和时刻核对：开场图看开场，过程图与九宫格看对应镜头时刻；只看每张图是否是需要的东西、本身是否有明显缺陷（如有角色对照图，核对是否是对应角色，不核对细节完全一致）。单图只看大体主体与机位，除明确承担人物站位的大场景外，不核空间细节。九宫格整图看关键过程，不逐格扣细节。不要对照剧本、不要排名、不检查商品是否在空景。每个版本一项 JSON 数组：versionId、verdict（usable 或 blocked）；只有 blocked 须写 defect（明显缺陷的位置和影响）；usable 时可附简短 observation（画面观察）和 minor（不影响当前用途、可交给后续沿用的轻微差异数组，每项含 where 和 text）。"""
 
 
-def coarse_results(items,ids):
-    if not isinstance(items,list) or len(items)!=len(ids) or any(not isinstance(x,dict) for x in items) or {x.get('versionId') for x in items}!=set(ids):
+def _normalize_assessed_items(items, ids, code_to_id=None):
+    from .shortcodes import build_map, resolve_id, single_target_omittable
+    if not isinstance(items, list) or len(items) != len(ids) or any(not isinstance(x, dict) for x in items):
+        return None
+    cmap = code_to_id if isinstance(code_to_id, dict) else build_map(list(ids), prefix="I")[0]
+    id_set = set(ids)
+    omittable = single_target_omittable(list(ids))
+    normalized = []
+    for x in items:
+        raw = x.get("versionId") or x.get("code")
+        if (raw is None or (isinstance(raw, str) and not raw.strip())) and omittable:
+            resolved = ids[0]
+        else:
+            resolved = resolve_id(raw, cmap, id_set)
+        if not resolved:
+            return None
+        normalized.append(dict(x, versionId=resolved))
+    return normalized
+
+
+def coarse_results(items, ids, code_to_id=None):
+    normalized = _normalize_assessed_items(items, ids, code_to_id)
+    if normalized is None or {x.get('versionId') for x in normalized} != set(ids):
         raise Rejected('评图须逐一对应送审版本')
     out=[]
-    for x in items:
+    for x in normalized:
         defect=x.get('defect')
         if x.get('verdict') not in ('usable','blocked') or (x['verdict']=='blocked' and not (isinstance(defect,str) and defect.strip())):
             raise Rejected('明显缺陷须说明具体影响')
@@ -69,11 +105,12 @@ def coarse_results(items,ids):
     return out
 
 
-def validate_assessments(value,ids):
-    if not isinstance(value,list) or len(value)!=len(ids):raise Rejected('每张候选须有一条图片评估')
+def validate_assessments(value, ids, code_to_id=None):
+    normalized = _normalize_assessed_items(value, ids, code_to_id)
+    if normalized is None:
+        raise Rejected('每张候选须有一条图片评估且版本编号须与候选逐一对应')
     seen=[]
-    for item in value:
-        if not isinstance(item,dict):raise Rejected('图片评估须为对象')
+    for item in normalized:
         seen.append(item.get('versionId'))
         if item.get('verdict') not in ('usable','limited','blocked'):raise Rejected('图片评估 verdict 无效')
         if any(not isinstance(item.get(k),str) or not item[k].strip() for k in ('value','fitness','observation','reason')):raise Rejected('图片评估须填写画面价值、用途、实际观察和结论')
@@ -88,7 +125,7 @@ def validate_assessments(value,ids):
         props=item.get('props')
         if not isinstance(props,dict) or any(not re.fullmatch(r'[a-z][a-z0-9_-]*',k) or not isinstance(v,str) or not v.strip() for k,v in props.items()):raise Rejected('props 须使用有效道具 ID 和可见状态')
     if set(seen)!=set(ids) or len(set(seen))!=len(ids):raise Rejected('图片评估版本编号须与候选逐一对应')
-    return value
+    return normalized
 
 
 class ImageAssessmentMixin:

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useProjectRoute } from "./projectNavigation";
 import { WorkbenchDialog } from "./Drawer";
-import { videoApi } from "./api";
+import { importVideo, videoApi } from "./api";
 import { ErrorLine, useAction } from "./ui";
 
 import {ReworkNotes,type Rework} from "./ReworkNotes";
@@ -29,7 +29,7 @@ function TaskElapsed({task,local=false}:{task?:Timing;local?:boolean}) {
 
 type Ref = {name:string;protected:boolean};
 type Binding = {source:string; slot:number; seconds:number|null; note:string};
-type Job = {canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
+type Job = {canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null};
 type CutInputs = {clips:{segment:string;review:{usableStart:number;usableEnd:number;cutAdvice?:string}}[]};
@@ -86,8 +86,10 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
     {!ended && cut?.error && <p>{cut.error}</p>}
     <div className="row continuous-actions">
       {!ended && cut?.state!=="已出片" && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused)}>{status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
+      {!ended && !status.paused && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
       {!ended && !status.paused && working.filter(j=>["待核对","需处理"].includes(j.state)).map(j=><button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{j.canRetryExpert?`重试 ${j.segment} 专家确认`:`恢复 ${j.segment} 原任务`}</button>)}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
+      {!ended && !status.paused && cut?.state==="精剪待恢复" && <button className="btn primary" disabled={busy} onClick={()=>run("finecut/retry")}>恢复精剪</button>}
       {!ended && cut?.state==="修改受阻" && cut?.hasUserChanges && <button className="btn" disabled={busy} onClick={()=>run("finecut/undo")}>撤销上一条修改并重试</button>}
     </div>
   </section>;
@@ -156,6 +158,11 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   async function change(path:string,body?:unknown) {
     setStatus(await videoApi<Status>("POST",base+"/"+path,body));
   }
+  async function uploadClip(segment:string,file:File) {
+    setPreview(null);
+    setStatus(await importVideo<Status>(delivery,segment,file));
+    notify.current?.();
+  }
   const cutUrl=`#/e/${episode}/finecut?delivery=${base}`;
   useEffect(()=>{
     if(status.music && !status.music.handoff) wasWaiting.current=true;
@@ -165,6 +172,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   },[active,finecut,status.ended,status.music?.handoff,cutUrl,go]);
   useEffect(()=>{
     let live=true;
+    if(!status.music?.handoff)setCut(null);
     if(finecut && status.music?.handoff) videoApi<CutInputs>("GET",base+"/finecut").then(v=>{if(live)setCut(v);}).catch(e=>{if(live)setLoadError(String(e));});
     return ()=>{live=false;};
   },[finecut,base,status.music?.handoff]);
@@ -227,6 +235,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
         })}>专家预排承接</button>
       </div></details>}
     </div>}
+    <p className="small muted">可导入 MP4 自备视频并由导演直接采用，保留旧版本。导入后暂停后续派发；已生成的承接段核对后再恢复。</p>
     <div className="vp-list">
       {segments.map(s=>{
         const j=job(s);
@@ -252,8 +261,26 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
               <TaskElapsed task={j?.cloud}/>
               {editable && segments.indexOf(s)>0 && <button className="btn" onClick={()=>setEdit(edit===s?"":s)}>编辑承接</button>}
               {j?.state==="已采用" && <button className="btn primary" onClick={()=>setPreview({segment:s,version:"adopted",label:"采用版"})}>预览采用版</button>}
+              <label className="btn" style={{opacity:act.busy||j?.canImport===false?0.5:1,cursor:"pointer"}}
+                title={j?.canImport===false?"本段还有在途请求，等本轮结束后可导入":"选择 MP4 并采用为本段视频"}>
+                {act.busy?"正在处理…":"导入自备视频并采用"}
+                <input type="file" accept="video/mp4,.mp4" style={{display:"none"}} disabled={act.busy||j?.canImport===false}
+                  aria-label={`${s} 导入自备视频`} onChange={e=>{
+                    const file=e.currentTarget.files?.[0];e.currentTarget.value="";
+                    if(file)void act.run(()=>uploadClip(s,file));
+                  }}/>
+              </label>
             </div>
           </header>
+          {!!j?.imports?.some(v=>v.selected) && <p className="small">当前采用：导演导入 · {j.imports.find(v=>v.selected)?.filename}（未经过 AI 审片）</p>}
+          {!!j?.sourceChanges?.length && <div className="vp-error-text">
+            <p>{j.sourceChanges.join("、")} 已替换。本段可能沿用了旧画面，请预览后确认能否接上，或导入新视频替换。</p>
+            {j.state==="已采用" && <button className="btn" disabled={act.busy} onClick={()=>act.run(()=>change(encodeURIComponent(s)+"/keep-join"))}>已核对，保留此段</button>}
+          </div>}
+          {!!j?.imports?.length && <details><summary>查看保留的视频版本</summary>
+            {(j.onlineVersions??[]).map(n=><button key={n} className="btn" onClick={()=>setPreview({segment:s,version:String(n),label:n?`在线返工 ${n}`:"在线首版"})}>{n?`在线返工 ${n}`:"在线首版"}</button>)}
+            {j.imports.map(v=><button key={v.id} className="btn" onClick={()=>setPreview({segment:s,version:v.id,label:v.filename})}>{v.filename} · {v.duration.toFixed(1)} 秒{v.selected?" · 当前采用":""}</button>)}
+          </details>}
           {hasRefs && <div className="vp-seg-refs">
             <span className="vp-refs-label">参考来源</span>
             {plannedDeps.map(d=><span key={d.slot} className="vp-ref-chip">{d.source} → 图 {d.slot}{d.seconds!==null&&` · ${d.seconds} 秒`}</span>)}

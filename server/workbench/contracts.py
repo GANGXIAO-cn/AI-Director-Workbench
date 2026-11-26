@@ -49,7 +49,7 @@ def stage_dialogue_schema(track_removals=False, read_only=False):
     fields["changes"]["minItems"] = 0
     fields["reply"] = {"type":"string"}
     fields["directorRequest"] = {"type":"string"}
-    schema["required"].extend(["reply","directorRequest"])
+    schema["required"].append("reply")
     if track_removals:
         fields["removedIds"] = {"type":"array","items":{"type":"object","properties":{
             "field":{"type":"string"},"id":{"type":"string"}},"required":["field","id"],"additionalProperties":False}}

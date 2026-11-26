@@ -1,0 +1,149 @@
+"""Report dispatch, legacy recovery and report-only decisions for continuous 06."""
+import json
+
+from . import workflow
+from .db import dumps
+from .errors import Conflict, row
+
+
+REPORT_LIMIT = 3
+REPORT_FIELDS = set(workflow.FIELDS['stress'])
+
+
+def register_dispatch(db, cid, eid, rid):
+    """Called inside create_task's command transaction, including queue ownership."""
+    record = row(db, 'SELECT * FROM continuous_run WHERE id=? AND episode_id=?', cid, eid)
+    cursor = json.loads(record['cursor'])
+    if record['state'] != 'running' or record['pause_requested'] or cursor.get('pendingUserChange'):
+        raise Conflict('连续制作状态已变化，请从当前进度接续')
+    if cursor.get('stressReports', 0) >= REPORT_LIMIT:
+        raise Conflict('整份故事审查已到本轮上限，请接续专家裁决')
+    cursor['stressRouting'] = 1
+    cursor['stressReports'] = cursor.get('stressReports', 0) + 1
+    cursor['nextRepair'] = None
+    cursor['queue'].append(rid)
+    cursor['ownedRuns'].append(rid)
+    db.execute('UPDATE continuous_run SET cursor=? WHERE id=?', (dumps(cursor), cid))
+
+
+def recover_legacy(wb, db, record, cursor):
+    """Count original report commands once, excluding judgments and technical retries."""
+    if cursor.get('stressRouting') or cursor.get('stage') != 'stress':
+        return False
+    cid = record['id']
+    boundary = db.execute("""SELECT max(created_at) FROM version
+        WHERE id IN (SELECT value FROM json_each(?))""", (dumps(cursor.get('userStamp', [])),)).fetchone()[0]
+    last_adoption = db.execute("""SELECT max(a.created_at) FROM adoption a
+        JOIN artifact art ON art.id=a.artifact_id WHERE art.episode_id=? AND a.created_at>=?
+        AND NOT EXISTS (SELECT 1 FROM ai_decision d WHERE d.kind='adopt' AND d.ref=a.id)""",
+        (record['episode_id'], record['created_at'])).fetchone()[0]
+    reports = db.execute("""SELECT c.command_id,r.task_id FROM command c
+        JOIN run r ON r.id=json_extract(c.result,'$.runId') JOIN task t ON t.id=r.task_id
+        WHERE c.kind='create_task' AND c.command_id GLOB ? AND t.episode_id=? AND t.stage='stress'
+        AND c.created_at>=? AND json_extract(t.executor_plan,'$.creationRole')='review'""",
+        (cid + ':*', record['episode_id'], max(record['created_at'], boundary or 0, last_adoption or 0))).fetchall()
+    cursor['stressReports'] = max(cursor.get('stressReports', 0), len(reports))
+    cursor['stressRouting'] = 1
+    # Rejudge a legacy expert rejection on its existing report. Never resend an
+    # interrupted writer automatically, or discard a running/unknown receipt.
+    obsolete = {r['task_id'] for r in reports if r['command_id'].startswith(cid + ':ordered-repair:')}
+    for rid in list(cursor.get('queue', [])):
+        run = row(db, 'SELECT task_id,status,reason FROM run WHERE id=?', rid)
+        if run['task_id'] not in obsolete or run['status'] not in ('queued','stopped','failed') or run['reason']=='submission_unknown':
+            continue
+        if run['status'] == 'queued':
+            wb._finish(rid, 'stopped', reason='旧版报告返修已交回专家核对', db=db)
+        cursor['queue'].remove(rid)
+        if cursor.get('waitingRun') == rid:
+            cursor.pop('waitingRun')
+    pending = cursor.get('nextRepair') or {}
+    if pending.get('stage') == 'stress' and pending.get('repairDecision'):
+        cursor['nextRepair'] = None
+    return True
+
+
+INSTRUCTION = (
+    '06 报告采用决定：你只决定这份诊断报告是否准确可用。报告准确、所列正文有错，应 adopt 报告，'
+    '保留问题交给后续专家按问题编号选择方案、放行或派回01至05，采用诊断不代表正文过关。'
+    '已能逐项裁决全部必改问题时，可随 adopt 提交 issueDecisions 数组，每项 issueId、waive、reason、'
+    'optionIndex 或 newProposal，需要同步别阶段时列 alsoStages（01至05）。改法和具体场次写明。'
+    '只有报告自己的复述、引文、诊断或登记确实写错，才选 revise_report，'
+    '在 reportFields 给出报告自身需要改的字段名，reason 写明报告原文哪里错和应怎样改；'
+    '禁止以重写报告代替修改已采用的正文。'
+)
+
+
+def ruling_errors(answer, report):
+    choices = answer.get('issueDecisions', [])
+    ids = {i.get('id') for i in report.get('issues',[]) if isinstance(i,dict)}
+    if not isinstance(choices,list) or any(not isinstance(c,dict) or not isinstance(c.get('issueId'),str)
+                                           or c['issueId'] not in ids for c in choices):
+        return ['issueDecisions 须逐条引用本报告的问题编号']
+    if answer.get('action') == 'revise_report':
+        fields = answer.get('reportFields')
+        if not isinstance(fields, list) or not fields or any(not isinstance(f, str) or f not in REPORT_FIELDS for f in fields):
+            return ['请在 reportFields 点名本报告确需修订的实际字段']
+    return []
+
+
+def correct_report_fields(wb, cid, report, order, fields):
+    """At the full-report limit, obtain only the corrections the expert ordered."""
+    from .db import connect, transaction
+    from .stressrepairs import upstream_basis
+
+    value = wb._continuous_checkpoint(cid)
+    eid = value['episode_id']
+    with connect(wb.db_path) as db:
+        basis = upstream_basis(db, eid)
+        script = wb._adopted_content(db, eid, 'script') or {}
+    changes = {}
+    if 'retelling' in fields:
+        # Preserve the blind read: no diagnosis, settings, old retelling or instruction on plot.
+        answer, _ = wb._continuous_bounded_json(cid, '06复述勘误', report['id'],
+            '只读剧本正文，按观众看到的次序复述。reply 提交 {"retelling":"复述"}。',
+            dict(scenes=[{k:s[k] for k in ('id','heading','action','dialogue','sound') if k in s}
+                         for s in script.get('scenes', [])]),
+            lambda a: [] if isinstance(a,dict) and isinstance(a.get('retelling'),str) and a['retelling'].strip() else ['缺少冷读复述'],
+            stage='stress')
+        changes['retelling'] = answer['retelling']
+    other = sorted(set(fields) - {'retelling'})
+    if other:
+        with connect(wb.db_path) as db:
+            source = {s:wb._adopted_content(db,eid,s) for s in basis}
+            settings = wb._kickoff(db,eid)['settings_snapshot']
+        def validate(answer):
+            if not isinstance(answer,dict) or set(answer)!=set(other):
+                return ['只返回专家点名的字段：'+dumps(other)]
+            merged = {**report['content'], **changes, **answer}
+            issues = merged.get('issues')
+            if not isinstance(issues,list) or any(not isinstance(i,dict) or i.get('severity') not in ('normal','blocking') for i in issues):
+                return ['每条问题须有明确分级']
+            with connect(wb.db_path) as db:
+                art = row(db,'SELECT * FROM artifact WHERE id=?', report['artifact_id'])
+                errors = wb._content_gate(db,art,merged,check_supplement_conflicts=False)['formatErrors']
+            return errors + workflow.check('stress', merged, new_receipt=True)
+        answer, _ = wb._continuous_bounded_json(cid, '06诊断勘误', report['id'],
+            '按专家指出的报告错误局部订正。reply 只返回 fields 中的字段及其完整值，保留其他已确认问题和编号。',
+            dict(fields=other,report={**report['content'],**changes},reason=order['reason'],source=source,settings=settings),
+            validate, stage='stress')
+        changes.update(answer)
+    state = wb._continuous_checkpoint(cid)
+    kind = '06诊断勘误' if other else '06复述勘误'
+    rid = state['cursor']['judgmentReceipts'][kind+':'+report['id']]['runId']
+    with transaction(wb.db_path) as db:
+        def save():
+            if upstream_basis(db,eid)!=basis:
+                raise Conflict('正文已更新，须按当前采用稿核对报告')
+            content = {**report['content'], **changes}
+            if 'diagnosis' in changes and '待导演确认' not in content['diagnosis']:
+                # The ordinary review receiver appends the original pending-spec notice.
+                # A local correction inherits the same notice as its base report.
+                _, marker, note = report['content']['diagnosis'].partition('\n\n待导演确认：')
+                if marker:
+                    content['diagnosis'] += marker + note
+            status=row(db,'SELECT state,pause_requested FROM continuous_run WHERE id=?',cid)
+            if status['state']!='running' or status['pause_requested']:
+                raise Conflict('连续制作已暂停，勘误从已有回执继续')
+            return wb._new_version(db, report['artifact_id'], report['id'], 'ai', content, rid, '按专家决定局部勘误')
+        return wb._command(db, f'{cid}:report-fields:{order["repairDecision"]}', 'correct_report_fields',
+                           [report['id'],basis,changes], save)

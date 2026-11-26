@@ -26,7 +26,8 @@ def prepare(work, request):
     info = probe(request["clips"][0]["file"])
     width, height = (1920, 1080) if info["width"] > info["height"] else (1080, 1920)
     set_frame(width, height)
-    write(work/"outro-duration.json", probe(fit_outro(outro_clip()))["duration"])
+    include_outro = request.get("includeBrandOutro", True)
+    write(work/"outro-duration.json", probe(fit_outro(outro_clip()))["duration"] if include_outro else 0)
     signature = [sha256(c["file"]) for c in request["clips"]]
     if signature != [c["sha256"] for c in request["clips"]] or sha256(bgm) != request["bgmSha256"]:
         raise ValueError("实际素材和本集采用的版本不同")
@@ -102,8 +103,8 @@ def finish(work, request, plan):
     tl.snap_cuts(beats_at, skip=skipped)
     if tl.total <= 0:
         raise ValueError("当前剪辑表没有可输出的画面")
-    minimum = plan.get("minFinalSeconds", 60)
-    if tl.total + read(work/"outro-duration.json") < minimum:
+    minimum = plan.get("minFinalSeconds", 60) or 0
+    if minimum > 0 and tl.total + read(work/"outro-duration.json") < minimum:
         tl = Timeline(edl, limits)  # 保留专家原剪点，避免卡拍把合格成片剪短。
     for sid, seconds in plan.get("dialogueDurations", {}).items():
         matches = [cut for clip,cut in zip(plan["clips"], tl.clips) if clip["segment"] == sid]
@@ -146,7 +147,7 @@ def finish(work, request, plan):
         events.extend([dict(name="配乐让位", kind="music_stop", out=a), dict(name="配乐重进",kind="music_start",out=b)])
     render_video(tl, rough, str(work), fixes)
     mix(tl, str(work), bgm=request["bgm"], music=music, bgm_gain_db=plan["gain"])
-    outro = outro_clip(plan.get("product"))
+    outro = outro_clip(plan.get("product")) if request.get("includeBrandOutro", True) else None
     output_dir = work/"待核验"
     output_dir.mkdir(exist_ok=True)
     outputs = mux(str(work), str(output_dir), "本集", outro=outro)
@@ -155,12 +156,15 @@ def finish(work, request, plan):
                   extra=dict(name="本集", outputs=outputs))
     report = qa(str(work))
     actual = probe(outputs[0])
-    if (not actual.get("has_audio") or abs(report["outro_frames"] - round(
-            probe(read(work/"timeline.json")["outro"])["duration"] * FPS)) > 1):
+    outro_path = read(work/"timeline.json").get("outro")
+    expected_outro_frames = round(probe(outro_path)["duration"] * FPS) if outro_path else 0
+    if not actual.get("has_audio") or abs(report["outro_frames"] - expected_outro_frames) > 1:
         raise ValueError("成片的音轨或片尾帧数与剪辑表不同")
     if actual["duration"] < minimum:
         raise ValueError(f"含片尾的实际成片为 {actual['duration']:.3f} 秒，低于 {minimum:g} 秒。")
-    lines = [plan["summary"], "", f"正片 {tl.total:.2f} 秒，含品牌片尾 {actual['duration']:.2f} 秒。", ""]
+    duration_note = (f"正片 {tl.total:.2f} 秒，含品牌片尾 {actual['duration']:.2f} 秒。" if outro_path else
+                     f"成片 {actual['duration']:.2f} 秒，无品牌片尾。")
+    lines = [plan["summary"], "", duration_note, ""]
     for clip, c in zip(plan["clips"], tl.clips):
         lines.append(f"- {clip['segment']}　{c['out0']:.2f}–{c['out1']:.2f} 秒　{clip['note']}")
     (work/"剪辑说明.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -212,3 +212,34 @@ def test_publish_recheck_compares_to_prompts_used_in_adopted_copy(tmp_path):
     assert set(changes['changedSegments'])=={sid}
     assert changes['changedSegments'][sid]['txt']==dict(before=before,after=before+' Hold the final shot.')
     assert changes['musicBasisChanged'] is False
+
+
+def test_new_recheck_impact_gets_own_attempts_and_never_routes_to_stale_stage(tmp_path,monkeypatch):
+    from workbench.db import dumps, transaction
+    env,case,cid=fixture(tmp_path);wb=env.wb;eid=case['eid']
+    # Simulate an older cursor where generic recheck attempts were exhausted and cursor.stage was asset_design.
+    legacy_key=dumps(dict(stage='recheck',kind=None,segment=None,file=None))
+    wb._continuous_cursor(cid,stage='asset_design',deliveryAttempts={legacy_key:2})
+    with transaction(wb.db_path) as db:
+        art=dict(db.execute("SELECT * FROM artifact WHERE episode_id=? AND stage='prompts'",(eid,)).fetchone())
+        wb._record_impacts(db,art,[dict(target='workflow:publish',reason='09 提示词已采用新稿，须核对依赖内容')],'workflow_change','prompts:'+case['prompts'])
+    problems,_=wb.delivery_problems(eid,'full')
+    recheck=next(p for p in problems if p['stage']=='recheck' and '09 提示词' in p['problem'])
+    assert recheck.get('impactId') and recheck.get('targetStage')=='publish'
+    calls=[]
+    monkeypatch.setattr(wb,'_continuous_delivery_problem',lambda c,p:calls.append(p) or True)
+    with pytest.raises(Halt):
+        wb._continuous_prepare_handoff(cid)
+    # The new impact must get its own 2 attempts instead of failing immediately, and when exhausted must not hijack asset_design.
+    assert len(calls)==2 and all(p['impactId']==recheck['impactId'] for p in calls)
+    current=wb._continuous_record(cid)
+    assert current['state']=='failed' and not current['cursor'].get('nextRepair')
+
+
+def test_legacy_pending_recheck_next_repair_is_cleared_instead_of_rewriting_assets(tmp_path,monkeypatch):
+    env,case,cid=fixture(tmp_path);wb=env.wb
+    wb._continuous_cursor(cid,stage='asset_design',nextRepair=dict(stage='asset_design',method='guided',reason='待复核：09 提示词已采用新稿，须核对依赖内容'))
+    def unexpected(*args,**kwargs):pytest.fail('待复核不应派发给 07 素材改稿')
+    monkeypatch.setattr(wb,'_continuous_create',unexpected)
+    wb._expert_repair_step(cid)
+    assert wb._continuous_record(cid)['cursor'].get('nextRepair') is None

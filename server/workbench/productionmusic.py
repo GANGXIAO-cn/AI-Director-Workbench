@@ -325,6 +325,9 @@ def advance(queue, db):
 def prepare_handoff(queue, db, row):
     if queue._ended_in(db, row["delivery"]):
         return
+    from .videoimports import pending
+    if pending(db, row['delivery']):
+        return
     spec = json.loads(row["brief"])
     jobs = {
         r["segment"]: r["adopted"]

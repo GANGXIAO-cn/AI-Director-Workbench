@@ -19,7 +19,7 @@ class RetryablePlanError(ValueError):
     """The expert service could not finish this request yet."""
 
 
-def material(data, delivery):
+def material(data, delivery, legacy_index=False):
     with sqlite3.connect(
         (data / "workbench.sqlite").as_uri() + "?mode=ro", uri=True
     ) as db:
@@ -41,13 +41,17 @@ def material(data, delivery):
         return json.loads(path.read_bytes()) if path.suffix == ".json" else path.read_text()
 
     episode = read("episode.json")
+    packets = m.get("workbench", {}).get("shotReferencePackets", {})
+    if not legacy_index:
+        packets = episode.get("workbench", {}).get("shotReferencePackets", packets)
     assets = {a["id"]: a for a in episode["assets"]}
     slots = {}
     for s in episode["segments"]:
-        packet_path = m.get("workbench", {}).get("shotReferencePackets", {}).get(s["id"])
+        packet_path = packets.get(s["id"])
         packet = read(packet_path) if packet_path else {}
         observed = {r["asset_id"]: r.get("visual_review", {})
-                    for seg in packet.get("segments", []) for r in seg["references"]}
+                    for seg in packet.get("segments", []) if legacy_index or seg["id"] == s["id"]
+                    for r in seg["references"]}
         slots[s["id"]] = []
         for ref in sorted(s["references"], key=lambda r: r["upload_order"]):
             a = assets[ref["asset_id"]]
@@ -142,21 +146,76 @@ def checked_decisions(slots, context, decisions):
     return valid, errors
 
 
+def recover_plan_reply(data, req, attempt):
+    """A planning work directory belongs to one immutable delivery and is locked by plan()."""
+    from .mediarequests import next_attempt
+    from .videoreview import MediaSubmissionUnknown
+    from .executors.responses_api import decode_output, retrieve_background
+    from .local_credentials import LocalCredentials
+    from .providers import OPENAI_BASE, provider_key
+
+    number = next_attempt(req.workdir, req.purpose, base_attempt=attempt)
+    marker = req.workdir / f"api-dispatch-{number}.json"
+    if not marker.is_file():
+        # The process may stop after the API saved a completed answer but before
+        # plan() checkpointed its decisions. Only replay the exact logical request.
+        previous = req.workdir / f"api-dispatch-{number - 1}.json"
+        raw = req.workdir.parent / f"raw-response-{number - 1}.txt"
+        if previous.is_file() and raw.is_file():
+            saved = json.loads(previous.read_bytes())
+            if (saved.get("runId") == req.run_id and saved.get("state") == "returned"
+                    and saved.get("responseStatus") == "completed" and not saved.get("parseError")):
+                return decode_output(raw.read_text(), saved.get("reportedModel"))
+        return None
+    prior = json.loads(marker.read_bytes())
+    if prior.get("state") != "submitted":
+        return None
+    provider = prior.get("provider", "")
+    if not (prior.get("api") == "responses" and prior.get("background")
+            and prior.get("responseId") and provider.startswith("api:")):
+        raise MediaSubmissionUnknown("承接分析请求结果未知，保留原回执和已完成段；可按原流程恢复未完成的分析")
+    with sqlite3.connect((data / "workbench.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        config = db.execute("SELECT * FROM api_provider WHERE id=?", (provider[4:],)).fetchone()
+    if (not config or config["binding"] != prior.get("binding")
+            or config["base_url"].rstrip("/") != OPENAI_BASE):
+        raise MediaSubmissionUnknown("承接分析原连接不可用，原任务已保留")
+    key = provider_key(dict(config), LocalCredentials(data)) if config["auth"] == "bearer" else None
+    if config["auth"] == "bearer" and not key:
+        raise MediaSubmissionUnknown("承接分析原连接缺少凭证，原任务已保留")
+    result = retrieve_background(replace(req, attempt=number), prior, key)
+    if result.ok:
+        return result
+    if result.error_class == "pending":
+        raise RetryablePlanError(result.diagnostic)
+    if result.error_class == "submission_unknown":
+        raise MediaSubmissionUnknown(result.diagnostic)
+    raise ValueError(result.diagnostic)
+
+
 def plan(data: Path, delivery, folder):
-    slots, read = material(data, delivery)
     receipt = folder / "continuity-plan.json"
+    partial = folder / "continuity-plan-partial.json"
+    work = folder / "planning" / "work"
+    index_marker = work.parent / "episode-reference-index.v1"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "planning.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # Old requests and partial decisions were keyed on the outer manifest's index.
+        # Pin the input format before the first dispatch, including across a restart.
+        legacy_index = not index_marker.exists() and (
+            receipt.is_file() or partial.is_file() or work.is_dir()
+        )
+        slots, read = material(data, delivery, legacy_index)
         if receipt.is_file():
             saved = json.loads(receipt.read_bytes())
             # A delivery is immutable. Recovery must reuse its decision, including
             # legacy plans, even when the algorithm or selected model has changed.
             return validate_plan(slots, saved["dependencies"])
-        executor, slot, connection, _ = episode_expert(data, delivery)
-        context, stamp = plan_context(slots, read, slot)
+        context, stamp = plan_context(slots, read, None)
         schema = decision_schema()
-        work = folder / "planning" / "work"
+        if not legacy_index and not index_marker.exists():
+            write_atomic(index_marker, b"episode.json\n")
         work.mkdir(parents=True, exist_ok=True)
         req = ExecRequest(
             "video-plan-" + stamp[:16],
@@ -175,30 +234,37 @@ def plan(data: Path, delivery, folder):
             schema,
             "ephemeral",
             work,
-            slot.get("model"),
-            slot.get("effort"),
-            connection=connection,
         )
         retained = {}
-        partial = folder / "continuity-plan-partial.json"
         if partial.is_file():
             previous = json.loads(partial.read_bytes())
             if previous.get("hash") == stamp:
                 retained, _ = checked_decisions(slots, context, previous.get("decisions", []))
+        from .mediarequests import run_call
+        from .videoreview import MediaCallError, MediaSubmissionUnknown
         for attempt in (1, 2):
+            if len(retained) == len(slots):
+                break
             if retained:
                 req = replace(req, run_id="video-plan-" + sha256_bytes(canonical([stamp, retained]))[:16],
                     prompt=req.prompt + "\n以下各段决定已保存，原样沿用；只补齐其余段，不得改写已完成段："
                     + json.dumps(list(retained.values()), ensure_ascii=False))
-            executor, slot, connection, _ = episode_expert(data, delivery)
-            req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), connection
-            req.attempt = attempt
-            answer = executor.start(req)
-            if not answer.ok:
-                message = "承接分析失败：" + str(answer.diagnostic)[:300]
-                if answer.error_class in ("network", "empty_response", "timeout", "quota"):
-                    raise RetryablePlanError(message)
-                raise ValueError(message)
+            answer = recover_plan_reply(data, req, attempt)
+            if answer is None:
+                executor, slot, connection, _ = episode_expert(data, delivery)
+                req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), connection
+                try:
+                    answer, _ = run_call(
+                        executor, req, base_attempt=attempt, error_prefix="承接分析失败：",
+                        unknown_message="承接分析请求结果未知，已停止自动重试；手动恢复可重新提交未完成承接分析，保留已完成分段决定",
+                        retryable_classes=("network", "empty_response", "timeout", "quota"),
+                    )
+                except MediaSubmissionUnknown:
+                    answer = recover_plan_reply(data, req, attempt)
+                    if answer is None:
+                        raise
+                except MediaCallError as exc:
+                    raise RetryablePlanError(str(exc)) from exc
             try:
                 validate(answer.structured, dict(type="object", required=["decisions"],
                     additionalProperties=False, properties=dict(decisions={"type": "array"})))
@@ -213,8 +279,6 @@ def plan(data: Path, delivery, folder):
                 write_atomic(partial, canonical(dict(hash=stamp, decisions=list(retained.values()))))
                 if errors:
                     raise ValueError("；".join(errors))
-                deps = [dict(d, target=s, required=True) for s in slots for d in retained[s]["dependencies"]]
-                validate_plan(slots, deps)
                 break
             except (ValidationError, ValueError) as exc:
                 reason = exc.message if isinstance(exc, ValidationError) else str(exc)
@@ -223,6 +287,8 @@ def plan(data: Path, delivery, folder):
                 req = replace(req, attempt=2, run_id=req.run_id+"-repair", prompt=req.prompt
                               + "\n请保留有效承接，仅修正以下校验问题。连续追加允许一次占用多个相邻空位。\n"
                               + reason + "\n原方案：" + json.dumps(answer.structured, ensure_ascii=False))
+        deps = [dict(d, target=s, required=True) for s in slots for d in retained[s]["dependencies"]]
+        validate_plan(slots, deps)
         write_atomic(receipt, canonical(dict(version=PLAN_VERSION, hash=stamp, dependencies=deps,
                                             decisions=[retained[s] for s in slots])))
         return deps

@@ -85,6 +85,9 @@ def messages(queue, delivery, stage, status):
     else:
         for job in status["jobs"]:
             segment = job["segment"]
+            for clip in job.get('imports', []):
+                add(segment + '/' + clip['id'], clip['createdAt'], '导演', segment + ' · 导入自备视频',
+                    clip['filename'] + '；由导演直接采用，未经过 AI 审片，旧版本保留。')
             revisions = queue.directory(delivery, segment, 0).parent / "prompt-revisions"
             for path in revisions.glob("*/edits.json"):
                 saved, at = receipt(path)

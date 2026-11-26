@@ -223,7 +223,9 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         else:
             self._continuous_create(cid,'plan','只简化 '+segment+' 段动作与结构，其他段及镜头保持不变。'+answer['reason']+'\n问题原文：'+dumps(issues),base=base,plan_segments=[segment])
             candidate=self._continuous_art(eid,'plan')['versions'][-1];changed=candidate['content']
-            if [s for s in changed['shots'] if s['segment']!=segment]!=[s for s in plan['shots'] if s['segment']!=segment] or [s for s in changed['segments'] if s['id']!=segment]!=[s for s in plan['segments'] if s['id']!=segment]:
+            old_units=timeline.ordered_segment_units(plan)
+            new_units=timeline.ordered_segment_units(changed)
+            if any(new_units.get(k)!=old_units.get(k) for k in (old_units.keys()|new_units.keys())-{segment}):
                 self._continuous_problem(cid,'结构修订改变了未受影响段，需保留原段后重试')
             plan_vid=candidate['id']
         self._continuous_adopt(cid,'plan',plan_vid)

@@ -10,6 +10,13 @@ DEFAULTS = dict(title_prefix="", title_max_chars=100, body_fixed_lines=[], fixed
                 max_extra_tags=10, forbidden_chars=[], additional_fields=[])
 
 
+def check_tiktok_copy(title, body, tags):
+    """Check explicit off-platform addresses/CTAs; product truth is judged by the existing reviewers."""
+    text = "\n".join([title, body, *tags])
+    if re.search(r"https?://|www\.|\b(?:link in bio|puggyroom\.com|puggy\.room)\b", text, re.I):
+        raise Rejected("TikTok Shop 文案不能包含站外链接或 link in bio 引导")
+
+
 def settings(raw):
     if raw is None:
         return DEFAULTS.copy()

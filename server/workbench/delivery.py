@@ -10,7 +10,7 @@ import hashlib
 import tempfile
 import zipfile
 
-from . import finecut, h3export, readable, shotrefs, imagechoices, publishing, stages, timeline, rhythm, deliverypage, promptreceipt, acting
+from . import finecut, h3export, readable, shotrefs, imagechoices, referenceops, publishing, stages, timeline, rhythm, deliverypage, promptreceipt, acting
 from .db import connect, dumps, new_id, transaction
 from .methodpack import load_config
 from .images import image_size
@@ -87,12 +87,14 @@ class DeliveryMixin:
     def _effective_publish_settings(self, project_id, custom):
         with connect(self.db_path) as db:
             project = row(db, "SELECT config_id,production FROM project WHERE id=?", project_id)
-        prod = json.loads(project["production"])
+        prod = {**load_config(project["config_id"]).get("production", {}), **json.loads(project["production"])}
         default_format = prod.get("publishCopyFormat")
         if default_format is None and project["config_id"] == "puggy":
             default_format = load_config("puggy")["production"].get("publishCopyFormat")
         if custom is not None and not isinstance(custom, dict):
             raise Rejected("发布设置须为对象")
+        if prod.get("publishDefaults") is not None:
+            return publishing.settings({**prod["publishDefaults"], **(custom or {})})
         if custom is not None:
             merged = {"copy_format": default_format, **custom}
             if merged["copy_format"] != "instrumental_v1" or "hook_emoji" in merged:
@@ -204,6 +206,9 @@ class DeliveryMixin:
         platforms = dict(youtube=dict(title=title, description=platform_description),
                          facebook=dict(title=title, description=platform_description),
                          instagram=dict(caption=checked["instagram_caption"] if checked else f"{title}\n{fields['body']}\n{hashtags}"))
+        if cfg.get("platform") == "tiktok_shop":
+            publishing.check_tiktok_copy(title, fields["body"], tags)
+            platforms = dict(tiktok=dict(title=title, description=platform_description))
         english_title = title[len(prefix):] if title.startswith(prefix) else title
         if strict and (not re.search("[A-Za-z]", english_title) or re.search("[\u3400-\u9fff]", english_title)):
             raise Rejected("本集须有英文视频标题")
@@ -294,10 +299,17 @@ class DeliveryMixin:
             spec = json.loads(row(db, "SELECT spec FROM kickoff WHERE episode_id=?", episode_id)["spec"])
             required = imagechoices.requirements(db, episode_id)
             pending = [dict(r) for r in db.execute("SELECT * FROM impact WHERE episode_id=? AND state='pending'", (episode_id,))]
+            for item in pending:
+                if item['kind']=='local_revision':
+                    owner,kind,key=item['target_ref'].split(':',2)
+                    if scope=='full' or (kind=='segment' and key in (segments or [])):
+                        problems.append(dict(stage=owner,kind='local_revision',localImpact=item['id'],
+                                             segment=key if kind=='segment' else None,file=None,problem=item['reason']))
             if scope == "full":
                 for item in pending:
                     if item["kind"] in ("workflow_change","decision_change","supplement_change","palette_change"):
-                        problems.append(dict(stage="recheck", segment=None, file=None, problem="待复核：" + item["reason"]))
+                        target_stage = item["target_ref"][9:] if str(item.get("target_ref") or "").startswith("workflow:") else None
+                        problems.append(dict(stage="recheck", targetStage=target_stage, impactId=item["id"], segment=None, file=None, problem="待复核：" + item["reason"]))
         if _checked is not None:
             _checked.add("稿件与待复核的修改")
         lay = timeline.layout(plan)
@@ -344,6 +356,13 @@ class DeliveryMixin:
             scoped = {s["id"]:pr["segments"][s["id"]] for s in segs if s["id"] in pr.get("segments",{})}
             for error in self._prompt_reference_errors(db, episode_id, scoped):
                 problems.append(dict(stage="prompts", segment=None, file=None, problem=error))
+            grid_drifts = [
+                d
+                for d in referenceops.plan_reference_drifts(
+                    db, episode_id, None, plan, segment_ids={s["id"] for s in segs}
+                )
+                if d.get("kind") == "grid_cell_binding"
+            ]
         image_usage = {}
         decoded_images = {}
         order=[s['id'] for s in sorted(plan.get('segments',[]),key=lambda s:s['order'])]
@@ -376,7 +395,7 @@ class DeliveryMixin:
                 t = imp["target_ref"]
                 affected=joints.get(t,[])
                 if t == f"prompts:{seg['id']}" or seg['id'] in affected:
-                    problems.append(dict(stage="recheck", segment=seg["id"], affectedSegments=affected or [seg['id']], file=None, problem=f"待复核：{imp['reason']}"))
+                    problems.append(dict(stage="recheck", targetStage="prompts", impactId=imp["id"], segment=seg["id"], affectedSegments=affected or [seg['id']], file=None, problem=f"待复核：{imp['reason']}"))
         if spec.get("aspectRatio") not in RATIOS:
             problems.append(dict(stage="spec", segment=None, file=None, problem="画幅不在 H3 支持范围"))
         rhythm_result = None
@@ -392,6 +411,11 @@ class DeliveryMixin:
                                          + (reason or "对应镜头须绑定商品参考，并随该段交付")))
         frozen, choice_problems = imagechoices.check_scope(required, plan, scope, [s["id"] for s in segs], image_usage)
         problems.extend(choice_problems)
+        for d in grid_drifts:
+            problems.append(dict(stage="assets", kind="grid_binding_drift",
+                                 affectedSegments=[d["segment"]] if d.get("segment") else [],
+                                 segment=d.get("segment"), file=d.get("name"),
+                                 shotIds=[d["shotId"]], problem=d["reason"]))
         for rule in frozen:
             if rule["sha256"] in image_usage:
                 continue

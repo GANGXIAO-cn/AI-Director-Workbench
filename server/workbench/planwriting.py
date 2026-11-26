@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import acting, contracts, prompts, shooting, shotrefs, timeline
+from . import acting, contracts, formatrepair, prompts, shooting, shotrefs, timeline
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .replyformat import bind_writing_reply, document_to_internal
@@ -22,12 +22,9 @@ def shooting_segments(script: dict | None) -> list[dict]:
     raw = script.get("shootingSegments")
     if not isinstance(raw, list) or not raw or any(not isinstance(s, dict) for s in raw):
         return []
-    ordered = [
-        item for _, item in sorted(
-            enumerate(raw),
-            key=lambda pair: (pair[1].get("order", pair[0]) if isinstance(pair[1].get("order"), (int, float)) else pair[0], pair[0]),
-        )
-    ]
+    # The adopted array is the script's sequence. `order` may restart within
+    # each scene and therefore cannot be used as a global sorting key.
+    ordered = list(raw)
     ids = [s.get("id") for s in ordered]
     if any(not isinstance(sid, str) or not sid.strip() for sid in ids) or len(set(ids)) != len(ids):
         return []
@@ -757,6 +754,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
         remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required else None
 
         repair_error = None
+        repair_format_only = False
         per_seg_result = None
         batch_meta: dict = {}
         for attempt in (1, 2):
@@ -795,8 +793,25 @@ def write_plan_segments(wb, run, task, manifest, entries):
 
             prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
             repair = manifest.get("segmentRepair", {})
+            cross_run_format_only = (
+                repair.get("segment") == batch_label
+                and bool(repair.get("formatOnly"))
+                and formatrepair.can_repair_format_only(
+                    repair.get("previousResponse"),
+                    failure_origin="envelope",
+                    kind="draft",
+                    stage="plan",
+                    batch_specs=unsaved_batch,
+                    writable=WRITABLE["plan"],
+                )
+            )
             if repair.get("segment") == batch_label:
-                prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+                if attempt == 1 and cross_run_format_only:
+                    prompt = formatrepair.build_format_only_prompt(
+                        trailer, repair.get("previousResponse"), [repair["error"]]
+                    )
+                elif not cross_run_format_only:
+                    prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
 
             work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
             work.mkdir(parents=True, exist_ok=True)
@@ -806,14 +821,24 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 int(wb.get_setting("executor_timeout", 600)), [], manifest.get("executorConnection", {}),
             )
             if repair_error is not None:
-                request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
+                if repair_format_only:
+                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error])
+                else:
+                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             request.attempt = attempt
+            from .usageaccounting import record_dispatch_breakdown
+            record_dispatch_breakdown(
+                work, f"{batch_label}-a{attempt}", scoped,
+                prompt=request.prompt, images=request.images,
+                is_format_repair=bool(repair_error is not None or repair.get("segment") == batch_label),
+            )
             outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(
                     rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
                     reason=outcome.error_class, diagnostic=f"{batch_label}：{outcome.diagnostic}", outcome=outcome,
                 )
+            failure_stage = "schema" if not outcome.ok else "envelope"
             try:
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
@@ -830,6 +855,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     if key not in WRITABLE["plan"] or key in fields or c["targetId"] != task["artifact_id"]:
                         raise ValueError("稿件字段或目标不符")
                     fields[key] = normalize("plan", key, c["value"])
+                failure_stage = "content"
                 per_seg_result, batch_meta = normalize_and_validate_batch(
                     fields, unsaved_batch, silent_roles, report_version_id=report_version_id,
                 )
@@ -840,14 +866,23 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     raw = work.parent / f"raw-response-{attempt}.txt"
                     if raw.is_file():
                         previous = raw.read_text(encoding="utf-8")
+                format_ok = formatrepair.can_repair_format_only(
+                    previous,
+                    failure_origin=failure_stage,
+                    kind="draft",
+                    stage="plan",
+                    batch_specs=unsaved_batch,
+                    writable=WRITABLE["plan"],
+                )
                 if attempt == 2:
-                    receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous)
+                    receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(
                         rid, "failed", reason="分段分镜校验失败",
                         diagnostic=f"{batch_label}：{exc}", outcome=outcome,
                     )
                 repair_error = str(exc)
+                repair_format_only = format_ok
 
         # Persist each validated segment immediately for checkpoint/resume.
         with transaction(wb.db_path) as db:

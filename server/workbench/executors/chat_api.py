@@ -195,7 +195,8 @@ class ChatAPIExecutor(Executor):
             headers["Authorization"] = "Bearer " + key
         receipt = dict(provider=self.name, model=request.model, binding=config["binding"],
                        state="submitted", clientRequestId=client_request_id, streaming=False,
-                       startedAt=time(), effort=request.effort)
+                       startedAt=time(), effort=request.effort,
+                       purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
         write_atomic(marker, canonical(receipt))
         started = monotonic()
         read_phase = "response_headers"

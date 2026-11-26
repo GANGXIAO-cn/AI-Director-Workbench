@@ -409,7 +409,7 @@ class ResourcesMixin:
             card=self.palette_detail(cid)
             custom = self._palette_location(cid) == self.store.root/"director-palettes"
             frozen = dict(id=cid, name=card["name"], source=card["root"], sourceBundle=card["sourceBundle"],
-                          fileHashes=card["fileHashes"], snapshotVersion=2, **snapshot_inputs(card, custom))
+                          fileHashes=card["fileHashes"], snapshotVersion=3, **snapshot_inputs(card, custom))
             frozen["sha256"] = sha256(dumps(frozen).encode()).hexdigest()
             chosen.append(frozen)
         return chosen

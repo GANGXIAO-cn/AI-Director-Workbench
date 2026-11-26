@@ -27,10 +27,30 @@ def model_entries(entries):
     Never parse or rewrite prose. Instructions mentioning the fields are handled
     by the explicit ownership contract, not by keyword-based semantic decisions.
     """
+    assigned_notes = None
+    for entry in entries:
+        if entry.get('role') == 'production_note_assignments' and isinstance(entry.get('text'), str):
+            try:
+                parsed = json.loads(entry['text'])
+            except ValueError:
+                pass
+            else:
+                if isinstance(parsed, dict) and isinstance(parsed.get('notes'), list):
+                    assigned_notes = handoff_value(parsed['notes'])
+                    break
     result = []
     relevant = False
     for entry in entries:
         text = entry.get('text')
+        if entry.get('role') == 'production_notes' and assigned_notes is not None and isinstance(text, str):
+            try:
+                raw_notes = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                if isinstance(raw_notes, list) and handoff_value(raw_notes) == assigned_notes:
+                    relevant = True
+                    continue
         if isinstance(text, str) and any(k in text for k in ('productionNoteResponses', 'reportVersionId')):
             relevant = True
             try:
@@ -72,10 +92,19 @@ def context(db,eid):
         value=db.execute('SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id WHERE a.episode_id=? AND a.stage=?',(eid,stage)).fetchone()
         stages[stage]=json.loads(value[0]) if value else {}
     equivalent=[]
+    per_note={n['id']:[] for n in notes}
     if report:
-        equivalent=[r['id'] for r in db.execute('SELECT id,content FROM version WHERE artifact_id=(SELECT artifact_id FROM version WHERE id=?)',(report['id'],))
-                    if handoff_value(json.loads(r['content']).get('productionNotes',[]))==handoff_value(notes)]
-    return dict(reportVersionId=report['id'] if report else None,reportVersionIds=equivalent,notes=notes,stages=stages)
+        current={n['id']:handoff_value(n) for n in notes}
+        for r in db.execute('SELECT id,content FROM version WHERE artifact_id=(SELECT artifact_id FROM version WHERE id=?)',(report['id'],)):
+            prior=handoff_value(json.loads(r['content']).get('productionNotes',[]))
+            if prior==handoff_value(notes):
+                equivalent.append(r['id'])
+            for note in prior if isinstance(prior,list) else ():
+                if isinstance(note,dict) and note.get('id') in current and current[note['id']]==note:
+                    per_note[note['id']].append(r['id'])
+    return dict(reportVersionId=report['id'] if report else None,reportVersionIds=equivalent,
+                equivalentNoteReports=per_note,notes=notes,stages=stages)
+
 
 
 def identifiers(stage,content):
@@ -105,13 +134,13 @@ def merge_segment_responses(responses):
         if not isinstance(item, dict) or item.get("status") != "applied":
             merged.append(item)
             continue
-        key = tuple(item.get(k) for k in ("id", "reportVersionId", "owner", "status"))
+        key = (item.get("id"), item.get("owner"), item.get("status"), item.get("reportVersionId") or "")
         try:
             locations = normalize_where_ids(item)
         except ValueError:
             merged.append(item)
             continue
-        if not all(isinstance(k, str) for k in key):
+        if not all(isinstance(k, str) and k for k in key[:3]):
             merged.append(item)
             continue
         if key not in groups:
@@ -131,6 +160,8 @@ def merge_segment_responses(responses):
 def coverage_status(stage,content,basis,coverage=False):
     notes={n['id']:n for n in basis['notes']};report=basis['reportVersionId']
     reports=set(basis.get('reportVersionIds',[report]))
+    def current_source(item):
+        return item.get('reportVersionId') in basis.get('equivalentNoteReports',{}).get(item.get('id'),reports)
     owners={key:'asset_design' for key in notes};applied=set();problems=[]
     def error(key,code,text):problems.append(dict(id=key,code=code,message=text))
     def locations(item,source_stage,source):
@@ -142,8 +173,11 @@ def coverage_status(stage,content,basis,coverage=False):
     for prior in STAGES[:STAGES.index(stage)]:
         source=basis['stages'].get(prior,{})
         for item in source.get('productionNoteResponses',[]):
-            if not isinstance(item,dict) or item.get('reportVersionId') not in reports or item.get('id') not in notes:continue
-            key=item['id'];owners[key]='plan' if item.get('owner')=='acting' else item.get('owner')
+            if not isinstance(item,dict) or not current_source(item) or item.get('id') not in notes:continue
+            key=item['id']
+            if prior!='asset_design' and (key in applied or owners[key]!=prior):
+                continue
+            owners[key]='plan' if item.get('owner')=='acting' else item.get('owner')
             if item.get('status')=='applied' and item.get('owner')==prior:
                 try:locations(item,prior,source)
                 except ValueError:continue
@@ -157,7 +191,7 @@ def coverage_status(stage,content,basis,coverage=False):
         if not isinstance(item,dict):error(None,'response_type','制作提醒回应须为对象');continue
         key=item.get('id');owner=item.get('owner');status=item.get('status')
         if owner=='acting' and stage!='acting':owner='plan'
-        if key not in notes or item.get('reportVersionId') not in reports:
+        if key not in notes or not current_source(item):
             error(key,'source','制作提醒回应须引用当前06采用报告中的编号');continue
         if key in seen:error(key,'duplicate','制作提醒 '+key+' 回应重复')
         seen.add(key)

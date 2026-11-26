@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 from .topicruntime import read_runtime
-from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments
+from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
 from .executors.base import ExecRequest, supports_images
 from .executors.cli import antigravity_quota_notice, redact
@@ -18,7 +18,7 @@ from .freechat import FreeChatMixin
 from .episodecontact import EpisodeContactMixin
 from .custommethods import CustomMethodsMixin, pin_at_kickoff
 from .finecut import group_records
-from .methodpack import load_config, load_pack, method_entries
+from .methodpack import dedupe_method_entries, load_config, load_pack, method_entries
 from .storage import Store, canonical, sha256_bytes
 from .replyformat import bind_review_reply, bind_writing_reply, document_to_internal
 from .stages import DOCUMENT_STAGES, NEXT, WRITABLE, check_content, normalize, render as render_stage
@@ -44,7 +44,7 @@ INPUT_GROUPS = (
     ("episode", "开工时定的", {"kickoff", "project_settings", "intent", "episode_spec", "characterStandard", "soundStandard", "promptStandard"}),
     ("decisions", "导演决定", {"director_decisions", "step_requirements", "request", "conversation"}),
     ("upstream", "上游采用稿", {"script_scene_source", "workflow_skip", "production_supplements"}),
-    ("assets", "素材与角色", {"cast_bindings", "episode_assets", "image", "reference_order", "required_images", "product_placement"}),
+    ("assets", "素材与角色", {"cast_bindings", "episode_assets", "image", "catalog_image", "reference_order", "required_images", "product_placement"}),
     ("style", "色卡与参考", {"visual_reference", "citation", "bookmarks", "reference_pack", "adaptation_source"}),
     ("method", "方法", {"method", "project_method", "stage_contract", "cooperation"}),
     ("other", "其他", set()),
@@ -147,6 +147,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         directory = self.store.run_dir(run["id"])
         if unresolved_dispatch(directory):
             return "submission_unknown", UNKNOWN_REPLY
+        if (directory/"local-reply.json").is_file():
+            return "已收到回包，入库完成前服务中断", None
         output = directory / "result.json"
         if not output.is_file():
             return reason, None
@@ -215,8 +217,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                "source_ref,user_reason) VALUES(?,?,?,?,?,?,?,?,?)",
                                (new_id(), pid, revision, s["key"], s["category"], s["strength"], s["content"],
                                 s.get("sourceRef", ""), s.get("userReason", "")))
+                if config.get("autoSyncMethods"):
+                    self._sync_configured_methods(db, pid, config)
                 return dict(projectId=pid)
             return self._command(db, command_id, "create_project", payload, run)
+
+    def apply_project_profile(self, project_id, config_id, episode_id=None, command_id=None):
+        from .projectprofiles import apply
+        return apply(self, project_id, config_id, episode_id, command_id)
+
+    def repair_plan_order(self, episode_id, version_id, command_id):
+        from .shooting import repair_plan_order
+        return repair_plan_order(self, episode_id, version_id, command_id)
 
     def _settings(self, db, project_id, revision=None):
         if revision is None:
@@ -734,7 +746,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 skip = db.execute("SELECT reason FROM optional_stage_choice WHERE episode_id=? AND stage=?", (task["episode_id"], stage)).fetchone()
                 if skip and skip[0]:
                     entries.append(dict(role="workflow_skip", name=stage, text=skip[0]))
-        return entries
+        return dedupe_method_entries(entries)
 
     def _require_workflow_inputs(self, db, episode_id, stage):
         if stage=="asset_design":
@@ -774,8 +786,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ tasks, threads, runs
     def create_task(self, episode_id, stage, goal, auto_revise=False, executor=None, command_id=None, selection=None,
-                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None):
+                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None):
         payload = dict(episode_id=episode_id, stage=stage, goal=goal, auto=auto_revise, ex=executor, sel=selection)
+        if local_edit is not None:
+            if not base_version_id or stage not in ('asset_design','plan') or discussion_only or rebuild:
+                raise Rejected('局部修订需要本阶段的直接底稿')
+            payload['localEdit'] = local_edit
         if prompt_segments is not None:
             if stage != "prompts" or not base_version_id or not prompt_segments:
                 raise Rejected("提示词局部修订需要基版和具体段号")
@@ -883,10 +899,27 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         extra_header = {"promptNotesOnly": True}
                     elif plan_segments:
                         extra_header = {"planSegments": payload["planSegments"]}
+                    if local_edit is not None:
+                        extra_header = dict(extra_header or {}, localEdit=local_edit)
                     if repair_decision:
                         extra_header = dict(extra_header or {}, repairDecision=repair_decision)
+                        if stage == "stress":
+                            order = db.execute("SELECT detail FROM ai_decision WHERE id=? AND ref=? AND stage='stress'",
+                                               (repair_decision, base)).fetchone()
+                            if order:
+                                fields = json.loads(order["detail"]).get("reportFields")
+                                if fields:
+                                    extra_header["reportFields"] = fields
+                        if stage in ('asset_design','plan'):
+                            order = db.execute("SELECT detail FROM ai_decision WHERE id=? AND ref=? AND stage=?",
+                                               (repair_decision,base,stage)).fetchone()
+                            if order and (scope := json.loads(order[0]).get('localEdit')):
+                                extra_header['localEdit'] = scope
                     run_id = self._queue_run(db, tid, "revise" if base else "create", base, goal, selection,
                                              message_entries=extra, workspace_revision=workspace_revision, discussion_only=discussion_only, auto_dialogue=auto_dialogue, discussion_id=discussion_id, bounded_judgment=bounded_judgment, extra_header=extra_header)
+                if continuous_report:
+                    from .stressrouting import register_dispatch
+                    register_dispatch(db, continuous_report, episode_id, run_id)
                 if trial_turn_id:
                     art = _row(db,"SELECT * FROM artifact WHERE id=?",aid)
                     if self._edit_state(db,art,self._cooperation_mode(db,episode_id)) == "protected":
@@ -1104,6 +1137,37 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         entries.append(image_attachment(asset["name"]+"-"+image_id, self.store.read_blob(asset["sha256"])))
                 if not supports_images(self.executors[provider], model):
                     entries.append(dict(role="judgment_instruction", name="图片输入", text="本次仅提供参考用途与既有观察，未读原图。"))
+            materials=bounded_judgment['materials']
+            if isinstance(materials,dict) and materials.get('catalogImageCodes'):
+                if supports_images(self.executors[provider],model):
+                    entries.extend(localrevision.catalog_images(self,db,task,materials['catalogImageCodes']))
+                else:
+                    entries.append(dict(role='judgment_instruction',name='目录原图',text='本次仅提供目录资料，未读商品原图。'))
+        elif (extra_header or {}).get('localEdit'):
+            scope = extra_header['localEdit']
+            base = self._version_of(db,base_version_id,task['artifact_id'])
+            data, _ = localrevision.material(self,db,task,scope,json.loads(base['content']))
+            adopted = _row(db,'SELECT adopted_version_id FROM artifact WHERE id=?',task['artifact_id'])
+            extra_header = dict(extra_header,localBasis=localrevision.digest(data),
+                                localHead=self._latest_version(db,task['artifact_id']),localAdopted=adopted['adopted_version_id'])
+            if adopted['adopted_version_id'] and adopted['adopted_version_id'] not in self._ancestors(db,base_version_id):
+                raise Conflict('局部修订底稿未包含当前采用稿，须按当前稿核对')
+            entries = [dict(role='local_material',name='局部修订依据',text=dumps(data)),
+                       dict(role='request',name='本轮修改',text=request)]
+            if scope['field'] == 'assets':
+                entries.append(dict(role='stage_contract',name='素材卡要求',text=prompts.STAGE_CONTRACT['asset_design']))
+                if supports_images(self.executors[provider],model):
+                    from .images import image_attachment
+                    for vid in data['imageIds']:
+                        image = self.asset_version(vid,db)
+                        entries.append(image_attachment(image['name']+'-'+vid,self.store.read_blob(image['sha256'])))
+                    entries.extend(localrevision.catalog_images(self,db,task,data.get('catalogImageCodes',[])))
+                elif data['imageIds'] or data['products']:
+                    entries.append(dict(role='stage_contract',name='图片输入',text='本次只有已登记的图像依据和用途，不能把未看到的画面写成观察。'))
+            else:
+                entries.append(dict(role='stage_contract',name='制作提醒登记',text=localrevision.pn.CONTRACT))
+                if data['imageIds'] or data['products']:
+                    entries.append(dict(role='stage_contract',name='图片输入',text='本次只修订制作提醒登记，提供已登记的图像依据与观察文本，不附带原图；不得把未看到的画面写成新观察。'))
         elif (extra_header or {}).get("promptNotesOnly") and not extra_header.get("promptSegments"):
             # Notes-only edits can proceed even if a new storyboard is being assembled.
             base = self._version_of(db, base_version_id, task["artifact_id"])
@@ -1142,6 +1206,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             entries.append(dict(role="cooperation", name="本集合作方式",
                                 text=COOPERATION[mode] + " 新稿另存，由导演采用。"))
         entries.extend(message_entries)
+        entries = dedupe_method_entries(entries)
         header = dict(schemaVersion=1, purpose=purpose, projectId=task["project_id"], episodeId=task["episode_id"],
                       taskId=task_id, artifactId=task["artifact_id"], stage=task["stage"], provider=provider, executorConnection=connection,
                       requestedModel=model, requestedEffort=effort, methodPack=dict(id=pack["id"], files={e["name"]: e["methodSource"] for e in entries if "methodSource" in e}),
@@ -1214,6 +1279,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             header = dict(header, sessionMode="ephemeral")
         if header["sessionMode"] == "ephemeral":
             header = dict(header, isolationLevel=self._isolation_status(provider))
+        if header.get("stage") in ("plan", "prompts"):
+            from .usageaccounting import input_material_breakdown
+            header = dict(header, materialBreakdown=input_material_breakdown(entries))
         run_id = new_id()
         fingerprint, rel = self.store.freeze(run_id, header, entries)
         db.execute("INSERT INTO run(id,task_id,purpose,counted_round,provider,requested_model,requested_effort,"
@@ -1271,6 +1339,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if run_id not in retryable_attempts(attempts, include_unknown=bool(resubmission)):
                     raise Conflict("本次请求已有后续执行，请刷新后查看最新结果")
                 header, entries = self._snapshot_parts(old)
+                if header.get('localEdit') and localrevision.recover_reply(self,db,old):
+                    # Resume ingestion under the original identity. The saved raw reply is
+                    # decoded and validated again, even if result.json was partly written.
+                    if old['reason'] == '局部修订依据已变化':
+                        raise Conflict('原回复的依据已变化，请从当前稿继续')
+                    db.execute("UPDATE run SET status='queued',ended_at=NULL,reason=NULL WHERE id=?",(run_id,))
+                    db.execute("UPDATE task SET state='queued' WHERE id=?",(old['task_id'],))
+                    return dict(runId=run_id)
                 if resubmission:
                     header['unknownResubmission'] = dict(resubmission, confirmedAt=self.clock())
                 if old["purpose"]=="review" and header["stage"]=="prompts":
@@ -1289,11 +1365,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     elif command_id and ":segment-repair:" in command_id:
                         header["segmentRepair"]["role"] = "review" if old["purpose"] == "review" else "create"
                 format_retry = bool(command_id and ":format-switch:" in command_id)
-                if not format_retry and not segmented and header.get('methodPack',{}).get('id')==workflow.METHOD_REF and ((old['purpose'] in ('create','revise','parallel') and header.get('stage') in ('asset_design','acting','plan','prompts')) or old['purpose'] in ('cold_read','comparison')) and not header.get('contextProfile')=='bounded_judgment':
+                if not format_retry and not segmented and not header.get('localEdit') and header.get('methodPack',{}).get('id')==workflow.METHOD_REF and ((old['purpose'] in ('create','revise','parallel') and header.get('stage') in ('asset_design','acting','plan','prompts')) or old['purpose'] in ('cold_read','comparison')) and not header.get('contextProfile')=='bounded_judgment':
                     # A retry is a new frozen run, never edit the old receipt.
                     pack,profile=self._episode_method(db,header['episodeId'])
                     stage=old['purpose'] if old['purpose'] in ('cold_read','comparison') else header['stage']
-                    entries=method_entries(pack,stage,None if stage=='cold_read' else profile)+[e for e in entries if e.get('role') not in ('method','project_method')]
+                    entries=dedupe_method_entries(method_entries(pack,stage,None if stage=='cold_read' else profile)+[e for e in entries if e.get('role') not in ('method','project_method')])
                     header['methodPack']=dict(id=pack['id'],files={e['name']:e['methodSource'] for e in entries if 'methodSource' in e})
                     header['methodRefresh']=dict(sourceRunId=run_id,policy='stage-responsibility-r3')
                 if old["purpose"] in ("cold_read","comparison"):
@@ -1303,20 +1379,89 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if header.get("storyComparisonSource") and not db.execute(
                         "SELECT 1 FROM story_candidate WHERE run_id=?", (run_id,)).fetchone():
                     raise Conflict("这份候选稿已经发起重试")
+                task = _row(db, "SELECT * FROM task WHERE id=?", old["task_id"])
                 if format_retry and not segmented:
                     directory = self.store.run_dir(run_id)
                     # An unparsable response has no failed-result.json. Keep the actual reply.
-                    previous = next((path.read_text(encoding='utf-8') for name in
-                                     ('raw-response-2.txt', 'raw-response-1.txt', 'failed-result.json')
-                                     if (path := directory / name).is_file() and path.stat().st_size), None)
+                    previous = None
+                    source_name = None
+                    for name in ('raw-response-2.txt', 'raw-response-1.txt', 'failed-result.json'):
+                        path = directory / name
+                        if path.is_file() and path.stat().st_size:
+                            previous = path.read_text(encoding='utf-8')
+                            source_name = name
+                            break
+                    header.pop("formatRepairOnly", None)
+                    header.pop("coldRetelling", None)
                     if previous is not None:
-                        if (old["purpose"] == "revise" and header["stage"] == "prompts" and not header.get("promptRevisionIndex")
-                                and not header.get("promptSegments") and not header.get("contextProfile") and not header.get("stageDialogue")):
+                        is_legacy_prompt = (
+                            old["purpose"] == "revise" and header["stage"] == "prompts" and not header.get("promptRevisionIndex")
+                            and not header.get("promptSegments") and not header.get("contextProfile") and not header.get("stageDialogue")
+                        )
+                        if is_legacy_prompt:
                             header["legacyPromptReplyRepair"] = True
+                        else:
+                            val_candidates = (
+                                ('validation-attempt-2.json',) if source_name == 'raw-response-2.txt'
+                                else ('validation-attempt-1.json',) if source_name == 'raw-response-1.txt'
+                                else ('validation-attempt-2.json', 'validation-attempt-1.json')
+                            )
+                            val_info = None
+                            for vname in val_candidates:
+                                vpath = directory / vname
+                                if vpath.is_file():
+                                    try:
+                                        val_info = json.loads(vpath.read_text(encoding='utf-8'))
+                                    except ValueError:
+                                        val_info = None
+                                    break
+                            old_reason = (old["reason"] or "").split(" → 已重试为 ")[0]
+                            if isinstance(val_info, dict) and val_info.get("formatOnly") is False:
+                                failure_origin = "content"
+                            elif (isinstance(val_info, dict) and val_info.get("phase") == "schema") or (val_info is None and old_reason == "schema"):
+                                failure_origin = "schema"
+                            elif (isinstance(val_info, dict) and val_info.get("formatOnly") is True) or (val_info is None and old_reason in ("schema", "回包两次不符合契约")):
+                                failure_origin = "envelope"
+                            else:
+                                failure_origin = "content"
+                            retry_dialogue = header.get("stageDialogue") or {}
+                            was_prompt_index = (
+                                header["stage"] == "prompts"
+                                and not retry_dialogue.get("readOnly")
+                                and header.get("contextProfile") != "bounded_judgment"
+                                and old["purpose"] == "revise"
+                                and bool(old["base_version_id"])
+                                and bool(header.get("promptRevisionIndex"))
+                                and not header.get("promptSegments")
+                            )
+                            retry_kind = "review" if old["purpose"] in REVIEW_PASSES else "draft"
+                            if formatrepair.can_repair_format_only(
+                                previous,
+                                failure_origin=failure_origin,
+                                kind=retry_kind,
+                                stage=header["stage"],
+                                purpose=old["purpose"],
+                                dialogue=header.get("stageDialogue"),
+                                bounded_judgment=(header.get("contextProfile") == "bounded_judgment"),
+                                judgment_kind=header.get("judgmentKind"),
+                                image_assessment=header.get("imageAssessment"),
+                                has_base=bool(old["base_version_id"]),
+                                notes_only=bool(header.get("promptNotesOnly")),
+                                prompt_index=was_prompt_index,
+                                writable=WRITABLE.get(header["stage"], ()),
+                            ):
+                                header["formatRepairOnly"] = True
+                                cold_path = directory / "cold-read.json"
+                                if header["stage"] == "stress" and cold_path.is_file():
+                                    try:
+                                        cold_val = json.loads(cold_path.read_text(encoding="utf-8")).get("retelling")
+                                        if isinstance(cold_val, str) and cold_val.strip():
+                                            header["coldRetelling"] = cold_val
+                                    except ValueError:
+                                        pass
                         entries = [entry for entry in entries if entry['role'] != 'format_repair_source']
                         entries.append(dict(role='format_repair_source', name='上轮回包及格式错误',
                                             text=self._format_repair_prompt('', previous, [old['diagnostic']])))
-                task = _row(db, "SELECT * FROM task WHERE id=?", old["task_id"])
                 selected = self._current_run_slot(old, task, header)
                 target = selected["provider"] if selected else provider or old["provider"]
                 replacement=None
@@ -1394,7 +1539,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         except Exception as exc:
             with transaction(self.db_path) as db:
                 if _row(db,"SELECT status FROM run WHERE id=?",run_id)["status"] == "running":
-                    self._finish(run_id,"failed",reason="运行未完成",diagnostic=redact(str(exc),500),db=db)
+                    reason = "局部修订依据已变化" if isinstance(exc,Conflict) and self.store.load_manifest(run["manifest_relpath"])[0].get("localEdit") else "运行未完成"
+                    self._finish(run_id,"failed",reason=reason,diagnostic=redact(str(exc),500),db=db)
                     db.execute("UPDATE closure SET state='failed' WHERE run_id=? AND state='proposing'",(run_id,))
             return []
 
@@ -1402,7 +1548,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         return task["stage"] in DOCUMENT_STAGES and run["purpose"] in ("create", "revise") \
             and not getattr(self.executors[(slot or run)["provider"]], "strict_schema", True)
 
-    def _reply_contract(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
+    def _reply_contract_parts(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
         document = self._document_mode(run, task, slot)
         if document:
             entries = prompts.document_entries(entries)
@@ -1463,6 +1609,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 trailer += ('\n本次先按镜头索引定位修改。只改顶层备注或记录时直接交对应字段。'
                             '涉及段正文时，此次只提交 segments 一个字段，值为确实要改的段号数组，'
                             '例如 ["SEG02"]。程序随后按段提供原稿、引用和图片。不要在这一步写段正文。')
+        if manifest.get('localEdit'):
+            scope = manifest['localEdit']
+            trailer += '\n只交 '+scope['field']+' 数组的一条完整记录，id 为 '+scope['id']+'。其余字段由工作台沿用。'
+            if scope['field'] == 'assets':
+                trailer += '本卡落实了尚未登记的导演决定或改变原引文时，另附相应 decisionNotes 行。'
+            if scope['field'] == localrevision.NOTES:
+                trailer += '每个 applied 落点在 evidence 数组给出 whereId 与该处正文逐字 quote。保留同条其他有效落点。'
         publish_basis = publish_schema = None
         if task["stage"] == "publish" and run["purpose"] == "create" and not (run["base_version_id"] or dialogue or clarify):
             from . import publishing
@@ -1485,7 +1638,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         schema = publish_schema
         if not schema and not document:
             schema = contracts.writing_schema(dialogue, clarify) if kind == "draft" else contracts.review_content_schema(review_pass)
-        return prompt, schema, document, clarify, publish_schema, publish_basis
+        return prompt, schema, document, clarify, publish_schema, publish_basis, trailer
+
+    def _reply_contract(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
+        return self._reply_contract_parts(run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling)[:6]
 
     def _current_run_slot(self, run, task, manifest):
         from .filmroles import creation_role, saved_roles
@@ -1529,6 +1685,26 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         manifest, digest = self.store.load_manifest(run["manifest_relpath"])
         if digest != run["input_hash"]:
             return self._finish(run_id, "failed", reason="输入清单指纹不符")
+        if manifest.get('localEdit'):
+            with connect(self.db_path) as db:
+                head = localrevision.head_for_reply(self,db,task,manifest)
+                base = self._version_of(db,head,task['artifact_id'])
+                localrevision.verify_material(self,db,task,manifest,json.loads(base['content']))
+            checkpoint = self.store.run_dir(run_id)/'local-reply.json'
+            if checkpoint.is_file():
+                from .executors.base import ExecOutcome
+                saved = json.loads(checkpoint.read_bytes())
+                if saved['input'] != digest:
+                    raise Conflict('局部修订的原回包与本次任务不一致')
+                raw = json.loads(self.store.read_blob(saved['raw']))
+                result = (document_to_internal(run,task,raw,None,WRITABLE[task['stage']]) if saved['document']
+                          else bind_writing_reply(run,task,raw))
+                problems = self._precheck(run,task,'draft',result)
+                if problems:
+                    raise Rejected('原回包不再适用：'+'；'.join(problems))
+                outcome = ExecOutcome(ok=True,structured=result,**saved['executor'])
+                (checkpoint.parent/'result.json').write_bytes(canonical(result))
+                return self._ingest(run_id,'draft',outcome,saved['attempts'])
         slot = self._current_run_slot(run, task, manifest)
         if slot:
             connection = self.run_connection(slot["provider"], slot.get("model"), slot.get("effort"))
@@ -1560,7 +1736,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             from .segmentwriting import revision_index
             writing_entries = entries
             entries = revision_index(entries, self._continuous_version(run["base_version_id"]), manifest.get("promptNotesOnly"), dialogue)
-        if (task["stage"] == "plan" and not manifest.get("stageDialogue") and manifest.get("contextProfile") != "bounded_judgment"
+        if (task["stage"] == "plan" and not manifest.get("localEdit") and not manifest.get("stageDialogue") and manifest.get("contextProfile") != "bounded_judgment"
                 and (run["purpose"] == "create" and not run["base_version_id"]
                      or run["purpose"] == "revise" and (manifest.get("planSegments") or run["base_version_id"]))):
             from .planwriting import shooting_segments, write_plan_segments
@@ -1585,104 +1761,150 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         workdir.mkdir(parents=True, exist_ok=True)
         cold_retelling = None
         if task["stage"] == "stress" and run["purpose"] in ("create", "revise") and not dialogue:
-            script_entry = next((e for e in entries if e["role"] == "adopted_script"), None)
-            if script_entry:
-                with connect(self.db_path) as db:
-                    raw_script = self._adopted_content(db, task["episode_id"], "script")
-                if isinstance(raw_script, dict):
-                    body_parts = []
-                    for sc in raw_script.get("scenes", []) or []:
-                        if not isinstance(sc, dict):
-                            continue
-                        lines = [f"## {sc.get('id', '')} {sc.get('heading', '')}".strip()]
-                        for k, lbl in (("action", ""), ("dialogue", "对白："), ("sound", "声音：")):
-                            val = sc.get(k)
-                            if isinstance(val, str) and val.strip():
-                                lines.append(lbl + val.strip())
-                        body_parts.append("\n".join(lines))
-                    if raw_script.get("shootingSegments"):
-                        seg_lines = []
-                        for sg in raw_script["shootingSegments"]:
-                            if not isinstance(sg, dict):
+            if manifest.get("formatRepairOnly") and manifest.get("coldRetelling"):
+                cold_retelling = manifest["coldRetelling"]
+            else:
+                script_entry = next((e for e in entries if e["role"] == "adopted_script"), None)
+                if script_entry:
+                    with connect(self.db_path) as db:
+                        raw_script = self._adopted_content(db, task["episode_id"], "script")
+                    if isinstance(raw_script, dict):
+                        body_parts = []
+                        for sc in raw_script.get("scenes", []) or []:
+                            if not isinstance(sc, dict):
                                 continue
-                            bits = [str(sg.get("id", ""))]
+                            lines = [f"## {sc.get('id', '')} {sc.get('heading', '')}".strip()]
                             for k, lbl in (("action", ""), ("dialogue", "对白："), ("sound", "声音：")):
-                                val = sg.get(k)
+                                val = sc.get(k)
                                 if isinstance(val, str) and val.strip():
-                                    bits.append(lbl + val.strip())
-                            seg_lines.append(" · ".join(b for b in bits if b))
-                        if seg_lines:
-                            body_parts.append("## 拍摄段落\n" + "\n".join(seg_lines))
-                    pure_script_text = "\n\n".join(body_parts).strip() or script_entry["text"]
-                else:
-                    pure_script_text = script_entry["text"]
-                cold_workdir = self.store.run_dir(run_id) / "cold_read"
-                cold_workdir.mkdir(parents=True, exist_ok=True)
-                cold_schema = {
-                    "type": "object",
-                    "required": ["retelling"],
-                    "properties": {"retelling": {"type": "string", "minLength": 1}},
-                    "additionalProperties": False,
-                }
-                cold_prompt = (
-                    "你是故事审查的独立评审。本步为【冷读复述】，你只能阅读下面这一份剧本正文，不得假设或脑补剧外设定。"
-                    "请只依据剧本正文复述你看懂了什么：按场次说明发生了什么事、人物为何行动、结局和情绪是什么；"
-                    "如果剧本里某处看不懂或缺少铺垫，直接如实写明看不懂的地方。"
-                    "返回 JSON 对象 {\"retelling\": \"...\"}。\n\n"
-                    f"===== adopted_script =====\n{pure_script_text}"
-                )
-                cold_req = ExecRequest(
-                    run_id=run_id + ":cold-read",
-                    purpose="stress_cold_read",
-                    kind="draft",
-                    prompt=cold_prompt,
-                    schema=cold_schema,
-                    session_mode="ephemeral",
-                    workdir=cold_workdir,
-                    model=run["requested_model"],
-                    effort=run["requested_effort"],
-                    timeout=int(self.get_setting("executor_timeout", 600)),
-                    images=[],
-                    connection=manifest.get("executorConnection", {}),
-                )
-                try:
-                    cold_outcome = self._send_run_request(run, task, manifest, cold_req)
-                except Exception as exc:
-                    return self._finish(run_id, "failed", reason="executor_error", diagnostic=repr(exc)[:500])
-                if not cold_outcome.ok:
-                    status = "waiting_quota" if cold_outcome.error_class == "quota" else "failed"
-                    return self._finish(run_id, status, reason=cold_outcome.error_class,
-                                        diagnostic=cold_outcome.diagnostic or "06 冷读复述未完成", outcome=cold_outcome)
-                raw_cold = (cold_outcome.structured or {}).get("retelling") if isinstance(cold_outcome.structured, dict) else None
-                cold_retelling = raw_cold.strip() if isinstance(raw_cold, str) else ""
-                if not cold_retelling:
-                    return self._finish(run_id, "failed", reason="schema", diagnostic="06 冷读复述为空", outcome=cold_outcome)
-                (self.store.run_dir(run_id) / "cold-read.json").write_text(
-                    json.dumps(dict(retelling=cold_retelling), ensure_ascii=False, indent=2), encoding="utf-8"
-                )
-                entries = [*entries, dict(role="cold_read_retelling", name="冷读复述（仅依据剧本正文）.txt", text=cold_retelling)]
+                                    lines.append(lbl + val.strip())
+                            body_parts.append("\n".join(lines))
+                        if raw_script.get("shootingSegments"):
+                            seg_lines = []
+                            for sg in raw_script["shootingSegments"]:
+                                if not isinstance(sg, dict):
+                                    continue
+                                bits = [str(sg.get("id", ""))]
+                                for k, lbl in (("action", ""), ("dialogue", "对白："), ("sound", "声音：")):
+                                    val = sg.get(k)
+                                    if isinstance(val, str) and val.strip():
+                                        bits.append(lbl + val.strip())
+                                seg_lines.append(" · ".join(b for b in bits if b))
+                            if seg_lines:
+                                body_parts.append("## 拍摄段落\n" + "\n".join(seg_lines))
+                        pure_script_text = "\n\n".join(body_parts).strip() or script_entry["text"]
+                    else:
+                        pure_script_text = script_entry["text"]
+                    cold_workdir = self.store.run_dir(run_id) / "cold_read"
+                    cold_workdir.mkdir(parents=True, exist_ok=True)
+                    cold_schema = {
+                        "type": "object",
+                        "required": ["retelling"],
+                        "properties": {"retelling": {"type": "string", "minLength": 1}},
+                        "additionalProperties": False,
+                    }
+                    cold_prompt = (
+                        "你是故事审查的独立评审。本步为【冷读复述】，你只能阅读下面这一份剧本正文，不得假设或脑补剧外设定。"
+                        "请只依据剧本正文复述你看懂了什么：按场次说明发生了什么事、人物为何行动、结局和情绪是什么；"
+                        "如果剧本里某处看不懂或缺少铺垫，直接如实写明看不懂的地方。"
+                        "返回 JSON 对象 {\"retelling\": \"...\"}。\n\n"
+                        f"===== adopted_script =====\n{pure_script_text}"
+                    )
+                    cold_req = ExecRequest(
+                        run_id=run_id + ":cold-read",
+                        purpose="stress_cold_read",
+                        kind="draft",
+                        prompt=cold_prompt,
+                        schema=cold_schema,
+                        session_mode="ephemeral",
+                        workdir=cold_workdir,
+                        model=run["requested_model"],
+                        effort=run["requested_effort"],
+                        timeout=int(self.get_setting("executor_timeout", 600)),
+                        images=[],
+                        connection=manifest.get("executorConnection", {}),
+                    )
+                    try:
+                        cold_outcome = self._send_run_request(run, task, manifest, cold_req)
+                    except Exception as exc:
+                        return self._finish(run_id, "failed", reason="executor_error", diagnostic=repr(exc)[:500])
+                    if not cold_outcome.ok:
+                        status = "waiting_quota" if cold_outcome.error_class == "quota" else "failed"
+                        return self._finish(run_id, status, reason=cold_outcome.error_class,
+                                            diagnostic=cold_outcome.diagnostic or "06 冷读复述未完成", outcome=cold_outcome)
+                    raw_cold = (cold_outcome.structured or {}).get("retelling") if isinstance(cold_outcome.structured, dict) else None
+                    cold_retelling = raw_cold.strip() if isinstance(raw_cold, str) else ""
+                    if not cold_retelling:
+                        return self._finish(run_id, "failed", reason="schema", diagnostic="06 冷读复述为空", outcome=cold_outcome)
+                    (self.store.run_dir(run_id) / "cold-read.json").write_text(
+                        json.dumps(dict(retelling=cold_retelling), ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    entries = [*entries, dict(role="cold_read_retelling", name="冷读复述（仅依据剧本正文）.txt", text=cold_retelling)]
         images = []
-        if task['stage'] == 'plan' and (run['purpose'] == 'review' or manifest.get('judgmentKind') == '返修独审复看'):
-            from .planreview import prepare_review_images
-            entries, images = prepare_review_images(self, entries, workdir)
-        else:
-            for n, e in enumerate(x for x in entries if x.get("binary")):
-                path = workdir / f"{n + 1:02d}_{e['name']}"
-                self.store.materialize_blob(e["sha256"], path)
-                images.append(path)
+        images_loaded = False
+        def load_images():
+            nonlocal entries, images, images_loaded
+            if images_loaded:
+                return
+            images_loaded = True
+            if task['stage'] == 'plan' and (run['purpose'] == 'review' or manifest.get('judgmentKind') == '返修独审复看'):
+                from .planreview import prepare_review_images
+                entries, images = prepare_review_images(self, entries, workdir)
+            elif manifest.get("localEdit") or (
+                manifest.get("contextProfile") == "bounded_judgment"
+                and manifest.get("judgmentKind") in ("采用决定", "返修验收", "单条制作提醒核对", "提醒引用核对", "局部采用后的核对")
+            ):
+                from .imageassess import assess_attachment
+                prepared = []
+                for e in entries:
+                    if not e.get("binary"):
+                        prepared.append(e)
+                        continue
+                    prefix = f"{len(images) + 1:02d}_"
+                    if e.get("role") == "catalog_image":
+                        path = workdir / (prefix + e["name"])
+                        self.store.materialize_blob(e["sha256"], path)
+                        images.append(path)
+                        prepared.append(e)
+                    else:
+                        att = assess_attachment(prefix + Path(e["name"]).stem, self.store.read_blob(e["sha256"]), preserve_detail=True)
+                        path = workdir / att["name"]
+                        path.write_bytes(att["data"])
+                        images.append(path)
+                        prepared.append(dict(e, name=att["name"]))
+                entries = prepared
+            else:
+                for n, e in enumerate(x for x in entries if x.get("binary")):
+                    path = workdir / f"{n + 1:02d}_{e['name']}"
+                    self.store.materialize_blob(e["sha256"], path)
+                    images.append(path)
+        if not manifest.get("formatRepairOnly"):
+            load_images()
         local_review = manifest.get("judgmentKind") == "返修独审复看"
         def request_for_selection():
             slot = self._current_run_slot(run, task, manifest) or {}
-            prompt, schema, document, clarify, publish_schema, publish_basis = self._reply_contract(
+            prompt, schema, document, clarify, publish_schema, publish_basis, trailer = self._reply_contract_parts(
                 run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling)
             request = ExecRequest(run_id=run_id, purpose=run["purpose"], kind=kind, prompt=prompt,
                                   schema=schema,
                                   session_mode="ephemeral" if local_review else run["session_mode"], independent_review=local_review,
                                   workdir=workdir, model=run["requested_model"], effort=run["requested_effort"],
-                                  timeout=int(self.get_setting("executor_timeout", 600)), images=images, connection=manifest.get("executorConnection",{}))
-            return request, slot, document, clarify, publish_schema, publish_basis
+                                  timeout=int(self.get_setting("executor_timeout", 600)), images=list(images), connection=manifest.get("executorConnection",{}))
+            return request, slot, document, clarify, publish_schema, publish_basis, trailer
 
-        request, slot, document, clarify, publish_schema, publish_basis = request_for_selection()
+        request, slot, document, clarify, publish_schema, publish_basis, _trailer = request_for_selection()
+        if manifest.get("formatRepairOnly"):
+            prev_text, prev_errors = formatrepair.extract_repair_source(entries)
+            if prev_text is not None:
+                notes = []
+                if dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
+                    notes.append("如返回 draft，directorRequest 须逐字填写：" + dialogue["request"])
+                if document:
+                    notes.append("检查字符串内是否有未转义的英文双引号。")
+                request.images = []
+                request.prompt = formatrepair.build_format_only_prompt(
+                    _trailer, prev_text, prev_errors, extra_note="\n".join(notes)
+                )
         try:
             outcome = self._send_run_request(run, task, manifest, request, slot=slot)
         except Exception as exc:  # adapter crash is a failed run, never a success
@@ -1693,8 +1915,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         previous_reply = self._capture_attempt_reply(run_id, outcome, 1)
         validation_history = []
 
-        def record_validation(problems, phase='precheck'):
-            entry = dict(attempt=attempts+1, phase=phase, problems=list(problems))
+        def record_validation(problems, phase='precheck', format_only=False):
+            entry = dict(attempt=attempts+1, phase=phase, problems=list(problems), formatOnly=bool(format_only))
             validation_history.append(entry)
             (self.store.run_dir(run_id) / f'validation-attempt-{attempts+1}.json').write_text(
                 json.dumps(entry, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -1704,10 +1926,29 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             return '\n'.join(f"第 {e['attempt']} 次（{labels[e['phase']]}）："+redact('；'.join(e['problems']),1000)
                              for e in validation_history if e['problems'])
 
-        def prepare_repair(problems, envelope_only):
+        def _is_format_only(envelope_only, phase):
+            failure_origin = "schema" if phase == "schema" else ("envelope" if envelope_only else "content")
+            return formatrepair.can_repair_format_only(
+                previous_reply,
+                failure_origin=failure_origin,
+                kind=kind,
+                stage=task["stage"],
+                purpose=run["purpose"],
+                dialogue=dialogue,
+                bounded_judgment=(manifest.get("contextProfile") == "bounded_judgment"),
+                judgment_kind=manifest.get("judgmentKind"),
+                image_assessment=manifest.get("imageAssessment"),
+                has_base=bool(run["base_version_id"]),
+                notes_only=bool(manifest.get("promptNotesOnly")),
+                prompt_index=prompt_index,
+                writable=WRITABLE.get(task["stage"], ()),
+            )
+
+        def prepare_repair(problems, envelope_only, phase='precheck'):
             nonlocal request, slot, document, clarify, publish_schema, publish_basis
-            request, slot, document, clarify, publish_schema, publish_basis = request_for_selection()
-            if envelope_only and previous_reply and document and dialogue and request.images and (slot or run)["provider"] == "antigravity":
+            request, slot, document, clarify, publish_schema, publish_basis, trailer = request_for_selection()
+            format_ok = _is_format_only(envelope_only, phase)
+            if format_ok and envelope_only and previous_reply and document and dialogue and request.images and (slot or run)["provider"] == "antigravity":
                 # The image turn already produced the manuscript. Use print mode's native
                 # structured output for the single formatting retry, without re-reading media.
                 request.images = []
@@ -1727,8 +1968,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                   "分段提示词放入 fields.segments，以实际段号为键，只提交已修改的段。"
                                   "不得补写缺失的稿件。\n" + dumps(dict(request=dialogue["request"],
                                       previousResponse=previous_reply, errors=problems)))
-            elif (envelope_only and previous_reply and document and dialogue
+            elif (format_ok and envelope_only and previous_reply and document and dialogue
                   and dialogue.get("repair", {}).get("action") == "check"):
+                request.images = []
                 request.prompt = (
                     "只整理上次核对回复的格式，保留原有稿件或核对结论，不另写内容。"
                     "新稿直接返回稿件字段组成的 JSON 对象；无需修改的核对结论使用 "
@@ -1736,19 +1978,34 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     "\n" + dumps(dict(request=dialogue["request"], issueIds=dialogue["repair"]["keys"],
                                       writableFields=WRITABLE[task["stage"]], errors=problems,
                                       previousResponse=previous_reply)))
+            elif format_ok:
+                request.images = []
+                notes = []
+                if dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
+                    notes.append("如返回 draft，directorRequest 须逐字填写：" + dialogue["request"])
+                if document and phase == "schema":
+                    notes.append("检查字符串内是否有未转义的英文双引号。")
+                request.prompt = formatrepair.build_format_only_prompt(
+                    trailer, previous_reply, problems, extra_note="\n".join(notes)
+                )
             else:
+                if not images_loaded and any(e.get("binary") for e in entries):
+                    load_images()
+                    request, slot, document, clarify, publish_schema, publish_basis, trailer = request_for_selection()
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems)
+            return format_ok
 
         if not outcome.ok and outcome.error_class == "schema":
             # 实测 143：执行器回了文字却没有按要求的格式，先请它按格式重回一次，与预检不合格的处理相同。
             with connect(self.db_path) as db:
                 if _row(db, "SELECT status FROM run WHERE id=?", run_id)["status"] == "stopped":
                     return []
-            record_validation([outcome.diagnostic or '回复不符合输出格式'], 'schema')
-            prepare_repair(validation_history[-1]['problems'], envelope_only=True)
+            schema_problems = [outcome.diagnostic or '回复不符合输出格式']
+            format_used = prepare_repair(schema_problems, envelope_only=True, phase='schema')
+            record_validation(schema_problems, 'schema', format_only=format_used)
             attempts += 1
             request.attempt = attempts + 1
-            if document:
+            if document and not format_used:
                 request.prompt += "\n检查字符串内是否有未转义的英文双引号。"
             try:
                 outcome = self._send_run_request(run, task, manifest, request, slot=slot)
@@ -1803,10 +2060,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         return write_segments(self, run, task, dict(manifest, promptSegments=scope), writing_entries)
             if not problems:
                 if dialogue:
-                    kind, problems = self._check_stage_dialogue(run, task, dialogue, outcome.structured)
+                    kind, problems, precheck_fmt_only = _check_stage_dialogue_classified(self, run, task, dialogue, outcome.structured)
+                    envelope_error = envelope_error or precheck_fmt_only
                 else:
-                    problems = self._precheck(run, task, kind, outcome.structured)
-            record_validation(problems)
+                    problems, precheck_fmt_only = _precheck_classified(self, run, task, kind, outcome.structured)
+                    envelope_error = envelope_error or precheck_fmt_only
+            if not problems and manifest.get('judgmentKind') == 'image_prompt_revision':
+                from .imageassess import image_prompt_body
+                try:
+                    image_prompt_body(outcome.structured.get('reply'))
+                except ValueError as exc:
+                    problems = [str(exc)]
+            can_fmt = _is_format_only(envelope_error, 'precheck') if problems else False
+            record_validation(problems, format_only=can_fmt)
             if not problems:
                 break
             if attempts >= 1:
@@ -1816,7 +2082,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             with connect(self.db_path) as db:
                 if _row(db, "SELECT status FROM run WHERE id=?", run_id)["status"] == "stopped":
                     return []
-            prepare_repair(problems, envelope_only=envelope_error)
+            prepare_repair(problems, envelope_only=envelope_error, phase='precheck')
             attempts += 1   # one same-content re-format request; not counted as a revision round
             request.attempt = attempts + 1
             try:
@@ -1826,10 +2092,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 record_validation([redact(str(exc),500)], 'executor')
                 return self._finish(run_id,"failed",reason="执行器修正回包时中断",diagnostic=failure_diagnostic(),attempts=attempts)
         if not outcome.ok:
-            record_validation([outcome.diagnostic or outcome.error_class or '执行未完成'], 'executor')
+            fail_phase = 'schema' if outcome.error_class == 'schema' else 'executor'
+            can_fmt = _is_format_only(True, 'schema') if outcome.error_class == 'schema' else False
+            record_validation([outcome.diagnostic or outcome.error_class or '执行未完成'], fail_phase, format_only=can_fmt)
             status = "waiting_quota" if outcome.error_class == "quota" else "failed"
             return self._finish(run_id, status, reason=outcome.error_class, diagnostic=failure_diagnostic(),
                                 outcome=outcome, attempts=attempts)
+        if manifest.get('localEdit') and previous_reply:
+            from .storage import write_atomic
+            raw = self.store.put_blob(previous_reply.encode())
+            metadata = {k:getattr(outcome,k) for k in ('session_id','reported_model','reported_effort','executable','version')}
+            write_atomic(self.store.run_dir(run_id)/'local-reply.json',canonical(dict(
+                input=digest,raw=raw,document=document,attempts=attempts,executor=metadata)))
         (self.store.run_dir(run_id) / "result.json").write_text(json.dumps(outcome.structured, ensure_ascii=False, indent=2))
         try:
             return self._ingest(run_id, kind, outcome, attempts, dialogue)
@@ -1863,43 +2137,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 json.dumps(outcome.structured, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _check_stage_dialogue(self, run, task, dialogue, result):
-        problems = [e.message for e in contracts.Draft202012Validator(contracts.stage_dialogue_schema(dialogue.get("auto"))).iter_errors(result)]
-        if problems:
-            return "discussion", problems[:5]
-        kind = result["kind"]
-        if result["runId"] != run["id"] or result["inputFingerprint"] != run["input_hash"] or result["baseVersionId"] != run["base_version_id"]:
-            return kind, ["回复与本次请求或阅读版本不符"]
-        if kind == "discussion":
-            if dialogue.get("forceDraft"): return kind, ["导演已确认转稿，请提交完整新稿"]
-            if result.get("removedIds") or result["changes"] or result["directorRequest"] or not result["reply"].strip():
-                return kind, ["讨论只填写回复正文"]
-            if dialogue.get("manualStoryProposal"):
-                from .quickstart import read_proposal
-                try:
-                    read_proposal(result["reply"])
-                except ValueError as exc:
-                    return kind, [str(exc)]
-            return kind, self._repair_reply_errors(dialogue["repair"],result) if dialogue.get("repair") else []
-        if dialogue.get("readOnly"):
-            return kind, ["本条消息是只读对话，不能创建版本"]
-        if result["directorRequest"] != dialogue["request"] or not result["changes"]:
-            return kind, ["改稿须给出当前导演明确的要求原文与实际修改"]
-        draft = {key:value for key,value in result.items() if key not in ("reply","directorRequest","removedIds")}
-        problems = self._precheck(run, task, kind, draft)
-        if not problems and dialogue.get("auto") and run["base_version_id"]:
-            with connect(self.db_path) as db:
-                base = json.loads(self._version_of(db,run["base_version_id"],task["artifact_id"])["content"])
-                current = self._draft_content(db,task,run,result["changes"])
-            missing = set()
-            for field in ("scenes","characters","assets","rules","shots","segments"):
-                def ids(content):
-                    items = content.get(field)
-                    if not isinstance(items,list): return set()
-                    return {str(i.get("id") or i.get("sceneId")) for i in items if isinstance(i,dict) and (i.get("id") or i.get("sceneId"))}
-                missing.update((field,i) for i in ids(base)-ids(current))
-            declared = {(v["field"],v["id"]) for v in result["removedIds"]}
-            problems.extend("缺少 "+field+" "+i+"，删除时须明确列出编号" for field,i in sorted(missing-declared))
-            problems.extend("删除说明与新稿不符："+field+" "+i for field,i in sorted(declared-missing))
+        kind, problems, _ = _check_stage_dialogue_classified(self, run, task, dialogue, result)
         return kind, problems
 
     def _review_settings(self, task, manifest):
@@ -1961,10 +2199,33 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 ancestors.add(r['id'])
         return bool(owned & ancestors)
 
-    def _draft_content(self, db, task, run, changes):
+    def _draft_content(self, db, task, run, changes, *, merge_base=None):
         base = self._version_of(db, run["base_version_id"], task["artifact_id"]) if run["base_version_id"] else None
         content = json.loads(base["content"]) if base else {}
+        if task["stage"] == "stress" and base:
+            manifest, _ = self.store.load_manifest(run["manifest_relpath"])
+            fields = manifest.get("reportFields")
+            if fields:
+                changes = [c for c in changes if c["field"] in fields]
+                if set(fields) != {c["field"] for c in changes}:
+                    raise ValueError("须提交专家点名的报告字段：" + "、".join(fields))
         updates = {c["field"]: normalize(task["stage"], c["field"], c["value"]) for c in changes}
+        if base and task['stage'] in ('asset_design','plan'):
+            manifest, _ = self.store.load_manifest(run['manifest_relpath'])
+            if scope := manifest.get('localEdit'):
+                content = json.loads(merge_base['content']) if merge_base else content
+                data, report = localrevision.verify_material(self,db,task,manifest,content)
+                merged = localrevision.merge(content,updates,scope,data,report,task['stage'])
+                if scope['field'] == localrevision.NOTES:
+                    from . import productionnotes
+                    errors = productionnotes.check(task['stage'],merged,productionnotes.context(db,task['episode_id']))
+                    if errors:
+                        raise ValueError('；'.join(errors))
+                else:
+                    errors = self._asset_design_errors(db,task['episode_id'],merged['assets'])
+                    if errors:
+                        raise ValueError('；'.join(errors))
+                return merged
         if task["stage"]=="prompts" and base and set(updates)=={"notes"}:
             return dict(content, notes=updates["notes"])
         responses = updates.get("productionNoteResponses")
@@ -2007,184 +2268,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         return content
 
     def _precheck(self, run, task, kind, result) -> list[str]:
-        problems = contracts.validate(result)
-        if problems:
-            return problems
-        if result.get("kind") != kind:
-            return [f"结果类型应为 {kind}"]
-        if result["runId"] != run["id"]:
-            return ["runId 与本次运行不符"]
-        if result["inputFingerprint"] != run["input_hash"]:
-            return ["inputFingerprint 与输入清单不符"]
-        if kind == "clarification":
-            return []
-        if kind == "draft":
-            if result["baseVersionId"] != run["base_version_id"]:
-                return ["baseVersionId 与本次基版不符"]
-            fields = [c["field"] for c in result["changes"]]
-            if task["stage"] == "prompts" and run["base_version_id"] and fields == ["notes"]:
-                change, = result["changes"]
-                if change["targetId"] != task["artifact_id"] or not isinstance(change["value"], str):
-                    return ["备注须为本稿的文本字段"]
-                # _draft_content copies the frozen base verbatim for this one-field edit.
-                # The normal adoption and delivery gates still check the complete version.
-                return []
-            if len(set(fields)) != len(fields):
-                return ["同一字段重复修改"]
-            bad = [f"{c['targetId']}.{c['field']}" for c in result["changes"]
-                   if c["targetId"] != task["artifact_id"] or c["field"] not in WRITABLE[task["stage"]]]
-            if bad:
-                return [f"越界修改：{', '.join(bad)}"]
-            try:
-                for change in result["changes"]:
-                    normalized = normalize(task["stage"], change["field"], change["value"])
-                    if task["stage"]=="stress" and change["field"]=="issues" and (
-                        not isinstance(normalized,list) or any(not isinstance(i,dict) or i.get("severity") not in ("blocking","normal") for i in normalized)
-                    ):
-                        return ["故事审查每条问题须明确分级 severity 为 blocking 或 normal"]
-            except (ValueError, TypeError) as exc:
-                return [f"{change['field']} 的值不能按阶段契约解析：{exc}"]
-            with connect(self.db_path) as db:
-                art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
-                try:
-                    content = self._draft_content(db, task, run, result["changes"])
-                    continuous_owned=self._continuous_owns_run(db,art['episode_id'],run['id'])
-                    errors = self._content_gate(db, art, content,check_supplement_conflicts=not continuous_owned)["formatErrors"]
-                    if task["stage"] == "stress":
-                        errors.extend(workflow.check("stress", content, new_receipt=True))
-                    if task["stage"] == "publish" and not errors:
-                        cfg, basis = self._publish_run_basis(db, art, run["id"])
-                        self._compose_publish_content(content, cfg, basis, True)
-                except (Rejected, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
-                    return [f"{workflow.LABELS.get(task['stage'], task['stage'])} 字段格式错误：{exc}"]
-                if errors:
-                    return errors
-            if task["stage"] == "story":
-                manifest,_ = self.store.load_manifest(run["manifest_relpath"])
-                sources = [json.loads(self.store.read_blob(e["sha256"])) for e in manifest["inputs"]
-                           if e["role"] == "adaptation_source"]
-                if sources:
-                    value = next((normalize("story","adaptation",c["value"]) for c in result["changes"]
-                                  if c["field"]=="adaptation"),None)
-                    if "adaptation" not in fields and run["base_version_id"]:
-                        with connect(self.db_path) as db:
-                            value = json.loads(self._version_of(db,run["base_version_id"],task["artifact_id"])["content"]).get("adaptation")
-                    errors = adaptation_errors(value,sources)
-                    if errors:
-                        return errors
-            if task["stage"] == "prompts":
-                with connect(self.db_path) as db:
-                    try:
-                        updated = next((c for c in result["changes"] if c["field"] == "segments"), None)
-                        if updated is not None:
-                            value = content.get("segments")
-                        elif run["base_version_id"]:
-                            base = self._version_of(db, run["base_version_id"], task["artifact_id"])
-                            value = json.loads(base["content"]).get("segments")
-                        else:
-                            return ["提示词首稿须包含 segments"]
-
-                        errors = self._prompt_reference_errors(db, task["episode_id"], value, require_observations=False)
-                        if errors:
-                            return errors
-                        manifest, _ = self.store.load_manifest(run["manifest_relpath"])
-                        scaffold = next((e for e in manifest["inputs"] if e["role"] == "prompt_scaffold"), None)
-                        if scaffold:
-                            bound = json.loads(self.store.read_blob(scaffold["sha256"]))
-                            if value.keys() != bound.keys():
-                                return ["提示词段号须与本次冻结的方案一致"]
-                            from . import readable
-                            timing = next(i for i in manifest["inputs"] if i["role"] == "plan_layout")
-                            frozen_plan = json.loads(self.store.read_blob(timing["sha256"]))
-                            frozen_layout = frozen_plan["layout"]["segments"]
-                            layout = {s["id"]:s for s in frozen_layout}
-                            previous_txt = {}
-                            if run["base_version_id"]:
-                                base = self._version_of(db, run["base_version_id"], task["artifact_id"])
-                                previous_txt = {key: entry.get("txt") for key, entry in
-                                                json.loads(base["content"]).get("segments", {}).items()
-                                                if isinstance(entry, dict)}
-                            for sid, segment in bound.items():
-                                if value[sid].get("prompt_format") == "h3_official":
-                                    from .officialh3 import has_unquoted_chinese
-                                    txt = value[sid].get("txt")
-                                    if isinstance(txt, str) and has_unquoted_chinese(txt) and txt != previous_txt.get(sid):
-                                        errors.append(f"{sid} 的 H3 正文含中文描述，请翻译为英文，仅原语言对白与画面文字放入引号。")
-                                elif value[sid].get("prompt_format") != "readable_v3":
-                                    errors.append(f"{sid} 须声明 prompt_format=readable_v3")
-                                else:
-                                    try:
-                                        readable.validate(value[sid], layout[sid]["strategy"], layout[sid]["duration_ms"])
-                                    except (ValueError, TypeError, KeyError) as exc:
-                                        errors.append(f"{sid}：{exc}")
-                                ids = [r["assetVersionId"] for r in segment["refs"]]
-                                if [r["assetVersionId"] for r in value[sid]["refs"]] != ids:
-                                    errors.append(f"{sid} 的参考版本和顺序须与本次绑定一致")
-                                elif any(r.get("shots") != fresh.get("shots") for r, fresh in zip(segment["refs"], value[sid]["refs"])):
-                                    errors.append(f"{sid} 的作用镜头须与选图时冻结的镜号一致")
-                            if not errors:
-                                from . import rhythm
-                                plan = dict(segments=[dict(s,order=i) for i,s in enumerate(frozen_layout)],
-                                            shots=frozen_plan["shots"],rhythmTable=frozen_plan.get("rhythmTable",""))
-                                try:
-                                    rhythm.check(plan,value)
-                                except (KeyError,ValueError,TypeError) as exc:
-                                    errors.append(str(exc))
-                        return errors
-                    except (ValueError, TypeError, IndexError):
-                        return ["segments 须为有效 JSON 对象"]
-            return []
-        manifest, _ = self.store.load_manifest(run["manifest_relpath"])
-        snapshot = self._review_settings(task, manifest)
-        keys = {s["key"] for s in snapshot}
-        required = {s["key"] for s in snapshot if s["strength"] == "required"}
-        vid = run["target_version_id"]
-        problems = []
-        if result["reviewedVersionId"] != vid:
-            problems.append("reviewedVersionId 与被审版本不符")
-        expected_pass = review_pass_name(run["purpose"], task["stage"])
-        if result["pass"] != expected_pass:
-            problems.append(f"遍次应为 {expected_pass}")
-        if expected_pass == "cold_read" and any(i["settingId"] for i in result["issues"]):
-            problems.append("冷读不开放设定，settingId 须为 null")
-        decision_texts = self._review_decisions(manifest)
-        for issue in result["issues"]:
-            if issue["category"] == "decision" and issue.get("decisionId") not in decision_texts:
-                problems.append("决定意见须引用送审清单中的决定编号")
-            if issue["settingId"] is not None and issue["settingId"] not in keys:
-                problems.append(f"不存在的设定编号：{issue['settingId']}")
-            if issue["location"]["versionId"] != vid:
-                problems.append("问题位置不属于被审版本")
-        if expected_pass in ("cold_read", "comparison"):
-            segment = manifest.get("scope")
-            for observations, locations in ((True, result["observations"]), (False, [i["location"] for i in result["issues"]])):
-                allowed = {segment}
-                if observations and expected_pass == "comparison":
-                    allowed.update(decision_texts)
-                    allowed.update(keys)
-                    allowed.update(d["code"] for entry in manifest["inputs"] if entry["role"]=="production_supplements"
-                                   for d in json.loads(self.store.read_blob(entry["sha256"])) if d.get("code"))
-                if any(loc["versionId"] != vid or loc["objectId"] not in allowed
-                       or loc["unit"] not in ("segment", "grid_cell") for loc in locations):
-                    invalid=[str(loc["objectId"])+"/"+str(loc["unit"]) for loc in locations if loc["versionId"]!=vid or loc["objectId"] not in allowed or loc["unit"] not in ("segment","grid_cell")]
-                    problems.append("分段审查"+("观察" if observations else "意见位置")+"不匹配："+"、".join(invalid)+"；versionId 须为 "+vid+"；objectId 允许："+"、".join(sorted(allowed))+"；unit 须为 segment 或 grid_cell")
-                    break
-        covered = {o["objectId"] for o in result["observations"]}
-        if expected_pass == "prompts":
-            segments = set(self._continuous_version(vid)["segments"])
-            if missing := segments - covered:
-                problems.append("合并独审漏掉分段：" + "、".join(sorted(missing)))
-            if any(i["location"]["objectId"] not in segments for i in result["issues"]):
-                problems.append("提示词问题须定位到本版的实际段号")
-        if expected_pass == "comparison" and not ({manifest.get("scope")} | set(decision_texts)) <= covered:
-            problems.append("对照观察须覆盖本段及每条适用决定")
-        if expected_pass == "story" and (missing := sorted(required - covered)):
-            problems.append("未逐条核对必守设定：" + "、".join(missing))
-        if result["decision"] == "pass" and result["issues"]:
-            problems.append("pass 不能带未解决问题")
-        if result["decision"] != "pass" and not result["issues"]:
-            problems.append("return/uncertain 必须有对应意见")
-        return problems
+        return _precheck_classified(self, run, task, kind, result)[0]
 
     def _ingest(self, run_id, kind, outcome, attempts, dialogue=None):
         result = outcome.structured
@@ -2225,8 +2309,20 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             elif kind == "draft":
                 if db.execute("SELECT 1 FROM version WHERE source_run_id=?", (run_id,)).fetchone():
                     raise Conflict("该运行的结果已入库")   # runId is consumed once
+                parent = run['base_version_id']
+                merge_base = None
+                if parent and task['stage'] in ('asset_design','plan'):
+                    manifest, _ = self.store.load_manifest(run['manifest_relpath'])
+                    if manifest.get('localEdit'):
+                        parent = localrevision.head_for_reply(self,db,task,manifest)
+                        merge_base = self._version_of(db,parent,task['artifact_id'])
                 try:
-                    content = self._draft_content(db, task, run, result["changes"])
+                    content = self._draft_content(db, task, run, result["changes"], merge_base=merge_base)
+                    if merge_base:
+                        artifact = _row(db,'SELECT * FROM artifact WHERE id=?',task['artifact_id'])
+                        errors = self._content_gate(db,artifact,content)['formatErrors']
+                        if errors:
+                            raise Rejected('；'.join(errors))
                 except ValueError as exc:
                     raise Rejected(str(exc)) from exc
                 if task["stage"] == "stress" and isinstance(content.get("diagnosis"), str):
@@ -2238,10 +2334,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
                     if art["revision"] == dialogue["revision"]:
                         self._change_edit_state(db, art["id"], True, art["revision"])
-                vid = self._new_version(db, task["artifact_id"], run["base_version_id"], "ai", content, run_id)
+                vid = self._new_version(db, task["artifact_id"], parent, "ai", content, run_id,
+                                        note=localrevision.VERSION_NOTE if merge_base else "")
                 thread = db.execute("SELECT id FROM thread WHERE task_id=?", (task["id"],)).fetchone()[0]
                 self._message(db, thread, "assistant", f"已生成草稿 R{self._display_no(db, vid):02d}", None, None, run_id,
-                              kind="draft", payload=dict(versionId=vid, baseVersionId=run["base_version_id"],
+                              kind="draft", payload=dict(versionId=vid, baseVersionId=parent,
                                                          provider=run["provider"]))
                 self._finish(run_id, "succeeded", outcome=outcome, attempts=attempts,
                              result_hash=sha256_bytes(body), db=db)
@@ -2654,6 +2751,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     raise Conflict("采用版已变化，请比较后重新决定", current=art["adopted_version_id"])
                 if version_id == art["adopted_version_id"]:
                     raise Rejected("该版本已是采用版")
+                if art['stage'] in ('asset_design','plan'):
+                    localrevision.check_adoption(self,db,art,version_id,expected_adopted_version_id)
                 self._guard_repair_adoption(db,art,version_id)
                 if art["stage"]=="asset_design":
                     self._require_stress_clearance(db,art["episode_id"])
@@ -2678,6 +2777,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                            "'rounds_exhausted','active')", (artifact_id,))
                 if actor == "ai":
                     db.execute("INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)", (new_id(),continuous_id,art["episode_id"],art["stage"],"adopt",aid,"采用通过检查的稿件",dumps(dict(previousVersionId=expected_adopted_version_id,versionId=version_id,gate=gate)),self.clock()))
+                if actor == "ai" and art["stage"] == "stress":
+                    # A restart after adoption must not mistake our report for a director edit.
+                    db.execute("UPDATE continuous_run SET cursor=json_remove(json_set(cursor,'$.base.stress',?),'$.userDrafts.stress') WHERE id=?",
+                               (version_id,continuous_id))
                 if actor == "user":
                     self._continuous_changed(db,art["episode_id"],art["stage"])
                 result = dict(adoptionId=aid, adoptedVersionId=version_id)
@@ -3149,7 +3252,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         run = self.run_manifest(origin["source_run_id"])
         if not run["matches"]:
             raise Rejected("创作输入清单指纹不符")
-        cards = [json.loads(self.store.read_blob(i["sha256"])) for i in run["manifest"]["inputs"]
+        cards = [i.get('paletteSource') or json.loads(self.store.read_blob(i["sha256"])) for i in run["manifest"]["inputs"]
                  if i["role"]=="visual_reference"]
         return dict(cards=cards,run=origin["source_run_id"],version=origin["id"],
                     direct=origin["id"]==version_id,displayNo=origin["display_no"])
@@ -3165,6 +3268,234 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                 isolation=self._isolation_status(name), checkedAt=self.clock(),
                                 configured=self.get_setting(name + "_path"))
         return result
+
+
+def _check_stage_dialogue_classified(wb, run, task, dialogue, result):
+    problems = [e.message for e in contracts.Draft202012Validator(contracts.stage_dialogue_schema(dialogue.get("auto"))).iter_errors(result)]
+    if problems:
+        return "discussion", problems[:5], True
+    kind = result["kind"]
+    if result["runId"] != run["id"] or result["inputFingerprint"] != run["input_hash"] or result["baseVersionId"] != run["base_version_id"]:
+        return kind, ["回复与本次请求或阅读版本不符"], True
+    if kind == "discussion":
+        if dialogue.get("forceDraft"):
+            return kind, ["导演已确认转稿，请提交完整新稿"], False
+        if result.get("removedIds") or result["changes"] or result.get("directorRequest") or not result["reply"].strip():
+            return kind, ["讨论只填写回复正文"], False
+        if dialogue.get("manualStoryProposal"):
+            from .quickstart import read_proposal
+            try:
+                read_proposal(result["reply"])
+            except ValueError as exc:
+                return kind, [str(exc)], False
+        return kind, wb._repair_reply_errors(dialogue["repair"], result) if dialogue.get("repair") else [], False
+    if dialogue.get("readOnly"):
+        return kind, ["本条消息是只读对话，不能创建版本"], False
+    if not result["changes"]:
+        return kind, ["改稿须给出当前导演明确的要求原文与实际修改"], False
+    if result.get("directorRequest") and result["directorRequest"] != dialogue["request"]:
+        return kind, ["改稿须给出当前导演明确的要求原文与实际修改"], True
+    result["directorRequest"] = dialogue["request"]
+    draft = {key: value for key, value in result.items() if key not in ("reply", "directorRequest", "removedIds")}
+    problems, fmt_only = _precheck_classified(wb, run, task, kind, draft)
+    if not problems and dialogue.get("auto") and run["base_version_id"]:
+        with connect(wb.db_path) as db:
+            base = json.loads(wb._version_of(db, run["base_version_id"], task["artifact_id"])["content"])
+            current = wb._draft_content(db, task, run, result["changes"])
+        missing = set()
+        for field in ("scenes", "characters", "assets", "rules", "shots", "segments"):
+            def ids(content):
+                items = content.get(field)
+                if not isinstance(items, list):
+                    return set()
+                return {str(i.get("id") or i.get("sceneId")) for i in items if isinstance(i, dict) and (i.get("id") or i.get("sceneId"))}
+            missing.update((field, i) for i in ids(base) - ids(current))
+        declared = {(v["field"], v["id"]) for v in result["removedIds"]}
+        problems.extend("缺少 " + field + " " + i + "，删除时须明确列出编号" for field, i in sorted(missing - declared))
+        problems.extend("删除说明与新稿不符：" + field + " " + i for field, i in sorted(declared - missing))
+        fmt_only = False
+    return kind, problems, fmt_only
+
+
+def _precheck_classified(wb, run, task, kind, result) -> tuple[list[str], bool]:
+    problems = contracts.validate(result)
+    if problems:
+        return problems, True
+    if result.get("kind") != kind:
+        return [f"结果类型应为 {kind}"], True
+    if result["runId"] != run["id"]:
+        return ["runId 与本次运行不符"], True
+    if result["inputFingerprint"] != run["input_hash"]:
+        return ["inputFingerprint 与输入清单不符"], True
+    if kind == "clarification":
+        return [], False
+    if kind == "draft":
+        if result["baseVersionId"] != run["base_version_id"]:
+            return ["baseVersionId 与本次基版不符"], True
+        fields = [c["field"] for c in result["changes"]]
+        if task["stage"] == "prompts" and run["base_version_id"] and fields == ["notes"]:
+            change, = result["changes"]
+            if change["targetId"] != task["artifact_id"] or not isinstance(change["value"], str):
+                return ["备注须为本稿的文本字段"], True
+            # _draft_content copies the frozen base verbatim for this one-field edit.
+            # The normal adoption and delivery gates still check the complete version.
+            return [], False
+        if len(set(fields)) != len(fields):
+            return ["同一字段重复修改"], True
+        bad = [f"{c['targetId']}.{c['field']}" for c in result["changes"]
+               if c["targetId"] != task["artifact_id"] or c["field"] not in WRITABLE[task["stage"]]]
+        if bad:
+            return [f"越界修改：{', '.join(bad)}"], True
+        try:
+            for change in result["changes"]:
+                normalized = normalize(task["stage"], change["field"], change["value"])
+                if task["stage"] == "stress" and change["field"] == "issues" and (
+                    not isinstance(normalized, list) or any(not isinstance(i, dict) or i.get("severity") not in ("blocking", "normal") for i in normalized)
+                ):
+                    return ["故事审查每条问题须明确分级 severity 为 blocking 或 normal"], False
+        except (ValueError, TypeError) as exc:
+            return [f"{change['field']} 的值不能按阶段契约解析：{exc}"], True
+        with connect(wb.db_path) as db:
+            art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
+            try:
+                content = wb._draft_content(db, task, run, result["changes"])
+                continuous_owned = wb._continuous_owns_run(db, art['episode_id'], run['id'])
+                errors = wb._content_gate(db, art, content, check_supplement_conflicts=not continuous_owned)["formatErrors"]
+                if task["stage"] == "stress":
+                    errors.extend(workflow.check("stress", content, new_receipt=True))
+                if task["stage"] == "publish" and not errors:
+                    cfg, basis = wb._publish_run_basis(db, art, run["id"])
+                    wb._compose_publish_content(content, cfg, basis, True)
+            except (Rejected, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+                return [f"{workflow.LABELS.get(task['stage'], task['stage'])} 字段格式错误：{exc}"], False
+            if errors:
+                return errors, False
+        if task["stage"] == "story":
+            manifest, _ = wb.store.load_manifest(run["manifest_relpath"])
+            sources = [json.loads(wb.store.read_blob(e["sha256"])) for e in manifest["inputs"]
+                       if e["role"] == "adaptation_source"]
+            if sources:
+                value = next((normalize("story", "adaptation", c["value"]) for c in result["changes"]
+                              if c["field"] == "adaptation"), None)
+                if "adaptation" not in fields and run["base_version_id"]:
+                    with connect(wb.db_path) as db:
+                        value = json.loads(wb._version_of(db, run["base_version_id"], task["artifact_id"])["content"]).get("adaptation")
+                errors = adaptation_errors(value, sources)
+                if errors:
+                    return errors, False
+        if task["stage"] == "prompts":
+            with connect(wb.db_path) as db:
+                try:
+                    updated = next((c for c in result["changes"] if c["field"] == "segments"), None)
+                    if updated is not None:
+                        value = content.get("segments")
+                    elif run["base_version_id"]:
+                        base = wb._version_of(db, run["base_version_id"], task["artifact_id"])
+                        value = json.loads(base["content"]).get("segments")
+                    else:
+                        return ["提示词首稿须包含 segments"], False
+
+                    errors = wb._prompt_reference_errors(db, task["episode_id"], value, require_observations=False)
+                    if errors:
+                        return errors, False
+                    manifest, _ = wb.store.load_manifest(run["manifest_relpath"])
+                    scaffold = next((e for e in manifest["inputs"] if e["role"] == "prompt_scaffold"), None)
+                    if scaffold:
+                        bound = json.loads(wb.store.read_blob(scaffold["sha256"]))
+                        if value.keys() != bound.keys():
+                            return ["提示词段号须与本次冻结的方案一致"], False
+                        from . import readable
+                        timing = next(i for i in manifest["inputs"] if i["role"] == "plan_layout")
+                        frozen_plan = json.loads(wb.store.read_blob(timing["sha256"]))
+                        frozen_layout = frozen_plan["layout"]["segments"]
+                        layout = {s["id"]: s for s in frozen_layout}
+                        previous_txt = {}
+                        if run["base_version_id"]:
+                            base = wb._version_of(db, run["base_version_id"], task["artifact_id"])
+                            previous_txt = {key: entry.get("txt") for key, entry in
+                                            json.loads(base["content"]).get("segments", {}).items()
+                                            if isinstance(entry, dict)}
+                        for sid, segment in bound.items():
+                            if value[sid].get("prompt_format") == "h3_official":
+                                from .officialh3 import has_unquoted_chinese
+                                txt = value[sid].get("txt")
+                                if isinstance(txt, str) and has_unquoted_chinese(txt) and txt != previous_txt.get(sid):
+                                    errors.append(f"{sid} 的 H3 正文含中文描述，请翻译为英文，仅原语言对白与画面文字放入引号。")
+                            elif value[sid].get("prompt_format") != "readable_v3":
+                                errors.append(f"{sid} 须声明 prompt_format=readable_v3")
+                            else:
+                                try:
+                                    readable.validate(value[sid], layout[sid]["strategy"], layout[sid]["duration_ms"])
+                                except (ValueError, TypeError, KeyError) as exc:
+                                    errors.append(f"{sid}：{exc}")
+                            ids = [r["assetVersionId"] for r in segment["refs"]]
+                            if [r["assetVersionId"] for r in value[sid]["refs"]] != ids:
+                                errors.append(f"{sid} 的参考版本和顺序须与本次绑定一致")
+                            elif any(r.get("shots") != fresh.get("shots") for r, fresh in zip(segment["refs"], value[sid]["refs"])):
+                                errors.append(f"{sid} 的作用镜头须与选图时冻结的镜号一致")
+                        if not errors:
+                            from . import rhythm
+                            plan = dict(segments=[dict(s, order=i) for i, s in enumerate(frozen_layout)],
+                                        shots=frozen_plan["shots"], rhythmTable=frozen_plan.get("rhythmTable", ""))
+                            try:
+                                rhythm.check(plan, value)
+                            except (KeyError, ValueError, TypeError) as exc:
+                                errors.append(str(exc))
+                    return errors, False
+                except (ValueError, TypeError, IndexError):
+                    return ["segments 须为有效 JSON 对象"], False
+        return [], False
+    manifest, _ = wb.store.load_manifest(run["manifest_relpath"])
+    snapshot = wb._review_settings(task, manifest)
+    keys = {s["key"] for s in snapshot}
+    required = {s["key"] for s in snapshot if s["strength"] == "required"}
+    vid = run["target_version_id"]
+    problems = []
+    if result["reviewedVersionId"] != vid:
+        return ["reviewedVersionId 与被审版本不符"], True
+    expected_pass = review_pass_name(run["purpose"], task["stage"])
+    if result["pass"] != expected_pass:
+        return [f"遍次应为 {expected_pass}"], True
+    if expected_pass == "cold_read" and any(i["settingId"] for i in result["issues"]):
+        problems.append("冷读不开放设定，settingId 须为 null")
+    decision_texts = wb._review_decisions(manifest)
+    for issue in result["issues"]:
+        if issue["category"] == "decision" and issue.get("decisionId") not in decision_texts:
+            problems.append("决定意见须引用送审清单中的决定编号")
+        if issue["settingId"] is not None and issue["settingId"] not in keys:
+            problems.append(f"不存在的设定编号：{issue['settingId']}")
+        if issue["location"]["versionId"] != vid:
+            problems.append("问题位置不属于被审版本")
+    if expected_pass in ("cold_read", "comparison"):
+        segment = manifest.get("scope")
+        for observations, locations in ((True, result["observations"]), (False, [i["location"] for i in result["issues"]])):
+            allowed = {segment}
+            if observations and expected_pass == "comparison":
+                allowed.update(decision_texts)
+                allowed.update(keys)
+                allowed.update(d["code"] for entry in manifest["inputs"] if entry["role"] == "production_supplements"
+                               for d in json.loads(wb.store.read_blob(entry["sha256"])) if d.get("code"))
+            if any(loc["versionId"] != vid or loc["objectId"] not in allowed
+                   or loc["unit"] not in ("segment", "grid_cell") for loc in locations):
+                invalid = [str(loc["objectId"]) + "/" + str(loc["unit"]) for loc in locations if loc["versionId"] != vid or loc["objectId"] not in allowed or loc["unit"] not in ("segment", "grid_cell")]
+                problems.append("分段审查" + ("观察" if observations else "意见位置") + "不匹配：" + "、".join(invalid) + "；versionId 须为 " + vid + "；objectId 允许：" + "、".join(sorted(allowed)) + "；unit 须为 segment 或 grid_cell")
+                break
+    covered = {o["objectId"] for o in result["observations"]}
+    if expected_pass == "prompts":
+        segments = set(wb._continuous_version(vid)["segments"])
+        if missing := segments - covered:
+            problems.append("合并独审漏掉分段：" + "、".join(sorted(missing)))
+        if any(i["location"]["objectId"] not in segments for i in result["issues"]):
+            problems.append("提示词问题须定位到本版的实际段号")
+    if expected_pass == "comparison" and not ({manifest.get("scope")} | set(decision_texts)) <= covered:
+        problems.append("对照观察须覆盖本段及每条适用决定")
+    if expected_pass == "story" and (missing := sorted(required - covered)):
+        problems.append("未逐条核对必守设定：" + "、".join(missing))
+    if result["decision"] == "pass" and result["issues"]:
+        problems.append("pass 不能带未解决问题")
+    if result["decision"] != "pass" and not result["issues"]:
+        problems.append("return/uncertain 必须有对应意见")
+    return problems, False
 
 
 from .delivery import DeliveryMixin          # noqa: E402

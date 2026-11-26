@@ -3,6 +3,7 @@ import difflib
 import json
 import re
 
+from . import timeline
 from .db import connect
 from .decisions import decision_entries
 from .materialcontext import material_context
@@ -43,6 +44,48 @@ def acceptance(db, vid):
     return receipt if receipt and receipt["decision"] == "adopt" else None
 
 
+def stress_story_order(db, base, run_id, step):
+    """Recover the expert's 06 order from the command that created this repair plan."""
+    if step.get("stage") != "story" or step.get("action") != "revise" or step["basis"].get("story") != base["id"]:
+        return None
+    order = db.execute("""
+        SELECT d.id,d.detail,p.issues FROM repair_run rr
+        JOIN repair_plan p ON p.id=rr.plan_id
+        JOIN ai_decision d ON d.ref=p.report_version_id AND d.episode_id=p.episode_id
+        JOIN command c ON c.command_id=d.continuous_id || ':stress-repair:' || json_extract(d.detail,'$.decisionId')
+        WHERE rr.run_id=? AND p.id=? AND d.kind='choose_option' AND d.reverted_at IS NULL
+          AND c.kind='start_repair_plan' AND json_extract(c.result,'$.planId')=p.id
+    """, (run_id, step["planId"])).fetchone()
+    if not order:
+        return None
+    choices = {c["issueId"]: c for c in json.loads(order["detail"])["choices"] if not c.get("waive")}
+    instructions, anchors = [], []
+    for item in json.loads(order["issues"]):
+        if item["stage"] != "story" and "story" not in item.get("alsoStages", []):
+            continue
+        key = item["id"]
+        if key not in choices or key not in step["keys"]:
+            return None
+        issue, option = item["issue"], item["option"]
+        evidence = issue.get("evidence", "")
+        instructions.append("。".join(filter(None, [key, issue.get("problem"), evidence,
+                                                  option.get("repairScope"), option["proposal"], choices[key]["reason"]])))
+        if evidence:
+            anchors.append(evidence)
+    if not instructions:
+        return None
+    inherited = acceptance(db, base["id"])
+    root = inherited["firstReviewId"] if inherited else None
+    first = db.execute("""
+        SELECT r.id,r.run_id,r.version_id,v.display_no FROM review r JOIN version v ON v.id=r.version_id
+        WHERE v.artifact_id=? AND coalesce(r.scope,'')='' AND (r.id=? OR (? IS NULL AND r.version_id=?))
+        ORDER BY r.pass_no DESC LIMIT 1
+    """, (base["artifact_id"], root, root, base["id"])).fetchone()
+    if first:
+        return dict(id=order["id"], reason="\n".join(instructions)), dict(anchors=anchors), first
+    return None
+
+
 def repair_order(wb, db, version, cursor):
     """Only follow the actual ordered writing run (and its internal preparation)."""
     current = version
@@ -60,6 +103,9 @@ def repair_order(wb, db, version, cursor):
                 from .errors import Rejected
 
                 raise Rejected("返修任务的输入记录指纹不符")
+            if manifest.get("repairStep"):
+                order = stress_story_order(db, base, rid, manifest["repairStep"])
+                return (base, *order, manifest) if order else None
             rows = db.execute(
                 """SELECT * FROM ai_decision WHERE ref=? AND kind='expert_judgment'
                                  AND reverted_at IS NULL ORDER BY rowid DESC""",
@@ -137,11 +183,7 @@ def changed_fields(before, after, exclude=()):
 
 
 def plan_units(plan):
-    units = {s["id"]: dict(segment=s, shots=[]) for s in sorted(plan["segments"], key=lambda s: s["order"])}
-    for shot in sorted(plan["shots"], key=lambda s: s["order"]):
-        # Earlier edits may shift the global order of every subsequent shot.
-        units[shot["segment"]]["shots"].append({k: v for k, v in shot.items() if k != "order"})
-    return units
+    return timeline.ordered_segment_units(plan)
 
 
 def source_basis(units, refs, script):
@@ -243,6 +285,13 @@ def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis):
         payload["otherChanges"]["rhythmTable"] = text_changes(
             str(old.get("rhythmTable", "")), str(new.get("rhythmTable", ""))
         )
+    if db is not None:
+        from . import referenceops
+        drifts = referenceops.plan_reference_drifts(db, eid, old, new, segment_ids=set(checked))
+    else:
+        drifts = timeline.shot_reference_drifts(old, new, segment_ids=set(checked))
+    if drifts:
+        payload["referenceDrifts"] = drifts
     record = dict(
         checked=checked,
         inherited=[s for s in after if s not in checked],

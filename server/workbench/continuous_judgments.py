@@ -54,7 +54,7 @@ class ContinuousJudgments:
                 art = self._continuous_art(eid, stage)
                 expert = self.episode_expert(eid)
                 role = 'expert'
-                if kind == '返修独审复看':
+                if kind in ('返修独审复看', '06复述勘误', '06诊断勘误'):
                     with connect(self.db_path) as db:
                         slots = {**self._kickoff(db,eid)['executor_plan'], **self._stage_executors(db,eid,stage)}
                     role, expert = 'review', slots['review']
@@ -153,16 +153,28 @@ class ContinuousJudgments:
         if not pending:return
         for start in range(0,len(pending),6):
             chunk=pending[start:start+6]
-            def valid(answer,chunk=chunk):
+            from .shortcodes import build_map, resolve_id
+            all_cands = [c['versionId'] for p in chunk for c in p['candidates']]
+            cmap, id_to_code = build_map(all_cands, prefix='I')
+            tagged_chunk = [dict(p, candidates=[dict(c, code=id_to_code[c['versionId']]) for c in p['candidates']]) for p in chunk]
+            def valid(answer,chunk=chunk,cmap=cmap):
                 picks=answer.get('selections') if isinstance(answer,dict) else None
-                ok=isinstance(picks,list) and len(picks)==len(chunk) and {p.get('segment') for p in picks if isinstance(p,dict)}=={p['segment'] for p in chunk} and all(isinstance(p,dict) and p.get('versionId') in {c['versionId'] for row in chunk if row['segment']==p.get('segment') for c in row['candidates']} and isinstance(p.get('reason'),str) and p['reason'].strip() for p in picks)
-                return [] if ok else ['每个待选图段须选择一张候选场景图并说明用途']
-            answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in chunk),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选版本","reason":"用途"}]}。',dict(segments=chunk),valid,fallback=lambda chunk=chunk:dict(selections=[dict(segment=p['segment'],versionId=p['candidates'][0]['versionId'],reason='采用本场已选用的环境参考图') for p in chunk]))
+                if not isinstance(picks,list) or len(picks)!=len(chunk) or {p.get('segment') for p in picks if isinstance(p,dict)}!={p['segment'] for p in chunk}:
+                    return ['每个待选图段须选择一张候选场景图并说明用途']
+                for p in picks:
+                    allowed = {c['versionId'] for row in chunk if row['segment']==p.get('segment') for c in row['candidates']}
+                    vid = resolve_id(p.get('versionId') or p.get('code'), cmap, allowed)
+                    if not vid or not isinstance(p.get('reason'),str) or not p['reason'].strip():
+                        return ['每个待选图段须选择一张候选场景图并说明用途']
+                return []
+            answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in chunk),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选短代号如I1","reason":"用途"}]}。',dict(segments=tagged_chunk, codeMap=cmap),valid,fallback=lambda chunk=chunk:dict(selections=[dict(segment=p['segment'],versionId=p['candidates'][0]['versionId'],reason='采用本场已选用的环境参考图') for p in chunk]))
             for pick in answer['selections']:
-                with connect(self.db_path) as db:expected=next((r for r in imagechoices.requirements(db,eid) if r['versionId']==pick['versionId']),None)
+                allowed = {c['versionId'] for row in chunk if row['segment']==pick.get('segment') for c in row['candidates']}
+                resolved_vid = resolve_id(pick.get('versionId') or pick.get('code'), cmap, allowed) or pick['versionId']
+                with connect(self.db_path) as db:expected=next((r for r in imagechoices.requirements(db,eid) if r['versionId']==resolved_vid),None)
                 ids=[s['id'] for s in shots.values() if s['segment']==pick['segment']]
                 prior=(expected or {}).get('autoBindings',{}).get('scene',{}).get('shotIds',[])
-                self._continuous_bind(cid,pick['versionId'],list(dict.fromkeys([*prior,*ids])),art['adopted_version_id'],'scene',basis,pick['reason'],expected)
+                self._continuous_bind(cid,resolved_vid,list(dict.fromkeys([*prior,*ids])),art['adopted_version_id'],'scene',basis,pick['reason'],expected)
 
     def _continuous_required_bindings(self, cid):
         eid = self._continuous_record(cid)['episode_id']
@@ -227,28 +239,41 @@ class ContinuousJudgments:
             if unresolved:self._resolve_unmatched_required_images(cid,eid,plan_id,plan,unresolved)
             return
         self._continuous_cursor(cid, phase='judgment', judgmentKind='素材用途匹配')
-        instruction='为每张素材选择适合作为生成参考的候选镜头。场次只提供候选，不证明每镜可见；propStates 不单独证明可见。不改变镜头，不编造看图证据。reply 内业务对象 {"bindings":[{"needKey":"原编号","versionId":"原版本","shotIds":["候选镜头"],"reason":"依据","unresolvedReason":"无匹配时说明"}]}。'
+        instruction='为每张素材选择适合作为生成参考的候选镜头。场次只提供候选，不证明每镜可见；propStates 不单独证明可见。不改变镜头，不编造看图证据。reply 内业务对象 {"bindings":[{"needKey":"原编号","versionId":"短代号如I1（可省）","shotIds":["候选镜头"],"reason":"依据","unresolvedReason":"无匹配时说明"}]}。'
         for start in range(0,len(pending),6):
             chunk=pending[start:start+6]
+            from .shortcodes import build_map, resolve_id
+            cmap, id_to_code = build_map([p['versionId'] for p in chunk], prefix='I')
+            by_need = {p['needKey']: p['versionId'] for p in chunk}
+            tagged_chunk = [dict(p, code=id_to_code[p['versionId']]) for p in chunk]
             chunk_shot_ids={sid for p in chunk for sid in p['candidateShotIds']}
-            material = dict(images=chunk, shots=[s for s in shots if s['id'] in chunk_shot_ids],referenceDecisions=operations,
+            material = dict(images=tagged_chunk, codeMap=cmap, shots=[s for s in shots if s['id'] in chunk_shot_ids],referenceDecisions=operations,
                             referenceUse={s['id']:s.get('referenceUse') for s in plan['segments'] if any(byid[k]['segment']==s['id'] for k in chunk_shot_ids)})
-            def validate(answer,chunk=chunk):
+            def _resolve_binding_vid(item, by_need=by_need, cmap=cmap):
+                raw = item.get('versionId') or item.get('code')
+                if raw:
+                    resolved = resolve_id(raw, cmap, set(by_need.values()))
+                    if resolved:
+                        return resolved
+                return by_need.get(item.get('needKey', ''))
+            def validate(answer,chunk=chunk,by_need=by_need,cmap=cmap):
                 if not isinstance(answer,dict) or not isinstance(answer.get('bindings'),list):return ['bindings 须为数组']
                 items = answer['bindings']; keys = [(p['needKey'],p['versionId']) for p in chunk]
                 if len(items)!=len(keys) or any(not isinstance(i,dict) for i in items):return ['每张素材须有且只有一个结果']
-                if sorted((i.get('needKey',''),i.get('versionId','')) for i in items)!=sorted(keys):return ['素材编号或版本缺失、重复或不属于请求']
+                if sorted((i.get('needKey',''), _resolve_binding_vid(i, by_need, cmap) or '') for i in items)!=sorted(keys):return ['素材编号或版本缺失、重复或不属于请求']
                 errors=[]
                 for item in items:
-                    src=next(p for p in chunk if p['versionId']==item['versionId'])
+                    vid = _resolve_binding_vid(item, by_need, cmap)
+                    src=next(p for p in chunk if p['versionId']==vid)
                     chosen=item.get('shotIds')
                     if not isinstance(chosen,list) or any(not isinstance(s,str) for s in chosen) or len(set(chosen))!=len(chosen) or set(chosen)-set(src['candidateShotIds']):errors.append(item['needKey']+'：镜头编号无效')
                     elif not chosen and (not isinstance(item.get('unresolvedReason'),str) or not item['unresolvedReason'].strip()):errors.append(item['needKey']+'：未匹配须说明原因')
                     elif chosen and (not isinstance(item.get('reason'),str) or not item['reason'].strip()):errors.append(item['needKey']+'：缺用途依据')
                 return errors
             answer,basis=self._continuous_bounded_json(cid,'素材用途匹配',','.join(p['versionId'] for p in chunk),instruction,material,validate)
+            resolved_bindings = [dict(item, versionId=_resolve_binding_vid(item, by_need, cmap)) for item in answer['bindings']]
             saved=self._continuous_record(cid)['cursor'].get('materialJudgments', {})
-            for item in answer['bindings']:
+            for item in resolved_bindings:
                 saved[item['versionId']]=dict(basisHash=next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),result=item)
             self._continuous_cursor(cid,materialJudgments=saved)
             self._continuous_checkpoint(cid)
@@ -256,7 +281,7 @@ class ContinuousJudgments:
             if any(p['needKey'] in current_needs and current_needs[p['needKey']]!=p['versionId'] for p in chunk):
                 from .continuous import UserChange
                 raise UserChange()
-            for item in answer['bindings']:
+            for item in resolved_bindings:
                 if not item['shotIds']:
                     rule=expected[item['versionId']]
                     if optional_agent_reference(rule):
@@ -274,16 +299,20 @@ class ContinuousJudgments:
         # Same small batches as matching, with only the affected segment evidence.
         for start in range(0,len(items),6):
             chunk=items[start:start+6];byid={v['versionId']:v for v in chunk}
+            from .shortcodes import build_map, resolve_id
+            cmap, id_to_code = build_map(list(byid), prefix='I')
+            tagged_chunk = [dict(v, code=id_to_code[v['versionId']]) for v in chunk]
             scope={s for v in chunk for s in v['scopeShotIds']}
             with connect(self.db_path) as db:
                 refs=material_context(db,eid,[dict(assetVersionId=v['versionId'],role='待匹配必用图',shots=v['scopeShotIds']) for v in chunk])
-            material=dict(images=chunk,shots=[s for s in plan['shots'] if s['id'] in scope],references=refs,imageIds=list(byid))
-            def validate(answer):
+            material=dict(images=tagged_chunk,codeMap=cmap,shots=[s for s in plan['shots'] if s['id'] in scope],references=refs,imageIds=list(byid))
+            def validate(answer, cmap=cmap, byid=byid):
                 values=answer.get('resolutions') if isinstance(answer,dict) else None
                 if not isinstance(values,list) or any(not isinstance(v,dict) for v in values):return ['resolutions 须为对象数组']
-                if sorted(v.get('versionId','') for v in values)!=sorted(byid):return ['逐一决定本批必用图，不遗漏或增加图片']
-                for v in values:
-                    src=byid[v['versionId']];action=v.get('action')
+                resolved_keys = [resolve_id(v.get('versionId') or v.get('code'), cmap, set(byid)) or '' for v in values]
+                if sorted(resolved_keys)!=sorted(byid):return ['逐一决定本批必用图，不遗漏或增加图片']
+                for v, vid in zip(values, resolved_keys):
+                    src=byid[vid];action=v.get('action')
                     if action not in ('drop_requirement','bind_shots','revise_plan'):return ['action 须为 drop_requirement/bind_shots/revise_plan']
                     if not isinstance(v.get('reason'),str) or not v['reason'].strip():return ['reason 须说明具体依据与最小改法']
                     if action=='drop_requirement':
@@ -298,19 +327,20 @@ class ContinuousJudgments:
                 return []
             answer,_=self._continuous_bounded_json(cid,'未匹配必用图裁决',fingerprint([plan_id,list(byid)]),
                 '核对必用图与当前镜头用途的冲突，先独立决定再执行。不复审图片质量，不因有一张图就新增剧情。'
-                'reply {"resolutions":[{"versionId":"本批图号","action":"drop_requirement/bind_shots/revise_plan","reason":"具体依据与最小改法","shots":[],"segments":[]}]}。'
+                'reply {"resolutions":[{"versionId":"本批图短代号如I1","action":"drop_requirement/bind_shots/revise_plan","reason":"具体依据与最小改法","shots":[],"segments":[]}]}。'
                 'drop_requirement 仅可解除非导演显式必用图在所列 scopeShotIds 内的要求；bind_shots 仅选 candidateShotIds；'
                 '确需改正文才选 revise_plan，点名 segments，保留导演决定和采用剧情。',material,validate,stage='plan')
             self._continuous_checkpoint(cid)
             if self._continuous_art(eid,'plan')['adopted_version_id']!=plan_id:raise Conflict('分镜采用版已变化，重新核对用途冲突')
             ops=[];segments=set();instructions=[]
             for v in answer['resolutions']:
-                src=byid[v['versionId']]
+                vid = resolve_id(v.get('versionId') or v.get('code'), cmap, set(byid)) or v['versionId']
+                src=byid[vid]
                 if v['action']=='revise_plan':segments.update(v['segments']);instructions.append(v['reason'])
                 else:
                     dropping=v['action']=='drop_requirement'
                     ops.append(dict(action='remove' if dropping else 'add',shots=src['scopeShotIds'] if dropping else v['shots'],
-                        **({'from':v['versionId']} if dropping else {'to':v['versionId']}),purpose=src['reason'] or '素材参考',reason=v['reason']))
+                        **({'from':vid} if dropping else {'to':vid}),purpose=src['reason'] or '素材参考',reason=v['reason']))
             reason='；'.join(instructions) if instructions else '；'.join(v['reason'] for v in answer['resolutions'])
             detail=dict(decision='revise',referenceOps=ops,manuscriptChange=bool(segments),segments=sorted(segments),
                 referencePlanBase=plan_id,referenceBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']},versionId=plan_id)

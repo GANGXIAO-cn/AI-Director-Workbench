@@ -157,6 +157,24 @@ class OpenAIImageAPIProvider:
                 and not (job / 'result.png').is_file()
                 and not (job / 'stored-result.json').is_file())
 
+    def mark_stalled(self, request_id, error):
+        """Record a stall timeout on an unfinished local unknown receipt so recovery can replace it."""
+        job = self._job(request_id)
+        if (job / 'result.png').is_file() or (job / 'stored-result.json').is_file():
+            return False
+        path = job / 'receipt.json'
+        try:
+            receipt = json.loads(path.read_text()) if path.is_file() else {}
+        except (OSError, ValueError):
+            receipt = {}
+        if receipt.get('state') not in (None, 'unknown') or receipt.get('responseId') or receipt.get('background'):
+            return False
+        if not receipt.get('error'):
+            job.mkdir(parents=True, exist_ok=True)
+            receipt.update(state='unknown', error=error)
+            write_atomic(path, canonical(receipt))
+        return True
+
     def _submit(self, req):
         config = self._credentials()
         if not config["OPENAI_API_KEY"]:
@@ -185,7 +203,10 @@ class OpenAIImageAPIProvider:
                                            "image/png" if png else "image/jpeg")))
             if req["operation"] == "edit" and not inputs:
                 raise ValueError("编辑图片需要参考图")
-            with httpx.Client(timeout=600, transport=self.transport) as client:
+            timeout = req.get("timeout")
+            if not isinstance(timeout, (int, float)) or timeout <= 0:
+                timeout = 600
+            with httpx.Client(timeout=timeout, transport=self.transport) as client:
                 url = "https://api.openai.com/v1/images/" + ("edits" if inputs else "generations")
                 sent = True
                 response = client.post(url, headers=headers, data=payload, files=inputs) if inputs else client.post(url, headers=headers, json=payload)

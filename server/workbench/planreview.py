@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import contracts, prompts
+from . import contracts, formatrepair, prompts
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .planwriting import group_batches
@@ -378,7 +378,21 @@ def review_plan_segments(wb, run, task, manifest, entries):
         scoped = _scoped_review_entries(entries, plan, all_segments, batch, batch_num, len(batches), script)
         work = wb.store.run_dir(rid) / f"review-batch-{batch_num:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
-        scoped, images = prepare_review_images(wb, scoped, work)
+        scoped_with_images, images = None, None
+        def ensure_images():
+            nonlocal scoped_with_images, images
+            if images is None:
+                scoped_with_images, images = prepare_review_images(wb, scoped, work)
+            return scoped_with_images, images
+
+        repair = manifest.get("segmentRepair", {})
+        cross_run_format_only = (
+            repair.get("segment") == batch_label
+            and bool(repair.get("formatOnly"))
+            and formatrepair.can_repair_format_only(
+                repair.get("previousResponse"), failure_origin="envelope", kind="review"
+            )
+        )
         trailer = prompts.review_trailer(required_keys, stage="plan")
         trailer += (
             f"\n本次分批独审 08 分镜（第 {batch_num}/{len(batches)} 批），仅核查以下段号：{'、'.join(batch_ids)}。"
@@ -388,15 +402,26 @@ def review_plan_segments(wb, run, task, manifest, entries):
             "\n必须直接返回符合 JSON Schema 的单个 JSON 对象，不要输出 Markdown 标题或普通散文报告。"
             f"\n运行号：{rid}\n输入指纹：{run['input_hash']}\n被审版本：{vid}"
         )
-        prompt = prompts.prompt_from(scoped, trailer, "review", document=False)
-        repair = manifest.get("segmentRepair", {})
-        if repair.get("segment") == batch_label:
-            prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+        if cross_run_format_only:
+            full_prompt = None
+            req_images = []
+            initial_prompt = formatrepair.build_format_only_prompt(
+                trailer, repair.get("previousResponse"), [repair["error"]]
+            )
+        else:
+            scoped_imgs, loaded_images = ensure_images()
+            full_prompt = prompts.prompt_from(scoped_imgs, trailer, "review", document=False)
+            req_images = list(loaded_images)
+            initial_prompt = (
+                wb._format_repair_prompt(full_prompt, repair.get("previousResponse"), [repair["error"]])
+                if repair.get("segment") == batch_label
+                else full_prompt
+            )
 
         request = ExecRequest(
-            rid, "review", "review", prompt, review_schema,
+            rid, "review", "review", initial_prompt, review_schema,
             run["session_mode"], work, run["requested_model"], run["requested_effort"],
-            int(wb.get_setting("executor_timeout", 600)), images, manifest.get("executorConnection", {}),
+            int(wb.get_setting("executor_timeout", 600)), req_images, manifest.get("executorConnection", {}),
         )
 
         normalized = None
@@ -430,14 +455,37 @@ def review_plan_segments(wb, run, task, manifest, entries):
                     raw = work.parent / f"raw-response-{attempt}.txt"
                     if raw.is_file():
                         previous = raw.read_text(encoding="utf-8")
+                err_text = str(exc)
+                if not outcome.ok:
+                    failure_origin = "schema"
+                elif any(tok in err_text for tok in ("observations", "evidence", "issues 每项须有非空 reason", "issues 须为对象")):
+                    failure_origin = "content"
+                else:
+                    failure_origin = "envelope"
+                format_ok = formatrepair.can_repair_format_only(
+                    previous, failure_origin=failure_origin, kind="review"
+                )
                 if attempt == 2:
-                    receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous)
+                    receipt = dict(segment=batch_label, error=err_text, previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(
                         rid, "failed", reason="分段独审校验失败",
                         diagnostic=f"{batch_label}：{exc}", outcome=outcome,
                     )
-                request.prompt = wb._format_repair_prompt(prompt, previous, [str(exc)])
+                if format_ok:
+                    request.images = []
+                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [err_text])
+                else:
+                    scoped_imgs, loaded_images = ensure_images()
+                    if full_prompt is None:
+                        full_prompt = prompts.prompt_from(scoped_imgs, trailer, "review", document=False)
+                    base_repair_prompt = (
+                        initial_prompt
+                        if not cross_run_format_only and repair.get("segment") == batch_label
+                        else full_prompt
+                    )
+                    request.images = list(loaded_images)
+                    request.prompt = wb._format_repair_prompt(base_repair_prompt, previous, [err_text])
 
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":

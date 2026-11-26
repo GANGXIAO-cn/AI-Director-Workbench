@@ -19,6 +19,44 @@ MIN_FINAL_SECONDS = 60
 SKILL = Path(__file__).resolve().parents[2] / "resources/skills/milo-leo-finecut"
 
 
+def episode_editing_policy(data: Path, delivery: str) -> dict:
+    """Read the owning project's explicit rendering policy; legacy projects keep their default."""
+    import sqlite3
+    from .methodpack import CONFIGS, load_config
+    path = Path(data) / "workbench.sqlite"
+    if not path.is_file():
+        return dict(includeBrandOutro=True, instructions="")
+    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        record = db.execute("SELECT p.config_id,p.production FROM delivery d JOIN episode e ON e.id=d.episode_id "
+                            "JOIN project p ON p.id=e.project_id WHERE d.id=?", (delivery,)).fetchone()
+    if not record:
+        return dict(includeBrandOutro=True, instructions="")
+    prod = {**load_config(record[0]).get("production", {}), **json.loads(record[1])}
+    method = prod.get("finecutMethod")
+    return dict(includeBrandOutro=prod.get("brandStingEnabled", True),
+                instructions=(CONFIGS / method).read_text() if method else "")
+
+
+def episode_min_final_seconds(data: Path, delivery: str) -> int:
+    """Return 0 when the episode's kickoff spec sets targetDuration='story_driven', else 60."""
+    db_path = Path(data) / "workbench.sqlite"
+    if db_path.is_file():
+        import sqlite3
+        try:
+            with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+                row = db.execute(
+                    "SELECT k.spec FROM delivery d JOIN kickoff k ON k.episode_id=d.episode_id WHERE d.id=?",
+                    (delivery,),
+                ).fetchone()
+            if row and row[0]:
+                spec = json.loads(row[0])
+                if isinstance(spec, dict) and spec.get("targetDuration") == "story_driven":
+                    return 0
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
+    return MIN_FINAL_SECONDS
+
+
 def obj(**fields):
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
 
@@ -129,7 +167,7 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     brief = script.read_text() if script.is_file() else ""
     screenplay, dialogue = script_material(root)
     segments = json.loads((work/"segments.json").read_bytes())["segments"]
-    script_order = [s["id"] for s in sorted(screenplay.get("shootingSegments", []), key=lambda row: row.get("order", 0))]
+    script_order = [s["id"] for s in screenplay.get("shootingSegments", [])]
     required = set(script_order)
     source_ids = [c["segment"] for c in inputs["clips"]]
     if required.difference(source_ids):
@@ -144,26 +182,33 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     reports = json.loads((work/"体检/analysis.json").read_bytes())
     beats = json.loads((work/"bgm_beats.json").read_bytes())
     rules = (SKILL/"SKILL.md").read_text() + (SKILL/"references/intake-handoff.md").read_text()
+    min_seconds = episode_min_final_seconds(data, delivery)
     outro_seconds = json.loads((work/"outro-duration.json").read_bytes())
-    context = dict(minFinalSeconds=MIN_FINAL_SECONDS, outroSeconds=outro_seconds, handoff=brief, clips=inputs["clips"], segments=segments,
+    context = dict(minFinalSeconds=min_seconds, outroSeconds=outro_seconds, handoff=brief, clips=inputs["clips"], segments=segments,
                    adoptedScript=screenplay, dialogueDurations=protected, directorCorrections=corrections,
                    issues=reports["issues"], shots=reports["shots"], music={k:beats[k] for k in ("bpm","downbeats","duration")})
+    policy = episode_editing_policy(data, delivery)
+    if policy["instructions"]:
+        context["projectEditingPolicy"] = policy
+        rules += "\n\n以下是导演明确指定的本项目精剪要求，片尾和时长按此执行：\n" + policy["instructions"]
     timing = root / "分段与时长预算.json"
     if timing.is_file():
         context["scriptSeconds"] = json.loads(timing.read_bytes()).get("total_ms",0)/1000
-    schema = REPLAN if corrections else PLAN
+    path = work/"expert-plan.json"
+    clips = {c["segment"]:c for c in inputs["clips"]}
+    has_prior_plan = path.exists()
+    if has_prior_plan and baseline is None:
+        baseline = json.loads(path.read_bytes())["plan"]
+    is_revision = bool(corrections and baseline is not None)
+    schema = REPLAN if is_revision else PLAN
     stamp = sha256_bytes(canonical([schema, context, rules, slot, inputs["bgmSha256"]]))
     if retry_finding:
         context["未通过的成片验收"] = retry_finding
-    path = work/"expert-plan.json"
-    clips = {c["segment"]:c for c in inputs["clips"]}
-    if path.exists():
+    if has_prior_plan:
         saved = json.loads(path.read_bytes())
         if saved["stamp"] == stamp and not retry_finding:
             return saved["plan"]
-        if baseline is None:
-            baseline = saved["plan"]
-    if corrections and baseline:
+    if is_revision:
         context["previousBaseCuts"] = baseline["cuts"]
         context["previousCutaways"] = baseline.get("cutaways", [])
         context["previousReframes"] = baseline.get("reframes", [])
@@ -175,62 +220,69 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
         "只改画面，不剪断对白。note 和 summary 只是说明，无法执行操作。保留仍需沿用的旧构图。"
         "visualChecks 列出反馈涉及的每处修改在旧成片 before 和候选成片 after 中的起止秒数，包含衔接前后。"
         "如果原话要求看见某个状态，不得用把它藏到画外来代替。素材无法达到要求时，在 summary 说明缺少什么，不伪造改动。"
-        if corrections else ""
+        if is_revision else ""
     )
     task = work/"expert"
     task.mkdir(exist_ok=True)
+    duration_rule = (
+        "成片含实际品牌片尾达到 minFinalSeconds 即通过时长要求，无上限。交接和分段里的时长只用于前期规划。按剧情和节奏选镜，不为贴近规划时长拉长、缩短或报告差额。note 说明这一刀。"
+        if min_seconds > 0
+        else "本集全片时长由故事决定（minFinalSeconds=0，无 60 秒下限）。按实际剧情因果、表演和节奏自然选镜收紧停顿，不为凑时长保留冗余等待或拖慢镜头。note 说明这一刀。"
+    )
     req = ExecRequest("finecut-"+stamp[:16], "finecut", "draft",
                       "你是本集精剪师。按随附完整技能、采用版的逐段审片、实际镜头联系表和交接定剪。"
                       "全部分段都有真实视频。依据实际表演、剧情和接点优先选优秀镜头，采用剧本是最高剪辑依据。逐段保留剧情因果、关键动作、人物反应、全部对白及先后次序。不得自行删戏、改意或新增剧情。只可在不影响这些内容的前提下收紧停顿。视觉审片建议不能覆盖剧本。按 directorCorrections 基于 previousBaseCuts 修改，保留无关剪点。已记录的数值微调由渲染器单独应用。dialogueDurations 中的分段没有实测逐句时间，整段保留原速原声，从0到所列时长；不得依据嘴型猜剪点。cuts 按原段顺序，每段可含多个保留镜头，起止用各段原片秒数，其余分段落在 usableStart/End 内。"
-                      "成片含实际品牌片尾达到 minFinalSeconds 即通过时长要求，无上限。交接和分段里的时长只用于前期规划。按剧情和节奏选镜，不为贴近规划时长拉长、缩短或报告差额。note 说明这一刀。"
+                      + duration_rule +
                       "events 只写确有依据的画内声锚点，musicBreaks 可指定为动作让位的停乐区间，均用各段原片秒数。"
                       "按每刀 (end-start)/speed 核算正片时长，再加 outroSeconds 得到成片时长。speed 默认 1，只在动作或喜剧反应需要时适度变速。不要虚报时长。体检测得的疑点须结合图像判断。注明未验证的录音细节。\n" + rules + "\n" +
                       revision_guidance + "\n" + json.dumps(context, ensure_ascii=False), schema, "ephemeral", task, slot.get("model"),
                       slot.get("effort"), images=[Path(p) for p in reports["contact_sheets"]], connection=conn)
-    for attempt in range(2):
-        executor, slot, conn, _ = episode_expert(data, delivery, "create", "finecut")
-        req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), conn
-        req.attempt = attempt + 1
-        step("写稿 AI 正在拟剪辑表")
-        result = executor.start(req)
-        if not result.ok:
-            from .videoreview import MediaCallError
-            raise MediaCallError("写稿人未完成剪辑表：" + str(result.diagnostic)[:300])
-        plan = result.structured
-        try:
-            validate(plan, schema)
-            # Visual review cannot establish where the recorded line ends.
-            # Build protected spans from the assembled sources, including an omitted dialogue segment.
-            if any(c["segment"] not in clips for c in plan["cuts"]):
-                raise ValueError("剪辑表包含其他集的分段")
-            cut_order = [source_ids.index(c["segment"]) for c in plan["cuts"]]
-            if cut_order != sorted(cut_order):
-                raise ValueError("剪辑表与剧本段序不符")
-            adjusted = []
-            for sid in source_ids:
-                if sid in protected:
-                    adjusted.append(dict(segment=sid, start=0, end=protected[sid], speed=1, note="保留采用剧本对白及连续原声"))
-                else:
-                    adjusted.extend(c for c in plan["cuts"] if c["segment"] == sid)
-            plan = dict(plan, cuts=adjusted, dialogueDurations=protected)
-            check_plan({k:plan[k] for k in PLAN["properties"]}, {
-                sid:dict(c, review=dict(usableStart=0, usableEnd=protected[sid])) if sid in protected else c
-                for sid,c in clips.items()})
-            if corrections:
-                source_frames = {sid:round(s["rough_t1"]*30)-round(s["rough_t0"]*30) for sid,s in zip(source_ids,segments)}
-                check_revision(plan, baseline, previous_timeline, source_frames)
-            missing = (required or set(source_ids)).difference(c["segment"] for c in adjusted)
-            if missing:
-                raise ValueError("剪辑表漏掉采用剧本分段：" + "、".join(sorted(missing)))
-            seconds = fsum((c["end"]-c["start"])/c["speed"] for c in plan["cuts"]) + outro_seconds
-            if round(seconds, 9) < MIN_FINAL_SECONDS:
-                raise ValueError(f"含片尾预计 {seconds:.3f} 秒，成片至少需要 {MIN_FINAL_SECONDS} 秒。请从已有素材中保留有价值的表演。")
-            break
-        except (ValueError, ValidationError) as exc:
-            if attempt:
-                raise ValueError(str(exc)[:500]) from exc
-            req = replace(req, run_id=req.run_id+"-edit",
-                          prompt=req.prompt+"\n上一版剪辑表："+json.dumps(plan,ensure_ascii=False)+"\n"+str(exc))
+    from .mediarequests import request_lock, run_call
+    with request_lock(task, "finecut"):
+        for attempt in range(2):
+            executor, slot, conn, _ = episode_expert(data, delivery, "create", "finecut")
+            req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), conn
+            step("写稿 AI 正在拟剪辑表")
+            result, _ = run_call(
+                executor, req, base_attempt=attempt + 1,
+                error_prefix="写稿人未完成剪辑表：",
+                unknown_message="精剪拟表请求结果未知，已停止自动重试；手动恢复可重新提交未完成拟表，保留现有素材",
+            )
+            plan = result.structured
+            try:
+                validate(plan, schema)
+                # Visual review cannot establish where the recorded line ends.
+                # Build protected spans from the assembled sources, including an omitted dialogue segment.
+                if any(c["segment"] not in clips for c in plan["cuts"]):
+                    raise ValueError("剪辑表包含其他集的分段")
+                cut_order = [source_ids.index(c["segment"]) for c in plan["cuts"]]
+                if cut_order != sorted(cut_order):
+                    raise ValueError("剪辑表与剧本段序不符")
+                adjusted = []
+                for sid in source_ids:
+                    if sid in protected:
+                        adjusted.append(dict(segment=sid, start=0, end=protected[sid], speed=1, note="保留采用剧本对白及连续原声"))
+                    else:
+                        adjusted.extend(c for c in plan["cuts"] if c["segment"] == sid)
+                plan = dict(plan, cuts=adjusted, dialogueDurations=protected)
+                check_plan({k:plan[k] for k in PLAN["properties"]}, {
+                    sid:dict(c, review=dict(usableStart=0, usableEnd=protected[sid])) if sid in protected else c
+                    for sid,c in clips.items()})
+                if is_revision:
+                    source_frames = {sid:round(s["rough_t1"]*30)-round(s["rough_t0"]*30) for sid,s in zip(source_ids,segments)}
+                    check_revision(plan, baseline, previous_timeline, source_frames)
+                missing = (required or set(source_ids)).difference(c["segment"] for c in adjusted)
+                if missing:
+                    raise ValueError("剪辑表漏掉采用剧本分段：" + "、".join(sorted(missing)))
+                seconds = fsum((c["end"]-c["start"])/c["speed"] for c in plan["cuts"]) + outro_seconds
+                if min_seconds > 0 and round(seconds, 9) < min_seconds:
+                    raise ValueError(f"含片尾预计 {seconds:.3f} 秒，成片至少需要 {min_seconds} 秒。请从已有素材中保留有价值的表演。")
+                break
+            except (ValueError, ValidationError) as exc:
+                if attempt:
+                    raise ValueError(str(exc)[:500]) from exc
+                req = replace(req, run_id=req.run_id+"-edit",
+                              prompt=req.prompt+"\n上一版剪辑表："+json.dumps(plan,ensure_ascii=False)+"\n"+str(exc))
     keep_previous_reply(path)
     write_atomic(path, canonical(dict(stamp=stamp,plan=plan,selection=slot)))
     return plan
@@ -291,12 +343,16 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
               "未满足、画面不清、检查错位置、或缺少证据时 passed=false。finding 写明秒数、可见状态和仍待处理之处。"
               "采用剧本要求：" + json.dumps(script_context,ensure_ascii=False) + "\n导演原话：" + feedback + "。图片顺序：" + "、".join(p.name for p in images))
     (review/"expert").mkdir(exist_ok=True)
-    step("独立评审正在核对修改前后的成片")
-    result = executor.start(ExecRequest("cut-review-"+sha256_bytes(canonical([feedback,plan]))[:16], "finecut", "review",
-        prompt, schema, "ephemeral", review/"expert", slot.get("model"), slot.get("effort"), images=images, connection=connection, independent_review=True))
-    if not result.ok:
-        from .videoreview import MediaCallError
-        raise MediaCallError("新版的导演反馈尚未验收：" + str(result.diagnostic)[:260])
+    from .mediarequests import request_lock, run_call
+    with request_lock(review/"expert", "finecut"):
+        step("独立评审正在核对修改前后的成片")
+        req = ExecRequest("cut-review-"+sha256_bytes(canonical([feedback,plan]))[:16], "finecut", "review",
+            prompt, schema, "ephemeral", review/"expert", slot.get("model"), slot.get("effort"), images=images, connection=connection, independent_review=True)
+        result, _ = run_call(
+            executor, req,
+            error_prefix="新版的导演反馈尚未验收：",
+            unknown_message="成片反馈验收请求结果未知，已停止自动重试；手动恢复可重新提交未完成验收，保留候选成片",
+        )
     try:
         validate(result.structured, schema)
     except ValidationError as exc:
@@ -331,8 +387,10 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
 def render(data, delivery, inputs, changes, output):
     work = output.parent/"精剪过程"
     work.mkdir(exist_ok=True)
+    policy = episode_editing_policy(data, delivery)
     request = dict(clips=[dict(c, file=str(data/c["video"])) for c in inputs["clips"]],
-                   bgm=str(data/inputs["bgm"]), bgmSha256=inputs["bgmSha256"])
+                   bgm=str(data/inputs["bgm"]), bgmSha256=inputs["bgmSha256"],
+                   includeBrandOutro=policy["includeBrandOutro"])
     write_atomic(work/"request.json", canonical(request))
     step("工作台正在检查原片与配乐")
     run_skill("prepare", work)
@@ -359,18 +417,20 @@ def render(data, delivery, inputs, changes, output):
     feedback = "\n".join(change["text"] for change in pending if any(op["action"]=="replan" for op in change["edits"]))
     finding = None
     retry = None
+    min_seconds = episode_min_final_seconds(data, delivery)
     for attempt in range(2):
         plan = editing_plan(data, delivery, work, inputs, changes, baseline, saved.get("timeline"), retry)
         receipt = work/"待核验成片.json"
-        stamp = sha256_bytes(canonical([inputs, changes, plan]))
+        stamp = sha256_bytes(canonical([inputs, changes, plan, policy]))
         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
         movie = work/encoded.get("file", "")
         if not (encoded.get("plan")==stamp and movie.resolve().is_relative_to(work.resolve())
                 and movie.is_file() and file_sha256(movie)==encoded.get("sha256")):
-            movie = render_plan(work, plan, changes)
+            movie = render_plan(work, plan, changes, min_seconds)
             write_atomic(receipt, canonical(dict(plan=stamp, file=str(movie.relative_to(work)), sha256=file_sha256(movie))))
         try:
-            feedback_result = verify_feedback(data, delivery, work, output.with_name("final.mp4"), movie, feedback, plan) if feedback else None
+            has_published = bool(published and output.with_name("final.mp4").is_file())
+            feedback_result = verify_feedback(data, delivery, work, output.with_name("final.mp4"), movie, feedback, plan) if (feedback and has_published) else None
             from .videoreview import verify_movie
             from .filmedit import script_material
             _, _, _, root = episode_expert(data, delivery, "create", "finecut")
@@ -384,6 +444,7 @@ def render(data, delivery, inputs, changes, output):
                     script=script,
                     cuts=plan["cuts"],
                     protectedDialogue=sorted(plan.get("dialogueDurations") or []),
+                    projectEditingPolicy=policy,
                     feedback=feedback_result,
                     reviewRound=attempt + 1,
                     maxRounds=2,
@@ -405,7 +466,7 @@ def render(data, delivery, inputs, changes, output):
     return finding
 
 
-def render_plan(work, plan, changes):
+def render_plan(work, plan, changes, min_final_seconds=MIN_FINAL_SECONDS):
     from .filmedit import check_dialogue_changes, operations
     cuts = [dict(c, source_db=0) for c in plan["cuts"]]
     protected = plan["dialogueDurations"]
@@ -435,7 +496,7 @@ def render_plan(work, plan, changes):
                 elif action == "set_end": items[-1]["end"] = val
                 elif action == "trim_tail": items[-1]["end"] -= val
     write_atomic(work/"edit.json", canonical(dict(clips=cuts, gain=gain, timingEdits=sorted(timing), dialogueDurations=protected,
-                                                 cutaways=plan.get("cutaways", []), reframes=plan.get("reframes", []), events=plan["events"], musicBreaks=plan["musicBreaks"], minFinalSeconds=MIN_FINAL_SECONDS, summary=plan["summary"])))
+                                                 cutaways=plan.get("cutaways", []), reframes=plan.get("reframes", []), events=plan["events"], musicBreaks=plan["musicBreaks"], minFinalSeconds=min_final_seconds, summary=plan["summary"])))
     step("工作台正在编码成片")
     run_skill("finish", work)
     return Path(json.loads((work/"timeline.json").read_bytes())["outputs"][0])

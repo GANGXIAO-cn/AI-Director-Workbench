@@ -83,7 +83,13 @@ def scope_shots(rule,plan):
 def requirements(db,eid,plan,raw):
     operations,_=decisions(db,eid,plan)
     if not operations:return raw
-    byshot={s['id']:s['segment'] for s in plan['shots']}
+    from . import timeline
+    byshot_obj={s['id']:s for s in plan.get('shots',[])}
+    byshot={sid:s['segment'] for sid,s in byshot_obj.items()}
+    added_by_ops={}
+    for op in operations:
+        if op.get('to'):
+            added_by_ops.setdefault(op['to'],set()).update(op.get('shots',[]))
     refs={r['versionId']:dict(assetVersionId=r['versionId'],role=r.get('reason','参考图'),shots=scope_shots(r,plan)) for r in raw}
     effective=effective_refs(db,eid,plan,refs)
     rules={r['versionId']:copy.deepcopy(r) for r in raw}
@@ -91,22 +97,191 @@ def requirements(db,eid,plan,raw):
         if vid not in rules:
             asset=db.execute('SELECT a.name,v.sha256 FROM asset_version v JOIN asset a ON a.id=v.asset_id WHERE v.id=?',(vid,)).fetchone()
             rules[vid]=dict(versionId=vid,name=asset['name'],sha256=asset['sha256'],selectedBy='agent',fitness='not_tested',limitations='',reason=ref['role'])
-        rules[vid].update(shotIds=ref['shots'],targetSegments=sorted({byshot[s] for s in ref['shots']}),effectiveScope=True)
+        basis=dict(rules[vid].get('shotBasis') or {})
+        allowed=set(ref['shots'])
+        basis={k:v for k,v in basis.items() if k in allowed}
+        for s in added_by_ops.get(vid,()):
+            if s in byshot_obj:
+                basis[s]=timeline.shot_fingerprint(byshot_obj[s])
+        updates=dict(shotIds=ref['shots'],targetSegments=sorted({byshot[s] for s in ref['shots']}),effectiveScope=True)
+        if basis:
+            updates['shotBasis']=basis
+        else:
+            rules[vid].pop('shotBasis',None)
+        rules[vid].update(updates)
     # A user reference with no scope still needs ordinary matching, unless explicitly changed.
     touched={op.get(k) for op in operations for k in ('from','to')}
     return [r for vid,r in rules.items() if vid in effective or vid not in touched]
 
 
-def material(wb,db,eid,plan,shot_ids):
+def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segment_ids=None):
+    """Detect drifted image_choice, grid_cell_binding, product_placement, and intra-plan shot refs."""
+    from . import imagechoices, projectlibrary, timeline
+    if not new_plan:
+        return []
+    scope = set(segment_ids) if segment_ids is not None else None
+    old_shots = {s["id"]: s for s in (old_plan or {}).get("shots", []) if isinstance(s, dict) and s.get("id")}
+    new_shots = {s["id"]: s for s in (new_plan or {}).get("shots", []) if isinstance(s, dict) and s.get("id")}
+    new_by_seg_action = {}
+    for s in new_plan.get("shots", []):
+        if isinstance(s, dict) and s.get("segment") and isinstance(s.get("action"), str) and s["action"].strip():
+            new_by_seg_action.setdefault((s["segment"], s["action"]), []).append(s["id"])
+
+    def moved_to(shot_obj):
+        if not shot_obj:
+            return None
+        action = shot_obj.get("action")
+        seg_id = shot_obj.get("segment")
+        if not isinstance(action, str) or not action.strip() or not seg_id:
+            return None
+        matches = [sid for sid in new_by_seg_action.get((seg_id, action), []) if sid != shot_obj.get("id")]
+        return matches[0] if len(matches) == 1 else None
+
+    drifts = timeline.shot_reference_drifts(old_plan, new_plan, segment_ids=segment_ids)
+    if db is None:
+        return drifts
+
+    # 1) Required/bound images (`image_choice` + `required_image_details.shotBasis`)
+    for rule in imagechoices.requirements(db, eid, old_plan or new_plan):
+        shot_basis = rule.get("shotBasis") if isinstance(rule.get("shotBasis"), dict) else {}
+        for sid in rule.get("shotIds") or []:
+            old_sh = old_shots.get(sid)
+            new_sh = new_shots.get(sid)
+            seg_id = (new_sh or old_sh or {}).get("segment")
+            if scope is not None and seg_id not in scope:
+                continue
+            moved = moved_to(old_sh)
+            if not new_sh:
+                drifts.append(dict(
+                    kind="image_choice", versionId=rule["versionId"], name=rule.get("name", ""),
+                    segment=seg_id, shotId=sid, oldAction=(old_sh or {}).get("action", ""),
+                    newAction="", movedToShotId=moved,
+                    reason=f"必用图 {rule.get('name', '')} 绑定的镜头 {sid} 已不在当前方案中" + (f"（原动作现位于 {moved}）" if moved else ""),
+                ))
+                continue
+            expected_fp = shot_basis.get(sid)
+            changed = (
+                timeline.shot_fingerprint(new_sh) != expected_fp
+                if expected_fp
+                else bool(old_sh and timeline.canonical_shot(old_sh) != timeline.canonical_shot(new_sh))
+            )
+            if changed:
+                drifts.append(dict(
+                    kind="image_choice", versionId=rule["versionId"], name=rule.get("name", ""),
+                    segment=seg_id, shotId=sid, oldAction=(old_sh or {}).get("action", ""),
+                    newAction=new_sh.get("action", ""), movedToShotId=moved,
+                    reason=f"必用图 {rule.get('name', '')} 绑定的镜头 {sid} 内容已变化，须核对是否仍指原动作" + (f"（原动作现位于 {moved}）" if moved else ""),
+                ))
+
+    # 2) Active grid cell bindings (`grid_cell_binding`)
+    raw_all = imagechoices.raw_requirements(db, eid, include_inactive=True)
+    inactive_grids = {r["versionId"] for r in raw_all if r.get("inactive")}
+    active_required = {r["versionId"] for r in raw_all if not r.get("inactive")} | {
+        r[0] for r in db.execute("SELECT asset_version_id FROM image_choice WHERE episode_id=? AND mark='adopted'", (eid,))
+    }
+    prompts_row = db.execute(
+        "SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id "
+        "WHERE a.episode_id=? AND a.stage='prompts'", (eid,)
+    ).fetchone()
+    prompt_used = set()
+    if prompts_row:
+        try:
+            pdoc = json.loads(prompts_row[0])
+            for entry in (pdoc.get("segments") or {}).values():
+                for ref in (entry or {}).get("refs", []):
+                    if ref.get("assetVersionId"):
+                        prompt_used.add(ref["assetVersionId"])
+        except (ValueError, TypeError):
+            pass
+    latest_grid = {
+        r[0]: r[1]
+        for r in db.execute(
+            "SELECT av.asset_id, av.id FROM asset_version av JOIN asset a ON a.id=av.asset_id "
+            "WHERE a.episode_id=? AND av.grid=1 ORDER BY av.version_no ASC, av.rowid ASC", (eid,)
+        )
+    }
+    active_grids = (active_required | prompt_used | set(latest_grid.values())) - inactive_grids
+    if active_grids:
+        plan_shot_cache = {}
+        rows = db.execute(
+            "SELECT g.asset_version_id, g.cell, g.plan_version_id, g.shot_id, g.offset_ms, a.name "
+            "FROM grid_cell_binding g JOIN asset_version v ON v.id=g.asset_version_id "
+            "JOIN asset a ON a.id=v.asset_id "
+            "WHERE a.episode_id=? AND g.shot_id IS NOT NULL ORDER BY a.name, v.version_no, g.cell",
+            (eid,),
+        ).fetchall()
+        for r in rows:
+            vid, cell, pid, sid, offset_ms, name = r[0], r[1], r[2], r[3], r[4], r[5]
+            if vid not in active_grids:
+                continue
+            if pid and pid not in plan_shot_cache:
+                prow = db.execute("SELECT content FROM version WHERE id=?", (pid,)).fetchone()
+                try:
+                    pcontent = json.loads(prow[0]) if prow else {}
+                except (ValueError, TypeError):
+                    pcontent = {}
+                plan_shot_cache[pid] = {s["id"]: s for s in pcontent.get("shots", []) if isinstance(s, dict) and s.get("id")}
+            bound_sh = (plan_shot_cache.get(pid) or {}).get(sid) or old_shots.get(sid)
+            new_sh = new_shots.get(sid)
+            seg_id = (new_sh or bound_sh or {}).get("segment")
+            if scope is not None and seg_id not in scope:
+                continue
+            moved = moved_to(bound_sh)
+            if not new_sh:
+                drifts.append(dict(
+                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell,
+                    segment=seg_id, shotId=sid, oldAction=(bound_sh or {}).get("action", ""),
+                    newAction="", movedToShotId=moved,
+                    reason=f"九宫格 {name} 第 {cell} 格绑定的镜头 {sid} 已不在当前方案中" + (f"（原动作现位于 {moved}）" if moved else ""),
+                ))
+            elif (bound_sh and timeline.canonical_shot(bound_sh) != timeline.canonical_shot(new_sh)) or (
+                offset_ms is not None and offset_ms > (new_sh.get("duration_ms") or 0)
+            ):
+                drifts.append(dict(
+                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell,
+                    segment=seg_id, shotId=sid, oldAction=(bound_sh or {}).get("action", ""),
+                    newAction=new_sh.get("action", ""), movedToShotId=moved,
+                    reason=f"九宫格 {name} 第 {cell} 格绑定的镜头 {sid} 动作或时长已变化，须核对格位绑定" + (f"（原动作现位于 {moved}）" if moved else ""),
+                ))
+
+    # 3) Product placement bindings (`product_placement`)
+    operations, _ = decisions(db, eid, new_plan)
+    hist_cache = {}
+    for r in db.execute(
+        "SELECT code, shot_id, shot_hash, scene_version FROM product_placement WHERE episode_id=? ORDER BY code, shot_id",
+        (eid,),
+    ).fetchall():
+        code, sid, shot_hash, scene_vid = r[0], r[1], r[2], r[3]
+        if scene_vid and not permitted(operations, scene_vid, [sid]):
+            continue
+        old_sh = old_shots.get(sid)
+        new_sh = new_shots.get(sid)
+        seg_id = (new_sh or old_sh or {}).get("segment")
+        if scope is not None and seg_id not in scope:
+            continue
+        if not projectlibrary.shot_hash_matches(db, eid, new_sh, shot_hash, hist_cache):
+            moved = moved_to(old_sh)
+            drifts.append(dict(
+                kind="product_placement", code=code, versionId=scene_vid,
+                segment=seg_id, shotId=sid, oldAction=(old_sh or {}).get("action", ""),
+                newAction=(new_sh or {}).get("action", ""), movedToShotId=moved,
+                reason=f"商品 {code} 入景记录绑定的镜头 {sid} 已变动或不在当前方案中，须复核入景位置" + (f"（原动作现位于 {moved}）" if moved else ""),
+            ))
+
+    return drifts
+
+
+def material(wb,db,eid,plan,shot_ids,*,only_bound=False):
     from .materialcontext import material_context
     selected=set(shot_ids)
     refs=wb._plan_review_refs(db,eid,plan)
     vids={vid for vid,r in refs.items() if selected.intersection(r['shots'])}
-    scenes={s.get('origin',{}).get('scene') for s in plan['shots'] if s['id'] in selected}
-    vids.update(r['adopted_version_id'] for r in db.execute('SELECT adopted_version_id,scene_ids FROM asset_need WHERE episode_id=? AND removed=0 AND adopted_version_id IS NOT NULL',(eid,))
-                if not json.loads(r['scene_ids']) or scenes.intersection(json.loads(r['scene_ids'])))
-    vids.update(r[0] for r in db.execute("SELECT asset_version_id FROM image_choice WHERE episode_id=? AND mark='adopted'",(eid,)))
-    vids.update(r[0] for r in db.execute('SELECT version_id FROM episode_product WHERE episode_id=?',(eid,)))
+    if not only_bound:
+        scenes={s.get('origin',{}).get('scene') for s in plan['shots'] if s['id'] in selected}
+        vids.update(r['adopted_version_id'] for r in db.execute('SELECT adopted_version_id,scene_ids FROM asset_need WHERE episode_id=? AND removed=0 AND adopted_version_id IS NOT NULL',(eid,))
+                    if not json.loads(r['scene_ids']) or scenes.intersection(json.loads(r['scene_ids'])))
+        vids.update(r[0] for r in db.execute("SELECT asset_version_id FROM image_choice WHERE episode_id=? AND mark='adopted'",(eid,)))
+        vids.update(r[0] for r in db.execute('SELECT version_id FROM episode_product WHERE episode_id=?',(eid,)))
     candidates={f'I{i}':vid for i,vid in enumerate(sorted(vids),1)}
     images=[dict(key=k,**wb.asset_version(v,db)) for k,v in candidates.items()]
     active,stale=decisions(db,eid,plan)

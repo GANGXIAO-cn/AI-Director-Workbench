@@ -12,6 +12,7 @@ from io import BytesIO
 from itertools import zip_longest
 import os
 import queue
+import statistics
 import threading
 from pathlib import Path
 import struct
@@ -55,6 +56,55 @@ def image_size(data: bytes):
 # ---------------------------------------------------------------- providers
 TRANSPORT_FAILURE = "出图连接中断或超时，本次未收到图片（服务端执行情况未知）"
 INTERRUPTED_IMAGE = '服务重启或连接中断，未取得图片，可重出'
+IMAGE_TIMEOUT_MULTIPLIER = 3
+IMAGE_TIMEOUT_MIN = 120
+IMAGE_TIMEOUT_MAX = 600
+IMAGE_TIMEOUT_DEFAULT = 300
+IMAGE_TIMEOUT_MIN_SAMPLES = 5
+IMAGE_TIMEOUT_WINDOW = 100
+
+
+def image_wait_timeout(db, provider=None, operation=None):
+    """Dynamic image wait limit: 3x median historical success duration, clamped to [120s, 600s]."""
+    queries = []
+    if provider and operation:
+        queries.append((
+            "SELECT (r.ended_at - r.submitted_at) AS dur "
+            "FROM image_request r JOIN image_batch b ON b.id = r.batch_id "
+            "WHERE r.state = 'succeeded' AND r.submitted_at IS NOT NULL AND r.ended_at IS NOT NULL "
+            "AND r.ended_at > r.submitted_at AND b.provider = ? AND b.operation = ? "
+            "ORDER BY r.ended_at DESC LIMIT ?",
+            (provider, operation, IMAGE_TIMEOUT_WINDOW),
+        ))
+    if provider:
+        queries.append((
+            "SELECT (r.ended_at - r.submitted_at) AS dur "
+            "FROM image_request r JOIN image_batch b ON b.id = r.batch_id "
+            "WHERE r.state = 'succeeded' AND r.submitted_at IS NOT NULL AND r.ended_at IS NOT NULL "
+            "AND r.ended_at > r.submitted_at AND b.provider = ? "
+            "ORDER BY r.ended_at DESC LIMIT ?",
+            (provider, IMAGE_TIMEOUT_WINDOW),
+        ))
+    queries.append((
+        "SELECT (r.ended_at - r.submitted_at) AS dur "
+        "FROM image_request r JOIN image_batch b ON b.id = r.batch_id "
+        "WHERE r.state = 'succeeded' AND r.submitted_at IS NOT NULL AND r.ended_at IS NOT NULL "
+        "AND r.ended_at > r.submitted_at "
+        "ORDER BY r.ended_at DESC LIMIT ?",
+        (IMAGE_TIMEOUT_WINDOW,),
+    ))
+    fallback = []
+    for sql, params in queries:
+        durations = [float(row_item[0]) for row_item in db.execute(sql, params) if row_item[0] and row_item[0] > 0]
+        if len(durations) >= IMAGE_TIMEOUT_MIN_SAMPLES:
+            raw = statistics.median(durations) * IMAGE_TIMEOUT_MULTIPLIER
+            return int(round(max(IMAGE_TIMEOUT_MIN, min(IMAGE_TIMEOUT_MAX, raw))))
+        if durations and not fallback:
+            fallback = durations
+    if fallback:
+        raw = statistics.median(fallback) * IMAGE_TIMEOUT_MULTIPLIER
+        return int(round(max(IMAGE_TIMEOUT_MIN, min(IMAGE_TIMEOUT_MAX, raw))))
+    return IMAGE_TIMEOUT_DEFAULT
 
 @dataclass
 class ImageOutcome:
@@ -354,6 +404,10 @@ class ImagesMixin:
                               "JOIN episode e ON e.id=a.episode_id AND e.project_id=a.project_id WHERE e.id=? "
                               "ORDER BY a.name, av.version_no", (episode_id,)).fetchall()
             out = [self.asset_version(r[0], db) for r in rows]
+            from .productoriginals import superseded_versions
+            superseded = superseded_versions(db, episode_id)
+            for v in out:
+                v['supersededProductReference'] = v['id'] in superseded
             marks = {}
             for r in db.execute("SELECT asset_version_id, mark FROM image_choice WHERE episode_id=?", (episode_id,)):
                 marks.setdefault(r[0], []).append(r[1])
@@ -542,7 +596,7 @@ class ImagesMixin:
         palettes = self.episode_palettes(episode_id,"assets")["cards"]
         if palettes:
             spec["palettes"] = [stage_card(card, "assets") for card in palettes]
-            reference = "\n".join(card["visual"] + "\n" + card["image"] for card in palettes)
+            reference = "\n".join(card["visual"] for card in spec["palettes"])
             spec["items"] = [dict(item, prompt=item["prompt"] + "\n" + SCOPE + "\n" + reference) for item in spec["items"]]
         from .enhancements import entries as method_entries
         config = self.step_config(episode_id, "assets")
@@ -718,10 +772,12 @@ class ImagesMixin:
             except (OSError, ValueError) as exc:
                 self._land(batch_id, req["id"], ImageOutcome("failed", error="冻结的输入图片不可用：" + str(exc)), b, item)
                 continue
+            with connect(self.db_path) as db:
+                timeout = image_wait_timeout(db, b["provider"], b["operation"])
             try:
                 out = prov.submit(dict(local_request_id=req["local_request_id"], operation=b["operation"],
                                        prompt=item["prompt"], inputs=inputs, size=b["size"], model=b["model"],
-                                       quality=spec.get("quality")))
+                                       quality=spec.get("quality"), timeout=timeout))
             except Exception as exc:   # transport error after sending: outcome unknown, never re-sent
                 out = ImageOutcome("unknown", error=repr(exc)[:300])
             self._land(batch_id, req["id"], out, b, item)
@@ -858,8 +914,11 @@ class ImagesMixin:
             try:out=prov.inspect(req['local_request_id'])
             except Exception:out=None
             if not out or out.state not in ('succeeded','failed'):
-                # Absence of a query API or local result does not prove non-execution.
-                # Preserve the request identity; the expert monitor owns its deadline.
+                # Startup has confirmed that the previous local worker stopped.
+                # The direct provider can record that fact without deciding the remote outcome.
+                mark_stalled = getattr(prov, 'mark_stalled', None)
+                if req['error'] == 'interrupted' and mark_stalled:
+                    mark_stalled(req['local_request_id'], req['error'])
                 continue
             ordinal=self._original_ordinal(req)
             item=json.loads(batch['spec'])['items'][ordinal-1]
@@ -869,7 +928,9 @@ class ImagesMixin:
         """On restart: anything left 'submitted' becomes 'unknown' (待核对), never re-sent."""
         with transaction(self.db_path) as db:
             ids = [r[0] for r in db.execute("SELECT DISTINCT batch_id FROM image_request WHERE state='submitted'")]
-            db.execute("UPDATE image_request SET state='unknown', error='interrupted' WHERE state='submitted'")
+            now = self.clock()
+            db.execute("UPDATE image_request SET state='unknown', error='interrupted', ended_at=? WHERE state='submitted'", (now,))
+            db.execute("UPDATE image_request SET ended_at=? WHERE state='unknown' AND error='interrupted' AND ended_at IS NULL", (now,))
             for bid in ids:
                 self._batch_state(db, bid)
         return ids
@@ -941,24 +1002,45 @@ class ImagesMixin:
                         db.execute("UPDATE image_choice SET shot_ids=? WHERE episode_id=? AND asset_version_id=? AND mark=?",
                                    (dumps(list(shot_ids)), episode_id, version_id, mark))
                     if shot_ids and mark == 'required' and requirement is None:
+                        from . import referenceops
+                        cur_plan = referenceops.current_plan(db, episode_id)
+                        basis = {s["id"]: timeline.shot_fingerprint(s) for s in (cur_plan or {}).get("shots", []) if s["id"] in set(shot_ids)}
                         previous = db.execute("SELECT d.choice_id,d.details FROM required_image_details d JOIN image_choice c ON c.id=d.choice_id WHERE c.episode_id=? AND c.asset_version_id=? AND c.mark='required'", (episode_id,version_id)).fetchone()
                         if previous:
                             body = json.loads(previous['details'])
                             body.pop('autoBindings', None)
                             body.pop('bindingBase', None)
                             body['selectedBy'] = 'user'
+                            if basis:
+                                body['shotBasis'] = basis
+                            else:
+                                body.pop('shotBasis', None)
                             db.execute("UPDATE required_image_details SET details=? WHERE choice_id=?", (dumps(body),previous['choice_id']))
+                        elif basis:
+                            cid = row(db, "SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'", episode_id, version_id)["id"]
+                            body = dict(targetSegments=[], selectedBy="unrecorded", reason="", fitness="not_tested", limitations="", sha256=asset["sha256"], shotBasis=basis)
+                            db.execute("INSERT INTO required_image_details VALUES(?,?)", (cid, dumps(body)))
                     if requirement is not None:
-                        details = imagechoices.validate_request(requirement, self._adopted_content(db, episode_id, "plan"))
+                        plan = self._adopted_content(db, episode_id, "plan")
+                        details = imagechoices.validate_request(requirement, plan)
                         details["sha256"] = asset["sha256"]
-                        cid = row(db, "SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark=?",
-                                  episode_id, version_id, mark)["id"]
+                        choice_row = row(db, "SELECT id,shot_ids FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark=?",
+                                         episode_id, version_id, mark)
+                        cid = choice_row["id"]
+                        bound_shots = set(json.loads(choice_row["shot_ids"]))
                         prior = db.execute("SELECT details FROM required_image_details WHERE choice_id=?", (cid,)).fetchone()
                         if prior:
                             previous = json.loads(prior['details'])
                             previous.pop('autoBindings', None)
                             previous.pop('bindingBase', None)
                             details = {**previous, **details}
+                        from . import referenceops
+                        cur_plan = plan or referenceops.current_plan(db, episode_id)
+                        basis = {s["id"]: timeline.shot_fingerprint(s) for s in (cur_plan or {}).get("shots", []) if s["id"] in bound_shots}
+                        if basis:
+                            details["shotBasis"] = basis
+                        elif not shot_ids and not prior:
+                            details.pop("shotBasis", None)
                         db.execute("INSERT INTO required_image_details VALUES(?,?) ON CONFLICT(choice_id) "
                                    "DO UPDATE SET details=excluded.details", (cid, dumps(details)))
                 else:
@@ -994,8 +1076,10 @@ class ImagesMixin:
                 if applied.get('basisHash')==basis_hash and applied.get('shotIds')==shot_ids and set(shot_ids)<=set(current['shotIds']):
                     return dict(ok=True)
                 raise Conflict('素材用途已变化，请按当前绑定重新匹配')
-            plan = self._adopted_content(db, episode_id, 'plan')
-            shots = {s['id']: s['segment'] for s in plan['shots']}
+            plan_row = db.execute("SELECT content FROM version WHERE id=?", (plan_version_id,)).fetchone()
+            plan = json.loads(plan_row[0]) if plan_row else self._adopted_content(db, episode_id, 'plan')
+            by_shot_obj = {s['id']: s for s in (plan or {}).get('shots', [])}
+            shots = {sid: s['segment'] for sid, s in by_shot_obj.items()}
             release = (not shot_ids and (source in ('worksheet','material') or source.startswith('grid:'))
                        and (source in (current or {}).get('autoBindings', {}) or
                             source=='material' and (current or {}).get('selectedBy')=='agent' and
@@ -1030,6 +1114,15 @@ class ImagesMixin:
                                            addedShotIds=sorted(added), addedSegments=sorted(derived-targets), reason=reason, needKey=need_key)
                 details.update(autoBindings=sources, targetSegments=sorted(targets | derived),
                                inactive=not kept and not targets and not shot_ids and old['selectedBy']=='agent')
+                all_bound = kept | set(shot_ids)
+                shot_basis = {k: v for k, v in (details.get('shotBasis') or {}).items() if k in all_bound}
+                for sid in shot_ids:
+                    if sid in by_shot_obj:
+                        shot_basis[sid] = timeline.shot_fingerprint(by_shot_obj[sid])
+                if shot_basis:
+                    details['shotBasis'] = shot_basis
+                else:
+                    details.pop('shotBasis', None)
                 choice = db.execute("SELECT id FROM image_choice WHERE episode_id=? AND asset_version_id=? AND mark='required'", (episode_id,version_id)).fetchone()
                 choice_id = choice['id'] if choice else new_id()
                 db.execute("INSERT INTO image_choice VALUES(?,?,?,?,?,?) ON CONFLICT(episode_id,asset_version_id,mark) DO UPDATE SET shot_ids=excluded.shot_ids",

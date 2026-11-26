@@ -1,5 +1,6 @@
 """Choose adopted artwork for the shots that will actually use it."""
 from collections import defaultdict
+import json
 
 from . import imagechoices, referenceops
 from .db import connect
@@ -34,6 +35,120 @@ def owned(rule):
     return (rule.get('selectedBy') == 'agent'
             and set(rule.get('autoBindings', {})) == {'worksheet'}
             and not any(rule.get('bindingBase', {}).values()))
+
+
+def selection_problems(segments, answer):
+    rows = answer.get('segments') if isinstance(answer, dict) else None
+    if not isinstance(rows, dict) or set(rows) != {s['segment'] for s in segments}:
+        return ['按给出的段号逐段返回选择，可为空数组']
+    for seg in segments:
+        picks = rows[seg['segment']]
+        allowed = {c['key']: c['shots'] for c in seg['candidates']}
+        if not isinstance(picks, list) or len(picks) > seg['limit']:
+            return ['选图数量超过本段可用名额']
+        seen = set()
+        for pick in picks:
+            if not isinstance(pick, dict):
+                return ['逐项填写素材编号与镜号']
+            key, ids = pick.get('key'), pick.get('shots')
+            if not isinstance(key, str) or key in seen or key not in allowed:
+                return ['只选择本段的不重复候选编号']
+            if not isinstance(ids, list) or not ids or any(i not in allowed[key] for i in ids):
+                return ['选中的图须对应实际使用的候选镜头']
+            seen.add(key)
+    return []
+
+
+def _selection_material(wb, manifest_path):
+    try:
+        manifest, _ = wb.store.load_manifest(manifest_path)
+        if manifest.get('judgmentKind') != '采用素材逐段选图':
+            return None
+        entry = next(e for e in manifest['inputs'] if e['role'] == 'judgment_materials')
+        material = json.loads(wb.store.read_blob(entry['sha256']))
+    except (OSError, ValueError, StopIteration):
+        return None
+    return material
+
+
+def retained_selection(wb, cid, eid, plan_id, current):
+    """Carry a completed selection through an exact, already-approved image replacement."""
+    replacements = wb._continuous_record(cid)['cursor'].get('reviewReplacements', {})
+    if not replacements or not current['referenceDecisions']:
+        return None
+    prefix = f'{cid}:judgment:采用素材逐段选图:{plan_id}:'
+    with connect(wb.db_path) as db:
+        history = db.execute(
+            "SELECT r.id,r.manifest_relpath FROM command c JOIN run r ON r.id=json_extract(c.result,'$.runId') "
+            "WHERE c.kind='create_task' AND c.command_id LIKE ? AND r.status='succeeded' ORDER BY r.created_at DESC",
+            (prefix + '%',),
+        ).fetchall()
+        adopted_keys = dict(db.execute('SELECT adopted_version_id,need_key FROM asset_need WHERE episode_id=? AND removed=0 AND adopted_version_id IS NOT NULL', (eid,)))
+    for run in history:
+        prior = _selection_material(wb, run['manifest_relpath'])
+        if not prior:
+            continue
+        old_ops = prior['referenceDecisions']
+        new_ops = current['referenceDecisions']
+        if (old_ops == new_ops or new_ops[:len(old_ops)] != old_ops or
+                prior['staleReferenceDecisions'] != current['staleReferenceDecisions']):
+            continue
+        covered = defaultdict(set)
+        for op in new_ops[len(old_ops):]:
+            target = op.get('to')
+            if op['action'] != 'replace' or replacements.get(op.get('from')) != target or target not in adopted_keys:
+                break
+            covered[adopted_keys[target]].update(op['shots'])
+        else:
+            try:
+                result = json.loads((wb.store.run_dir(run['id']) / 'result.json').read_bytes())
+                answer = json.loads(result['reply'])
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            if selection_problems(prior['segments'], answer):
+                continue
+            original = answer['segments']
+            old_segments = {s['segment']: s for s in prior['segments']}
+            current_ids = {s['segment'] for s in current['segments']}
+            if not current_ids <= old_segments.keys():
+                continue
+            # A fully replaced segment has no candidates left and is omitted by
+            # select(). Its disappearance must not invalidate unchanged peers.
+            # Only an explicit replacement covering all its candidates qualifies.
+            omitted = old_segments.keys() - current_ids
+            if any(not set(c['shots']) <= covered.get(c['key'], set())
+                   for sid in omitted for c in old_segments[sid]['candidates']):
+                continue
+            retained = {}
+            for seg in current['segments']:
+                sid = seg['segment']
+                before = old_segments[sid]
+                remaining = {c['key'] for c in seg['candidates']}
+                removed = {c['key'] for c in before['candidates']} - remaining
+                if (not removed <= covered.keys() or before['limit'] - seg['limit'] != len(removed) or
+                        dict(before, limit=seg['limit'], candidates=[c for c in before['candidates'] if c['key'] in remaining]) != seg):
+                    break
+                picks = original[sid]
+                if any(p['key'] in removed and not set(p['shots']) <= covered[p['key']] for p in picks):
+                    break
+                retained[sid] = [p for p in picks if p['key'] in remaining]
+            else:
+                answer = dict(segments=retained)
+                if not selection_problems(current['segments'], answer):
+                    return answer, run['id']
+    return None
+
+
+def redundant_interrupted_selection(wb, cid, eid, cursor, run):
+    if not cursor.get('reviewReplacements'):
+        return False
+    prefix = '采用素材逐段选图:'
+    plan_id = next((key[len(prefix):] for key, receipt in cursor.get('judgmentReceipts', {}).items()
+                    if key.startswith(prefix) and any(a['runId'] == run['id'] for a in receipt['attempts'])), None)
+    if not plan_id:
+        return False
+    material = _selection_material(wb, run['manifest_relpath'])
+    return bool(material and retained_selection(wb, cid, eid, plan_id, material))
 
 
 def select(wb, cid, eid, plan_id, plan, matrix):
@@ -109,25 +224,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
                                  shots=group, candidates=candidates, limit=limit))
 
     def validate(answer):
-        rows = answer.get('segments') if isinstance(answer, dict) else None
-        if not isinstance(rows, dict) or set(rows) != {s['segment'] for s in segments}:
-            return ['按给出的段号逐段返回选择，可为空数组']
-        for seg in segments:
-            picks = rows[seg['segment']]
-            allowed = {c['key']: c['shots'] for c in seg['candidates']}
-            if not isinstance(picks, list) or len(picks) > seg['limit']:
-                return ['选图数量超过本段可用名额']
-            seen = set()
-            for pick in picks:
-                if not isinstance(pick, dict):
-                    return ['逐项填写素材编号与镜号']
-                key, ids = pick.get('key'), pick.get('shots')
-                if not isinstance(key, str) or key in seen or key not in allowed:
-                    return ['只选择本段的不重复候选编号']
-                if not isinstance(ids, list) or not ids or any(i not in allowed[key] for i in ids):
-                    return ['选中的图须对应实际使用的候选镜头']
-                seen.add(key)
-        return []
+        return selection_problems(segments, answer)
 
     def fallback():
         # Exact prop identifiers remain usable even if the semantic selection fails.
@@ -147,8 +244,14 @@ def select(wb, cid, eid, plan_id, plan, matrix):
         instruction = ('按定稿分镜选本段实际需要的参考图。优先维持主场景、角色装束、关键道具及其正确状态。'
                        '同一物件的不同状态只选对应镜头。通用道具可不选；不必凑数。flex 用于视频，grid 用于画九宫格。'
                        '只读条目与分镜，无须评图。reply {"segments":{"段号":[{"key":"素材编号","shots":["镜号"]}]}}。')
-        answer, basis = wb._continuous_bounded_json(cid, '采用素材逐段选图', plan_id, instruction,
-                                                     dict(segments=segments,referenceDecisions=operations,staleReferenceDecisions=stale), validate, fallback=fallback)
+        material = dict(segments=segments, referenceDecisions=operations, staleReferenceDecisions=stale)
+        prior = retained_selection(wb, cid, eid, plan_id, material)
+        if prior:
+            answer, source_run = prior
+            basis = fingerprint([plan_id, source_run, material])
+        else:
+            answer, basis = wb._continuous_bounded_json(cid, '采用素材逐段选图', plan_id, instruction,
+                                                         material, validate, fallback=fallback)
         for seg in segments:
             for pick in answer['segments'][seg['segment']]:
                 key = pick['key']

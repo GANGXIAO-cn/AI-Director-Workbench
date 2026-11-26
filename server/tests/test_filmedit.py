@@ -252,3 +252,137 @@ def test_cutaway_uses_selected_frames_and_keeps_original_audio(tmp_path, monkeyp
     assert decode(movie,"-vn","-f","s16le") == original_audio
     original = levels(rough)
     assert levels(movie) == pytest.approx(original[30:36]+original[3:12]+original[30:33]+original[48:60],abs=1)
+
+
+def test_story_driven_episode_skips_sixty_second_floor_while_over_60_enforces_it(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from workbench import bundledfinecut as cut
+
+    db_path = tmp_path / "workbench.sqlite"
+    # This duration-only fixture deliberately has no project/profile tables.
+    monkeypatch.setattr(cut, "episode_editing_policy", lambda *_: dict(includeBrandOutro=True, instructions=""))
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE delivery(id TEXT PRIMARY KEY, episode_id TEXT)")
+        db.execute("CREATE TABLE kickoff(episode_id TEXT PRIMARY KEY, spec TEXT)")
+        db.execute("INSERT INTO delivery VALUES('d-story','e-story'),('d-60','e-60')")
+        db.execute("INSERT INTO kickoff VALUES('e-story',?),('e-60',?)",
+                   (json.dumps({"targetDuration": "story_driven"}), json.dumps({"targetDuration": "over_60"})))
+    assert cut.episode_min_final_seconds(tmp_path, "d-story") == 0
+    assert cut.episode_min_final_seconds(tmp_path, "d-60") == 60
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "03_精剪交接.md").write_text("全片自然节奏约 38 秒")
+    (work / "outro-duration.json").write_text("2")
+    (work / "体检").mkdir()
+    (work / "体检/analysis.json").write_text('{"issues":[],"shots":[],"contact_sheets":[]}')
+    (work / "bgm_beats.json").write_text('{"bpm":110,"downbeats":[],"duration":60}')
+    (work / "segments.json").write_text('{"segments":[]}')
+    calls = []
+
+    def start(req):
+        calls.append(req)
+        return SimpleNamespace(ok=True, structured=dict(
+            cuts=[dict(segment="SEG01", start=0, end=38, speed=1, note="按故事自然收束")],
+            summary="", events=[], musicBreaks=[]))
+
+    work60 = tmp_path / "work60"
+    shutil.copytree(work, work60)
+    monkeypatch.setattr(cut, "episode_expert", lambda *_: (SimpleNamespace(start=start), {}, {}, work))
+    inputs = dict(clips=[dict(segment="SEG01", review=dict(usableStart=0, usableEnd=40))], bgmSha256="test")
+    # Pre-publication director note (baseline is None) must not demand visualChecks against a nonexistent old movie.
+    pre_note = [dict(text="允许这次少于60秒", edits=[dict(action="replan", segment="", value=0)])]
+    story_plan = cut.editing_plan(tmp_path, "d-story", work, inputs, pre_note)
+    assert len(calls) == 1
+    assert story_plan["cuts"][0]["end"] == 38
+    assert "无 60 秒下限" in calls[0].prompt
+
+    monkeypatch.setattr(cut, "episode_expert", lambda *_: (SimpleNamespace(start=start), {}, {}, work60))
+    with pytest.raises(ValueError, match="至少需要 60 秒"):
+        cut.editing_plan(tmp_path, "d-60", work60, inputs)
+
+
+def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from workbench import bundledfinecut as cut, mediarequests
+    from workbench.executors.base import ExecOutcome
+    from workbench.storage import canonical
+    from workbench.videoapi import router
+
+    env = Env(tmp_path)
+    wb = env.wb
+    case = env.full_episode(segments={"G01": [8000]})
+    eid, delivery = case["eid"], case["delivery"]["deliveryId"]
+    with env.db() as db:
+        db.execute("UPDATE project SET config_id='puggy' WHERE id=?", (case["pid"],))
+        db.execute("UPDATE film_start SET state='已开工',delivery=? WHERE episode_id=?", (delivery, eid))
+        db.commit()
+    data = wb.store.root
+    queue = VideoQueue(data)
+    folder = queue.root / delivery / "finecut"
+    folder.mkdir(parents=True)
+    handoff = folder / "inputs.json"
+    handoff.write_text(json.dumps(dict(bgm="bgm.wav", bgmSha256="test", clips=[
+        dict(segment="G01", video="clip.mp4", review=dict(usableStart=0, usableEnd=60))])))
+    with queue.db() as db:
+        db.execute("INSERT INTO soundtrack(delivery,state,handoff,brief) VALUES(?,'已就绪',?,'{}')",
+                   (delivery, str(handoff.relative_to(data))))
+
+    work = folder / "精剪过程"
+    (work / "交接来源").mkdir(parents=True)
+    (work / "交接来源/剧本.json").write_text('{"shootingSegments":[]}')
+    (work / "03_精剪交接.md").write_text("测试交接")
+    (work / "outro-duration.json").write_text("2")
+    (work / "体检").mkdir()
+    (work / "体检/analysis.json").write_text('{"issues":[],"shots":[],"contact_sheets":[]}')
+    (work / "bgm_beats.json").write_text('{"bpm":110,"downbeats":[],"duration":65}')
+    (work / "segments.json").write_text('{"segments":[]}')
+
+    attempts = []
+
+    def start(req):
+        attempts.append(req.attempt)
+        marker = req.workdir / f"api-dispatch-{req.attempt}.json"
+        if req.attempt == 1:
+            marker.write_bytes(canonical(dict(provider="api:test", state="submitted",
+                                              transportError="ReadError", totalMs=15000,
+                                              clientRequestId="fc-1", purpose="finecut")))
+            return ExecOutcome(False, error_class="submission_unknown", diagnostic="ReadError")
+        marker.write_bytes(canonical(dict(provider="api:test", state="returned", purpose="finecut")))
+        return ExecOutcome(True, structured=dict(
+            cuts=[dict(segment="G01", start=0, end=58, speed=1, note="完整保留")],
+            summary="", events=[], musicBreaks=[]))
+
+    monkeypatch.setattr(cut, "run_skill", lambda *_: None)
+    monkeypatch.setattr(cut, "episode_expert", lambda *_: (SimpleNamespace(start=start), {"model": "test"}, {}, work))
+
+    def fake_render_plan(w, *_):
+        out = w / "candidate.mp4"
+        out.write_bytes(b"rendered-movie")
+        (w / "timeline.json").write_text('{"clips":[]}')
+        return out
+
+    monkeypatch.setattr(cut, "render_plan", fake_render_plan)
+    monkeypatch.setattr("workbench.videoreview.verify_movie", lambda *a, **k: {"review": {"reason": "ok"}, "decision": {"reason": "ok"}, "audio": "未试听"})
+
+    filmedit.advance(wb, queue)
+    assert filmedit.status(folder)["state"] == "精剪待恢复"
+    assert attempts == [1]
+    # Repeated scheduler ticks must NOT spin or overwrite the unknown receipt.
+    filmedit.advance(wb, queue)
+    assert attempts == [1]
+
+    app = FastAPI()
+    app.include_router(router(queue, False, wb))
+    with TestClient(app) as client:
+        res = client.post(f"/api/video/{delivery}/finecut/retry")
+        assert res.status_code == 200
+    assert mediarequests.next_attempt(work / "expert", "finecut") == 2
+
+    filmedit.advance(wb, queue)
+    assert attempts == [1, 2]
+    assert filmedit.status(folder)["state"] == "已出片"
+    assert (work / "expert/api-dispatch-1.json").is_file()

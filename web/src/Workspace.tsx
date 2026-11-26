@@ -901,16 +901,16 @@ function ScriptView({ ctx }: { ctx: Ctx }) {
           {old !== undefined && old !== s.action ? <div className={`para ${ctx.sel?.data.scene === s.id ? "sel" : ""}`} style={{ lineHeight: 1.8 }} onClick={() => ctx.setSel({ label: `${s.id}（差异处）`, data: { scene: s.id } })}>{charDiff(old, s.action).map((d, k) => d.op === "same" ? <span key={k}>{d.text}</span> : d.op === "del" ? <del key={k} className="d">{d.text}</del> : <ins key={k} className="d">{d.text}</ins>)}</div> :
           s.action.split(/(?<=。)/).filter(Boolean).map((p: string, j: number) => (
             <div key={j} className={`para ${ctx.sel?.data.scene === s.id && ctx.sel?.data.sentence === j + 1 ? "sel" : ""}`} onClick={() => ctx.setSel({ label: `${s.id} 第${j + 1}句`, data: { scene: s.id, sentence: j + 1 } })}>{p}</div>))}
-          {s.dialogue && <section className="script-lines" onClick={()=>ctx.setSel({label:s.id+" 对白",data:{scene:s.id,field:"dialogue"}})}><h3>对白</h3><p>{s.dialogue}</p></section>}
+          {s.dialogue && <section className="script-lines" onClick={()=>ctx.setSel({label:s.id+" 对白",data:{scene:s.id,field:"dialogue"}})}><h3>对白</h3><FilmValue value={s.dialogue}/></section>}
           <details><summary>表演、声音与制作说明</summary>
             <dl>{Object.entries(sceneDetails).filter(([key])=>key!=="dialogue" && s[key]).map(([key,title])=><div key={key}
-              onClick={()=>ctx.setSel({label:s.id+" "+title,data:{scene:s.id,field:key}})}><dt>{title}</dt><dd>{s[key]}</dd></div>)}</dl>
+              onClick={()=>ctx.setSel({label:s.id+" "+title,data:{scene:s.id,field:key}})}><dt>{title}</dt><dd><FilmValue value={s[key]}/></dd></div>)}</dl>
             {s.source && <small>出处：故事 {rno(story?.versions.find((v:any)=>v.id===s.source.storyVersion)?.display_no)} · 节拍 {s.source.beat} · 原镜 {s.source.refShot}{s.source.pack ? ` · 参考包 ${s.source.pack}` : ""}</small>}
           </details>
         </article>); })}</div>}
       {tab === "budget" && !editScenes && <div>
         {scenes.filter((s: any) => s.proposedSegments || s.watchPurpose || s.omit || s.budgetNote).map((s: any) => <div className="card" key={s.id}><b>{s.id} · {s.heading}</b>
-          {["proposedSegments", "watchPurpose", "omit", "budgetNote"].map(key => s[key] && <p key={key}>{sceneDetails[key]} · {s[key]}</p>)}</div>)}
+          {["proposedSegments", "watchPurpose", "omit", "budgetNote"].map(key => s[key] && <div key={key}>{sceneDetails[key]} · <FilmValue value={s[key]}/></div>)}</div>)}
         {current.id === adoptedId ? <ScriptBudget ctx={ctx} script={current} /> : <p className="muted">切换到已采用剧本可查看与制作方案的对应关系。</p>}
       </div>}
       {tab === "outline" && <table className="table" style={{ marginTop: 12 }}><tbody>{scenes.map((s: any) => <tr key={s.id}><td style={{ width: 80 }}>{s.id}</td><td className="muted">{s.heading}</td><td>{s.action.slice(0, 60)}…</td></tr>)}</tbody></table>}

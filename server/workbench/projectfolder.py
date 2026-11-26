@@ -192,6 +192,19 @@ def copy_materials(source, dest, db):
                 card = json.loads(source.read_blob(item["sha256"]))
                 palette_ids.add(card["id"])
         output = source.run_dir(run["id"])/"result.json"
+        if manifest.get('localEdit') and not run['result_hash']:
+            checkpoint=output.with_name('local-reply.json')
+            if checkpoint.is_file():
+                receipt=json.loads(checkpoint.read_bytes())
+                if receipt['input']!=run['input_hash']:
+                    raise Rejected('局部修订原回包与本次任务不一致')
+                blob(receipt['raw'])
+                copy(checkpoint.relative_to(source.root).as_posix(),file_sha256(checkpoint))
+            else:
+                for attempt in (1,2):
+                    raw=output.with_name(f'raw-response-{attempt}.txt')
+                    if raw.is_file():
+                        copy(raw.relative_to(source.root).as_posix(),file_sha256(raw))
         output_name = output.relative_to(source.root).as_posix()
         if run["result_hash"]:
             registered_json(output_name,run["result_hash"])

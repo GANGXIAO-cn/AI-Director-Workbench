@@ -7,6 +7,7 @@ type Need = {
   id:string; need_key:string; role_id?:string; kind:string; title:string; description:string; scene_ids:string[]; missing:string[];
   decision:string; decision_reason:string; image_prompt:string; source_prompt:string; prompt_changed:boolean;
   revision:number; adopted_version_id:string|null; candidates:string[]; generation_requested:boolean;
+  requires_original?:boolean;
   request:{batchId:string;batchState?:string;state:string}|null;
 };
 const groups=["角色身份","场景锁定图","道具基准","状态变体"];
@@ -18,6 +19,7 @@ function status(r:Need) {
   if(r.request?.batchState==="awaiting_authorization") return "待批准";
   if(r.request) return r.request.state==="unknown"?"待核对":"出图中";
   if(r.adopted_version_id) return r.decision==="reuse"?"已有图":"已完成";
+  if(r.requires_original) return "待关联原图";
   if(r.decision==="text_only") return "只用文字";
   if(r.decision==="pending") return "待决定";
   return r.generation_requested || !r.candidates.length?"待出图":"待选图";
@@ -182,6 +184,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
         productPicker={productPicker===r.id} toggleProducts={()=>setProductPicker(productPicker===r.id?null:r.id)}
         products={catalog.data?.products} productError={catalog.error}
         useProduct={async(code:string)=>{await setNeed(r,"reuse",{product_code:code});setProductPicker(null);await refresh();}}
+        onRefresh={refresh}
         checked={!excluded.includes(r.id)} toggle={()=>setExcluded(excluded.includes(r.id)?excluded.filter(id=>id!==r.id):[...excluded,r.id])}
         change={async(action:string,extra:any)=>{
           await setNeed(r,action,extra);
@@ -210,14 +213,24 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
     {required && <RequiredImage ctx={ctx} asset={required} close={()=>setRequired(null)}/>}
   </section>;
 }
-function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required,productPicker,toggleProducts,products,productError,useProduct}:any) {
+function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required,productPicker,toggleProducts,products,productError,useProduct,onRefresh}:any) {
   const [prompt,setPrompt]=useState(r.image_prompt);
   useEffect(()=>setPrompt(r.image_prompt),[r.image_prompt]);
   const [reason,setReason]=useState(r.decision_reason || "");
   const [changing,setChanging]=useState(false);
+  const [uploadPicker,setUploadPicker]=useState(false);
+  const [selectedUploads,setSelectedUploads]=useState<string[]>([]);
   const act=useAction();
   const state=status(r);
   const asset=(id:string)=>ctx.assets.find((a:any)=>a.id===id);
+  const uploadedRefs=ctx.assets.filter((a:any)=>a.kind==="image" && ["import","kickoff_reference"].includes(a.origin) && !a.source_version_id && !a.grid && ["reference","product","product_reference","prop"].includes(a.category));
+  const toggleUpload=(id:string)=>setSelectedUploads(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);
+  const applyUploadedProduct=async ()=>{
+    if (!selectedUploads.length) return;
+    await cmd("use_uploaded_product",{episode_id:ctx.eid,need_key:r.need_key,version_ids:selectedUploads});
+    setUploadPicker(false);setSelectedUploads([]);
+    if (onRefresh) await onRefresh();
+  };
   const picture=asset(r.adopted_version_id || (r.generation_requested ? null : r.candidates[0]));
   const text=(r.title+" "+r.description).toLowerCase();
   function relevance(e:any) {
@@ -248,7 +261,8 @@ function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required
     {!!r.prompt_changed && <div>清单提示词已更新<p>{r.source_prompt}</p><button className="btn" onClick={()=>edit("use_source")}>使用清单提示词</button> <button className="btn" onClick={()=>edit("keep_prompt")}>保留手改提示词</button></div>}
     {r.request ? <button className="btn" onClick={()=>ctx.openBatch({id:r.request.batchId})}>查看批次</button> : <>
       {["prop","product"].includes(r.kind) && <div>
-        <button className="btn" aria-expanded={productPicker} onClick={toggleProducts}>从商品库选主图</button>
+        <button className="btn" aria-expanded={productPicker} onClick={toggleProducts}>从商品库选主图</button>{" "}
+        <button className="btn" aria-expanded={uploadPicker} onClick={()=>setUploadPicker(!uploadPicker)}>用本集上传原图作商品基准</button>
         {productPicker && <div className="worksheet-product-picker">
           {productError ? <p className="error">{productError}</p> : !products ? <p>正在读取商品库…</p> :
             !products.length ? <p>当前项目没有商品主图。</p> : products.map((p:{code:string;name:string})=>
@@ -258,20 +272,40 @@ function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required
                 <span>{p.code} {p.name}</span>
               </button>)}
         </div>}
+        {uploadPicker && <div style={{marginTop:8,padding:10,border:"1px solid var(--line)",borderRadius:8}}>
+          {!uploadedRefs.length ? <p>当前集暂无可选上传原图。</p> : <>
+            <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:10}}>
+              {uploadedRefs.map((img:any)=>{
+                const picked=selectedUploads.includes(img.id);
+                return <label key={img.id} className="card" style={{cursor:"pointer",padding:6,width:136,display:"flex",flexDirection:"column",gap:4,border:picked?"2px solid var(--accent)":"1px solid var(--line)"}}>
+                  <input type="checkbox" checked={picked} onChange={()=>toggleUpload(img.id)}/>
+                  <CandidateImage asset={img}/>
+                  <small style={{wordBreak:"break-all"}}>{img.name} v{img.version_no}</small>
+                </label>;
+              })}
+            </div>
+            <div>
+              <button className="btn primary" disabled={act.busy||!selectedUploads.length} onClick={()=>act.run(applyUploadedProduct)}>
+                确认登记为商品外观基准（已选 {selectedUploads.length} 张）
+              </button>
+            </div>
+          </>}
+        </div>}
       </div>}
       {state==="待出图" && <label><input type="checkbox" checked={checked} disabled={!!r.missing.length} onChange={toggle}/>加入本次出图</label>}
       {!!r.missing.length && <p>先完成：{r.missing.map((key:string)=>rows.find((n:Need)=>n.need_key===key)?.title||key).join("、")}</p>}
       {r.decision==="text_only" && <p>{r.decision_reason}</p>}
-      {<button className="btn primary" disabled={act.busy||!prompt.trim()} onClick={()=>edit("generate",{prompt})}>{r.adopted_version_id || r.candidates.length ? "重新生图" : "出新图"}</button>}
-      {state!=="待决定" && <button className="btn" onClick={()=>setChanging(!changing)}>{changing?"收起选择":r.adopted_version_id?"换一张或重出":"更改备图决定"}</button>}
-      {(state==="待决定" || changing) && <div><details><summary>查看可选复用图（{candidates.length} 张）</summary>{!candidates.length && <p>复用库里没有匹配的图</p>}
+      {r.requires_original && <p className="muted small">商品外观直接使用上传原图或商品库原图，可更换原图，不重新生成。</p>}
+      {!r.requires_original && <button className="btn primary" disabled={act.busy||!prompt.trim()} onClick={()=>edit("generate",{prompt})}>{r.adopted_version_id || r.candidates.length ? "重新生图" : "出新图"}</button>}
+      {!r.requires_original && state!=="待决定" && <button className="btn" onClick={()=>setChanging(!changing)}>{changing?"收起选择":r.adopted_version_id?"换一张或重出":"更改备图决定"}</button>}
+      {!r.requires_original && (state==="待决定" || changing) && <div><details><summary>查看可选复用图（{candidates.length} 张）</summary>{!candidates.length && <p>复用库里没有匹配的图</p>}
         {candidates.map((e:any)=><div className="card" key={e.id}><CandidateImage asset={e}/><p>{e.name} · {e.usage} · {e.limits||"无登记限制"} · {e.sourceEpisodeCode||"项目素材"}</p>
           <button className="btn" disabled={act.busy} onClick={()=>edit("reuse",{entry_id:e.id,reason})}>用这张</button>
           <button className="btn" disabled={act.busy} onClick={()=>edit("generate",{entry_id:e.id,reason})}>以它为底改图</button></div>)}
         </details><label>决定理由 <input placeholder="可不填" value={reason} onChange={e=>setReason(e.target.value)}/></label>
         <button className="btn" disabled={act.busy} onClick={()=>edit("generate",{reason})}>出新图</button>
         <button className="btn" disabled={act.busy} onClick={()=>edit("text_only",{reason})}>只用文字描述</button></div>}
-      {!!r.candidates.length && (!r.adopted_version_id || changing) && <div className="worksheet-choices">{r.candidates.map((vid:string)=>{
+      {!r.requires_original && !!r.candidates.length && (!r.adopted_version_id || changing) && <div className="worksheet-choices">{r.candidates.map((vid:string)=>{
         const img=asset(vid);return img && img.category===category(r.kind) && <div key={vid}><CandidateImage asset={img}/><p>{img.name} v{img.version_no}</p>
           <button className="btn" disabled={act.busy||vid===r.adopted_version_id} onClick={()=>act.run(()=>adopt(vid))}>采用</button>
           {category(r.kind)!=="identity" && <button className="btn" onClick={()=>required(img)}>标必用</button>}

@@ -5,9 +5,123 @@ its shots, segments run back to back in order, and the episode total is derived 
 """
 import copy
 
+from .storage import canonical, sha256_bytes
+
 MIN_SEGMENT_MS = 5_000
 MAX_SEGMENT_MS = 15_000
 SEGMENT_STEP_MS = 1_000
+V2_SHOT_PREFIX = "v2:"
+
+
+def canonical_shot(shot: dict) -> dict:
+    """Return shot business fields excluding episode-wide global `order`."""
+    return {k: v for k, v in shot.items() if k != "order"}
+
+
+def shot_fingerprint(shot: dict) -> str:
+    """Order-independent fingerprint of a shot's business fields."""
+    return sha256_bytes(canonical(canonical_shot(shot)))
+
+
+def ordered_segment_units(plan: dict | None) -> dict[str, dict]:
+    """Build per-segment metadata + playback-ordered shots excluding global `shot['order']`."""
+    segs = sorted((plan or {}).get("segments", []), key=lambda s: s.get("order", 0))
+    units = {s["id"]: dict(segment=s, shots=[]) for s in segs}
+    for shot in sorted((plan or {}).get("shots", []), key=lambda s: s.get("order", 0)):
+        sid = shot.get("segment")
+        if sid in units:
+            units[sid]["shots"].append(canonical_shot(shot))
+    return units
+
+
+def shot_reference_drifts(old: dict | None, new: dict | None, *, segment_ids=None) -> list[dict]:
+    """Detect intra-plan cross-shot or frame-asset references whose target shot moved or changed."""
+    if not old or not new:
+        return []
+    old_shots = {s["id"]: s for s in old.get("shots", []) if isinstance(s, dict) and s.get("id")}
+    new_shots = {s["id"]: s for s in new.get("shots", []) if isinstance(s, dict) and s.get("id")}
+    old_segs = {s["id"]: s for s in old.get("segments", []) if isinstance(s, dict) and s.get("id")}
+    new_by_seg_action = {}
+    for s in new.get("shots", []):
+        if isinstance(s, dict) and s.get("segment") and isinstance(s.get("action"), str) and s["action"].strip():
+            new_by_seg_action.setdefault((s["segment"], s["action"]), []).append(s["id"])
+
+    def matching_destinations(old_shot: dict) -> list[str]:
+        action = old_shot.get("action")
+        seg_id = old_shot.get("segment")
+        if not isinstance(action, str) or not action.strip() or not seg_id:
+            return []
+        return [sid for sid in new_by_seg_action.get((seg_id, action), []) if sid != old_shot.get("id")]
+
+    scope = set(segment_ids) if segment_ids is not None else None
+    drifts = []
+    for sh in sorted(new.get("shots", []), key=lambda s: s.get("order", 0)):
+        seg_id = sh.get("segment")
+        if scope is not None and seg_id not in scope:
+            continue
+        old_sh = old_shots.get(sh["id"])
+        for cue in sh.get("dialogueCues") or []:
+            if not isinstance(cue, dict):
+                continue
+            tid = cue.get("throughShot")
+            if not isinstance(tid, str) or not tid or tid == sh["id"]:
+                continue
+            if tid not in new_shots:
+                drifts.append(dict(
+                    kind="dialogue_cue_ref", segment=seg_id, shotId=sh["id"], targetShotId=tid,
+                    oldAction=(old_shots.get(tid) or {}).get("action", ""), newAction="", movedToShotId=None,
+                    reason=f"{sh['id']} 的对白跨镜目标 {tid} 已不在当前方案中，须核对对白落点",
+                ))
+            elif tid in old_shots and old_shots[tid].get("action") != new_shots[tid].get("action"):
+                had_old = bool(old_sh and any(isinstance(c, dict) and c.get("throughShot") == tid for c in old_sh.get("dialogueCues") or []))
+                matches = matching_destinations(old_shots[tid])
+                if had_old or matches:
+                    moved = matches[0] if len(matches) == 1 else None
+                    drifts.append(dict(
+                        kind="dialogue_cue_ref", segment=seg_id, shotId=sh["id"], targetShotId=tid,
+                        oldAction=old_shots[tid].get("action", ""), newAction=new_shots[tid].get("action", ""),
+                        movedToShotId=moved,
+                        reason=f"{sh['id']} 的对白跨镜目标 {tid} 原动作已变化或顺延" + (f"（原动作现位于 {moved}）" if moved else ""),
+                    ))
+        for field in ("startAssetId", "endAssetId"):
+            asset_id = sh.get(field)
+            if asset_id and old_sh and old_sh.get(field) == asset_id and old_sh.get("action") != sh.get("action"):
+                matches = matching_destinations(old_sh)
+                moved = matches[0] if len(matches) == 1 else None
+                drifts.append(dict(
+                    kind="shot_frame_asset", segment=seg_id, shotId=sh["id"], field=field, assetVersionId=asset_id,
+                    oldAction=old_sh.get("action", ""), newAction=sh.get("action", ""), movedToShotId=moved,
+                    reason=f"{sh['id']} 的首尾帧资产引用 {field} 仍指旧图，但镜头动作已变化" + (f"（原动作现位于 {moved}）" if moved else ""),
+                ))
+    for seg in sorted(new.get("segments", []), key=lambda s: s.get("order", 0)):
+        seg_id = seg["id"]
+        if scope is not None and seg_id not in scope:
+            continue
+        old_seg_cells = (old_segs.get(seg_id) or {}).get("cells") or []
+        for cell in seg.get("cells") or []:
+            if not isinstance(cell, dict):
+                continue
+            tid = cell.get("shotId")
+            if not isinstance(tid, str) or not tid:
+                continue
+            if tid not in new_shots:
+                drifts.append(dict(
+                    kind="plan_grid_cell", segment=seg_id, cell=cell.get("cell"), shotId=tid,
+                    oldAction=(old_shots.get(tid) or {}).get("action", ""), newAction="", movedToShotId=None,
+                    reason=f"{seg_id} 第 {cell.get('cell')} 格指向的镜号 {tid} 已不在当前方案中",
+                ))
+            elif tid in old_shots and old_shots[tid].get("action") != new_shots[tid].get("action"):
+                had_old = any(isinstance(c, dict) and c.get("shotId") == tid and c.get("visual") == cell.get("visual") for c in old_seg_cells)
+                matches = matching_destinations(old_shots[tid])
+                if had_old or matches:
+                    moved = matches[0] if len(matches) == 1 else None
+                    drifts.append(dict(
+                        kind="plan_grid_cell", segment=seg_id, cell=cell.get("cell"), shotId=tid,
+                        oldAction=old_shots[tid].get("action", ""), newAction=new_shots[tid].get("action", ""),
+                        movedToShotId=moved,
+                        reason=f"{seg_id} 第 {cell.get('cell')} 格绑定的 {tid} 动作已变化" + (f"（原动作现位于 {moved}）" if moved else ""),
+                    ))
+    return drifts
 
 def shooting_contract():
     return (f"剧本同时提供顶层 shootingSegments 数组：每项 id、sceneId、order、duration_ms、action、dialogue、sound、startState、endState。"
@@ -100,30 +214,42 @@ def preview(old: dict | None, new: dict) -> dict:
     new_lay = layout(new)
     if not old:
         return dict(totalBefore=None, totalAfter=new_lay["total_ms"], changedSegments=[s["id"] for s in new_lay["segments"]],
-                    shifted=[], joints=[], removed=[], added=[s["id"] for s in new_lay["segments"]], downstream=[])
+                    shifted=[], joints=[], removed=[], added=[s["id"] for s in new_lay["segments"]], downstream=[], shotReferenceDrifts=[])
     old_lay = layout(old)
     old_seg = {s["id"]: s for s in old_lay["segments"]}
     new_seg = {s["id"]: s for s in new_lay["segments"]}
-    old_shots = {s["id"]: s for s in old.get("shots", [])}
-    new_shots = {s["id"]: s for s in new.get("shots", [])}
-    old_records = {s['id']: s for s in old.get('segments', [])}
-    new_records = {s['id']: s for s in new.get('segments', [])}
-    changed = set()
-    for sid in set(old_shots) | set(new_shots):
-        a, b = old_shots.get(sid), new_shots.get(sid)
-        if a != b:
-            changed.add((b or a)["segment"])
-            if a and b and a["segment"] != b["segment"]:
-                changed.add(a["segment"])
-    for sid in set(old_seg) & set(new_seg):
-        if old_seg[sid]["shots"] != new_seg[sid]["shots"] or old_records[sid] != new_records[sid]:
-            changed.add(sid)
-    changed.update(set(new_seg) - set(old_seg))
+    old_units = ordered_segment_units(old)
+    new_units = ordered_segment_units(new)
+    changed = {sid for sid in set(old_units) | set(new_units) if old_units.get(sid) != new_units.get(sid)}
     shifted = [dict(segment=sid, startBefore=old_seg[sid]["start_ms"], startAfter=new_seg[sid]["start_ms"])
                for sid in new_seg if sid in old_seg and old_seg[sid]["start_ms"] != new_seg[sid]["start_ms"]]
+    old_order = [s["id"] for s in old_lay["segments"]]
+    old_pairs = {(old_order[i], old_order[i + 1]) for i in range(len(old_order) - 1)}
+
+    def _side_attr_changed(sid: str, drop_key: str) -> bool:
+        if sid not in old_units or sid not in new_units:
+            return True
+        old_s = {k: v for k, v in old_units[sid]["segment"].items() if k != drop_key}
+        new_s = {k: v for k, v in new_units[sid]["segment"].items() if k != drop_key}
+        return old_s != new_s
+
+    def _edge_shot_changed(sid: str, index: int) -> bool:
+        old_s = old_units.get(sid, {}).get("shots") or []
+        new_s = new_units.get(sid, {}).get("shots") or []
+        if not old_s or not new_s:
+            return old_s != new_s
+        return old_s[index] != new_s[index]
+
     order = [s["id"] for s in new_lay["segments"]]
-    joints = sorted({tuple(order[i:i + 2]) for i, sid in enumerate(order[:-1])
-                     if sid in changed or order[i + 1] in changed})
+    joints = sorted({
+        (left, right)
+        for left, right in zip(order, order[1:])
+        if (left, right) not in old_pairs
+        or _side_attr_changed(left, "startState")
+        or _edge_shot_changed(left, -1)
+        or _side_attr_changed(right, "endState")
+        or _edge_shot_changed(right, 0)
+    })
     removed = sorted(set(old_seg) - set(new_seg))
     added = sorted(set(new_seg) - set(old_seg))
     downstream = []
@@ -134,7 +260,8 @@ def preview(old: dict | None, new: dict) -> dict:
         downstream += [dict(target="声音与音乐对位表", reason="全片时间变化"),
                        dict(target="发布包对位时间", reason="全片时间变化")]
     return dict(totalBefore=old_lay["total_ms"], totalAfter=new_lay["total_ms"], changedSegments=sorted(changed),
-                shifted=shifted, joints=[list(j) for j in joints], removed=removed, added=added, downstream=downstream)
+                shifted=shifted, joints=[list(j) for j in joints], removed=removed, added=added, downstream=downstream,
+                shotReferenceDrifts=shot_reference_drifts(old, new))
 
 
 def split_segment(plan: dict, segment_id: str, first_shot_of_second: str) -> tuple[dict, dict]:

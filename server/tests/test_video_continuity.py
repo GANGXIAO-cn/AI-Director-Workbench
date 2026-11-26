@@ -4,6 +4,7 @@ import json
 import sqlite3
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from workbench import videoplan, videosegment, videoreview, videojoin, h3rework
@@ -95,16 +96,22 @@ def test_decision_coverage_and_structure(planning, change):
     assert errors
 
 
-def test_material_uses_actual_bound_reference_and_observation(tmp_path):
+def make_delivery(tmp_path, indexed=True, observed=True):
     root = tmp_path / "delivery"
     root.mkdir()
     episode = dict(assets=[dict(id="mirror", type="image", name="小镜子", category="prop")],
         segments=[dict(id="A", prompt="prompt.txt", references=[dict(asset_id="mirror", label="图1",
             upload_order=1, role="只提供镜框外形", shots=["S1"])])])
+    episode["segments"].append(dict(id="B", prompt="prompt.txt", references=[]))
+    packet_path = "逐镜引用/001/逐镜引用.json"
+    if indexed:
+        episode["workbench"] = dict(shotReferencePackets={"A": packet_path})
+    binding = dict(asset_id="mirror")
+    if observed:
+        binding["visual_review"] = dict(observed="无底座，薄边框", prominent_props={"mirror": "完整"})
     files = {
         "episode.json": canonical(episode), "prompt.txt": b"<Picture 1> supplies the frame shape.\nNo reference here.",
-        "packet.json": canonical(dict(segments=[dict(id="A", references=[dict(asset_id="mirror",
-            visual_review=dict(observed="无底座，薄边框", prominent_props={"mirror": "完整"}))])])),
+        packet_path: canonical(dict(segments=[dict(id="A", references=[binding])])),
         "交接来源/剧本.json": canonical(dict(shootingSegments=[dict(id="A", action="举镜")])),
         "交接来源/制作方案.json": canonical(dict(segments=[dict(id="A", purpose="看清镜框", omit="拿起过程")],
             shots=[dict(id="S1", segment="A", propStates={"mirror": "倾斜"})])),
@@ -113,19 +120,149 @@ def test_material_uses_actual_bound_reference_and_observation(tmp_path):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
-    manifest = dict(deliveryId="d", files={p: sha256_bytes(b) for p, b in files.items()},
-                    workbench=dict(shotReferencePackets={"A": "packet.json"}))
+    manifest = dict(deliveryId="d", scope="full", files={p: sha256_bytes(b) for p, b in files.items()})
     (root / "manifest.json").write_bytes(canonical(manifest))
     with sqlite3.connect(tmp_path / "workbench.sqlite") as db:
         db.execute("CREATE TABLE delivery(id,relpath,manifest_hash,state)")
         db.execute("INSERT INTO delivery VALUES(?,?,?,?)", ("d", "delivery", sha256_bytes(canonical(manifest)), "deliverable"))
+    return root / packet_path
+
+
+@pytest.mark.parametrize("indexed,observed", [(True, True), (True, False), (False, False)])
+def test_material_uses_actual_bound_reference_and_observation(tmp_path, indexed, observed):
+    make_delivery(tmp_path, indexed, observed)
     slots, read = videoplan.material(tmp_path, "d")
-    assert slots["A"][0]["observation"]["observed"] == "无底座，薄边框"
+    expected = dict(observed="无底座，薄边框", prominent_props={"mirror": "完整"}) if observed else {}
+    assert slots["A"][0]["observation"] == expected
+    assert slots["A"][0]["shots"] == ["S1"]
+    assert slots["B"] == []
     assert slots["A"][0]["role"] == "只提供镜框外形"
     context, _ = videoplan.plan_context(slots, read, {})
     assert context["shots"][0]["propStates"] == {"mirror": "倾斜"}
     assert context["promptReferences"]["A"] == ["<Picture 1> supplies the frame shape."]
     assert context["segmentPurposes"][0]["omit"] == "拿起过程"
+
+
+def test_reference_packet_checksum_is_verified(tmp_path):
+    packet = make_delivery(tmp_path)
+    packet.write_text("{}")
+    with pytest.raises(ValueError, match="采用版本发生变化"):
+        videoplan.material(tmp_path, "d")
+
+
+def legacy_stamp(tmp_path):
+    # Pre-upgrade code didn't see the packet in episode.json.
+    slots, read = videoplan.material(tmp_path, "d")
+    slots["A"][0]["observation"] = {}
+    return videoplan.plan_context(slots, read, {})[1]
+
+
+@pytest.mark.parametrize("all_decided", [False, True])
+def test_upgrade_keeps_old_input_and_decided_segments(tmp_path, monkeypatch, all_decided):
+    make_delivery(tmp_path)
+    stamp = legacy_stamp(tmp_path)
+    finished = [independent("A")]
+    if all_decided:
+        finished.append(independent("B"))
+    (tmp_path / "continuity-plan-partial.json").write_bytes(canonical(dict(hash=stamp, decisions=finished)))
+    calls = []
+    def start(req):
+        calls.append(req)
+        assert "无底座，薄边框" not in req.prompt
+        assert "只补齐其余段" in req.prompt
+        assert json.loads(req.prompt.rsplit("：", 1)[-1]) == finished
+        return SimpleNamespace(ok=True, structured=dict(decisions=[independent("B")]))
+    monkeypatch.setattr(videoplan, "episode_expert", lambda *_: (SimpleNamespace(start=start), {}, {}, None))
+    assert videoplan.plan(tmp_path, "d", tmp_path) == []
+    receipt = tmp_path / "continuity-plan.json"
+    original = receipt.read_bytes()
+    saved = json.loads(original)
+    assert saved["hash"] == stamp and saved["decisions"] == [independent("A"), independent("B")]
+    assert videoplan.plan(tmp_path, "d", tmp_path) == []
+    assert receipt.read_bytes() == original
+    assert len(calls) == (0 if all_decided else 1)
+
+
+def test_new_plan_keeps_observations_and_only_resumes_missing_segment(tmp_path, monkeypatch):
+    make_delivery(tmp_path)
+    calls = []
+    def start(req):
+        calls.append(req)
+        assert "无底座，薄边框" in req.prompt
+        if len(calls) == 1:
+            return SimpleNamespace(ok=True, structured=dict(decisions=[independent("A")]))
+        assert "只补齐其余段" in req.prompt
+        if len(calls) == 2:
+            return SimpleNamespace(ok=False, error_class="network", diagnostic="模拟中断")
+        return SimpleNamespace(ok=True, structured=dict(decisions=[independent("B")]))
+    monkeypatch.setattr(videoplan, "episode_expert", lambda *_: (SimpleNamespace(start=start), {}, {}, None))
+    with pytest.raises(videoplan.RetryablePlanError):
+        videoplan.plan(tmp_path, "d", tmp_path)
+    partial = json.loads((tmp_path / "continuity-plan-partial.json").read_bytes())
+    assert partial["decisions"] == [independent("A")]
+    assert videoplan.plan(tmp_path, "d", tmp_path) == []
+    saved = json.loads((tmp_path / "continuity-plan.json").read_bytes())
+    assert saved["hash"] == partial["hash"] and len(calls) == 3
+
+
+def test_old_accepted_plan_recovers_by_original_id_after_restart(tmp_path, monkeypatch):
+    from test_chat_api_receipts import mock_transport
+    from workbench.providers import OPENAI_BASE
+    make_delivery(tmp_path)
+    stamp = legacy_stamp(tmp_path)
+    work = tmp_path / "planning/work"
+    work.mkdir(parents=True)
+    marker = work / "api-dispatch-1.json"
+    prior = dict(provider="api:old", binding="original", purpose="video_continuity", attempt=1,
+                 model="old-model", state="submitted", api="responses", background=True,
+                 runId="video-plan-" + stamp[:16], responseId="resp_accepted")
+    marker.write_bytes(canonical(prior))
+    with sqlite3.connect(tmp_path / "workbench.sqlite") as db:
+        db.execute("CREATE TABLE api_provider(id,binding,base_url,auth)")
+        db.execute("INSERT INTO api_provider VALUES (?,?,?,?)", ("old", "original", OPENAI_BASE, "local"))
+    monkeypatch.setattr(videoplan, "episode_expert", lambda *_: pytest.fail("must never start a new request"))
+    calls = []
+    decisions = [independent("A"), independent("B")]
+    def handle(req):
+        calls.append((req.method, req.url.path))
+        if len(calls) == 1:
+            return httpx.Response(200, json=dict(id="resp_accepted", status="in_progress"))
+        return httpx.Response(200, json=dict(id="resp_accepted", status="completed", output=[
+            dict(type="message", role="assistant", content=[
+                dict(type="output_text", text=json.dumps(dict(decisions=decisions)))])]))
+    mock_transport(monkeypatch, handle)
+    with pytest.raises(videoplan.RetryablePlanError):
+        videoplan.plan(tmp_path, "d", tmp_path)
+    assert json.loads(marker.read_bytes())["state"] == "submitted"
+    with monkeypatch.context() as crash:
+        def interrupted(path, data):
+            assert path.name == "continuity-plan-partial.json"
+            raise InterruptedError("模拟已取回结果、尚未保存分段决定时退出")
+        crash.setattr(videoplan, "write_atomic", interrupted)
+        with pytest.raises(InterruptedError):
+            videoplan.plan(tmp_path, "d", tmp_path)
+    assert videoplan.plan(tmp_path, "d", tmp_path) == []
+    assert videoplan.plan(tmp_path, "d", tmp_path) == []
+    saved = json.loads((tmp_path / "continuity-plan.json").read_bytes())
+    assert saved["hash"] == stamp and saved["decisions"] == decisions
+    assert calls == [("GET", "/v1/responses/resp_accepted")] * 2
+    assert list(work.glob("api-dispatch-*.json")) == [marker]
+    recovered = json.loads(marker.read_bytes())
+    assert recovered["runId"] == prior["runId"] and recovered["recovered"]
+
+
+def test_compatible_unknown_plan_is_not_sent_to_new_expert(tmp_path, monkeypatch):
+    make_delivery(tmp_path)
+    work = tmp_path / "planning/work"
+    work.mkdir(parents=True)
+    marker = work / "api-dispatch-1.json"
+    original = canonical(dict(state="submitted", purpose="video_continuity", provider="api:original"))
+    marker.write_bytes(original)
+    monkeypatch.setattr(videoplan, "episode_expert", lambda *_: pytest.fail("must retain original receipt"))
+    with pytest.raises(videoreview.MediaSubmissionUnknown):
+        videoplan.plan(tmp_path, "d", tmp_path)
+    assert marker.read_bytes() == original
+    assert list(work.glob("api-dispatch-*.json")) == [marker]
 
 
 @pytest.mark.parametrize("approved,sent", [(False, False), (True, False), (True, True)])

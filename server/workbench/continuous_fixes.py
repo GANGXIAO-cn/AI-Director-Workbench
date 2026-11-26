@@ -54,6 +54,8 @@ class ContinuousFixes:
             return False
         scenes={s['id'] for s in context['adopted'].get('script',{}).get('content',{}).get('scenes',[])}
         needs={n['needKey'] for n in context['needs']}
+        report=context['adopted'].get('stress',{}).get('content') or {}
+        reminders={r['id'] for r in report.get('productionNotes',[])}
         def valid(items):
             if not isinstance(items,list) or not items:return ['任务须为非空数组']
             for i,item in enumerate(items,1):
@@ -67,7 +69,7 @@ class ContinuousFixes:
                 if required and not item[required]:return [prefix+required+' 须指定本次修改范围']
                 if item['type']=='other':
                     if not isinstance(item.get('stages'),list) or not item['stages'] or any(not isinstance(v,str) or v not in workflow.ORDER for v in item['stages']):return [prefix+'stages 须为有效制作阶段数组']
-                    known=segments|needs|scenes|{field for stage in item['stages'] for field in stages.WRITABLE[stage]}
+                    known=segments|needs|scenes|reminders|{field for stage in item['stages'] for field in stages.WRITABLE[stage]}
                     if not isinstance(item.get('targets'),list) or not item['targets'] or any(not isinstance(t,str) or t not in known for t in item['targets']):return [prefix+'targets 须为现有段号、场次、素材或可写字段']
             return []
         instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。story 仅剧本本身确有问题。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。类型不限制用户需求。\n'+dumps(model_value(dict(userText=text,rangeJudgment=answer,**context)))
@@ -95,10 +97,27 @@ class ContinuousFixes:
         instruction=task['instruction']+'\n只改以下范围，未列出的场次、段、素材条目保持原样：'+dumps(task)
         scoped=sorted((set(task['segments'])|set(task.get('targets',[]))) & old.get('segments',{}).keys()) if stage=='prompts' else []
         notes_only = stage == 'prompts' and set(task.get('targets', [])) & set(stages.WRITABLE[stage]) == {'notes'}
-        self._continuous_create(cid,stage,instruction,base=base,prompt_images=stage=='prompts' and not notes_only,
+        keys = set(task['needKeys']) | set(task.get('targets',[]))
+        cards = {a['id'] for a in old.get('assets',[])}
+        local = dict(field='assets',id=next(iter(keys)),sceneIds=list(task.get('mappedScenes',task['scenes']))) if stage=='asset_design' and len(keys)==1 and keys <= cards and not task.get('standardSceneVersionId') else None
+        if stage in ('asset_design','plan') and len(keys)==1 and not local:
+            report=self._continuous_art(eid,'stress')
+            if report and report['adopted_version_id']:
+                notes=self._continuous_version(report['adopted_version_id']).get('productionNotes',[])
+                if next(iter(keys)) in {n['id'] for n in notes}:
+                    from . import localrevision
+                    vid=localrevision.route_note(self,cid,stage,base,next(iter(keys)),instruction)
+                    self._continuous_adopt(cid,stage,vid)
+                    return vid
+        job = self._continuous_create(cid,stage,instruction,base=base,local_edit=local,prompt_images=stage=='prompts' and not notes_only,
                                 **({'prompt_segments':scoped} if scoped else {}),
                                 **({'prompt_notes_only':True} if notes_only else {}))
-        candidate=self._continuous_art(eid,stage)['versions'][-1];content=dict(candidate['content'])
+        vid=self._written_candidate(job)
+        if local:
+            self._continuous_adopt(cid,stage,vid)
+            return vid
+        candidate=next(v for v in self._continuous_art(eid,stage)['versions'] if v['id']==vid)
+        content=dict(candidate['content'])
         scene_ids=set(task['scenes'])|set(task.get('mappedScenes',[]));segment_ids=set(task['segments']);need_ids=set(task['needKeys'])
         targets=set(task.get('targets',[]));scene_ids|=targets;segment_ids|=targets;need_ids|=targets
         fields=targets & set(stages.WRITABLE[stage])
@@ -142,7 +161,8 @@ class ContinuousFixes:
         prior=cursor.get('fixImageOriginalPrompts',{})
         if receipt is None:
             prior={key:self._need(eid,key)['source_prompt'] for key in task['needKeys']}
-            self._fix_stage(cid,'asset_design',task)
+            design=self._fix_stage(cid,'asset_design',task)
+            self._continuous_cursor(cid,fixDesignVersion=design)
             receipt={key:self._need(eid,key)['adopted_version_id'] for key in task['needKeys']}
             self._continuous_cursor(cid,fixImageReceipt=receipt,fixImageOriginalPrompts=prior)
         for key in task['needKeys']:
@@ -156,7 +176,8 @@ class ContinuousFixes:
                         dict(instruction=task['instruction'],adoptedDesign=prompt),'局部修改')
                 self.set_asset_need(eid,key,need['revision'],'generate',f'{cid}:fix-image:{token}',prompt=prompt)
                 self._image_state(cid,key,attempts=[],retiredCandidates=list(need['candidates']),libraryChecked=True,assessedRevision=None,fixPrepared=token,epoch=token)
-        if not self._continuous_images(cid):return False
+        if not self._continuous_images(cid,only_keys=set(task['needKeys'])):return False
+        self._episode_image_review(cid,eid,[self._need(eid,key) for key in task['needKeys']])
         mapping={old:self._need(eid,key)['adopted_version_id'] for key,old in receipt.items() if old}
         prompts=self._continuous_art(eid,'prompts');content=self._continuous_version(prompts['adopted_version_id'])
         affected=set(task['segments'])|{sid for sid,entry in content['segments'].items() if any(r['assetVersionId'] in mapping for r in entry.get('refs',[]))}
@@ -174,6 +195,15 @@ class ContinuousFixes:
                 if cell.get('assetVersionId') in mapping:self.set_cast(eid,item['segment'],role,cell['status'],mapping[cell['assetVersionId']],cells=cell.get('cells',[]),note=cell.get('note',''),command_id=f'{cid}:rebind:{item["segment"]}:{role}')
         task=dict(task,segments=sorted(affected),instruction=task['instruction']+'\n旧图替换为新图，更新对应引用，不另发图片评审：'+dumps(mapping))
         self._fix_stage(cid,'prompts',task)
+        design=self._continuous_record(cid)['cursor'].get('fixDesignVersion')
+        if design:
+            # The explicit image fix has already reviewed the replacement and
+            # aligned the old image's bindings and prompts on these segments.
+            with transaction(self.db_path) as db:
+                targets=['asset_design:asset:'+k for k in task['needKeys']]
+                targets.extend(stage+':segment:'+sid for stage in ('plan','prompts') for sid in affected)
+                db.executemany("UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='local_revision' AND source_ref=? AND target_ref=?",
+                               [(eid,'asset_design:'+design,target) for target in targets])
         self._continuous_cursor(cid,fixImageReceipt=None)
         return True
 
@@ -262,8 +292,12 @@ class ContinuousFixes:
                 plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
                 affected=set(task['segments'])|{s['segment'] for s in plan['shots'] if s.get('origin',{}).get('scene') in task['scenes']}
                 task=dict(task,segments=sorted(affected))
-                for stage in sorted(requested,key=workflow.ORDER.index):self._fix_stage(cid,stage,task)
-                if any(workflow.ORDER.index(stage)<workflow.ORDER.index('plan') for stage in requested):
+                for stage in sorted(requested,key=workflow.ORDER.index):
+                    vid=self._fix_stage(cid,stage,task)
+                from . import localrevision
+                with connect(self.db_path) as db:
+                    local_only=len(requested)==1 and bool(localrevision.local_manifest(self,db,vid).get('localEdit'))
+                if not local_only and any(workflow.ORDER.index(stage)<workflow.ORDER.index('plan') for stage in requested):
                     # Model identifies required image changes rather than assuming
                     # a rewritten scene can use mismatching previous images.
                     context=self._fix_context(eid)
@@ -278,7 +312,7 @@ class ContinuousFixes:
                     if repair['needKeys']:
                         if not self._fix_images(cid,dict(task,needKeys=repair['needKeys'])):return self._continuous_record(cid)
                     self._fix_stage(cid,'plan',task);self._continuous_cast(cid)
-                if 'prompts' not in requested and any(workflow.ORDER.index(stage)<workflow.ORDER.index('prompts') for stage in requested):self._fix_stage(cid,'prompts',task)
+                if not local_only and 'prompts' not in requested and any(workflow.ORDER.index(stage)<workflow.ORDER.index('prompts') for stage in requested):self._fix_stage(cid,'prompts',task)
             self._continuous_log(cid,'prompts','apply_user_change',cid,'已完成：'+task['reason'],dict(task=task,phase='completed'))
             self._continuous_cursor(cid,fixIndex=index+1)
             value=self._continuous_record(cid)

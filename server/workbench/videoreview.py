@@ -191,6 +191,14 @@ def _same_review_brief(previous, current):
 def visual_review(
     video: Path, directory: Path, executor, slot, connection, brief, source_images=(), receipt_name="visual-review.json"
 ):
+    from .mediarequests import request_lock
+    with request_lock(directory / 'work', 'video_review'):
+        return _visual_review(video, directory, executor, slot, connection, brief, source_images, receipt_name)
+
+
+def _visual_review(
+    video: Path, directory: Path, executor, slot, connection, brief, source_images=(), receipt_name="visual-review.json"
+):
     if not supports_images(executor, slot.get("model")):
         raise ValueError("本集评审连接没有图像输入能力")
     digest = file_sha256(video)
@@ -274,6 +282,7 @@ def visual_review(
             "核对两段实际画面的出入点、物品状态和运动，给出具体剪接秒数及依据。叙事可剪即可。"
             "关键承接失败只在不能通过剪辑交代剧情时使用；这种情况下 decision 选局部返工。"
         )
+    from .mediarequests import run_call
     req = ExecRequest(
         "video-trial-" + digest[:16],
         "video_review",
@@ -288,9 +297,12 @@ def visual_review(
         connection=connection,
     )
     step("独立评审正在审本版视频")
-    result = executor.start(req)
-    if not result.ok:
-        raise MediaCallError(f"独立评审调用失败 {result.error_class}: {result.diagnostic}")
+    result, _ = run_call(
+        executor,
+        req,
+        error_prefix="独立评审调用失败：",
+        unknown_message="独立审片请求结果未知，已停止自动重试；手动恢复可重新提交未完成审片，保留现有视频",
+    )
     reply = result.structured
     validate(reply, schema)
     if brief.get("shots"):
@@ -369,20 +381,34 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
               "finecut_review":"独立评审正在看成片画面", "finecut_decision":"专家正在决定是否交片"}
     if purpose in labels:
         step(labels[purpose])
-    from .mediarequests import attempt
-    result = executor.start(ExecRequest(purpose+"-"+basis[:16], purpose, "review" if role=="review" else "draft",
-        prompt, schema, "ephemeral", folder, slot.get("model"), slot.get("effort"), images=list(images), connection=connection,
-        independent_review=role=="review", attempt=attempt(folder, purpose)))
-    if not result.ok:
-        if result.error_class == "submission_unknown":
-            raise MediaSubmissionUnknown(purpose + " 请求结果未知，已停止自动重试；保留视频与已有审片意见")
-        raise MediaCallError(purpose+" 调用失败："+str(result.diagnostic))
+    from .mediarequests import run_call
+    req = ExecRequest(
+        purpose + "-" + basis[:16],
+        purpose,
+        "review" if role == "review" else "draft",
+        prompt,
+        schema,
+        "ephemeral",
+        folder,
+        slot.get("model"),
+        slot.get("effort"),
+        images=list(images),
+        connection=connection,
+        independent_review=role == "review",
+    )
+    result, req_attempt = run_call(
+        executor,
+        req,
+        error_prefix=purpose + " 调用失败：",
+        unknown_message=purpose + " 请求结果未知，已停止自动重试；保留视频与已有审片意见",
+    )
     from jsonschema import ValidationError
     try:
         validate(result.structured, schema)
     except ValidationError as exc:
         raise ValueError("评审或决定格式错误："+exc.message) from exc
-    record = dict(basis=basis, role=role, selection=slot, result=result.structured)
+    record = dict(basis=basis, role=role, selection=slot, result=result.structured,
+                  attempt=req_attempt, receiptFile=f"api-dispatch-{req_attempt}.json")
     if stage=="finecut":
         from .filmconversation import keep_previous_reply
         keep_previous_reply(path)
@@ -491,13 +517,16 @@ def pick_source_time(data, delivery, folder, report, note, progress_label="专�
         images=images,
         connection=connection,
     )
-    step(progress_label)
-    result = executor.start(req)
-    if not result.ok:
-        reason = "无法核对来源状态帧：" + str(result.diagnostic)[:300]
-        if result.error_class in ("timeout", "quota", "network"):
-            raise MediaCallError(reason)
-        raise ValueError(reason)
+    from .mediarequests import request_lock, run_call
+    with request_lock(work, "video_state"):
+        step(progress_label)
+        result, _ = run_call(
+            executor,
+            req,
+            error_prefix="无法核对来源状态帧：",
+            unknown_message="承接状态帧选择请求结果未知，已停止自动重试；手动恢复可重新提交未完成选帧，保留来源视频",
+            retryable_classes=("timeout", "quota", "network"),
+        )
     validate(result.structured, schema)
     value = result.structured["seconds"]
     if value is None:

@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "configId": "marketing_tiktok",
+  "name": "营销视频专用项目",
+  "summary": "MILO、LEO与女主人的TikTok Shop故事广告：在完整故事里准确展示本集指定商品，站内转化，无品牌片尾。",
+  "methodPack": "unified-film@draft",
+  "stageMethods": {
+    "story": [
+      "marketing-methods/story.md"
+    ],
+    "script": [
+      "marketing-methods/script.md"
+    ],
+    "asset_design": [
+      "marketing-methods/asset_design.md"
+    ],
+    "plan": [
+      "marketing-methods/acting.md"
+    ],
+    "prompts": [
+      "marketing-methods/prompts.md"
+    ],
+    "publish": [
+      "marketing-methods/publish.md"
+    ]
+  },
+  "extractedFrom": [
+    "~/.codex/skills/milo-leo-story/references/story-standard.md#二、整体风格",
+    "/Users/xiaogang/Documents/自媒体 2/series/milo-leo/系列设定.md"
+  ],
+  "settings": [
+    {
+      "key": "short-video-story-rhythm",
+      "category": "rule",
+      "strength": "required",
+      "content": "故事广告开头尽快出现静音也能看懂的异常或冲突，尽早给可见回报，中段有新进展，结尾兑现。在完整故事中清楚展示本集指定商品的外观、正常使用与真实用途，不写成说明书，不靠虚构商品效果制造笑点；镜头切换与时长服从本集要求。沿用现有专家自动裁决与局部返修流程。",
+      "sourceRef": "PUGGY ROOM 短视频创作与审稿要求",
+      "userReason": "强化开头、首次回报和中段吸引力，沿用专家自动推进"
+    },
+    {
+      "key": "cat-no-dialogue",
+      "category": "rule",
+      "strength": "required",
+      "content": "MILO、LEO 不说话、不唱歌，无拟人配音或内心独白；喜剧是无对白的肢体与视觉喜剧。",
+      "sourceRef": "系列设定.md#固定角色资产",
+      "userReason": "系列已确认的生产边界"
+    },
+    {
+      "key": "biped-paws",
+      "category": "rule",
+      "strength": "required",
+      "content": "两猫默认用两条后腿站立、行走和跑动，前爪取拿与操作物件，仍为毛茸茸猫爪；可以正常坐卧休息。人、家具、车辆都是正常尺寸，两猫为普通家猫尺寸。",
+      "sourceRef": "系列设定.md#固定角色资产",
+      "userReason": "三层 IP 基线之一"
+    },
+    {
+      "key": "milo-active",
+      "category": "character",
+      "strength": "required",
+      "content": "MILO 精力旺盛、主动捣乱、有真实本领，胖不等于懒笨；他凭本领改变局面，可以得逞、失算或补救。",
+      "sourceRef": "系列设定.md#固定角色资产",
+      "userReason": "IP 核心人物"
+    },
+    {
+      "key": "leo-own-goal",
+      "category": "character",
+      "strength": "required",
+      "content": "LEO 与女主人有自己的目标，行动能实际改变局面，不只负责受害、训斥或救场。",
+      "sourceRef": "系列设定.md#系列创作方向",
+      "userReason": "关系身份"
+    },
+    {
+      "key": "owner-relationship",
+      "category": "relationship",
+      "strength": "required",
+      "content": "主人与猫的关系不变：猫还是猫，主人有自己的生活与判断；猫的离谱本领不等于人默认承认它的职业身份或领导权。",
+      "sourceRef": "story-standard.md#三、准则 13",
+      "userReason": "三层 IP 基线之一"
+    },
+    {
+      "key": "tone-not-cruel",
+      "category": "rule",
+      "strength": "variable",
+      "content": "语气亲近、捣乱但不残忍；出糗多于受伤，不说教，不硬加温情和好。",
+      "sourceRef": "story-standard.md#二、整体风格",
+      "userReason": "系列语气"
+    },
+    {
+      "key": "complete-light-continuity",
+      "category": "rule",
+      "strength": "variable",
+      "content": "每条是完整的TikTok Shop商品故事广告，角色行动中展示指定商品的用途与真实表现。时长和场景数量以本集导演要求为准，不套用日常系列超过60秒的默认要求。",
+      "sourceRef": "系列设定.md#系列连续性",
+      "userReason": "系列结构"
+    },
+    {
+      "key": "marketing-product-truth",
+      "category": "rule",
+      "strength": "required",
+      "content": "本集广告商品以导演上传的同款参考图、商品页与说明为准，外观、颜色、结构、材质、尺寸比例、配件、用途与正常效果准确。不编造功能、实测、评价、承重、防滑、疗效、价格、销量或优惠；拟人猫喜剧不能改变商品真实性。",
+      "sourceRef": "导演2026-11-26营销视频专用项目要求",
+      "userReason": "TikTok Shop故事广告的独立项目规则"
+    },
+    {
+      "key": "marketing-no-outro",
+      "category": "rule",
+      "strength": "required",
+      "content": "本项目精剪不加载、不追加品牌片尾、官网引导或二维码；在故事兑现处结束。不在视频、标题、说明和标签中引流站外或私信成交。购买引导只用真实TikTok Shop商品链接，未确认挂载不编造点击入口。",
+      "sourceRef": "导演2026-11-26营销视频专用项目要求",
+      "userReason": "TikTok Shop故事广告的独立项目规则"
+    },
+    {
+      "key": "marketing-publishing",
+      "category": "rule",
+      "strength": "required",
+      "content": "标题、视频说明与标签使用本项目独立TikTok Shop广告要求，不套用PUGGY ROOM固定前缀、正文、标签、官网或Slogan。商业内容与AI披露、商品挂载、音乐商用依据在独立发布操作说明中交付，不能冒记已在平台完成。",
+      "sourceRef": "导演2026-11-26营销视频专用项目要求",
+      "userReason": "TikTok Shop故事广告的独立项目规则"
+    },
+    {
+      "key": "marketing-product-focus",
+      "category": "rule",
+      "strength": "required",
+      "content": "只推广本集指定商品，不强制再植入PUGGY ROOM周边。沿用MILO、LEO、女主人身份与外观基准，原项目的剧集与发布要求不迁入。",
+      "sourceRef": "导演2026-11-26营销视频专用项目要求",
+      "userReason": "TikTok Shop故事广告的独立项目规则"
+    }
+  ],
+  "specPreset": {
+    "aspectRatio": "9:16",
+    "targetDuration": "story_driven",
+    "sound": "猫无对白；人类实际对白为英语、通用美式口音",
+    "segmentMaxSeconds": 15,
+    "packaging": "full"
+  },
+  "production": {
+    "silentRoles": [
+      "milo",
+      "leo"
+    ],
+    "assetRoot": "/Users/xiaogang/Documents/自媒体 2/series/milo-leo",
+    "roleAssets": {
+      "manifest": "资产清单.json",
+      "series": "系列设定.md",
+      "voice": "声音设定.md",
+      "roles": [
+        "milo",
+        "leo",
+        "woman"
+      ]
+    },
+    "contactOutfits": {
+      "woman": [
+        "owner-home-outfit-c01",
+        "owner-home-outfit-c02"
+      ]
+    },
+    "sceneBaselineRule": {
+      "scope": "milo_home",
+      "prefix": "milo-home-"
+    },
+    "assetLibraryIndex": "复用资产库/index.json",
+    "imageOutputRoot": "/Users/xiaogang/Documents/自媒体 2/tools/openai-image-mcp/outputs",
+    "sceneBaselines": "制作基准/固定生产资产.json",
+    "soundStandard": "声音设定.md",
+    "promptStandard": "制作基准/视频提示词标准.json",
+    "characterStandard": "制作基准/角色外观标准.json",
+    "projectLibrary": "puggy/v1",
+    "minimumProductPlacements": 0,
+    "productPlacement": "本集指定广告商品在角色行动中准确、清楚展示；不额外植入系列周边。",
+    "brandSting": null,
+    "publishSettings": null,
+    "publishCopyFormat": null,
+    "brandStingEnabled": false,
+    "finecutMethod": "marketing-methods/finecut.md",
+    "publishDefaults": {
+      "platform": "tiktok_shop",
+      "copy_format": null,
+      "title_prefix": "",
+      "title_max_chars": 100,
+      "body_fixed_lines": [],
+      "fixed_tags": [],
+      "max_extra_tags": 5,
+      "forbidden_chars": [],
+      "additional_fields": [
+        {
+          "key": "suno_title",
+          "label": "配乐名称（内部）",
+          "required": true
+        },
+        {
+          "key": "suno_style",
+          "label": "配乐说明（内部）",
+          "required": true
+        },
+        {
+          "key": "suno_exclude",
+          "label": "配乐排除项（内部）",
+          "required": false
+        },
+        {
+          "key": "posting_notes",
+          "label": "TikTok发布操作说明（不并入视频说明）",
+          "required": true
+        }
+      ]
+    }
+  },
+  "autoSyncMethods": true
+}

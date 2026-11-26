@@ -138,7 +138,7 @@ def catalog_fixture(tmp_path,monkeypatch):
     product=dict(code='P1',name='蓝色方枕',path=path.name,sha256=sha256_bytes(source))
     monkeypatch.setattr(wb,'_project_resources',lambda *args:(tmp_path,dict(products=[product],sections=[])))
     env.adopt_story(eid);env.script(eid)
-    items=[dict(id='pillow',kind='prop',productCode='P1',roleId='owner',description='取用目录原图',imagePrompt='旧提示词：画抱枕')]
+    items=[dict(id='pillow',kind='prop',productCode='P1',roleId='afu',description='取用目录原图',imagePrompt='旧提示词：画抱枕')]
     env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=items),'products')
     return env,eid,items,product
 
@@ -200,6 +200,56 @@ def test_prop_owner_absent_and_reference_use_reaches_selector(tmp_path,monkeypat
     monkeypatch.setattr(wb,'_continuous_bounded_json',choose)
     worksheetrefs.select(wb,cid,eid,vid,plan,dict(rows=[],roster={}))
     assert seen[0]['referenceUse']=='镜子里只出现小船，船主不出镜'
+
+
+def test_image_replacement_reuses_finished_selection_after_duplicate_disconnect(tmp_path):
+    from test_image_assess import reply
+    from workbench import worksheetrefs
+
+    env,eid,cid,vid,_,old,new=fixture(tmp_path)
+    wb=env.wb
+    env.save_adopt(eid,'asset_design',dict(assets=[dict(id='boat',kind='prop',description='小船结构',imagePrompt='小船')]),'boat-worksheet')
+    with transaction(wb.db_path) as db:
+        need=db.execute("SELECT id FROM asset_need WHERE episode_id=? AND need_key='boat'",(eid,)).fetchone()
+        db.execute('INSERT INTO asset_need_candidate VALUES(?,?)',(need['id'],new))
+    picked=wb._need(eid,'boat')
+    wb.adopt_asset_needs(eid,{'boat':dict(versionId=new,revision=picked['revision'])},'adopt-repair',continuous_id=cid)
+    from workbench.stressrepairs import adopted
+    with env.db() as db:
+        base=adopted(db,eid)
+        stamp=wb._continuous_user_stamp(db,eid,[])
+    wb._continuous_cursor(cid,base=base,userStamp=stamp,pendingUserChange=False,reviewReplacements={old:new})
+
+    shot=dict(id='S01',action='小船靠岸')
+    boat=dict(key='boat',shots=['S01'])
+    dock=dict(key='dock',shots=['S01'])
+    first_segment=dict(segment='G01',strategy='flex',shots=[shot],candidates=[boat,dock],limit=2)
+    old_material=dict(segments=[first_segment],referenceDecisions=[],staleReferenceDecisions=[])
+    new_material=dict(old_material,segments=[dict(first_segment,candidates=[dock],limit=1)],
+                      referenceDecisions=[dict(action='replace',shots=['S01'],**{'from':old,'to':new})])
+    prefix=f'{cid}:judgment:采用素材逐段选图:{vid}:'
+
+    def prepare(material, command):
+        return wb.create_task(eid,'plan','按既定分镜选图',discussion_only=True,workspace_revision=env.art(eid,'plan')['revision'],
+                              bounded_judgment=dict(kind='采用素材逐段选图',materials=material),command_id=prefix+command)['runId']
+
+    completed=prepare(old_material,'completed')
+    env.codex.script=[reply(dict(segments={'G01':[boat,dock]}))]
+    env.drain(completed)
+    interrupted=prepare(new_material,'interrupted')
+    with transaction(wb.db_path) as db:
+        wb._finish(interrupted,'failed',reason='submission_unknown',diagnostic='原请求结果未知',db=db)
+    wb._continuous_cursor(cid,stage='plan',phase='judgment',judgmentKind='采用素材逐段选图',queue=[interrupted],
+                          judgmentReceipts={f'采用素材逐段选图:{vid}':dict(attempts=[dict(runId=interrupted)])})
+
+    assert worksheetrefs.retained_selection(wb,cid,eid,vid,new_material)==(dict(segments={'G01':[dock]}),completed)
+    changed=dict(new_material,segments=[dict(new_material['segments'][0],shots=[dict(shot,action='小船离岸')])])
+    assert worksheetrefs.retained_selection(wb,cid,eid,vid,changed) is None
+    before=len(env.codex.calls)
+    wb._continuous_execute(cid)
+    assert not wb._continuous_record(cid)['cursor']['queue'] and len(env.codex.calls)==before
+    with env.db() as db:
+        assert db.execute('SELECT reason FROM run WHERE id=?',(interrupted,)).fetchone()[0]=='submission_unknown'
 
 
 def test_expert_reuses_catalog_without_editing_or_overwriting_reason(tmp_path,monkeypatch):

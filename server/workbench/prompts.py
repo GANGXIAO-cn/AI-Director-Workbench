@@ -3,7 +3,7 @@
 Everything a model reads comes from manifest entries; the trailer only adds the fixed fields
 (run id, fingerprint, target ids) that the service then checks on the way back.
 """
-from .methodpack import method_entries
+from .methodpack import dedupe_method_entries, method_entries
 from .stages import WRITABLE, render
 from .specs import creative_spec
 from . import workflow, timeline
@@ -133,6 +133,7 @@ def document_entries(entries):
 
 def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False) -> str:
     from .productionnotes import model_entries, MODEL_BOUNDARY
+    entries = dedupe_method_entries(entries)
     entries, production_notes = model_entries(entries)
     head = ("你是本次任务的独立审查者。只依据下列材料审查，不使用任何工具，不读取其他文件。"
             if purpose in ("review", "cold_read", "comparison") else

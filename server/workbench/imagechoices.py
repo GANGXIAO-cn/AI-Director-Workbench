@@ -1,6 +1,7 @@
 """Keep user-required image bytes and their requested segment coverage in each delivery."""
 import json
 
+from . import timeline
 from .errors import Rejected
 
 
@@ -49,7 +50,8 @@ def requirements(db,eid,plan=None):
 
 def check_scope(rules, plan, scope, selected, used):
     selected = set(selected)
-    shots = {s["id"]: s["segment"] for s in plan["shots"]}
+    by_shot = {s["id"]: s for s in plan["shots"]}
+    shots = {sid: s["segment"] for sid, s in by_shot.items()}
     segments = {s["id"] for s in plan["segments"]}
     included, problems = [], []
     for rule in rules:
@@ -61,6 +63,30 @@ def check_scope(rules, plan, scope, selected, used):
             continue
         if scope == "full" and (targets - segments or set(rule["shotIds"]) - shots.keys()):
             problems.append(dict(stage="assets", segment=None, file=rule["name"], problem="必用图的目标段或镜号已不在已采用方案中"))
+        shot_basis = rule.get("shotBasis")
+        if isinstance(shot_basis, dict):
+            drifted = sorted(
+                sid
+                for sid in rule["shotIds"]
+                if sid in by_shot
+                and by_shot[sid]["segment"] in selected
+                and sid in shot_basis
+                and timeline.shot_fingerprint(by_shot[sid]) != shot_basis[sid]
+            )
+            if drifted:
+                segs = sorted({by_shot[s]["segment"] for s in drifted})
+                problems.append(
+                    dict(
+                        stage="assets",
+                        kind="binding_drift",
+                        affectedSegments=segs,
+                        versionId=rule["versionId"],
+                        segment="、".join(segs),
+                        file=rule["name"],
+                        shotIds=drifted,
+                        problem="必用图绑定的镜头内容已变化，须核对绑定是否仍指原动作：" + "、".join(drifted),
+                    )
+                )
         missing = sorted(expected - hits)
         if missing or not hits:
             problems.append(dict(stage="assets", kind="required_reference", affectedSegments=missing, versionId=rule["versionId"], segment="、".join(missing) or None, file=rule["name"],

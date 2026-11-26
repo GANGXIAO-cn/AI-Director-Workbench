@@ -69,3 +69,9 @@ export function commandWithFiles(name:string, args:Record<string,any>, files:Fil
 
 export const videoApi = <T = any,>(method:string, path:string, body?:unknown) =>
   send<T>(method,"/video/"+path,body);
+
+export function importVideo<T = any>(delivery:string, segment:string, file:File) {
+  const form=new FormData();
+  form.append('file',file);
+  return send<T>('POST',`/video/${encodeURIComponent(delivery)}/${encodeURIComponent(segment)}/import`,undefined,form);
+}

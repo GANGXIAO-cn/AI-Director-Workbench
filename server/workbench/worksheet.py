@@ -46,9 +46,7 @@ class WorksheetMixin:
         if run['episode_id']!=eid or run['state']!='running' or run['pause_requested']:
             raise Conflict('制作已暂停，图片结果保留为候选')
 
-    def _sync_asset_needs(self, db, episode_id, version_id):
-        version = row(db, "SELECT content FROM version WHERE id=?", version_id)
-        assets = json.loads(version["content"])["assets"]
+    def _asset_design_errors(self, db, episode_id, assets):
         errors = dependency_errors(assets)
         ep = self._episode_in(db, episode_id)
         _, catalog = self._project_resources(db, ep['project_id'], episode_id)
@@ -57,6 +55,31 @@ class WorksheetMixin:
             code = asset_product_code(item)
             if code is not None and (not isinstance(code, str) or code not in codes):
                 errors.append(item['id'] + ' 的商品编号不在本集目录中')
+            from .productoriginals import uploaded_originals
+            ids = item.get('sourceVersionIds', [])
+            if not isinstance(ids, list) or any(not isinstance(v, str) for v in ids):
+                errors.append(item['id'] + ' 的 sourceVersionIds 须为上传原图编号数组')
+            elif ids and not set(ids) <= {v['versionId'] for v in uploaded_originals(db, episode_id)}:
+                errors.append(item['id'] + ' 引用的商品原图不属于本集实际上传的原图')
+        chars = (self._adopted_content(db, episode_id, 'characters') or {}).get('characters') or []
+        if chars:
+            known_roles = {str(c.get('id')).casefold() for c in chars if isinstance(c, dict) and c.get('id')}
+            for item in assets:
+                role_id = item.get('roleId')
+                if isinstance(role_id, str) and role_id.strip():
+                    if (role_id.strip().casefold() not in known_roles
+                            and not self._resolve_fixed_role_id(db, episode_id, role_id)):
+                        errors.append(f"{item['id']} 的角色编号 {role_id} 不在本集角色表或项目固定角色清单中")
+        return errors
+
+    def _sync_asset_needs(self, db, episode_id, version_id, previous_id=None):
+        version = row(db, "SELECT content FROM version WHERE id=?", version_id)
+        assets = json.loads(version["content"])["assets"]
+        previous = {}
+        if previous_id:
+            old_version = row(db,"SELECT content FROM version WHERE id=?",previous_id)
+            previous = {a['id']:a for a in json.loads(old_version['content'])['assets']}
+        errors = self._asset_design_errors(db,episode_id,assets)
         if errors:
             raise Rejected("；".join(errors))
         existing = {r["need_key"]:r for r in db.execute("SELECT * FROM asset_need WHERE episode_id=?", (episode_id,))}
@@ -64,8 +87,13 @@ class WorksheetMixin:
         for position, item in enumerate(assets):
             key = item["id"]
             old = existing.pop(key, None)
+            if old and not old['removed'] and previous.get(key) == item:
+                if old['sort'] != position:
+                    db.execute('UPDATE asset_need SET sort=? WHERE id=?',(position,old['id']))
+                continue
             prompt = item.get("imagePrompt") or ""
-            direct_product=bool(asset_product_code(item) and item['kind'] in ('prop','product'))
+            from .productoriginals import original_item
+            direct_product=bool(original_item(item) and item['kind'] in ('prop','product'))
             title = item.get("title") or item.get("name") or key
             fields = (item["kind"], item.get("roleId"), item.get("stateId"), dumps(item.get("sceneIds", [])),
                       title, item["description"], dumps(item.get("dependsOn", [])), version_id, position)
@@ -79,17 +107,28 @@ class WorksheetMixin:
                 continue
             fixed = None
             if CATEGORIES.get(item["kind"]) == "identity" and item.get("stateId") in (None, "", "default", "base"):
-                fixed=db.execute("""SELECT f.asset_version_id,v.asset_id FROM episode_role_baseline f
-                    JOIN asset_version v ON v.id=f.asset_version_id WHERE f.episode_id=? AND f.role=?""",
-                    (episode_id,item.get('roleId'))).fetchone()
+                resolved_role = self._resolve_fixed_role_id(db, episode_id, item.get("roleId"))
+                role_keys = [r for r in dict.fromkeys((item.get("roleId"), resolved_role)) if r]
+                if role_keys:
+                    marks = ",".join("?" for _ in role_keys)
+                    fixed = db.execute(
+                        f"""SELECT f.asset_version_id,v.asset_id FROM episode_role_baseline f
+                        JOIN asset_version v ON v.id=f.asset_version_id WHERE f.episode_id=? AND f.role IN ({marks})""",
+                        (episode_id, *role_keys),
+                    ).fetchone()
                 # 实测 122：项目已登记该角色固定身份图时，建表即采用登记原图，不让导演再选图。
                 try:
-                    if fixed is None and item.get("roleId"): self._use_fixed_role_db(db, episode_id, item["roleId"])
+                    if fixed is None and (resolved_role or item.get("roleId")):
+                        self._use_fixed_role_db(db, episode_id, resolved_role or item["roleId"])
                 except Rejected:
                     pass
-                fixed = fixed or db.execute("""SELECT f.asset_version_id,v.asset_id FROM fixed_role_asset f
-                    JOIN asset_version v ON v.id=f.asset_version_id WHERE f.episode_id=? AND f.role=? ORDER BY f.rowid DESC LIMIT 1""",
-                    (episode_id, item.get("roleId"))).fetchone()
+                if fixed is None and role_keys:
+                    marks = ",".join("?" for _ in role_keys)
+                    fixed = db.execute(
+                        f"""SELECT f.asset_version_id,v.asset_id FROM fixed_role_asset f
+                        JOIN asset_version v ON v.id=f.asset_version_id WHERE f.episode_id=? AND f.role IN ({marks}) ORDER BY f.rowid DESC LIMIT 1""",
+                        (episode_id, *role_keys),
+                    ).fetchone()
             db.execute("""INSERT INTO asset_need(id,episode_id,need_key,kind,role_id,state_id,scene_ids,title,description,
                 depends_on,source_version_id,sort,source_prompt,image_prompt,decision,adopted_version_id,asset_id,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -125,6 +164,8 @@ class WorksheetMixin:
                     item[key] = json.loads(item[key])
                 item["candidates"] = [r[0] for r in db.execute("SELECT version_id FROM asset_need_candidate WHERE need_id=? ORDER BY rowid", (entry["id"],))]
                 item["request"] = self._open_need_request(db, entry["id"])
+                from .productoriginals import requires_original
+                item['requires_original'] = requires_original(db, episode_id, item)
                 rows.append(item)
             indexed = {r["need_key"]:r for r in rows}
             for item in rows:
@@ -156,6 +197,9 @@ class WorksheetMixin:
                 if need["revision"] != revision or (self._open_need_request(db, need["id"]) and action not in ("edit_prompt","use_source","keep_prompt","reuse")):
                     raise Conflict("此项已更新或有进行中的请求，请刷新核对")
                 changes = {}
+                if action == 'generate':
+                    from .productoriginals import check_generation
+                    check_generation(db, episode_id, need)
                 if action in ("edit_prompt", "use_source", "keep_prompt"):
                     value = need["source_prompt"] if action=="use_source" else need["image_prompt"] if action=="keep_prompt" else prompt
                     if not isinstance(value, str):
@@ -198,6 +242,8 @@ class WorksheetMixin:
                     if action=="reuse" and not base:
                         raise Rejected("请先选择复用图片")
                     if action=="reuse":
+                        from .productoriginals import check_baseline
+                        check_baseline(db, episode_id, need, base)
                         v = self._episode_image(db, episode_id, base)
                         self._adopt_episode_image(db, episode_id, base, v, self._image_references(db,v))
                         db.execute("INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)", (need["id"],base))
@@ -228,6 +274,8 @@ class WorksheetMixin:
                     r = rows.get(key)
                     if not r or r["revision"] != revision or r["decision"]!="generate" or not r["generation_requested"]:
                         raise Conflict("请刷新后重新核对待出图条目：" + key)
+                    from .productoriginals import check_generation
+                    check_generation(db, episode_id, r)
                     if self._open_need_request(db,r["id"]):
                         raise Conflict(r["title"]+" 有进行中或待核对请求")
                     deps = [rows.get(d) for d in json.loads(r["depends_on"])]
@@ -235,14 +283,26 @@ class WorksheetMixin:
                         raise Rejected(r["title"]+" 的依赖图尚未采用")
                     deps.sort(key=lambda d: {"identity":0,"scene":1}.get(CATEGORIES.get(d["kind"]),2))
                     inputs = list(dict.fromkeys([v for v in [r["base_version_id"],*(dep["adopted_version_id"] for dep in deps)] if v]))
+                    # Attach all registered angles (primary + extraVersionIds) for any product-baseline dependency.
+                    for dep in deps:
+                        if dep and dep["adopted_version_id"]:
+                            for pvid in self._product_baseline_version_ids(db, episode_id, code=dep["need_key"], primary_vid=dep["adopted_version_id"]):
+                                if pvid not in inputs:
+                                    inputs.append(pvid)
                     design=json.loads(row(db,'SELECT content FROM version WHERE id=?',r['source_version_id'])['content'])
                     product=next((asset_product_code(item) for item in design['assets'] if item['id']==key),None)
                     if product:
                         if product not in self._kickoff(db,episode_id)['spec'].get('productDrawingReferences',[]):
                             raise Rejected('目录商品请复用主图；本集未授权该商品派生绘制')
-                        ref=db.execute('SELECT version_id FROM episode_product WHERE episode_id=? AND code=?',(episode_id,product)).fetchone()
-                        if not ref:raise Rejected('请先登记本条目的商品主图')
-                        if ref[0] not in inputs:inputs.append(ref[0])
+                        pvids = self._product_baseline_version_ids(db, episode_id, code=product)
+                        if not pvids:raise Rejected('请先登记本条目的商品主图')
+                        for pvid in pvids:
+                            if pvid not in inputs:inputs.append(pvid)
+                    else:
+                        # Also attach any uploaded product baseline directly registered under this need_key.
+                        for pvid in self._product_baseline_version_ids(db, episode_id, code=key):
+                            if pvid not in inputs:
+                                inputs.append(pvid)
                     target = dict(name=r["title"], category=CATEGORIES.get(r["kind"],"reference"), needKey=key,
                                   roles=[r["role_id"]] if r["role_id"] else [])
                     items.append(dict(prompt=r["image_prompt"], inputs=inputs, target=target, needRevision=revision,
@@ -268,6 +328,8 @@ class WorksheetMixin:
                     if need["revision"] != choice["revision"] or self._open_need_request(db,need["id"]):
                         raise Conflict("条目已更新，请重新核对")
                     vid = choice["versionId"]
+                    from .productoriginals import check_baseline
+                    check_baseline(db, episode_id, need, vid)
                     row(db,"SELECT 1 FROM asset_need_candidate WHERE need_id=? AND version_id=?",need["id"],vid,missing="候选图不属于本项")
                     v = self._episode_image(db,episode_id,vid)
                     if v["category"] != CATEGORIES.get(need["kind"], need["kind"]):

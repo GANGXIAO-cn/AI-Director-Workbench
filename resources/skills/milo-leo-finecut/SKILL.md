@@ -1,6 +1,6 @@
 ---
 name: milo-leo-finecut
-description: 把 PUGGY ROOM（MILO/LEO）每天的粗剪稿精剪成 60 秒以上的成片：粗剪体检（重复/拖沓、闪帧、黑帧、糊帧、爆音）、BGM 节拍检测与剪点卡拍、按剪辑表默认渲染一版成片、实测音画对齐质检、导出可编辑的 CapCut 草稿。支持承接制作交接与外部调整后的实际粗剪。当用户要求精剪粗剪稿日期目录、做精剪成片、检查粗剪问题、或把成片导出成剪映/CapCut 草稿时使用。Fine-cut daily MILO/LEO rough cuts into finished shorts with QA and a CapCut draft.
+description: 把 PUGGY ROOM（MILO/LEO）每天的粗剪稿精剪成成片（本集设为严格超过 60 秒时满 60 秒，由故事决定时按实际剧情节奏自然成片）：粗剪体检（重复/拖沓、闪帧、黑帧、糊帧、爆音）、BGM 节拍检测与剪点卡拍、按剪辑表默认渲染一版成片、实测音画对齐质检、导出可编辑的 CapCut 草稿。支持承接制作交接与外部调整后的实际粗剪。当用户要求精剪粗剪稿日期目录、做精剪成片、检查粗剪问题、或把成片导出成剪映/CapCut 草稿时使用。Fine-cut daily MILO/LEO rough cuts into finished shorts with QA and a CapCut draft.
 ---
 
 # MILO/LEO 精剪
@@ -38,7 +38,7 @@ description: 把 PUGGY ROOM（MILO/LEO）每天的粗剪稿精剪成 60 秒以�
    - 剪辑表用当前实际粗剪时间写，每行注明内容；设计时间只作线索，用户必留内容落实到EDL和成片复核位置；删掉的段落注释写明原因，不删除用户要求保留的表演。
    - 写配乐编排 `music_plan`、修音 `AUDIO_FIXES`、事件 `EVENTS`。
    - 事件是质检唯一的客观对齐依据：撞击、音乐切断、音乐重进都要写进去。
-   - **品牌片尾每期都加**（2 秒，用户 2026-10-28 要求；16:9 长片自动换成同商品的 10 秒 YouTube 结束画面 `PuggyRoom_EndScreen16x9_<商品>.mp4`，和竖版片尾设计不同：两个视频位 + 订阅圈留给 YouTube Studio 的结束画面元素，剪辑说明里提醒发布时在 Studio 把元素放到这三处）：`mux` 和 `save_timeline` 默认就会接上，商品位按 ISO 周在 tote/mug/tee 之间轮换，不用另外写参数。只有用户明确说某期不要时才传 `outro=None`（两处都要传）；指定商品用 `outro=outro_clip("mug")`（两处都要传）。按含片尾的最终成片验收，达到 60 秒即可。交接中的规划区间仅供参考。片尾素材由 `品牌片尾/make_sting.py` 生成。
+   - **品牌片尾每期都加**（2 秒，用户 2026-10-28 要求；16:9 长片自动换成同商品的 10 秒 YouTube 结束画面 `PuggyRoom_EndScreen16x9_<商品>.mp4`，和竖版片尾设计不同：两个视频位 + 订阅圈留给 YouTube Studio 的结束画面元素，剪辑说明里提醒发布时在 Studio 把元素放到这三处）：`mux` 和 `save_timeline` 默认就会接上，商品位按 ISO 周在 tote/mug/tee 之间轮换，不用另外写参数。只有用户明确说某期不要时才传 `outro=None`（两处都要传）；指定商品用 `outro=outro_clip("mug")`（两处都要传）。按含片尾的最终成片验收（本集要求严格超过 60 秒时达到 60 秒即可；设为由故事决定时不设 60 秒硬下限）。交接中的规划区间仅供参考。片尾素材由 `品牌片尾/make_sting.py` 生成。
    - 然后运行 `$P $E/episode.py`。
 4. **质检**：`$P $T/qa.py $E`。
    - 读 `质检报告.md`，看 `qa_cuts.jpg` 和 `qa_timeline.png`。
@@ -56,7 +56,7 @@ description: 把 PUGGY ROOM（MILO/LEO）每天的粗剪稿精剪成 60 秒以�
    - BGM 授权未知的提醒
 
 ## 剪辑原则（用户反馈过的）
-- 含片尾的成片至少 60 秒。猫不说话。CCTV 叠字（REC/CAM）只能加在监控视角的镜头上。
+- 成片时长按本集设定：要求严格超过 60 秒时含片尾至少 60 秒；由故事决定时不设 60 秒下限，按采用剧本与实际镜头节奏自然成片，不硬拖慢凑时长。猫不说话。CCTV 叠字（REC/CAM）只能加在监控视角的镜头上。
 - **字幕**（用户 2026-10-28 定）：用户这一期没要求字幕就**不加**，不要主动提议。要求了就**只用品牌动效字幕** `brand_captions.burn_brand_captions`。品牌动效字幕的规格：
   - 字体字号：Bricolage ExtraBold，128px
   - 文案：首字母大写、句末带句号，旁白口吻，只补画面读不出的因果

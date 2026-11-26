@@ -6,6 +6,7 @@ from .db import connect, transaction, dumps, new_id
 from .errors import Conflict, row
 from .stressrepairs import adopted
 from .continuous_images import cursor_lock
+from .images import image_wait_timeout
 
 LIMIT = dict(auth=3, quota=6, transient=3, image_wait=3)
 GAP = dict(auth=60, quota=1800, transient=30, image_wait=30)
@@ -252,6 +253,14 @@ class ContinuousRecovery:
                 cursor = json.loads(current['cursor'])
                 bids = {bid for b in cursor.get('blocks', []) if b['kind'] == 'image_wait' for bid in b.get('batchIds', [])}
                 bids.update(i['pendingBatch'] for i in cursor.get('images', {}).values() if i.get('pendingBatch'))
+                bids.update(
+                    r[0] for r in db.execute(
+                        "SELECT DISTINCT b.id FROM image_batch b JOIN image_request r ON r.batch_id=b.id "
+                        "WHERE b.episode_id=? AND r.state='submitted' AND r.id NOT IN "
+                        "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)",
+                        (current['episode_id'],),
+                    )
+                )
                 for bid in bids:
                     batch = db.execute('SELECT * FROM image_batch WHERE id=? AND episode_id=?', (bid, current['episode_id'])).fetchone()
                     if not batch or not batch['authorization'] or batch['state'] == 'cancelled':
@@ -291,6 +300,66 @@ class ContinuousRecovery:
                         ready.add(bid)
         return ready, exhausted
 
+    def _expire_stalled_image_requests(self, snapshots, now):
+        """Expire in-flight submitted image requests that exceed the dynamic median-based wait limit."""
+        expired = set()
+        for snapshot in snapshots:
+            with connect(self.db_path) as db:
+                current = row(db, 'SELECT * FROM continuous_run WHERE id=?', snapshot['id'])
+                if current['state'] not in ('running', 'waiting_external') or current['pause_requested']:
+                    continue
+                cursor = json.loads(current['cursor'])
+                bids = {bid for b in cursor.get('blocks', []) if b['kind'] == 'image_wait' for bid in b.get('batchIds', [])}
+                bids.update(i['pendingBatch'] for i in cursor.get('images', {}).values() if i.get('pendingBatch'))
+                bids.update(
+                    r[0] for r in db.execute(
+                        "SELECT DISTINCT b.id FROM image_batch b JOIN image_request r ON r.batch_id=b.id "
+                        "WHERE b.episode_id=? AND r.state='submitted' AND r.id NOT IN "
+                        "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)",
+                        (current['episode_id'],),
+                    )
+                )
+                candidates = []
+                for bid in sorted(bids):
+                    batch = db.execute('SELECT * FROM image_batch WHERE id=? AND episode_id=?', (bid, current['episode_id'])).fetchone()
+                    if not batch or not batch['authorization'] or batch['state'] == 'cancelled':
+                        continue
+                    limit = image_wait_timeout(db, batch['provider'], batch['operation'])
+                    reqs = db.execute(
+                        "SELECT * FROM image_request WHERE batch_id=? AND state='submitted' AND id NOT IN "
+                        "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (bid,)
+                    ).fetchall()
+                    for req in reqs:
+                        if req['submitted_at'] is not None and now - req['submitted_at'] >= limit:
+                            candidates.append((dict(batch), dict(req), limit))
+            for batch, req, limit in candidates:
+                prov = self.image_providers_map.get(batch['provider'])
+                out = None
+                if prov is not None:
+                    try:
+                        out = prov.inspect(req['local_request_id'])
+                    except Exception:
+                        out = None
+                if out and out.state in ('succeeded', 'failed'):
+                    ordinal = self._original_ordinal(req)
+                    item = json.loads(batch['spec'])['items'][ordinal - 1]
+                    self._land(batch['id'], req['id'], out, batch, item)
+                    continue
+                reason = f'出图等待超过 {int(round(limit))} 秒未返回（按历史中位数 3 倍计算），连接疑似挂起，待核对后自动补发'
+                with transaction(self.db_path) as db:
+                    if db.execute('SELECT 1 FROM image_request WHERE replaces_id=?', (req['id'],)).fetchone():
+                        continue
+                    changed = db.execute(
+                        "UPDATE image_request SET state='unknown', error=?, ended_at=? WHERE id=? AND state='submitted'",
+                        (reason, now, req['id']),
+                    )
+                    if changed.rowcount:
+                        self._batch_state(db, batch['id'])
+                        expired.add(batch['id'])
+                if batch['id'] in expired and prov is not None and hasattr(prov, 'mark_stalled'):
+                    prov.mark_stalled(req['local_request_id'], reason)
+        return expired
+
     def _recovery_probes(self, snapshots, now):
         batches=set()
         providers=set()
@@ -301,6 +370,7 @@ class ContinuousRecovery:
                 if b['kind']=='auth':providers.add(b.get('provider'))
             if r['state']=='running':
                 batches.update(i['pendingBatch'] for i in c.get('images',{}).values() if i.get('pendingBatch'))
+        self._expire_stalled_image_requests(snapshots, now)
         if batches:self.settle_unknown_requests(sorted(batches))
         replacements, exhausted = self._retry_unretrievable_images(snapshots, now)
         identities={}

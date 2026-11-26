@@ -90,6 +90,44 @@ def test_worksheet_batch_receipt_and_explicit_adoption(tmp_path):
     assert wb.asset_worksheet(eid)["complete"]
 
 
+@pytest.mark.parametrize('change_reference', [False, True])
+def test_expert_resumes_pending_image_after_worksheet_revision(tmp_path, change_reference):
+    from test_continuous_wake import run_record
+    from workbench.images import png_bytes
+
+    env, eid, _, _ = prepare(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid)
+    pid = wb.episode_view(eid)['episode']['project_id']
+    platform = wb._need(eid, 'platform')
+    old_scene = wb.register_asset(pid, '旧站台', png_bytes(64, 64), 'scene', episode_id=eid)['versionId']
+    new_scene = wb.register_asset(pid, '新站台', png_bytes(96, 64), 'scene', episode_id=eid)['versionId']
+    with env.db() as db:
+        db.executemany('INSERT INTO asset_need_candidate VALUES(?,?)',
+                       [(platform['id'], vid) for vid in (old_scene, new_scene)])
+    wb.adopt_asset_needs(eid, {'platform': dict(versionId=old_scene, revision=platform['revision'])},
+                         'select-original-scene', continuous_id=cid)
+    assert wb._image_need_round(cid, wb._need(eid, 'coat')) is None
+    old_coat = wb._need(eid, 'coat')['adopted_version_id']
+    assert old_coat and env.images.sent == 1
+
+    if change_reference:
+        platform = wb._need(eid, 'platform')
+        wb.adopt_asset_needs(eid, {'platform': dict(versionId=new_scene, revision=platform['revision'])},
+                             'select-replacement-scene', continuous_id=cid)
+    coat = wb._need(eid, 'coat')
+    wb.set_asset_need(eid, 'coat', coat['revision'], 'generate', 'reopen-coat', continuous_id=cid)
+    assert wb._image_need_round(cid, wb._need(eid, 'coat')) is None
+    updated = wb._need(eid, 'coat')
+    assert old_coat in updated['candidates']
+    if change_reference:
+        assert env.images.sent == 2 and updated['adopted_version_id'] != old_coat
+        last_batch = wb._image_state(cid, 'coat')['batchIds'][-1]
+        assert new_scene in wb.batch_view(last_batch)['spec']['items'][0]['inputs']
+    else:
+        assert env.images.sent == 1 and updated['adopted_version_id'] == old_coat
+
+
 def test_scene_scopes_follow_later_shot_associations(tmp_path):
     env,eid,_,_ = prepare(tmp_path)
     wb=env.wb
@@ -152,3 +190,88 @@ def test_choose_product_master_replaces_worksheet_image_without_generation(tmp_p
         assert updated["decision"] == "reuse" and not updated["generation_requested"]
     with env.db() as db:
         assert not db.execute("SELECT 1 FROM image_batch WHERE episode_id=?", (eid,)).fetchone()
+
+
+def test_fixed_role_alias_reuses_project_baseline_instead_of_generating(tmp_path):
+    from workbench.images import png_bytes
+    from workbench.storage import sha256_bytes
+    import json
+
+    asset_root = tmp_path / "series-assets"
+    asset_root.mkdir()
+    milo_img = png_bytes(64, 64, (230, 160, 40))
+    woman_img = png_bytes(64, 64, (200, 90, 90))
+    (asset_root / "milo.png").write_bytes(milo_img)
+    (asset_root / "woman.png").write_bytes(woman_img)
+    (asset_root / "series.md").write_text("series baseline", encoding="utf-8")
+    (asset_root / "voice.md").write_text("voice baseline", encoding="utf-8")
+    manifest = {
+        "assets": [
+            {"id": "milo", "name": "MILO", "path": "milo.png", "version": "v2", "sha256": sha256_bytes(milo_img)},
+            {"id": "woman", "name": "女主人", "path": "woman.png", "version": "v1", "sha256": sha256_bytes(woman_img)},
+        ]
+    }
+    (asset_root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    env = Env(tmp_path / "wb")
+    wb = env.wb
+    pid, eid = env.new_episode()
+    with env.db() as db:
+        prod = {
+            "assetRoot": str(asset_root),
+            "roleAssets": {
+                "manifest": "manifest.json",
+                "series": "series.md",
+                "voice": "voice.md",
+                "roles": ["milo", "woman"],
+            },
+        }
+        db.execute("UPDATE project SET production=? WHERE id=?", (json.dumps(prod, ensure_ascii=False), pid))
+
+    env.adopt_story(eid)
+    env.script(eid)
+    # Episode characters uses alias id "owner" whose display name matches project fixed role "女主人" (id "woman").
+    with env.db() as db:
+        ver_id = db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='characters'", (eid,)).fetchone()[0]
+        db.execute(
+            "UPDATE version SET content=? WHERE id=?",
+            (json.dumps(dict(characters=[
+                dict(id="milo", name="MILO", identity="橘猫", goal="占鞋盒", behavior="双足站立", appearance="橘猫"),
+                dict(id="owner", name="女主人", identity="年轻女性", goal="试鞋购物", behavior="整理鞋盒", appearance="红发女主人"),
+                dict(id="clerk", name="店员", identity="鞋店店员", goal="服务顾客", behavior="递鞋盒", appearance="鞋店店员"),
+            ]), ensure_ascii=False), ver_id),
+        )
+    items = [
+        dict(id="milo-identity", kind="character", title="MILO 固定身份图", roleId="milo", stateId="default",
+             description="复用项目固定身份图 MILO v2", imagePrompt="复用 MILO 固定身份图"),
+        dict(id="owner-identity", kind="character", title="女主人固定身份图", roleId="owner", stateId="default",
+             description="复用项目固定身份图 女主人 v1", imagePrompt="生成女主人固定身份图"),
+        dict(id="clerk-identity", kind="character", title="店员身份图", roleId="clerk", stateId="default",
+             description="鞋店店员", imagePrompt="鞋店店员全身像"),
+    ]
+    env.save_adopt(eid, "asset_design", dict(strategy="lightweight", assets=items), "adopt-alias-assets")
+    rows = {r["need_key"]: r for r in wb.asset_worksheet(eid)["rows"]}
+    milo_row = rows["milo-identity"]
+    owner_row = rows["owner-identity"]
+    clerk_row = rows["clerk-identity"]
+    assert milo_row["decision"] == "reuse" and not milo_row["generation_requested"]
+    assert owner_row["decision"] == "reuse" and not owner_row["generation_requested"]
+    assert owner_row["adopted_version_id"] is not None
+    with env.db() as db:
+        fixed = db.execute("SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=? AND role='woman'", (eid,)).fetchone()
+        assert fixed and fixed[0] == owner_row["adopted_version_id"]
+    # Non-fixed role still goes to generate
+    assert clerk_row["decision"] == "generate"
+    assert clerk_row["generation_requested"]
+
+    appearance = "按项目标准逐字引用女主人外观。"
+    standard = dict(roles=dict(woman=dict(name="女主人", video_zh=appearance)))
+    digest = wb.store.put_blob(json.dumps(standard, ensure_ascii=False).encode())
+    with env.db() as db:
+        db.execute("INSERT INTO episode_source VALUES(?,?,?,?)", (eid, "characterStandard", "characters.json", digest))
+    owner_image = owner_row["adopted_version_id"]
+    with pytest.raises(Rejected, match="不匹配现行角色基准"):
+        wb.set_role_baseline(eid, "owner", milo_row["adopted_version_id"], command_id="wrong-owner-image")
+    assert wb.set_role_baseline(eid, "owner", owner_image, command_id="record-owner")["appearance"] == appearance
+    assert wb.cast_matrix(eid)["roster"]["owner"]["appearance"] == appearance
+

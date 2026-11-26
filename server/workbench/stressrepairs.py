@@ -138,14 +138,22 @@ class StressRepairMixin:
                             raise Rejected(f"{key} 的返修阶段无法识别：{issue.get('stage')}")
                         if stage not in versions:
                             raise Rejected(f"{key} 的目标阶段没有可返修的采用稿")
-                        selected.append(dict(id=key,stage=stage,issue=issue,option=options[index] if type(index) is int else dict(issueId=key,proposal=index["proposal"],changesCore=False,repairScope="连续制作本轮返修")))
+                        additional = index.get('alsoStages', []) if isinstance(index,dict) else []
+                        if not isinstance(additional,list) or any(issue_stage(s) not in versions for s in additional):
+                            raise Rejected(f"{key} 的同步阶段缺少采用稿")
+                        option = options[index] if type(index) is int else dict(issueId=key,proposal=index["proposal"],
+                            changesCore=False,repairScope=index.get("repairScope","连续制作本轮返修"))
+                        item = dict(id=key,stage=stage,issue=issue,option=option)
+                        if additional:
+                            item['alsoStages'] = list(dict.fromkeys(issue_stage(s) for s in additional))
+                        selected.append(item)
                     prior=[json.loads(r[0]) for r in db.execute("SELECT steps FROM repair_plan WHERE episode_id=? AND report_version_id=?",(episode_id,report_version_id))]
                     for key in choices:
                         rounds=sum(any(x.get("status")=="仍存在" and x["id"]==key for step in steps
                                        for x in step.get("findings",[])) for steps in prior)
                         if rounds>=max_rounds and not confirm_new_round:
                             raise Rejected(f"{key} 连续三轮仍存在。请核对各轮差异，再由导演明确决定是否继续。")
-                    first=min(EARLY.index(i["stage"]) for i in selected)
+                    first=min(EARLY.index(s) for i in selected for s in [i["stage"], *i.get("alsoStages",[])])
                     steps=[dict(stage=s,action="revise" if n==first else "check") for n,s in enumerate(EARLY) if n>=first and s in versions]
                     steps.append(dict(stage="stress",action="verify"))
                 elif mode=="verify":
@@ -167,6 +175,12 @@ class StressRepairMixin:
                                 selected.append(dict(id=issue["id"],stage=stage,issue=issue,
                                                      options=[o for o in report["options"] if o["issueId"]==issue["id"]]))
                                 impacted.add(stage)
+                                also=choices[issue['id']]
+                                if isinstance(also,list):
+                                    if any(s not in EARLY or s not in versions for s in also):
+                                        raise Rejected("同步阶段缺少采用稿")
+                                    selected[-1]['alsoStages']=also
+                                    impacted.update(also)
                         if len(selected)!=len(choices) or any(i["stage"] not in versions for i in selected):
                             raise Rejected("待核对问题缺少有效阶段或采用稿")
                     steps=[dict(stage=s,action="check",**({"scopeIssues":True} if selected else {}))
@@ -219,8 +233,8 @@ class StressRepairMixin:
             executor = {**executor, "create": executor["review"], "creationRole": "review"}
         issues=json.loads(plan["issues"])
         impacts=[r for r in pending_changes(db,eid) if r["stage"]==stage]
-        if step.get("scopeIssues"):
-            issues=[i for i in issues if i["stage"]==stage]
+        if action=="revise" or step.get("scopeIssues"):
+            issues=[i for i in issues if i["stage"]==stage or stage in i.get("alsoStages",[])]
         keys=[i["id"] for i in issues] or [r["id"] for r in impacts]
         if action=="revise":
             goal="按选定问题、原文依据和方案，基于当前采用稿返修，提交本阶段完整新稿。"

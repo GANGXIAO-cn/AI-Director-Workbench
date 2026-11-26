@@ -46,7 +46,7 @@
   ],
   "specPreset": {
     "aspectRatio": "9:16",
-    "targetDuration": "over_60",
+    "targetDuration": "story_driven",
     "sound": "猫无对白；人类实际对白为英语、通用美式口音",
     "segmentMaxSeconds": 15,
     "packaging": "full"

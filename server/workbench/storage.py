@@ -87,6 +87,9 @@ class Store:
             entry = dict(role=item["role"], name=item["name"], sha256=self.put_blob(data), bytes=len(data))
             if "data" in item:
                 entry["binary"] = True
+            if item.get('paletteSource') is not None:
+                # Audit metadata is kept outside the text sent to models.
+                entry['paletteSource']=item['paletteSource']
             entries.append(entry)
         manifest = dict(header, runId=run_id, inputs=entries)
         body = canonical(manifest)

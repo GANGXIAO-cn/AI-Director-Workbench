@@ -17,11 +17,17 @@ def register(db, episode, publish):
     )
 
 
-def resume_delivery(wb, delivery):
+def resume_delivery(wb, delivery, *, authorize_unknown=False):
     """Entering production resumes only the current adopted full delivery."""
     from .videoqueue import VideoQueue
-    if VideoQueue(wb.store.root,wb.credentials).is_ended(delivery):
+    from . import mediarequests
+    q = VideoQueue(wb.store.root, wb.credentials)
+    if q.is_ended(delivery):
         return {"state": "已结束", "error": ""}
+    planning_dir = q.root / delivery / "planning"
+    authorized_planning = False
+    if authorize_unknown and mediarequests.pending_media(planning_dir):
+        authorized_planning = bool(mediarequests.authorize_media_retries(planning_dir))
     with transaction(wb.db_path) as db:
         row=db.execute("SELECT d.episode_id,a.adopted_version_id FROM delivery d JOIN artifact a "
                        "ON a.episode_id=d.episode_id AND a.stage='publish' "
@@ -33,6 +39,24 @@ def resume_delivery(wb, delivery):
         if not row:
             return {"state":"历史交付"}
         register(db,*row)
+        if authorized_planning:
+            db.execute(
+                "UPDATE film_start SET state='待开工',error='' "
+                "WHERE episode_id=? AND publish=? AND state IN ('开工受阻','等待自动重试')",
+                (row[0], row[1]),
+            )
+            db.execute(
+                "UPDATE film_start_recovery SET retry_at=0 WHERE episode_id=? AND publish=?",
+                (row[0], row[1]),
+            )
+        else:
+            db.execute(
+                "UPDATE film_start SET state='待开工',delivery=NULL,error='' "
+                "WHERE episode_id=? AND publish=? AND state IN ('开工受阻','等待自动重试') "
+                "AND COALESCE((SELECT r.delivery FROM film_start_recovery r WHERE r.episode_id=film_start.episode_id "
+                "AND r.publish=film_start.publish),'')<>?",
+                (row[0], row[1], delivery),
+            )
         return dict(db.execute("SELECT state,error FROM film_start WHERE episode_id=?",(row[0],)).fetchone())
 
 
@@ -62,8 +86,10 @@ _CANDIDATES = """
         AND a.adopted_version_id=f.publish
     LEFT JOIN film_start_recovery r ON r.episode_id=f.episode_id AND r.publish=f.publish
     LEFT JOIN episode_cooperation c ON c.episode_id=f.episode_id
-    WHERE (f.state='待开工' OR (c.mode='expert' AND f.state IN ('开工受阻','等待自动重试')
-           AND (r.attempts IS NULL OR r.retry_at<=? OR current_delivery IS NOT r.delivery)))
+    WHERE (f.state='待开工'
+           OR (f.state IN ('开工受阻','等待自动重试') AND current_delivery IS NOT NULL AND current_delivery IS NOT r.delivery)
+           OR (c.mode='expert' AND f.state IN ('开工受阻','等待自动重试')
+               AND (r.attempts IS NULL OR r.retry_at<=?)))
       AND NOT EXISTS (SELECT 1 FROM continuous_run run WHERE run.episode_id=f.episode_id
                       AND run.state IN ('running','waiting_external','paused'))
       AND (c.mode IS NOT 'expert' OR COALESCE((SELECT state FROM continuous_run run WHERE run.episode_id=f.episode_id

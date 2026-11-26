@@ -51,6 +51,8 @@ def draft(wb, eid, *, bindings_only=False):
         sid=seg["id"]; grid=seg["strategy"]=="grid"
         refs={}; identities=[]; lines=[]; role_ids=set(); bound_text={}
         def add(vid, use, shot_ids=(), usage=None, subjects=()):
+            if assets.get(vid, {}).get('supersededProductReference'):
+                raise Rejected(f"{sid} 仍引用已被上传原图替换的旧商品图，请只纠正本段引用")
             shot_ids=referenceops.permitted(operations,vid,list(shot_ids) or seg['shots'])
             if not shot_ids:return
             if vid not in assets: raise Rejected(f"{sid} 的{use}不是本集可用图片")
@@ -123,7 +125,7 @@ def draft(wb, eid, *, bindings_only=False):
                     vid = next((bound for bound in refs if assets[bound]["sha256"] == assets[vid]["sha256"]), vid)
                 add(vid,"本段九宫格" if grid else "镜头参考",[s for s in seg["shots"] if s in shots or (wanted and not shots)])
         if not refs:
-            candidates=[a for a in assets.values() if bool(a["grid"])==grid and a["category"] != "product_reference"
+            candidates=[a for a in assets.values() if not a.get('supersededProductReference') and bool(a["grid"])==grid and a["category"] != "product_reference"
                         and a["origin"] != "kickoff_reference" and referenceops.permitted(operations,a['id'],seg['shots'])]
             if shotrefs.plan_enabled(plan):
                 identity_ids = {info["assetVersionId"] for info in matrix["roster"].values() if info.get("assetVersionId")}

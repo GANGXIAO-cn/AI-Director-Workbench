@@ -206,12 +206,17 @@ class ProductionMixin:
             return self._command(db,command_id,"restore_version",dict(version=version_id,adopted=expected_adopted_version_id),run)
 
     def plan_preview(self, version_id):
+        from . import referenceops
         with connect(self.db_path) as db:
             v = loads(row(db, "SELECT * FROM version WHERE id=?", version_id), "content")
             art = row(db, "SELECT * FROM artifact WHERE id=?", v["artifact_id"])
             old = self._adopted_content(db, art["episode_id"], "plan")
+            drifts = referenceops.plan_reference_drifts(
+                db, art["episode_id"], old, v["content"], old_plan_id=art["adopted_version_id"]
+            )
         return dict(timeline.preview(old, v["content"]), layout=timeline.layout(v["content"]),
-                    problems=timeline.check(v["content"]), packagingProblems=timeline.check(v["content"], True))
+                    problems=timeline.check(v["content"]), packagingProblems=timeline.check(v["content"], True),
+                    referenceDrifts=drifts)
 
     def split_segment(self, version_id, segment_id, first_shot_of_second, command_id):
         with transaction(self.db_path) as db:
@@ -278,13 +283,31 @@ class ProductionMixin:
         self._register_supplements(db,art,version_id)
         if art["stage"] == "prompts":
             self._resolve_adopted_prompt_impacts(db,art["episode_id"],version_id)
-        if art["stage"] == "asset_design":
-            self._sync_asset_needs(db, art["episode_id"], version_id)
-        # A new adoption is the author's explicit resolution for this document;
-        # drafts leave its old adoption and its dependent documents untouched.
-        db.execute("UPDATE impact SET state='resolved' WHERE episode_id=? AND kind IN ('workflow_change','decision_change','supplement_change','palette_change') AND target_ref=? AND state='pending'",
-                   (art["episode_id"], "workflow:" + art["stage"]))
+        local_impacts = None
+        is_partial = False
+        if previous_id and art['stage'] in ('asset_design','plan'):
+            from . import localrevision
+            old,new = [json.loads(row(db,'SELECT content FROM version WHERE id=?',v)['content']) for v in (previous_id,version_id)]
+            local_impacts = localrevision.impacts(self,db,art['episode_id'],art['stage'],old,new)
+            is_partial = bool(localrevision.local_manifest(self,db,version_id).get('localEdit')) or (
+                old != new and local_impacts is not None)
+        if art['stage'] == 'asset_design':
+            self._sync_asset_needs(db, art['episode_id'], version_id, previous_id)
+        if is_partial:
+            old_notes = {n.get('decision'):n for n in old.get('decisionNotes',[])}
+            for n in new.get('decisionNotes',[]):
+                code=n.get('decision')
+                if n!=old_notes.get(code):
+                    db.execute('''UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='decision_change'
+                                  AND target_ref=? AND state='pending' AND source_ref IN
+                                  (SELECT id FROM director_decision WHERE episode_id=? AND code=?)''',
+                               (art['episode_id'],'workflow:'+art['stage'],art['episode_id'],code))
+        else:
+            db.execute("UPDATE impact SET state='resolved' WHERE episode_id=? AND kind IN ('workflow_change','decision_change','supplement_change','palette_change') AND target_ref=? AND state='pending'",
+                       (art['episode_id'],'workflow:'+art['stage']))
         out = self._stage_specific_impacts(db, art, version_id, previous_id)
+        if local_impacts is not None:
+            return out + self._record_impacts(db,art,local_impacts,'local_revision',art['stage']+':'+version_id)
         if not previous_id:
             return out
         before, after = [db.execute("SELECT content FROM version WHERE id=?", (vid,)).fetchone()[0] for vid in (previous_id, version_id)]
@@ -649,13 +672,22 @@ class ProductionMixin:
                 extra.append(dict(role="citation", name=ref["title"], text=dumps({k:v for k,v in ref.items() if k != "metadata"})))
         if stage in ("asset_design", "plan", "prompts"):
             visual_stage = "assets" if stage == "asset_design" else "prompts"
-            for card in self.episode_palettes(episode_id, visual_stage)["cards"]:
-                extra.append(dict(role="visual_reference", name=card["name"], text=dumps(stage_card(card, visual_stage))))
+            for index,card in enumerate(self.episode_palettes(episode_id, visual_stage)["cards"],1):
+                extra.append(dict(role="visual_reference", name=f"本集视觉参数 {index}",
+                                  text=dumps(stage_card(card, visual_stage,for_model=True)),
+                                  paletteSource=stage_card(card,visual_stage)))
         return extra
 
     def _extra_creation_inputs(self, db, task):
         extra = self._source_entries(db, task["episode_id"], task["stage"])
         if task["stage"] == "asset_design":
+            from .productoriginals import uploaded_originals
+            uploads = uploaded_originals(db, task['episode_id'])
+            if uploads:
+                extra.append(dict(role='uploaded_product_sources', name='本集可直接引用的上传原图',
+                                  text=dumps([dict(versionId=v['versionId'], name=v['name']) for v in uploads])))
+                for i, v in enumerate(uploads, 1):
+                    extra.append(image_attachment(f"上传商品原图{i} · {v['versionId']}", self.store.read_blob(v['sha256'])))
             fixed = [dict(r) for r in db.execute("""SELECT f.role AS roleId,f.asset_version_id AS assetVersionId,a.name,a.category FROM fixed_role_asset f
                 JOIN asset_version v ON v.id=f.asset_version_id JOIN asset a ON a.id=v.asset_id WHERE f.episode_id=?""",
                 (task["episode_id"],))]
@@ -675,7 +707,7 @@ class ProductionMixin:
             if records:
                 extra.append(dict(role="product_placement", name="本集商品与镜头用途.json",
                                   text=dumps([dict(code=p["code"],name=p["product"]["name"],shot=p["shot_id"],
-                                                   segment=p["segment"],intent=p["intent"],source=p["product"]["source"],
+                                                   segment=p["segment"],intent=p["intent"],source=p["product"].get("source") or p["product"].get("origin") or "本集上传原图",
                                                    sha256=p["product"]["sha256"]) for p in records if p["segment"]])))
         extra += self._stage_reference_entries(task["episode_id"], task["stage"])
         if task["stage"] == "story":
@@ -1069,9 +1101,15 @@ class ProductionMixin:
         config = production(db,self._episode_in(db,eid)["project_id"])
         registered = (config.get("roleAssets") or {}).get("roles",[])
         standards = json.loads(self._effective_bytes(db,eid,source)).get("roles",{})
-        return {alias.casefold():dict(id=key,text=r["video_zh"],detail=r.get("zh",""),ref="characterStandard#/roles/"+key+"/video_zh")
-                for key,r in standards.items() if key in registered and r.get("video_zh")
-                for alias in (key,r.get("name") or key)}
+        by_role = {alias.casefold():dict(id=key,text=r["video_zh"],detail=r.get("zh",""),ref="characterStandard#/roles/"+key+"/video_zh")
+                   for key,r in standards.items() if key in registered and r.get("video_zh")
+                   for alias in (key, r.get("name") or key, *(a for a in (r.get("aliases") or []) if isinstance(a, str) and a.strip()))}
+        characters = self._adopted_content(db,eid,'characters') or {}
+        for character in characters.get('characters', []):
+            standard = by_role.get((character.get('name') or '').strip().casefold())
+            if standard:
+                by_role.setdefault(character['id'].casefold(), standard)
+        return by_role
 
     def _role_states(self, db, eid):
         designs=(self._adopted_content(db,eid,"asset_design") or {}).get("assets",[])
@@ -1115,15 +1153,18 @@ class ProductionMixin:
                 asset = self.asset_version(asset_version_id, db)
                 if asset["episode_id"] != episode_id or asset["kind"] != "image" or asset["category"] != "identity" or asset["grid"]:
                     raise Rejected("请选择本集的单角色身份原图版本")
+                standard = self._fixed_standards(db,episode_id).get(role.casefold())
+                fixed_role = None
                 for item in fixed:
-                    matches_role = role.casefold() in {item["id"].casefold(), (item.get("name") or "").casefold()}
-                    if matches_role != (asset["sha256"] == item["sha256"]):
-                        raise Rejected("固定角色不匹配现行角色基准")
+                    matches_role = (item['id'] == standard['id'] if standard else
+                                    role.casefold() in {item['id'].casefold(), (item.get('name') or '').casefold()})
+                    if matches_role:
+                        fixed_role = item['id']
+                    if matches_role != (asset['sha256'] == item['sha256']):
+                        raise Rejected(f"固定角色不匹配现行角色基准（角色：{role}）")
                 if db.execute("SELECT 1 FROM episode_role_baseline b JOIN asset_version a ON a.id=b.asset_version_id "
                               "WHERE b.episode_id=? AND b.role<>? AND a.sha256=?", (episode_id,role,asset["sha256"])).fetchone():
                     raise Rejected("两个角色不能共用同一张身份原图")
-                standard=self._fixed_standards(db,episode_id).get(role.casefold())
-                fixed_role=any(role.casefold() in (r["id"].casefold(),(r.get("name") or "").casefold()) for r in fixed)
                 if fixed_role:
                     if not standard:
                         raise Rejected("固定角色缺少项目外观标准")
@@ -1455,6 +1496,7 @@ class ProductionMixin:
 
     # ============================================================ adoption preview (采用前影响)
     def adoption_preview(self, version_id):
+        from . import referenceops
         with connect(self.db_path) as db:
             v = loads(row(db, "SELECT * FROM version WHERE id=?", version_id), "content")
             art = row(db, "SELECT * FROM artifact WHERE id=?", v["artifact_id"])
@@ -1464,6 +1506,18 @@ class ProductionMixin:
             if art["stage"] == "story":
                 items = self._story_dependents(db, art["episode_id"], old, v["content"])
                 return dict(stage="story", items=[dict(item,kind="recheck") for item in items], unaffected=[])
+            if art['stage'] in ('asset_design','plan'):
+                from . import localrevision
+                local = localrevision.impacts(self,db,art['episode_id'],art['stage'],old,v['content'])
+                if local is not None and (art['stage']=='asset_design' or local):
+                    return dict(stage=art['stage'],items=[dict(item,kind='recheck') for item in local],unaffected=[])
+            plan_drifts = (
+                referenceops.plan_reference_drifts(
+                    db, art["episode_id"], old, v["content"], old_plan_id=art["adopted_version_id"]
+                )
+                if art["stage"] == "plan"
+                else []
+            )
         items, kept = [], []
         if art["stage"] == "plan":
             pre = timeline.preview(old, v["content"])
@@ -1476,6 +1530,12 @@ class ProductionMixin:
                                   kind="auto"))
             items += [dict(target=d["target"], reason=d["reason"], kind="recheck") for d in pre["downstream"]
                       if not d["target"].startswith(("提示词", "关键帧"))]
+            for d in plan_drifts:
+                items.append(dict(
+                    target=f"引用核对 {d.get('shotId') or d.get('segment') or ''}".strip(),
+                    reason=d["reason"],
+                    kind="recheck",
+                ))
             kept = [s["id"] for s in timeline.layout(v["content"])["segments"] if s["id"] not in pre["changedSegments"]]
         elif art["stage"] == "script" and old:
             olds = {s["id"]: s for s in old.get("scenes", [])}

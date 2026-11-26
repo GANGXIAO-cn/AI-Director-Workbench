@@ -58,7 +58,7 @@ function PaletteSelection({projectId,rows,open,picker}:{picker?:EpisodePicker;pr
       return <article className={"director-card"+(checked?" selected":"")} key={card.id}>
         <button className="director-open" aria-pressed={picker?checked:undefined} disabled={!!picker && !checked && selected.length>=3} onClick={()=>picker?toggle(card):open(card.id)}>{card.cover && <img loading="lazy" alt={card.name+"的影调参考"} src={still(card.id,card.cover)}/>}
         <Swatches colors={card.palette.primary}/><strong>{card.name}</strong><small>{card.id} · {card.english}</small></button>
-        <p>{card.summary}</p>{picker && <button className="btn ghost palette-detail" onClick={()=>open(card.id)}>查看详情</button>}{projectId && !picker && <label><input type="checkbox" checked={checked} disabled={!saved.data || (!checked && selected.length>=3)} onChange={()=>toggle(card)}/>用于光色与构图</label>}
+        <p>{card.summary}</p>{picker && <button className="btn ghost palette-detail" onClick={()=>open(card.id)}>查看详情</button>}{projectId && !picker && <label><input type="checkbox" checked={checked} disabled={!saved.data || (!checked && selected.length>=3)} onChange={()=>toggle(card)}/>用于光色、质感与构图</label>}
       </article>;
     })}</div>
   </>;
@@ -96,7 +96,7 @@ export function EpisodePaletteSettings({eid,stage,close}:{eid:string;stage:strin
   const picked=selected ?? current.data?.cards ?? [];
   const listing=useQuery<{rows:Card[]}>(effective==="custom"?"browse_palettes":null,{query});
   const act=useAction();
-  return <Modal width={750} onClose={close}><h2>本集{stage==="assets"?"图像资产":"提示词"}色卡</h2><p>色卡用于光色与构图，角色、服装和场景沿用本集设定。</p>
+  return <Modal width={750} onClose={close}><h2>本集{stage==="assets"?"图像资产":"提示词"}色卡</h2><p>色卡用于光色、质感与构图，角色、服装和场景沿用本集设定。</p>
     <label><input type="checkbox" checked={together} onChange={e=>setTogether(e.target.checked)}/>同时用于出图和提示词</label>
     <select aria-label="本集色卡使用方式" value={effective} onChange={e=>setMode(e.target.value)}><option value="inherit">沿用项目色卡</option><option value="off">本阶段不使用</option><option value="custom">本阶段指定</option></select>
     {effective==="inherit" && <p>{(current.data?.projectCards ?? []).map((c:Card)=>c.name).join("、") || "项目尚未选择色卡"}</p>}
