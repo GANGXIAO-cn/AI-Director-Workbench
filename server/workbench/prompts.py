@@ -221,11 +221,12 @@ def segment_review_trailer(pass_name, segment, required_keys) -> str:
 
 def judgment_trailer(document=False):
     import json
-    example = dict(kind="discussion", reply='{"业务字段":"按本次判断任务约定填写"}', directorRequest="")
+    example = dict(kind="discussion", reply='{"业务字段":"按本次判断任务约定填写"}')
     if document:
+        example["directorRequest"] = ""
         example["fields"] = {}
     else:
         example["changes"] = []
     return ("本次只做指定判断，不起草或修改稿件。只返回完整外层 JSON 对象；reply 是业务 JSON 对象编码后的字符串。"
-            "kind 固定为 discussion，directorRequest 留空，修改字段保持空。唯一适用的外层示例：\n"
+            "kind 固定为 discussion，修改字段保持空。唯一适用的外层示例：\n"
             + json.dumps(example, ensure_ascii=False))

@@ -88,6 +88,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     if sent.is_file():
                         connection = json.loads(sent.read_bytes())
                     t["model"], t["effort"] = connection.get("model"), connection.get("effort")
+                    if any(i.get("binary") for i in manifest["inputs"]):
+                        from .requestimages import dispatches
+                        t["imageDispatches"] = dispatches(db, t["id"])
                     t["methods"] = manifest["methodVersions"]
                     if stage == "finecut":
                         edit = db.execute("SELECT edits FROM finecut_edit WHERE turn=?", (t["id"],)).fetchone()
@@ -369,9 +372,8 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     data = self.store.read_blob(e["sha256"])
                     with Image.open(BytesIO(data)) as image:
                         extension = image.format.lower()
-                    path = work/f"{len(images)+1}.{extension}"
-                    self.store.materialize_blob(e["sha256"], path)
-                    images.append(path)
+                    from .requestimages import RequestImage
+                    images.append(RequestImage.original(e, f"{len(images)+1}.{extension}"))
             purpose = manifest["purpose"]
             research = purpose == "topic_research"
             guidance = topicresearch.INSTRUCTIONS if research else "根据本次选用的创作方法和资料，直接回答本条消息。将答复放入 reply 字段。"
@@ -421,8 +423,12 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     if not db.execute("UPDATE free_turn SET provider=? WHERE id=? AND attempt=? AND status='running'",
                                       (provider, turn_id, attempt)).rowcount:
                         raise Conflict("本次请求已停止")
-                if request.images and not supports_images(self.executors[provider], choice.get("model")):
-                    raise Rejected("当前选择的模型无法读取本次对话所需图片")
+                    if request.images and not supports_images(self.executors[provider], choice.get("model")):
+                        raise Rejected("当前选择的模型无法读取本次对话所需图片")
+                    from .requestimages import executor_images, record
+                    prepared = executor_images(self.store, self.executors[provider], request)
+                    record(db, self.store, manifest["projectId"], turn_id, request)
+                request = prepared
                 receipt = canonical(dict(provider=provider, model=choice.get("model"), effort=choice.get("effort")))
                 write_atomic(request.workdir.parent / f"dispatch-{request.attempt}.json", receipt)
                 write_atomic(request.workdir.parent / "dispatch.json", receipt)

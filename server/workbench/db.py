@@ -75,6 +75,10 @@ CREATE TABLE IF NOT EXISTS film_start(
 CREATE TABLE IF NOT EXISTS film_start_recovery(
  episode_id TEXT PRIMARY KEY REFERENCES episode(id),publish TEXT NOT NULL,delivery TEXT,
  attempts INTEGER NOT NULL,retry_at REAL);
+CREATE TABLE IF NOT EXISTS request_image_dispatch(
+ id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES project(id), owner TEXT NOT NULL,
+ scope TEXT NOT NULL, attempt INTEGER NOT NULL, images TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS request_image_owner ON request_image_dispatch(owner,id);
 CREATE TABLE IF NOT EXISTS storage_removed(
  relpath TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT NOT NULL, sha256 TEXT NOT NULL,
  bytes INTEGER NOT NULL, removed_at REAL NOT NULL);

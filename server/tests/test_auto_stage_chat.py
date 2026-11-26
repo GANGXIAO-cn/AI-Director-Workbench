@@ -47,3 +47,32 @@ def test_missing_scene_requires_explicit_removal(tmp_path):
     second=wb.create_task(eid,"script",goal,**opts)
     env.drain(second["runId"])
     assert len(env.art(eid,"script")["versions"])==2
+
+
+def test_strict_dialogue_binds_saved_request_without_model_echo(tmp_path):
+    from workbench.contracts import Draft202012Validator
+
+    env = Env(tmp_path)
+    wb = env.wb
+    _, eid = env.new_episode()
+    art = env.art(eid, "story")
+    goal = "把故事写完整"
+
+    def answer(req):
+        result = dict(draft(req), kind="draft", reply="", removedIds=[])
+        model_reply = {key: value for key, value in result.items() if key in req.schema["properties"]}
+        model_reply["changes"] = [{key: value for key, value in change.items() if key != "targetId"}
+                                  for change in model_reply["changes"]]
+        Draft202012Validator(req.schema).validate(model_reply)
+        assert "directorRequest" not in req.prompt
+        return model_reply
+
+    env.codex.script = [answer]
+    task = wb.create_task(eid, "story", goal, auto_dialogue=True,
+                          workspace_revision=art["revision"], base_version_id=None)
+    env.drain(task["runId"])
+    after = env.art(eid, "story")
+    assert len(after["versions"]) == 1
+    assert after["adopted_version_id"] is None
+    assert after["tasks"][-1]["runs"][-1]["status"] == "succeeded"
+    assert len(env.codex.calls) == 1

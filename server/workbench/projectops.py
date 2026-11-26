@@ -844,6 +844,9 @@ class ProjectOpsMixin(HistoryMixin):
             dst.execute('INSERT OR REPLACE INTO storage_removed VALUES(?,?,?,?,?,?)',
                         (c['path'],c['kind'],c['owner'],c['sha256'],c['bytes'],self.clock()))
         dst.commit()
+        from .storage import image_result_files
+        receipts = [(p, h) for p, h in image_result_files(self.store, dst)
+                    if not p.is_relative_to(self.store.root / "blobs")]
         dst.close()
         files = {}
         roots = ("blobs", "projects", "runs", "director-palettes", "packages")
@@ -864,6 +867,14 @@ class ProjectOpsMixin(HistoryMixin):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     clone_file(p, dest)
                     files[rel] = file_sha256(dest)
+        for path, expected in receipts:
+            relative = path.relative_to(self.store.root)
+            dest = target / "files" / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            clone_file(path, dest)
+            if file_sha256(dest) != expected:
+                raise Rejected("出图回执在备份期间已更新，请重新备份")
+            files[relative.as_posix()] = expected
         manifest = dict(backupId=bid, db=file_sha256(target/"workbench.sqlite"), files=files, resourceDirs=roots)
         write_atomic(target / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode())
         with transaction(self.db_path) as db:

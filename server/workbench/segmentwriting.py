@@ -221,9 +221,8 @@ def write_segments(wb, run, task, manifest, entries):
             images_loaded = True
             for e in scoped:
                 if e.get("binary"):
-                    image = work / Path(e["name"]).name
-                    wb.store.materialize_blob(e["sha256"], image)
-                    images.append(image)
+                    from .requestimages import RequestImage
+                    images.append(RequestImage.original(e, e["name"]))
 
         repair = manifest.get("segmentRepair", {})
         cross_run_format_only = (

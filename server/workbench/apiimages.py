@@ -11,7 +11,7 @@ import httpx
 
 from .errors import Rejected
 from .images import ImageOutcome, TRANSPORT_FAILURE, image_size
-from .storage import canonical, write_atomic
+from .storage import Store, canonical, receive_image, write_atomic
 from .local_credentials import LocalCredentials
 from .providers import OPENAI_BASE, provider_key
 from .db import connect
@@ -122,9 +122,9 @@ class OpenAIImageAPIProvider:
         if (job / "result.png").is_file():
             return ImageOutcome("succeeded", (job / "result.png").read_bytes(), receipt.get("providerRequestId"))
         stored = job / "stored-result.json"
-        if receipt["state"] == "succeeded" and stored.is_file():
-            from .storage import Store
-            digest = json.loads(stored.read_text())["sha256"]
+        if (receipt["state"] == "succeeded" and (receipt.get("blobSha256") or stored.is_file())
+                or self._received_blob(receipt)):
+            digest = receipt.get("blobSha256") or json.loads(stored.read_text())["sha256"]
             try:
                 data = Store(self.root.parent).read_blob(digest)
             except FileNotFoundError:
@@ -141,6 +141,9 @@ class OpenAIImageAPIProvider:
         except SlotTimeout as exc:
             return ImageOutcome('failed',error=str(exc))
 
+    def _received_blob(self, receipt):
+        return bool(receipt.get("receiving") and Store(self.root.parent).blob_path(receipt["blobSha256"]).is_file())
+
     def cannot_retrieve(self, request_id):
         """Only terminal local failures of the direct Images API can be replaced.
 
@@ -153,7 +156,7 @@ class OpenAIImageAPIProvider:
         except (OSError, ValueError):
             return False
         return (receipt.get('state') == 'unknown' and bool(receipt.get('error'))
-                and not receipt.get('responseId') and not receipt.get('background')
+                and not receipt.get('responseId') and not receipt.get('background') and not self._received_blob(receipt)
                 and not (job / 'result.png').is_file()
                 and not (job / 'stored-result.json').is_file())
 
@@ -167,7 +170,7 @@ class OpenAIImageAPIProvider:
             receipt = json.loads(path.read_text()) if path.is_file() else {}
         except (OSError, ValueError):
             receipt = {}
-        if receipt.get('state') not in (None, 'unknown') or receipt.get('responseId') or receipt.get('background'):
+        if self._received_blob(receipt) or receipt.get('state') not in (None, 'unknown') or receipt.get('responseId') or receipt.get('background'):
             return False
         if not receipt.get('error'):
             job.mkdir(parents=True, exist_ok=True)
@@ -217,9 +220,14 @@ class OpenAIImageAPIProvider:
                                        error=response_error(response, config))
             else:
                 data = base64.b64decode(response.json()["data"][0]["b64_json"], validate=True)
-                if not image_size(data):
+                size = image_size(data)
+                if not size:
                     raise ValueError("返回图片无法解码")
-                write_atomic(job / "result.png", data)
+                if f"{size[0]}x{size[1]}" == req["size"]:
+                    receipt["blobSha256"] = receive_image(Store(self.root.parent), job,
+                                                         dict(receipt, providerRequestId=request_id), data)
+                else:
+                    write_atomic(job / "result.png", data)
                 outcome = ImageOutcome("succeeded", data, request_id)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             outcome = ImageOutcome("failed", provider_request_id=request_id, error=TRANSPORT_FAILURE)

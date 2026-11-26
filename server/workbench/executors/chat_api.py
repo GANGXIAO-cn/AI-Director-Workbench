@@ -128,6 +128,7 @@ def read_chat_stream(response, request, receipt, marker, started):
 
 class ChatAPIExecutor(Executor):
     isolation = "session"
+    reads_blob_bytes = True
     reads_images = True
     strict_schema = False
     union_schema = False
@@ -173,8 +174,14 @@ class ChatAPIExecutor(Executor):
         if request.images:
             content = [{"type": "text", "text": prompt}]
             for path in map(Path, request.images):
-                mime = mimetypes.guess_type(path.name)[0] or "image/png"
-                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                raw = path.read_bytes()
+                mime = mimetypes.guess_type(path.name)[0]
+                if not mime:
+                    from io import BytesIO
+                    from PIL import Image
+                    with Image.open(BytesIO(raw)) as image:
+                        mime = image.get_format_mimetype() or "image/png"
+                encoded = base64.b64encode(raw).decode("ascii")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
         # Official text tasks use durable background responses, regardless of stage.
         # Compatible providers retain their existing Chat Completions protocol.

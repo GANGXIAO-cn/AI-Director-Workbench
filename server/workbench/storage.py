@@ -87,6 +87,8 @@ class Store:
             entry = dict(role=item["role"], name=item["name"], sha256=self.put_blob(data), bytes=len(data))
             if "data" in item:
                 entry["binary"] = True
+            if item.get('sourceSha256'):
+                entry['sourceSha256'] = item['sourceSha256']
             if item.get('paletteSource') is not None:
                 # Audit metadata is kept outside the text sent to models.
                 entry['paletteSource']=item['paletteSource']
@@ -105,6 +107,41 @@ class Store:
     def manifest_texts(self, manifest: dict) -> list[dict]:
         return [dict(e, text=None if e.get("binary") else self.read_blob(e["sha256"]).decode("utf-8"))
                 for e in manifest["inputs"]]
+
+
+def receive_image(store, job, receipt, data):
+    """Associate incoming bytes with their job before publishing the atomic blob."""
+    digest = sha256_bytes(data)
+    write_atomic(job / "receipt.json", canonical(dict(receipt, state="unknown", receiving=True, blobSha256=digest)))
+    store.put_blob(data)
+    return digest
+
+
+def image_result_files(store, db):
+    """Registered local provider receipts that resolve their result through the shared store."""
+    folders = {"openai-image-api": "image-api", "codex-native": "codex-images",
+               "antigravity-native": "antigravity-images"}
+    for provider, request in db.execute(
+            "SELECT b.provider,i.local_request_id FROM image_request i JOIN image_batch b ON b.id=i.batch_id"):
+        if provider not in folders or Path(request).name != request or request in ("", ".", ".."):
+            continue
+        job = store.root / folders[provider] / request
+        receipt = job / "receipt.json"
+        if not receipt.is_file():
+            continue
+        body = receipt.read_bytes()
+        entry = json.loads(body)
+        digest = entry.get("blobSha256")
+        if not digest and (job / "stored-result.json").is_file() and entry.get("state") == "succeeded":
+            marker = job / "stored-result.json"
+            marker_body = marker.read_bytes()
+            digest = json.loads(marker_body)["sha256"]
+            if not store.blob_path(digest).is_file():
+                continue  # Historical retention may already have retired this original.
+            yield marker, sha256_bytes(marker_body)
+        if digest and store.blob_path(digest).is_file():
+            yield receipt, sha256_bytes(body)
+            yield store.blob_path(digest), digest
 
 
 def write_atomic(path: Path, data: bytes):

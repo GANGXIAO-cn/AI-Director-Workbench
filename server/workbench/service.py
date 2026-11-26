@@ -946,6 +946,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         for item in manifest["inputs"]:
             raw = self.store.read_blob(item["sha256"])
             value = {"data":raw} if item.get("binary") else {"text":raw.decode("utf-8")}
+            if item.get("sourceSha256"):
+                value["sourceSha256"] = item["sourceSha256"]
             entries.append(dict(role=item["role"], name=item["name"], **value))
         return header, entries
 
@@ -1589,6 +1591,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     trailer += "\n导演已经选择按讨论生成新稿，现在必须提交 draft。"
                 if dialogue.get("readOnly"):
                     trailer += "\n本轮选择的是只读对话。只能返回 discussion，以当前所看稿件和真实版本状态直接回答。"
+                if not document:
+                    trailer = trailer.replace("directorRequest 留空，", "").replace(
+                        "directorRequest 原样填本条导演要求全文，", "")
             if document and dialogue:
                 trailer = trailer.replace("changes 为空", "fields 为空对象 {}").replace("changes 写实际修改", "fields 写实际修改的字段")
                 trailer += ('\n本轮对话格式：{"kind":"discussion或draft","reply":"…","directorRequest":"…","fields":{…}'
@@ -1668,12 +1673,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             request = replace(request, model=cfg["model"], effort=cfg["effort"], connection=cfg)
         if request.images and not supports_images(self.executors[provider], request.model):
             return ExecOutcome(False, error_class="unavailable", diagnostic="当前所选模型无法读取本次请求所需图片")
+        from .requestimages import executor_images, record
+        executor = self.executors[provider]
+        prepared = executor_images(self.store, executor, request)
         with transaction(self.db_path) as db:
             if not db.execute("UPDATE run SET provider=?,requested_model=?,requested_effort=? WHERE id=? AND status='running'",
                               (provider, request.model, request.effort, run["id"])).rowcount:
                 return ExecOutcome(False, error_class="stopped", diagnostic="本次派工已停止")
             self._record_dispatch(db, run["id"], provider, request)
-        return self.executors[provider].start(request)
+            record(db, self.store, task["project_id"], run["id"], request)
+        return executor.start(prepared)
 
     def _record_dispatch(self, db, run_id, provider, request):
         db.execute("INSERT INTO event(run_id,seq,payload) SELECT ?,coalesce(max(seq),0)+1,? FROM event WHERE run_id=?",
@@ -1840,6 +1849,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         json.dumps(dict(retelling=cold_retelling), ensure_ascii=False, indent=2), encoding="utf-8"
                     )
                     entries = [*entries, dict(role="cold_read_retelling", name="冷读复述（仅依据剧本正文）.txt", text=cold_retelling)]
+        from .requestimages import RequestImage, detail_image
         images = []
         images_loaded = False
         def load_images():
@@ -1849,12 +1859,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             images_loaded = True
             if task['stage'] == 'plan' and (run['purpose'] == 'review' or manifest.get('judgmentKind') == '返修独审复看'):
                 from .planreview import prepare_review_images
-                entries, images = prepare_review_images(self, entries, workdir)
+                entries, images = prepare_review_images(self, entries)
             elif manifest.get("localEdit") or (
                 manifest.get("contextProfile") == "bounded_judgment"
                 and manifest.get("judgmentKind") in ("采用决定", "返修验收", "单条制作提醒核对", "提醒引用核对", "局部采用后的核对")
             ):
-                from .imageassess import assess_attachment
                 prepared = []
                 for e in entries:
                     if not e.get("binary"):
@@ -1862,22 +1871,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         continue
                     prefix = f"{len(images) + 1:02d}_"
                     if e.get("role") == "catalog_image":
-                        path = workdir / (prefix + e["name"])
-                        self.store.materialize_blob(e["sha256"], path)
-                        images.append(path)
+                        images.append(RequestImage.original(e, prefix + Path(e["name"]).name))
                         prepared.append(e)
                     else:
-                        att = assess_attachment(prefix + Path(e["name"]).stem, self.store.read_blob(e["sha256"]), preserve_detail=True)
-                        path = workdir / att["name"]
-                        path.write_bytes(att["data"])
-                        images.append(path)
-                        prepared.append(dict(e, name=att["name"]))
+                        image = detail_image(self.store, e, prefix + Path(e["name"]).stem)
+                        images.append(image)
+                        prepared.append(dict(e, name=image.name))
                 entries = prepared
             else:
                 for n, e in enumerate(x for x in entries if x.get("binary")):
-                    path = workdir / f"{n + 1:02d}_{e['name']}"
-                    self.store.materialize_blob(e["sha256"], path)
-                    images.append(path)
+                    images.append(RequestImage.original(e, f"{n + 1:02d}_{Path(e['name']).name}"))
         if not manifest.get("formatRepairOnly"):
             load_images()
         local_review = manifest.get("judgmentKind") == "返修独审复看"
@@ -1897,7 +1900,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             prev_text, prev_errors = formatrepair.extract_repair_source(entries)
             if prev_text is not None:
                 notes = []
-                if dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
+                if document and dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
                     notes.append("如返回 draft，directorRequest 须逐字填写：" + dialogue["request"])
                 if document:
                     notes.append("检查字符串内是否有未转义的英文双引号。")
@@ -1981,7 +1984,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             elif format_ok:
                 request.images = []
                 notes = []
-                if dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
+                if document and dialogue and isinstance(dialogue.get("request"), str) and dialogue["request"]:
                     notes.append("如返回 draft，directorRequest 须逐字填写：" + dialogue["request"])
                 if document and phase == "schema":
                     notes.append("检查字符串内是否有未转义的英文双引号。")
@@ -3101,9 +3104,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def run_manifest(self, run_id):
         with connect(self.db_path) as db:
             run = _row(db, "SELECT manifest_relpath,input_hash FROM run WHERE id=?", run_id)
+            from .requestimages import dispatches
+            attachments = dispatches(db, run_id)
         manifest, digest = self.store.load_manifest(run["manifest_relpath"])
         matches = digest == run["input_hash"]
-        return dict(manifest=manifest, fingerprint=digest, matches=matches,
+        return dict(manifest=manifest, fingerprint=digest, matches=matches, imageDispatches=attachments,
                     groups=grouped_inputs([dict(i, runId=run_id) for i in manifest["inputs"]]) if matches else [])
 
     def run_methods(self, run_id):

@@ -67,6 +67,7 @@ class FakeExecutor(Executor):
 
     strict_schema = True
 
+    shared_image_reader = True
     def __init__(self, name="fake", script=None, isolation="session", reads_images=True):
         self.name = name
         self.isolation, self.reads_images = isolation, reads_images
@@ -207,7 +208,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     if req.purpose=='image_assess' and '只有 blocked 须写 defect' in p:
         ids=[m[1] for image in req.images if (m:=re.search(r'候选-([a-f0-9-]+)',image.name))]
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps([dict(versionId=i,verdict='usable') for i in ids]))
-    if stage_reply and "directorRequest" in req.schema.get("properties", {}):
+    if stage_reply and "reply" in req.schema.get("properties", {}):
         if "你是本集写稿人" in request:
             proposal = dict(analysis="观众先看见送错蛋糕，悬念是学徒怎样发现失误。",directions=[
                 dict(key="A",title="追船",story="学徒追上渡船，靠盒上店章找到寿星。"),

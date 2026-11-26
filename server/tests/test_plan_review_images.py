@@ -63,5 +63,10 @@ def test_single_batch_review_uses_compressed_copies_without_changing_frozen_sour
     entry = next(e for e in manifest['inputs'] if image_id in e['name'] and e.get('binary'))
     assert entry['name'].endswith('.png')
     assert wb.store.read_blob(entry['sha256']) == original
+    sent = wb.run_manifest(job['runId'])['imageDispatches'][0]['images']
+    photo = next(i for i in sent if image_id in i['name'])
+    assert photo['sourceSha256'] == entry['sha256']
+    assert photo['sha256'] != entry['sha256'] and photo['format'] == 'jpg'
+    assert not any(p.suffix in ('.jpg','.png') for p in wb.store.run_dir(job['runId']).rglob('*'))
     with env.db() as db:
         assert db.execute('SELECT status FROM run WHERE id=?', (job['runId'],)).fetchone()[0] == 'succeeded'

@@ -61,7 +61,7 @@ def copy_records(source, dest, pid):
     for table in tables:
         if table in ("app_setting","api_provider","backup","command","storage_backup","storage_removed","storage_baseline"):
             continue
-        if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery") and not source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+        if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch") and not source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             continue
         rows = source.execute(f'SELECT * FROM "{table}" WHERE {ownership(table)} ORDER BY rowid',(pid,))
         marks = ",".join("?" for _ in rows.description)
@@ -142,6 +142,13 @@ def copy_materials(source, dest, db):
             continue  # Project folders saved before editable standards.
         for (digest,) in db.execute(f'SELECT DISTINCT "{col}" FROM "{table}"'):
             blob(digest)
+    from .storage import image_result_files
+    for path, digest in image_result_files(source, db):
+        copy(path.relative_to(source.root).as_posix(), digest)
+    if "request_image_dispatch" in tables:
+        from .requestimages import referenced_hashes
+        for digest in set(referenced_hashes(db)):
+            blob(digest)
     if "project_series_file" in tables:
         for (digest,) in db.execute("SELECT DISTINCT sha256 FROM project_series_file"):
             blob(digest)
@@ -185,8 +192,11 @@ def copy_materials(source, dest, db):
         if run["id"] != manifest["runId"]:
             raise Rejected("运行输入清单与登记编号不符")
         for item in manifest["inputs"]:
-            if item.get("binary") and Path(item["name"]).name != item["name"]:
-                raise Rejected("运行图像附件名含目录")
+            # Historical display names may contain slashes. Only the validated digest becomes a path.
+            if item.get("binary") and (Path(item["name"]).is_absolute() or ".." in Path(item["name"]).parts):
+                raise Rejected("运行图像附件名越界")
+            if item.get("sourceSha256"):
+                blob(item["sourceSha256"])
             blob(item["sha256"])
             if item["role"]=="visual_reference":
                 card = json.loads(source.read_blob(item["sha256"]))

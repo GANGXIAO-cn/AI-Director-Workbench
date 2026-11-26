@@ -90,6 +90,25 @@ def test_codex_reconnect_notice_does_not_discard_completed_turn(tmp_path,monkeyp
         if ok:assert result.structured=={"ok":1}
 
 
+def test_codex_schema_rejection_is_not_model_catalog_timeout(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from workbench.executors import cli
+    from workbench.executors.base import ExecRequest
+
+    adapter = cli.CodexExecutor()
+    monkeypatch.setattr(adapter, "binary", lambda: Path("/test/executable"))
+    error = "Invalid schema: invalid_json_schema, missing directorRequest"
+    out = json.dumps(dict(type="turn.failed", error=dict(message=error)))
+    monkeypatch.setattr(cli, "invoke", lambda *a, **k: (
+        1, out, "failed to refresh available models: request timed out"))
+    work = tmp_path / "work"
+    work.mkdir()
+    result = adapter.start(ExecRequest("fixture", "create", "draft", "test", {}, "ephemeral", work))
+    assert not result.ok and result.error_class == "schema"
+    assert error in result.diagnostic
+
+
 def test_antigravity_text_reply_is_schema_error_and_json_text_is_accepted(tmp_path,monkeypatch):
     """实测 143：Antigravity 成功但只回文字时归为格式错误；文字本身是 JSON 对象则直接采用。"""
     import json

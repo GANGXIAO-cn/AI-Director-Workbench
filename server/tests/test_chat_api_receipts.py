@@ -152,3 +152,27 @@ def test_usage_ignores_unreported_or_invalid_counts():
         "prompt_tokens_details":{"cached_tokens":0, "cache_write_tokens":-1, "private":"secret"},
         "completion_tokens_details":{"reasoning_tokens":None}}})
     assert receipt == {"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":0}}}
+
+
+def test_shared_jpeg_keeps_its_mime_type_and_bytes(tmp_path, monkeypatch, api):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from workbench.requestimages import RequestImage, executor_images
+    wb, executor = api
+    out = BytesIO()
+    Image.new("RGB", (4,4)).save(out, "JPEG")
+    raw = out.getvalue()
+    entry = dict(role="image", name="附件.jpg", sha256=wb.store.put_blob(raw))
+    work = tmp_path/"work"
+    work.mkdir()
+    req = ExecRequest("fixture","review","review","离线",None,"ephemeral",work,
+                      model="fixture-model",images=[RequestImage.original(entry, entry["name"])])
+    sent = []
+    def handle(request):
+        sent.append(json.loads(request.content)["messages"][0]["content"][1]["image_url"]["url"])
+        return httpx.Response(200,json={"choices":[{"message":{"content":'{"reply":"ok"}'}}]})
+    mock_transport(monkeypatch, handle)
+    executor.start(executor_images(wb.store, executor, req))
+    assert sent == ["data:image/jpeg;base64," + base64.b64encode(raw).decode()]
+    assert not (wb.store.root/"image-cache"/"names").exists()

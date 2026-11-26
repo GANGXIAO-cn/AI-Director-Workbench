@@ -38,6 +38,30 @@ def verdict(folder):
                                     videoreview.decision_schema(["adopt"]))
 
 
+@pytest.mark.parametrize("carry", [False, True])
+def test_codex_video_decision_requires_all_declared_fields_on_wire(tmp_path, monkeypatch, carry):
+    from jsonschema import validate
+    schema = videoreview.decision_schema(["采用"])
+    schema["properties"].update(affectedShots={"type":"array","items":{"type":"integer"}},
+                                usableEnd={"type":["number","null"]})
+    result = dict(action="采用", reason="沿用独审时段", affectedShots=[], usableEnd=None)
+    if carry:
+        schema["properties"]["confirmedCarryForward"] = {"type":"array","items":{"type":"string"}}
+        result["confirmedCarryForward"] = []
+    calls = []
+    def start(req):
+        calls.append(req)
+        assert set(req.schema["required"]) == set(req.schema["properties"])
+        validate(result, req.schema)
+        return ExecOutcome(True, structured=result)
+    executor = SimpleNamespace(strict_schema=True, start=start)
+    monkeypatch.setattr(videosegment, "episode_expert", lambda *a: (executor, {}, {}, None))
+    for _ in range(2):
+        saved = videoreview.media_verdict(tmp_path, "d", "expert", "video_decision", tmp_path, "专家裁决", schema)
+        assert saved["result"] == result
+    assert len(calls) == 1 and schema["required"] == ["action", "reason"]
+
+
 def test_unknown_is_not_a_transient_retry_and_explicit_recovery_preserves_original(tmp_path, expert):
     with pytest.raises(videoreview.MediaSubmissionUnknown):
         verdict(tmp_path)

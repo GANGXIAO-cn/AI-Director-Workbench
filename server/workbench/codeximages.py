@@ -17,7 +17,7 @@ import time
 
 from .executors.cli import local_proxy_env, redact
 from .images import ImageOutcome, image_size
-from .storage import canonical, sha256_bytes, write_atomic
+from .storage import Store, canonical, receive_image, sha256_bytes, write_atomic
 
 
 class CodexImageProvider:
@@ -50,9 +50,11 @@ class CodexImageProvider:
         if not receipt.is_file():
             return None
         entry = json.loads(receipt.read_text())
-        if entry.get("state") == "succeeded":
-            data = (job / "result.png").read_bytes()
-            if sha256_bytes(data) != entry["sha256"]:
+        if (entry.get("state") == "succeeded" or
+                entry.get("receiving") and Store(self.root.parent).blob_path(entry["blobSha256"]).is_file()):
+            data = (Store(self.root.parent).read_blob(entry["blobSha256"]) if entry.get("blobSha256")
+                    else (job / "result.png").read_bytes())
+            if sha256_bytes(data) != (entry.get("blobSha256") or entry["sha256"]):
                 return ImageOutcome("unknown", error="Codex图像回执指纹不符")
             return ImageOutcome("succeeded", data, entry.get("itemId"))
         return ImageOutcome(entry.get("state", "unknown"), error=entry.get("error", "等待核对Codex原请求"))
@@ -173,10 +175,15 @@ class CodexImageProvider:
                         if job not in saved.parents:
                             return record("unknown", "Codex结果路径超出本请求目录")
                         image = saved.read_bytes()
-                    if not image or not image_size(image):
+                    size = image_size(image) if image else None
+                    if not size:
                         return record("unknown", "Codex未返回可读取的实际图片")
-                    write_atomic(job / "result.png", image)
-                    receipt["sha256"] = sha256_bytes(image)
+                    if f"{size[0]}x{size[1]}" == req["size"]:
+                        receipt["blobSha256"] = receive_image(Store(self.root.parent), job, receipt, image)
+                        receipt["sha256"] = receipt["blobSha256"]
+                    else:
+                        write_atomic(job / "result.png", image)
+                        receipt["sha256"] = sha256_bytes(image)
                     record("succeeded")
                 if method == "turn/completed":
                     if image:

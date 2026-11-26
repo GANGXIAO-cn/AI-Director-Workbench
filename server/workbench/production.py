@@ -1613,18 +1613,21 @@ class ProductionMixin:
                         self.clock()))
         workdir = self.store.root / "runs" / f"ask-{qid}"
         workdir.mkdir(parents=True, exist_ok=True)
-        images = []
-        for k in ("before", "after"):
-            path = workdir / f"{k}.png"
-            path.write_bytes(self.store.read_blob(frames[k]["sha256"]))
-            images.append(path)
+        from .requestimages import RequestImage, executor_images, record
+        images = [RequestImage.original(dict(role=k, name=k+".png", sha256=frames[k]["sha256"]), k+".png")
+                  for k in ("before", "after")]
         trailer = f"\n观察切点（毫秒）：{at_ms}。填写判断、理由及画面证据。"
         connection = self.run_connection(provider,model,effort)
-        outcome = self.executors[provider].start(ExecRequest(
+        request = ExecRequest(
             run_id=qid, purpose="ask", kind="cut_explanation", prompt=text + trailer,
             connection=connection,model=connection["model"],effort=connection["effort"],
             schema=contracts.content_schema("cut_explanation"), session_mode="ephemeral", workdir=workdir, images=images,
-            timeout=int(self.get_setting("executor_timeout", 600))))
+            timeout=int(self.get_setting("executor_timeout", 600)))
+        executor = self.executors[provider]
+        prepared = executor_images(self.store, executor, request)
+        with transaction(self.db_path) as db:
+            record(db, self.store, pv["project_id"], qid, request)
+        outcome = executor.start(prepared)
         res = outcome.structured if outcome.ok else None
         if isinstance(res, dict):
             res = {"schemaVersion":1, "kind":"cut_explanation", "runId":qid, "inputFingerprint":digest, "atMs":at_ms, **res}

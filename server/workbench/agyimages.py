@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 from .executors.base import ExecRequest
 from .executors.cli import AntigravityExecutor
 from .images import ImageOutcome, image_size
-from .storage import canonical, sha256_bytes, write_atomic
+from .storage import Store, canonical, receive_image, sha256_bytes, write_atomic
 
 
 class AntigravityImageProvider:
@@ -44,12 +44,14 @@ class AntigravityImageProvider:
         if not receipt.is_file():
             return None
         saved = json.loads(receipt.read_bytes())
-        if saved["state"] == "succeeded":
-            data = (folder / "result.png").read_bytes()
-            if sha256_bytes(data) == saved["sha256"]:
+        if (saved["state"] == "succeeded" or
+                saved.get("receiving") and Store(self.root.parent).blob_path(saved["blobSha256"]).is_file()):
+            data = (Store(self.root.parent).read_blob(saved["blobSha256"]) if saved.get("blobSha256")
+                    else (folder / "result.png").read_bytes())
+            if sha256_bytes(data) == (saved.get("blobSha256") or saved["sha256"]):
                 return ImageOutcome("succeeded", data, saved["session"])
             return ImageOutcome("unknown", error="Antigravity 图片与回执不符")
-        return ImageOutcome(saved["state"], error=saved["error"])
+        return ImageOutcome(saved["state"], error=saved.get("error"))
 
     def submit(self, req):
         if req.get("model"):
@@ -76,7 +78,8 @@ class AntigravityImageProvider:
             path = work / (
                 f"ref-{index}" + (".jpg" if data.startswith(b"\xff\xd8") else ".png")
             )
-            write_atomic(path, data)
+            store = Store(self.root.parent)
+            store.materialize_blob(store.put_blob(data), path)
             refs.append(str(path))
         prompt = (
             "使用 Google Antigravity 原生图像生成工具生成一张真实图片。调用 generate_image 时 ImageName 使用 "
@@ -144,14 +147,14 @@ class AntigravityImageProvider:
             )
             write_atomic(receipt, canonical(dict(state=state, error=diagnostic)))
             return ImageOutcome(state, error=diagnostic)
-        write_atomic(folder / "result.png", data)
+        digest = receive_image(Store(self.root.parent), folder, dict(session=result.session_id), data)
         write_atomic(
             receipt,
             canonical(
                 dict(
                     state="succeeded",
                     session=result.session_id,
-                    sha256=sha256_bytes(data),
+                    sha256=digest, blobSha256=digest,
                 )
             ),
         )

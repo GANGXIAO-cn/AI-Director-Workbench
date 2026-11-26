@@ -818,7 +818,8 @@ class ImagesMixin:
                     if b['provider'] == 'openai-image-api':
                         from .storage import write_atomic, canonical
                         receipt = self.store.root / 'image-api' / row(db, 'SELECT local_request_id FROM image_request WHERE id=?', request_id)['local_request_id'] / 'stored-result.json'
-                        write_atomic(receipt, canonical(dict(sha256=res['sha256'])))
+                        if (receipt.parent / "result.png").is_file():
+                            write_atomic(receipt, canonical(dict(sha256=res['sha256'])))
                     if target.get("grid") and b["operation"] == "edit":
                         source = item["inputs"][0]
                         bindings = json.loads(b["spec"]).get("gridBindings", {}).get(source, [])

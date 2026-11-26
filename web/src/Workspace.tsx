@@ -1844,7 +1844,19 @@ function ReviewInputs({runId,label}:{runId:string;label:string}) {
   return <details onToggle={e=>setOpen(e.currentTarget.open)}>
     <summary>{label}送审文件</summary>
     {packet.error && <p role="alert">{packet.error}</p>}
-    {packet.data && (packet.data.matches ? <InputGroups groups={packet.data.groups}/> : <p className="error">送审清单指纹与运行记录不符</p>)}
+    {packet.data && (packet.data.matches ? <>
+      <InputGroups groups={packet.data.groups}/>
+      {packet.data.imageDispatches?.map((dispatch, index) => {
+        const batch = dispatch.scope.match(/review-batch-(\d+)/)?.[1];
+        return <details key={index}><summary>{batch ? "第 "+Number(batch)+" 批 · " : ""}
+          第 {dispatch.attempt} 次送审 · {dispatch.images.length} 张图片</summary>
+          <ol>{dispatch.images.map((image, order) => <li key={order}>
+            <a href={blob(image.sha256)}>{image.name}</a>
+            {image.sourceSha256 !== image.sha256 && <> · <a href={blob(image.sourceSha256)}>查看原图</a></>}
+          </li>)}</ol>
+        </details>;
+      })}
+    </> : <p className="error">送审清单指纹与运行记录不符</p>)}
   </details>;
 }
 

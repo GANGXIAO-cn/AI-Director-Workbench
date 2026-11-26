@@ -185,10 +185,11 @@ class ImageAssessmentMixin:
                     script=self._adopted_content(db,episode_id,'script') or {}
                     scenes=[s for s in script.get('scenes',[]) if not info.get('sceneIds') or s.get('id') in info['sceneIds']]
                     entries=[dict(role='image_assess_context',name='条目用途与场次.json',text=dumps(dict(item=info,context=context or {},scenes=scenes))),dict(role='request',name='评估回包契约',text=contract)]
+                from .requestimages import assessment_entry
                 for vid in version_ids:
                     asset=self.asset_version(vid,db)
                     if asset['project_id']!=ep['project_id'] or asset['kind']!='image':raise Rejected('只能评估本项目候选图片')
-                    entries.append(assess_attachment('候选-'+vid,self.store.read_blob(asset['sha256'])))
+                    entries.append(assessment_entry(self.store, asset, '候选-'+vid))
                 from .materialcontext import material_context
                 entries.append(dict(role='material_sources',name='图片来源与已确认用途.json',text=dumps(
                     material_context(db,episode_id,[dict(assetVersionId=v,shots=[],role='本批声明用途') for v in version_ids]))))
@@ -207,7 +208,7 @@ class ImageAssessmentMixin:
                 entries.append(dict(role='role_baselines',name='固定角色外观与身份基准.json',text=dumps(baselines)))
                 for key,baseline in baselines.items():
                     asset=self.asset_version(baseline['assetVersionId'],db)
-                    entries.append(dict(assess_attachment('角色对照-'+key,self.store.read_blob(asset['sha256'])),role='cast_baseline_image'))
+                    entries.append(assessment_entry(self.store, asset, '角色对照-'+key, 'cast_baseline_image'))
                 slot = self.episode_expert(episode_id)
                 if episode_review:
                     selections={**self._kickoff(db,episode_id)['executor_plan'],**self._stage_executors(db,episode_id,'asset_design')}

@@ -46,8 +46,8 @@ def classify(text: str) -> str:
                    "insufficient_quota"]),
         ("authentication", ["unauthorized", "not logged in", "authentication required", "not authenticated",
                             "please sign in", "invalid api key", "please run /login", " 401"]),
-        ("timeout", ["timeout", "timed out"]),
         ("schema", ["invalid schema", "invalid_json_schema", "json schema"]),
+        ("timeout", ["timeout", "timed out"]),
         ("network", ["connection", "connect error", "dns", "stream disconnected", "econnrefused"]),
     ]:
         if any(w in s for w in words):
@@ -192,6 +192,7 @@ class CodexExecutor(CliExecutor):
     strict_schema = True
     name = "codex"
     isolation = "session"      # verified live 2026-11-07 (story review)
+    shared_image_reader = True
     reads_images = True        # References are attached using --image.
     help_args = ("exec",)
     required_flags = ("--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--output-schema",
@@ -229,7 +230,7 @@ class CodexExecutor(CliExecutor):
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
                 "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
                 "--disable", "multi_agent", "--disable", "skill_search", "-c", 'web_search="disabled"',
-                *[a for p in req.images for a in ("--image", str(Path(p).resolve()))],
+                *[a for p in req.images for a in ("--image", str(Path(p).absolute()))],
                 *(["--output-schema", str(schema_path)] if req.schema is not None else []), "-"]
         # Keep discovery outside both the operator's profile and the project checkout.
         # Only the login file is shared. Never copy its contents into a project or run receipt.
@@ -374,6 +375,7 @@ class AntigravityExecutor(CliExecutor):
     name = "antigravity"
     union_schema = False       # verified 2026-11-07: an anyOf wrapper yields status ERROR
     isolation = "session"      # Reviews open a fresh ACP session in a dedicated worker.
+    shared_image_reader = True
     reads_images = True
     required_flags = ("--print", "--output-format", "--json-schema", "--print-timeout", "--sandbox")
 
@@ -412,7 +414,7 @@ class AntigravityExecutor(CliExecutor):
             if req.schema:
                 prompt += "\nReturn one JSON object matching this schema:\n" + json.dumps(req.schema, ensure_ascii=False)
             args = [sys.executable, str(Path(__file__).with_name("agy_media.py")), str(binary)]
-            stdin = json.dumps(dict(prompt=prompt, model=req.model, effort=req.effort, independent=independent, images=[str(Path(p).resolve()) for p in req.images]))
+            stdin = json.dumps(dict(prompt=prompt, model=req.model, effort=req.effort, independent=independent, images=[str(Path(p).absolute()) for p in req.images]))
         else:
             args += ["-p", req.prompt]
         rc, out, err = invoke(args, req.workdir, stdin, req.timeout, req.run_id, extra_env=launch_env(self.name,req.connection))

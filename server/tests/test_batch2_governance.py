@@ -152,3 +152,25 @@ def test_redundant_director_request_omittable_and_auto_filled():
         run, task, {"kind": "discussion", "reply": '{"ok":true}', "fields": {}}, dialogue=dialogue
     )
     assert disc["directorRequest"] == ""
+
+
+def test_writing_schemas_require_every_declared_property_for_codex():
+    def check(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                assert set(node.get("required", [])) == set(node.get("properties", {}))
+                assert node.get("additionalProperties") is False
+            for child in node.values():
+                check(child)
+        elif isinstance(node, list):
+            for child in node:
+                check(child)
+
+    check(contracts.writing_schema())
+    check(contracts.writing_schema(clarify=True))
+    for options in ({}, {"auto": True}, {"readOnly": True}, {"internalJudgment": True}):
+        schema = contracts.writing_schema(dict(request="本次请求", **options))
+        assert "directorRequest" not in schema["properties"]
+        check(schema)
+    # The ingestion schema continues to accept legacy replies containing it.
+    assert "directorRequest" in contracts.stage_dialogue_schema()["properties"]

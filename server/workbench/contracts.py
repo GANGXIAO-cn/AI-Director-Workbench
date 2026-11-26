@@ -95,6 +95,10 @@ def writing_schema(dialogue=None, clarify=False):
     branches = schema["properties"]["result"]["anyOf"] if clarify else [schema]
     for branch in branches:
         fixed = {"schemaVersion", "runId", "inputFingerprint", "baseVersionId"}
+        if dialogue:
+            # Bound from the saved request at ingestion. Leaving this optional
+            # in a strict model schema makes Codex reject the entire request.
+            fixed.add("directorRequest")
         if not (dialogue or clarify):
             fixed.add("kind")
         props = branch["properties"]

@@ -84,7 +84,11 @@ def plan(wb, db, now):
         if status['completed'] and row[0] not in active_episodes:
             done[row[0]] = status['completedAt']
 
-    protected = set()
+    from .requestimages import referenced_hashes
+    protected = set(referenced_hashes(db))
+    from .storage import image_result_files
+    protected.update(digest for path, digest in image_result_files(wb.store, db)
+                     if path.is_relative_to(wb.store.root / "blobs"))
     # Current adopted documents and all assets in unfinished episodes remain live.
     for row in db.execute('SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id'):
         protected.update(strings(row[0]))
@@ -119,7 +123,7 @@ def plan(wb, db, now):
         except (OSError, ValueError, KeyError):
             continue
         if not can_clean:
-            protected.update(e['sha256'] for e in entries)
+            protected.update(e[key] for e in entries for key in ('sha256','sourceSha256') if key in e)
             continue
         # Only redundant images with a verified central original; retain input/result records.
         hashes = {e['sha256'] for e in entries if e.get('binary')}
@@ -139,7 +143,7 @@ def plan(wb, db, now):
             continue
         due = chat['ended_at'] + RETENTION if chat['ended_at'] else None
         if chat['status'] != 'succeeded' or due is None or now <= due:
-            protected.update(e['sha256'] for e in entries)
+            protected.update(e[key] for e in entries for key in ('sha256','sourceSha256') if key in e)
             continue
         hashes = {e['sha256'] for e in entries if e.get('binary')}
         for path in (wb.store.run_dir(chat['stored_attempt'])/'work').glob('*'):

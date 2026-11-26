@@ -13,22 +13,20 @@ MAX_SINGLE_PASS_IMAGES = 8
 MAX_REVIEW_BATCH_SEGMENTS = 4
 
 
-def prepare_review_images(wb, entries, work):
-    """Create transport copies after checkpoint matching; frozen sources stay intact."""
-    from .imageassess import assess_attachment
+def prepare_review_images(wb, entries):
+    """Resolve shared review versions after checkpoint matching."""
+    from .requestimages import detail_image
     prepared, images = [], []
     for entry in entries:
         if not entry.get('binary'):
             prepared.append(entry)
             continue
         name = f"review-{len(images)+1:02d}-{Path(entry['name']).stem}"
-        attachment = assess_attachment(name, wb.store.read_blob(entry['sha256']), preserve_detail=True)
-        path = work / attachment['name']
-        path.write_bytes(attachment['data'])
-        images.append(path)
+        image = detail_image(wb.store, entry, name)
+        images.append(image)
         # The prompt names the actual attachment; source hashes still refer to
         # the frozen originals, so transport compression cannot invalidate progress.
-        prepared.append(dict(entry, name=attachment['name']))
+        prepared.append(dict(entry, name=image.name))
     return prepared, images
 
 
@@ -382,7 +380,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
         def ensure_images():
             nonlocal scoped_with_images, images
             if images is None:
-                scoped_with_images, images = prepare_review_images(wb, scoped, work)
+                scoped_with_images, images = prepare_review_images(wb, scoped)
             return scoped_with_images, images
 
         repair = manifest.get("segmentRepair", {})
