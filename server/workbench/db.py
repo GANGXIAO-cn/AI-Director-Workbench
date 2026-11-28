@@ -234,6 +234,9 @@ CREATE TABLE IF NOT EXISTS fixed_role_asset(
   episode_id TEXT NOT NULL REFERENCES episode(id), role TEXT NOT NULL, sha256 TEXT NOT NULL, asset_version_id TEXT NOT NULL REFERENCES asset_version(id),
   PRIMARY KEY(episode_id,role,sha256)
 );
+CREATE TABLE IF NOT EXISTS product_fact(
+  episode_id TEXT NOT NULL REFERENCES episode(id), query_key TEXT NOT NULL, record TEXT NOT NULL,
+  PRIMARY KEY(episode_id,query_key));
 CREATE TABLE IF NOT EXISTS episode_product_rule(
   episode_id TEXT PRIMARY KEY REFERENCES episode(id), minimum INTEGER NOT NULL
 );

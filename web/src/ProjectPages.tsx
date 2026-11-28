@@ -48,7 +48,7 @@ export function ProjectPage({ id, sub, arg, pickTopic }: { pickTopic:(topic:any)
       default: return <div className="empty">未知页面</div>;
     }
   })();
-  return <div className="page">{head}{body}</div>;
+  return <div className={sub === "topics" ? "page topics-page" : "page"}>{head}{body}</div>;
 }
 
 // ---------------------------------------------------------------- J31 设定
@@ -239,20 +239,33 @@ function Knowledge({ id }: { id: string }) {
 }
 
 // ---------------------------------------------------------------- J35 选题池
-function ProjectStageMethods({ id, stage }: { id: string; stage: "topic" | "group" }) {
-  const [open, setOpen] = useState(false);
+function ProjectStageMethods({ id, stage, modal=false, onClose }: { id: string; stage: "topic" | "group"; modal?: boolean; onClose?: () => void }) {
+  const [open, setOpen] = useState(modal);
   const methods = useQuery<any>(open ? "project_stage_methods" : null, {project_id: id, stage});
-  return <details className="card" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{stage === "topic" ? "AI 怎样挑选题" : "连续故事制作方法与模板"}</summary>
+  const title = stage === "topic" ? "AI 怎样挑选题" : "连续故事制作方法与模板";
+  const content = <>
     {methods.error && <p className="error">{methods.error}</p>}
+    {!methods.data && !methods.error && <p className="muted small">读取中…</p>}
     {methods.data && <p className="muted small">项目采用 {methods.data.ref} · {methods.data.sections.length} 个小节</p>}
-    {methods.data?.sections.map((s: any) => <details key={s.name}>
-      <summary>{s.name.replace(/\.md$/, "")}{s.role === "project_method" && "（本项目）"}</summary>
+    {methods.data?.sections.map((s: any) => <details key={s.name} style={{ marginTop: 10 }}>
+      <summary style={{ cursor: "pointer", fontWeight: 600 }}>{s.name.replace(/\.md$/, "")}{s.role === "project_method" && "（本项目）"}</summary>
       <p className="muted tiny">{s.methodSource.source.path} · 第 {s.methodSource.source.lines} 行</p>
       <pre style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{s.text}</pre>
     </details>)}
+  </>;
+  if (modal && onClose) {
+    return <Modal width={760} onClose={onClose}>
+      <div className="spread" style={{ marginBottom: 12 }}><h2 style={{ margin: 0 }}>{title}</h2><button className="btn" onClick={onClose}>关闭</button></div>
+      {content}
+    </Modal>;
+  }
+  return <details className="card" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>{title}</summary>
+    {content}
   </details>;
 }
+
+const INTENT_TONE: Record<string, string> = { 想拍: "blue", 已交付: "green", 已拍: "green", 搁置: "amber", 待整理: "cyan", 弃用: "" };
 
 function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) {
   const storyImport=useStoryImport();
@@ -264,14 +277,31 @@ function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) 
   const [progress,setProgress]=useState("全部");
   const [search,setSearch]=useState("");
   const [pair,setPair]=useState(["",""]);
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
+  const [showMethods,setShowMethods]=useState(false);
+  const [showCompare,setShowCompare]=useState(false);
+  const [showAdd,setShowAdd]=useState(false);
   const act=useAction();
   const cards=(t.data??[]).map(x=>({...x,key:x.id,group:x.intent,difference:x.similar.map((h:any)=>h.title).join("、")}));
   const stage=(x:any)=>x.publication?"已登记发布":({候选:"尚未开集",开发中:"已开集",待审稿:"故事待审核",已成稿:"故事稿已采用",已制作:"图文已交付"} as Record<string,string>)[x.status]??"尚未开集";
   const list=cards.filter(x=>(status==="全部"||x.group===status)&&(progress==="全部"||stage(x)===progress)&&[x.code,x.title,x.premise,x.mechanism,x.publication].join(" ").toLowerCase().includes(search.trim().toLowerCase()));
   const change=(topic_id:string,intent:string)=>act.run(async()=>{await cmd("set_topic_intent",{topic_id,intent});await t.reload();});
+  const intentOptions = ["想拍","搁置","弃用","待整理","已交付","已拍","全部"];
+  const countByIntent = (v: string) => v === "全部" ? cards.length : cards.filter(c => c.group === v).length;
   return (
-    <div>
-      <h1>选题池</h1><div className="muted small" style={{ margin: "6px 0 16px" }}>待整理的旧题不会进入 AI 研究。你可以将其中想继续做的题列为「想拍」。</div>
+    <div className="topics-shell">
+      <div className="spread topics-header">
+        <div>
+          <h1>选题池</h1>
+          <div className="muted small" style={{ marginTop: 6 }}>共 {cards.length} 题 · 当前显示 {list.length} 题 · 待整理的旧题不会进入 AI 研究，可将想继续做的题列为「想拍」。</div>
+        </div>
+        <div className="row">
+          <button className="btn" onClick={()=>setShowMethods(true)}>AI 怎样挑选题</button>
+          {cards.length>1 && <button className="btn" onClick={()=>setShowCompare(true)}>对比两个选题</button>}
+          <button className="btn primary" onClick={()=>setShowAdd(true)}>＋ 添加选题</button>
+        </div>
+      </div>
+
       <TopicResearch key={id} projectId={id} poolChanged={t.reload} onOriginal={async part=>{
         const overview=await q<any>("project_overview",{project_id:id});
         const codes:string[]=overview.reservedEpisodeCodes;
@@ -281,36 +311,97 @@ function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) 
         sessionStorage.setItem("kickoff-prefill:"+id,JSON.stringify({projectId:id,displayCode,importId,goal:"按所选原文剧情改编本集故事稿。"}));
         go("#/p/"+id);
       }}/>
-      <ProjectStageMethods id={id} stage="topic" />
-      <label>搜索选题 <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="搜索编号、标题或故事内容"/></label>
-      {cards.length>1 && <details><summary>对比两个选题</summary><div className="grid2">
-        {pair.map((key,i)=>{
-          const card=cards.find(c=>c.key===key);
-          return <div key={i}><select aria-label={i===0 ? "第一张选题卡" : "第二张选题卡"} value={key}
-            onChange={e=>setPair(pair.map((old,j)=>j===i?e.target.value:old))}>
-            <option value="">选择一张选题卡</option>{cards.filter(c=>c.key!==pair[1-i]).map(c=>
-              <option key={c.key} value={c.key}>{c.code} · {c.runtime && runtimeLabel(c.runtime)+" · "}{c.group} · {c.title || c.premise}</option>)}</select>
-            {card && <><TopicRuntimeTag target={card.runtime}/><p style={{whiteSpace:"pre-line"}}>{card.premise}</p><p>事情怎样一步步变化 · {card.mechanism || "尚未记录"}</p>
-              <p>相似选题 · {card.difference || "尚未记录"}</p></>}</div>;
-        })}</div></details>}
-      <div className="row"><label>选题意向 <select value={status} onChange={e=>setStatus(e.target.value)}>{["想拍","搁置","弃用","待整理","已交付","已拍","全部"].map(v=><option key={v}>{v}</option>)}</select></label>
-        <label>制作进度 <select value={progress} onChange={e=>setProgress(e.target.value)}>{["全部","尚未开集","已开集","故事待审核","故事稿已采用","图文已交付","已登记发布"].map(v=><option key={v}>{v}</option>)}</select></label></div>
-      <div className="grid2">{list.map(x=><div className="card" key={x.id}><div className="spread"><b>{x.code} {x.title}</b><span>{x.group==="已交付"?stage(x):x.group+" · "+stage(x)}</span></div><TopicRuntimeTag target={x.runtime}/><p style={{whiteSpace:"pre-line"}}>{x.premise}</p>
-        {x.publication&&<details><summary>查看发布记录</summary>{x.publications.map((r:any)=><p key={r.platform+r.platform_id}>{r.platform} · {r.published_at} · {r.title} {r.evidence.startsWith("https://")&&<a href={r.evidence} target="_blank" rel="noreferrer">查看发布作品</a>}</p>)}</details>}
-        {x.mechanism&&<p>事情怎样一步步变化 · {x.mechanism}</p>}{x.motivation&&x.motivation!=="MILO"&&<p>主角为什么这样做 · {x.motivation}</p>}
-        {x.episode_id&&<a href={"#/e/"+x.episode_id+"/story"}>打开 {x.display_code}</a>}
-        <div className="row">{isKickoffTopic(x)&&<button className="btn" onClick={()=>pickTopic(x)}>用这个题开一集</button>}
-        {(x.group==="已交付"||x.group==="已拍") ? <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
-          if(!cards.some(c=>c.origin==="restore:"+x.id&&isKickoffTopic(c)))
-            await cmd("add_topic",{project_id:id,code:"",premise:x.premise,mechanism:x.mechanism,motivation:x.motivation,origin:"restore:"+x.id});
-          await t.reload();setSearch("");setProgress("全部");setStatus("想拍");
-        })}>还原为可选题</button> : ["想拍","搁置","弃用"].filter(v=>v!==x.intent).map(v=><button className="btn" disabled={act.busy} key={v} onClick={()=>change(x.id,v)}>{v==="想拍"?"列为想拍":v==="搁置"?"暂时搁置":"弃用选题"}</button>)}</div></div>)}</div>
-      {t.error&&<p>{t.error}</p>}{t.data&&!list.length&&<p>没有符合条件的选题。 <button className="btn" onClick={()=>{setStatus("全部");setProgress("全部");setSearch("");}}>查看全部选题</button></p>}
-      <h2 style={{ marginTop: 20 }}>添加选题</h2>
-      {manualRuntime.fields}
-      <div className="grid2">{(["code", "premise", "mechanism", "motivation"] as const).map((k) => <input key={k} placeholder={{ code: "编号（自动生成）", premise: "故事想法", mechanism: "事情怎样一步步变化（选填）", motivation: "主角为什么这样做（选填）" }[k]} value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })} />)}</div>
-      <button className="btn primary" style={{ marginTop: 10 }} onClick={() => act.run(async () => { await cmd("add_topic", { project_id: id, ...form, runtime:manualRuntime.read() }); t.reload(); })}>保存到选题池</button>
+
+      <div className="spread topics-toolbar">
+        <div className="row topics-intent-pills">
+          {intentOptions.map(v => (
+            <button key={v} className={`pill ${status===v ? "on" : ""}`} onClick={()=>setStatus(v)}>
+              {v} <span className="topics-pill-count">{countByIntent(v)}</span>
+            </button>
+          ))}
+        </div>
+        <div className="row topics-filters">
+          <input className="topics-search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="搜索编号、标题或故事内容"/>
+          <select aria-label="制作进度" value={progress} onChange={e=>setProgress(e.target.value)}>
+            {["全部","尚未开集","已开集","故事待审核","故事稿已采用","图文已交付","已登记发布"].map(v=><option key={v} value={v}>{v==="全部" ? "制作进度：全部" : v}</option>)}
+          </select>
+        </div>
+      </div>
+
+      <div className="topics-grid">
+        {list.map(x=>{
+          const isOpen = !!expanded[x.id];
+          const hasExtra = Boolean(x.mechanism || (x.motivation && x.motivation !== "MILO") || x.publication || (x.premise && x.premise.length > 150));
+          const statusLabel = x.group==="已交付" ? stage(x) : x.group+" · "+stage(x);
+          return <article className="card topic-card" key={x.id}>
+            <div className="topic-card-top">
+              <div className="spread topic-card-badges">
+                <div className="row" style={{ gap: 6 }}>
+                  {x.code && <span className="topic-code">{x.code}</span>}
+                  <TopicRuntimeTag target={x.runtime}/>
+                </div>
+                <Tag tone={INTENT_TONE[x.group]}>{statusLabel}</Tag>
+              </div>
+              <h3 className="topic-card-title" title={x.title || x.code}>{x.title || "未命名选题"}</h3>
+            </div>
+            <div className="topic-card-body">
+              <p className={isOpen ? "topic-premise open" : "topic-premise"}>{x.premise}</p>
+              {isOpen && <>
+                {x.mechanism && <div className="topic-detail"><b>事情怎样一步步变化</b><p>{x.mechanism}</p></div>}
+                {x.motivation && x.motivation!=="MILO" && <div className="topic-detail"><b>主角为什么这样做</b><p>{x.motivation}</p></div>}
+                {x.publication && <details className="topic-pub"><summary>查看发布记录</summary>{x.publications.map((r:any)=><p key={r.platform+r.platform_id}>{r.platform} · {r.published_at} · {r.title} {r.evidence.startsWith("https://")&&<a href={r.evidence} target="_blank" rel="noreferrer">查看发布作品</a>}</p>)}</details>}
+              </>}
+              {hasExtra && <button type="button" className="topic-expand-btn" onClick={()=>setExpanded(old=>({...old,[x.id]:!old[x.id]}))}>{isOpen ? "收起详情 ▴" : "展开全文与详情 ▾"}</button>}
+            </div>
+            <div className="spread topic-card-foot">
+              <div className="row">
+                {x.episode_id && <a className="btn ghost" href={"#/e/"+x.episode_id+"/story"}>打开 {x.display_code}</a>}
+                {(x.group==="已交付"||x.group==="已拍") ? <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
+                  if(!cards.some(c=>c.origin==="restore:"+x.id&&isKickoffTopic(c)))
+                    await cmd("add_topic",{project_id:id,code:"",premise:x.premise,mechanism:x.mechanism,motivation:x.motivation,origin:"restore:"+x.id});
+                  await t.reload();setSearch("");setProgress("全部");setStatus("想拍");
+                })}>还原为可选题</button> : ["想拍","搁置","弃用"].filter(v=>v!==x.intent).map(v=><button className="btn ghost" disabled={act.busy} key={v} onClick={()=>change(x.id,v)}>{v==="想拍"?"列为想拍":v==="搁置"?"暂时搁置":"弃用选题"}</button>)}
+              </div>
+              {isKickoffTopic(x) && <button className="btn primary" onClick={()=>pickTopic(x)}>用这个题开一集</button>}
+            </div>
+          </article>;
+        })}
+      </div>
+
+      {t.error && <p className="error">{t.error}</p>}
+      {t.data && !list.length && <div className="empty">没有符合条件的选题。<div style={{ marginTop: 12 }}><button className="btn" onClick={()=>{setStatus("全部");setProgress("全部");setSearch("");}}>查看全部选题</button></div></div>}
       <ErrorLine error={act.error} />
+
+      {showMethods && <ProjectStageMethods id={id} stage="topic" modal onClose={()=>setShowMethods(false)} />}
+      {showCompare && <Modal width={980} onClose={()=>setShowCompare(false)}>
+        <div className="spread" style={{ marginBottom: 14 }}><h2 style={{ margin: 0 }}>对比两个选题</h2><button className="btn" onClick={()=>setShowCompare(false)}>关闭</button></div>
+        <div className="grid2">
+          {pair.map((key,i)=>{
+            const card=cards.find(c=>c.key===key);
+            return <div className="card line" key={i}><select style={{ width: "100%", marginBottom: 12 }} aria-label={i===0 ? "第一张选题卡" : "第二张选题卡"} value={key}
+              onChange={e=>setPair(pair.map((old,j)=>j===i?e.target.value:old))}>
+              <option value="">选择一张选题卡</option>{cards.filter(c=>c.key!==pair[1-i]).map(c=>
+                <option key={c.key} value={c.key}>{c.code} · {c.runtime && runtimeLabel(c.runtime)+" · "}{c.group} · {c.title || c.premise}</option>)}</select>
+              {card ? <><TopicRuntimeTag target={card.runtime}/><p style={{whiteSpace:"pre-line", lineHeight: 1.7}}>{card.premise}</p><div className="topic-detail"><b>事情怎样一步步变化</b><p>{card.mechanism || "尚未记录"}</p></div>
+                <div className="topic-detail"><b>相似选题</b><p>{card.difference || "尚未记录"}</p></div></> : <p className="muted small">请在上方下拉框选择一张选题卡。</p>}</div>;
+          })}
+        </div>
+      </Modal>}
+      {showAdd && <Modal width={640} onClose={()=>setShowAdd(false)}>
+        <div className="spread" style={{ marginBottom: 12 }}><h2 style={{ margin: 0 }}>手动添加选题</h2><button className="btn" onClick={()=>setShowAdd(false)}>关闭</button></div>
+        {manualRuntime.fields}
+        <div className="col" style={{ marginTop: 12, gap: 10 }}>
+          <input placeholder="编号（留空自动生成）" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} />
+          <textarea rows={4} placeholder="故事想法（必填）" value={form.premise} onChange={(e) => setForm({ ...form, premise: e.target.value })} />
+          <textarea rows={2} placeholder="事情怎样一步步变化（选填）" value={form.mechanism} onChange={(e) => setForm({ ...form, mechanism: e.target.value })} />
+          <input placeholder="主角为什么这样做（选填）" value={form.motivation} onChange={(e) => setForm({ ...form, motivation: e.target.value })} />
+        </div>
+        <ErrorLine error={act.error} />
+        <div className="row actions-end" style={{ marginTop: 16 }}>
+          <button className="btn" onClick={()=>setShowAdd(false)}>取消</button>
+          <button className="btn primary" disabled={act.busy || !form.premise.trim()} onClick={() => act.run(async () => { await cmd("add_topic", { project_id: id, ...form, runtime:manualRuntime.read() }); setForm({code:"",premise:"",mechanism:"",motivation:""}); await t.reload(); setShowAdd(false); })}>保存到选题池</button>
+        </div>
+      </Modal>}
     </div>
   );
 }
@@ -673,7 +764,7 @@ function PublishSettings({ id }: { id: string }) {
         <label className="col small">标题前缀<input value={f.title_prefix} onChange={(e) => setF({ ...f, title_prefix: e.target.value })} /></label>
         <label className="col small">固定话题标签（逗号分隔）<input value={f.fixed_tags.join(",")} onChange={(e) => setF({ ...f, fixed_tags: e.target.value.split(/[,，]/).map((x: string) => x.trim()).filter(Boolean) })} /></label>
         <label className="col small">固定正文行（每行一条）<textarea value={f.body_fixed_lines.join("\n")} onChange={(e) => setF({ ...f, body_fixed_lines: e.target.value.split("\n").filter((x: string) => x.trim()) })} /></label>
-        <label className="col small">本集最多加几个标签<input type="number" value={f.max_extra_tags} onChange={(e) => setF({ ...f, max_extra_tags: +e.target.value })} /></label>
+        <label className="col small">{f.tag_policy === "platform_v1" ? "公开话题最多使用几个（后台搜索标签按 500 字符计算）" : "本集最多加几个标签"}<input type="number" value={f.max_extra_tags} onChange={(e) => setF({ ...f, max_extra_tags: +e.target.value })} /></label>
       </div>
       {cur.data?.copy_format === "instrumental_v1" && <div className="row">
         <label className="btn">核对历史发布包<input type="file" accept=".md" hidden onChange={e => {

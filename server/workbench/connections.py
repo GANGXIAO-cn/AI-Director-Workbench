@@ -30,18 +30,26 @@ def launch_env(provider, connection):
     return env
 
 
+def retired_selection(role, defaults, providers):
+    saved = defaults.get(role, defaults.get('create', {}) if role == 'expert' else {})
+    if saved.get('provider') in providers and saved.get('provider') != 'claude':
+        return dict(saved)
+    provider = next((p for p in ('codex', 'antigravity') if p in providers), None)
+    if provider is None:
+        raise Rejected('请配置 Codex 或 Antigravity 执行器')
+    return dict(provider=provider, model=None, effort=None)
+
+
 class ConnectionsMixin:
-    def active_selection(self, slot):
+    def active_selection(self, slot, role='create'):
         """Resolve retired CLI selections without changing historical records."""
         if slot.get('provider') != 'claude':
             return dict(slot)
-        saved=self.get_setting('executor-defaults',{}).get('create',{})
-        if saved.get('provider') in self.executors and saved.get('provider')!='claude':
-            return dict(saved)
-        provider=next((p for p in ('codex','antigravity') if p in self.executors),None)
-        if provider is None:
-            raise Rejected('请配置 Codex 或 Antigravity 执行器')
-        return dict(provider=provider,model=None,effort=None)
+        return retired_selection(role, self.get_setting('executor-defaults', {}), self.executors)
+
+    def active_role_plan(self, plan):
+        return {role: self.active_selection(slot, role) if isinstance(slot, dict) else slot
+                for role, slot in plan.items()}
 
     def executor_connection(self, provider):
         if provider not in self.executors:
@@ -106,9 +114,9 @@ class ConnectionsMixin:
                          connectionRevision=connection['revision'], checkedAt=self.clock(), identity=identity))
         return identity
 
-    def checked_connection(self, slot):
+    def checked_connection(self, slot, role='create'):
         if slot.get('provider')=='claude':
-            return self.active_selection(slot)
+            return self.active_selection(slot, role)
         slot = dict(slot)
         expected = slot.pop("connectionRevision",None)
         if expected is not None and self.executor_connection(slot["provider"])["revision"] != expected:

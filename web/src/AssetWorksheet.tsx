@@ -130,7 +130,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
       <ul className="worksheet-list-preview">{items.map((item:any,i:number)=><li key={item.id||i}>{item.title || item.name || item.description || item.id}</li>)}</ul>
       {needsReview && <a href={listHref}>查看完整清单</a>}</section>}
   </section>;
-  return <section className="asset-worksheet"><h1>备图工作单</h1><p className="muted">本集已采用素材清单 {rno(list?.display_no)} · 对照剧本 {rno(script?.display_no)}</p>
+  return <section className="asset-worksheet"><div className="stagehead"><div><h1>07 素材生成</h1><p className="muted small" style={{ margin: "6px 0 0" }}>备图工作单 · 本集已采用素材清单 {rno(list?.display_no)} · 对照剧本 {rno(script?.display_no)}</p></div></div>
     {!rows.length ? <><p>本集的素材清单采用于工作单上线之前，重新采用一次清单即可生成工作单。</p>
       <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
         await cmd("initialize_asset_worksheet",{episode_id:ctx.eid,version_id:sheet.data!.versionId});await refresh();
@@ -142,7 +142,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
           const b=await cmd("prepare_asset_batch",{episode_id:ctx.eid,provider,model,size,quality,
             needs:Object.fromEntries(ready.map(r=>[r.need_key,r.revision]))});await sheet.reload();ctx.openBatch({id:b.batchId});
        })}>按清单出图（{ready.length} 张）</button> : picks.length ? <button className="btn primary" onClick={()=>first(picks[0])}>去选图</button> :
-       sheet.data.complete ? <a className="btn primary" href={link("plan")}>进入 08 分镜</a> :
+       sheet.data.complete ? <a className="btn primary" href={link("plan")}>进入 08 分镜制作</a> :
        rows.some(r=>r.request) ? <button className="btn primary" onClick={()=>ctx.openBatch({id:rows.find(r=>r.request)!.request!.batchId})}>查看进行中的批次</button> : <span>请勾选待出图项或先完成所列依赖。</span>}
       <label>出图通道 <select value={provider||""} onChange={e=>changeChannel({provider:e.target.value,model:"",size:""})}>{channels.map(p=><option key={p} value={p}>{providers.data?.[p]?.capabilities.label || p}</option>)}</select></label>
       {!!caps?.models?.length && <label>型号 <select value={model} onChange={e=>changeChannel({model:e.target.value})}>{caps.models.map((m:string)=><option key={m}>{m}</option>)}</select></label>}

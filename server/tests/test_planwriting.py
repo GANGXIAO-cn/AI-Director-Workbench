@@ -265,7 +265,10 @@ def test_document_mode_and_batch_validation_repair(tmp_path):
     assert wb.adoption_gate(env.art(eid, "plan")["versions"][-1]["id"])["formatErrors"] == []
 
 
-def test_production_notes_and_decisions_merged_across_batches(tmp_path):
+def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypatch):
+    from workbench.continuous import Halt
+    from test_continuous_wake import run_record
+    from workbench.db import transaction
     from workbench import productionnotes
     specs = [
         dict(id="SEG01", order=1, sceneId="S01", duration_ms=5000, action="第一段动作"),
@@ -298,10 +301,10 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path):
         sid = batch["segmentIds"][0]
         seen_remaining[sid] = (batch.get("remainingRequiredProductionNotes"), batch.get("remainingRequiredDecisions"))
         # Batch 1 applies P01 (using a local shot alias 'SH1') and D01; Batch 2 sees P02 remaining and applies it.
-        extra = {}
+        extra = {"decisionNotes": json.dumps([dict(decision="D01", status="applied", where=["SH1"],
+                                                   quote=f"{sid}保持家猫比例")], ensure_ascii=False)}
         if sid == "SEG01":
             extra["productionNoteResponses"] = json.dumps([dict(id="P01", owner="acting", status="applied", whereIds=["SH1"], reason="已在首镜拆清")], ensure_ascii=False)
-            extra["decisionNotes"] = json.dumps([dict(decision="D01", status="applied", where="SH1", quote="SEG01保持家猫比例")], ensure_ascii=False)
         else:
             extra["productionNoteResponses"] = json.dumps([dict(id="P02", owner="plan", status="applied", whereIds=["SEG02"], reason="已在第二段落实")], ensure_ascii=False)
         return draft(
@@ -316,9 +319,34 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path):
             **extra,
         )
 
-    env.codex.script = [responder, responder]
+    def bad_second_quote(req):
+        reply = responder(req)
+        field = next(c for c in reply["changes"] if c["field"] == "decisionNotes")
+        note, = json.loads(field["value"])
+        field["value"] = json.dumps([dict(note, quote="本段没有这句")], ensure_ascii=False)
+        return reply
+
+    env.codex.script = [responder, bad_second_quote, responder]
     job = wb.create_task(eid, "plan", "分段分镜带提醒与决定", command_id="plan-notes")
-    wb.execute_run(job["runId"])
+    cid = run_record(env, eid, stage="plan")
+    wb._continuous_cursor(cid, queue=[job["runId"]])
+    with monkeypatch.context() as m:
+        m.setattr(wb, "_precheck", lambda *args: ["决定 D01 的落点重复"])
+        with pytest.raises(Halt):
+            wb._continuous_execute(cid)
+    stopped = wb._continuous_record(cid)
+    assert stopped["state"] == "failed" and not stopped["cursor"]["blocks"]
+    assert "分镜已保存" in stopped["reason"]
+    assert "引文不在本稿中" in env.codex.calls[-1].prompt
+    assert len(env.codex.calls) == 3
+    # Reopen the same frozen checkpoints, including the location form saved by old builds.
+    with transaction(wb.db_path) as db:
+        db.execute("""UPDATE prompt_segment_result SET fields=json_set(fields, '$.meta.decisionNotes[0].where',
+                   json_array('SEG01_S01')) WHERE segment='SEG01'""")
+        wb._claim_resume(db, cid)
+    wb._continuous_execute(cid)
+    assert len(env.codex.calls) == 3
+    assert not wb._continuous_record(cid)["cursor"]["queue"]
 
     assert seen_remaining["SEG01"] == (None, None)
     assert seen_remaining["SEG02"] == (["P02"], [])
@@ -330,7 +358,13 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path):
     assert productionnotes.check("plan", plan, basis, coverage=False) == []
     p01 = next(r for r in plan["productionNoteResponses"] if r["id"] == "P01")
     assert p01["owner"] == "plan" and p01["reportVersionId"] == stress_vid and p01["whereIds"] == ["SEG01_S01"]
-    assert plan["decisionNotes"][0]["where"] == "SEG01_S01"
+    note, = plan["decisionNotes"]
+    assert note["where"] == "SEG01_S01" and note["quote"] == "SEG01保持家猫比例"
+    assert note["additionalEvidence"] == [dict(where="SEG02_S01", quote="SEG02保持家猫比例")]
+    from workbench.decisions import check_decision_notes
+    mismatched = dict(note, additionalEvidence=[dict(where="SEG02_S01", quote=note["quote"])])
+    errors = check_decision_notes([dict(code="D01")], "plan", dict(plan, decisionNotes=[mismatched]), plan)
+    assert errors == ["SEG02_S01：决定 D01 的引文不在本稿中"]
 
 
 def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path, monkeypatch):

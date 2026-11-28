@@ -83,11 +83,13 @@ def test_writing_stages_and_comparison_use_scoped_enhancements(tmp_path, profile
     for stage, code in choices.items():
         marker = "本步固定要求 " + stage
         wb.save_step_config(eid, stage, goal=marker, enhancements=[code])
-        rid = wb.create_task(eid, stage, "按本步要求检查输入")["runId"]
+        scope = dict(base_version_id=prompt_version, prompt_segments=["G01"]) if stage == "prompts" else {}
+        rid = wb.create_task(eid, stage, "按本步要求检查输入", **scope)["runId"]
         env.codex.script = [quota_exhausted]
         env.drain(rid)
         prompt = env.codex.calls[-1].prompt
-        sections = [s for s in wb.run_methods(rid)["sections"] if (s["source"] or {}).get("enhancementIds")]
+        frozen = wb.run_methods(rid)["sections"]
+        sections = [s for s in frozen if (s["source"] or {}).get("enhancementIds")]
         assert sections and {tuple(s["source"]["enhancementIds"]) for s in sections} == {(code,)}
         assert all(s["text"] in prompt for s in sections)
         schema = wb.step_form(eid,stage)
@@ -97,13 +99,16 @@ def test_writing_stages_and_comparison_use_scoped_enhancements(tmp_path, profile
         if profile == "_template":
             assert all(term not in prompt.casefold() for term in ("puggy", "milo", "fourthwall"))
         if stage == "prompts":
-            assert "H3" in prompt
+            skills = [s for s in frozen if s["name"] == "SKILL.md"]
+            assert {s["path"] for s in skills} == {"unified-film/SKILL.md", "h3-prompt-writing/SKILL.md"}
+            assert len({s["sha256"] for s in skills}) == 2
+            assert all(s["text"] in prompt for s in skills)
 
     selected = enhancements.entries(["09-Q"])
     for name in ("cold_read", "comparison"):
         review = wb.start_prompt_review(prompt_version, "G01", name, "check-"+name)
         env.drain(review["runId"])
-        prompt = env.claude.calls[-1].prompt
+        prompt = env.request(review["runId"]).prompt
         assert all((s["text"] in prompt) == (name == "comparison") for s in selected)
         assert ("本步固定要求 prompts" in prompt) == (name == "comparison")
         if profile == "_template":

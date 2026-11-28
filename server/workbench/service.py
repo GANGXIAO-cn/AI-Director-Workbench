@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import time
 
+from . import productfacts, stressrouting
 from .topicruntime import read_runtime
 from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
@@ -18,12 +19,11 @@ from .freechat import FreeChatMixin
 from .episodecontact import EpisodeContactMixin
 from .custommethods import CustomMethodsMixin, pin_at_kickoff
 from .finecut import group_records
-from .methodpack import dedupe_method_entries, load_config, load_pack, method_entries
+from .methodpack import dedupe_method_entries, frozen_method_pack, frozen_methods, load_config, load_pack, method_entries
 from .storage import Store, canonical, sha256_bytes
 from .replyformat import bind_review_reply, bind_writing_reply, document_to_internal
 from .stages import DOCUMENT_STAGES, NEXT, WRITABLE, check_content, normalize, render as render_stage
 from .specs import validate_spec, grid_dimensions, check_generation_aspect
-from .story_skill import historical_method
 from .storycheck import adaptation_errors, render_story
 from . import decisions, supplements, workflow, revisionreview
 
@@ -469,7 +469,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if preset_name!="default" or preset_revision is not None:
             payload.update(presetName=preset_name, presetRevision=preset_revision)
         for role in ("create", "review", "expert"):
-            selection = executor_plan.get(role) or {}
+            selection = self.active_selection(executor_plan.get(role) or {}, role)
             self.validate_selection(selection.get("provider"), selection.get("model"), selection.get("effort"))
         new_episode = episode_id is None
         if new_episode:
@@ -521,7 +521,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         raise Conflict("必守设定与本集要求存在冲突，请修改要求或核对引文")
                 self._freeze_sources(db, episode_id, ep["project_id"])
                 from .filmroles import saved_roles
-                initial_plan = {**executor_plan, **saved_roles(db, episode_id)}
+                initial_plan = self.active_role_plan({**executor_plan, **saved_roles(db, episode_id)})
                 kid = new_id()
                 db.execute("INSERT INTO kickoff VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (kid, episode_id, source_type, source_import_id, linked_topic, idea_text, goal, relation,
@@ -653,6 +653,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _kickoff(self, db, episode_id):
         k = _row(db, "SELECT * FROM kickoff WHERE episode_id=?", episode_id, missing="本集尚未开工")
         result = _loads(k, "predecessor_ids", "carried_facts", "settings_snapshot", "spec", "executor_plan")
+        result["executor_plan"] = self.active_role_plan(result["executor_plan"])
         entry = db.execute("SELECT source_intent FROM workflow_entry WHERE episode_id=?", (episode_id,)).fetchone()
         result["sourceIntent"] = entry[0] if entry else "adapt"
         return result
@@ -700,14 +701,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             contract = prompts.DECISION_CONTRACT if applicable else "本阶段没有适用的导演决定。decisionNotes 留空数组 []；制作方案的取舍说明写在 notes。"
             entries.append(dict(role="stage_contract", name="导演决定落点", text=contract))
         if task["stage"] == "stress":
-            spec = self._kickoff(db, task["episode_id"])["spec"]
-            pending = []
-            if spec.get("targetDuration", "story_driven") == "story_driven":
-                pending.append("全片时长按故事自然长度，目标时长符合度与时长预算待确认")
-            if not (spec.get("filmFormat") or "").strip():
-                pending.append("作品形态未写明，形态适配与相应节奏判断待确认")
-            if pending:
-                entries.append(dict(role="stage_contract", name="待导演确认", text="待导演确认：" + "；".join(pending)))
+            notice = stressrouting.pending_spec_notice(db, self._kickoff(db, task["episode_id"]))
+            if notice:
+                entries.append(dict(role="stage_contract", name="待导演确认", text=notice))
         if task["stage"] in supplements.STAGES:
             entries.append(dict(role="stage_contract",name="制作补充登记要求",text=supplements.CONTRACT))
             if task["stage"]!="script":
@@ -848,8 +844,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     for role, selected in executor.items():
                         if role not in ("create", "review") or not isinstance(selected, dict):
                             raise Rejected("任务执行分工无效")
-                        self.validate_selection(selected.get("provider"), selected.get("model"), selected.get("effort"))
-                    plan.update({role:self.checked_connection(slot) for role,slot in executor.items()})
+                        task_role = (creation_role or "create") if role == "create" else role
+                        slot = self.checked_connection(selected, task_role)
+                        self.validate_selection(slot.get("provider"), slot.get("model"), slot.get("effort"))
+                        plan[role] = slot
                 if stage == "stress" and not discussion_only and (not executor or "create" not in executor):
                     plan["create"] = plan["review"]
                     if not creation_role:
@@ -981,7 +979,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 source_tasks = [r["task_id"] for r in self._version_creation_runs(db, version)]
                 ids = []
                 for side, role in (("A","create"), ("B","review")):
-                    slot = self.active_selection(plan[role])
+                    slot = self.active_selection(plan[role], role)
                     self.validate_selection(slot["provider"], slot.get("model"), slot.get("effort"))
                     tid, _ = self._draft_thread(db, source["project_id"], eid, aid, "story", goal, dict(plan, create=slot, creationRole=role))
                     for source_task in source_tasks:
@@ -1042,7 +1040,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     raise Rejected("任务已结束")
                 if create_executor is not None:
                     plan = json.loads(task["executor_plan"])
-                    plan["create"] = self.checked_connection(create_executor)
+                    plan["create"] = self.checked_connection(create_executor, plan.get("creationRole", "create"))
                     db.execute("UPDATE task SET executor_plan=? WHERE id=?", (dumps(plan), task_id))
                 thread = db.execute("SELECT id FROM thread WHERE task_id=?", (task_id,)).fetchone()[0]
                 base = base_version_id or self._latest_version(db, task["artifact_id"])
@@ -1105,12 +1103,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if task["stage"]=="asset_design" and not discussion_only:
             self._require_stress_clearance(db,task["episode_id"])
         role = plan["create"]
-        if purpose in REVIEW_PASSES:
+        if purpose == "proposal":
+            role = self.episode_expert(task["episode_id"])
+        elif purpose in REVIEW_PASSES:
             # Explicit review of a historical draft can reuse its closed task.
             role = self._stage_executors(db,task["episode_id"],task["stage"]).get("review",plan["review"])
         provider = provider or role["provider"]
         if provider=='claude':
-            role=self.active_selection(dict(provider=provider,model=model,effort=effort))
+            role_name = self._dispatch_role(db, task, purpose, extra_header or {})
+            role=self.active_selection(dict(provider=provider), role_name)
             provider,model,effort=role['provider'],role.get('model'),role.get('effort')
         if provider not in self.executors:
             raise ExecutorUnavailable(f"未配置的执行器：{provider}")
@@ -1200,6 +1201,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 frozen_names = {(e["role"],e["name"]) for e in prior}
                 entries = [e for e in entries if (e["role"],e["name"]) not in frozen_names]
                 entries.extend(dict(role=e["role"],name=e["name"],text=e["text"]) for e in prior)
+        if bounded_judgment is None and task['stage'] in (*productfacts.STAGES, 'stress') and productfacts.enabled(db, task['episode_id']):
+            facts = productfacts.records(db, task['episode_id'])
+            if facts:
+                entries.append(dict(role='product_facts', name='本集商品官方查证记录', text=dumps(productfacts.summaries(facts))))
+            if task['stage'] in ('plan','prompts') and (handoff := productfacts.adopted_handoff(db,task['episode_id'])):
+                entries.append(dict(role='product_handoff', name='07 商品选款与局部复核范围', text=dumps(handoff)))
         if purpose in REVIEW_PASSES:
             entries.append(dict(role="review_boundary",name="本轮审查职责与既有结论",
                 text="审查当前阶段的交付内容，不重新选优已采用的上游方案。已有导演决定、已接受或限定用途的素材结论必须继承；相同依据下的审美偏好不能升级为阻断。若发现新矛盾，指出当前具体原句、对应要求和新增或改变的证据，优先局部修复；不因返修次数增加就扩大到重做上游。文字交付不以尚未生成的视频效果为通过条件。"))
@@ -1211,7 +1218,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         entries = dedupe_method_entries(entries)
         header = dict(schemaVersion=1, purpose=purpose, projectId=task["project_id"], episodeId=task["episode_id"],
                       taskId=task_id, artifactId=task["artifact_id"], stage=task["stage"], provider=provider, executorConnection=connection,
-                      requestedModel=model, requestedEffort=effort, methodPack=dict(id=pack["id"], files={e["name"]: e["methodSource"] for e in entries if "methodSource" in e}),
+                      requestedModel=model, requestedEffort=effort, methodPack=frozen_method_pack(pack["id"], entries),
                       settingsRevision=kickoff["settings_revision"], baseVersionId=base_version_id,
                       reviewedVersionId=target_version_id,
                       sessionMode="ephemeral" if purpose in (*REVIEW_PASSES,"image_assess") else "new", allowClarify=bool(selection) or initial_idea,
@@ -1267,7 +1274,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     def _enqueue_snapshot(self, db, header, entries, counted):
         if header['provider']=='claude':
-            slot=self.active_selection(dict(provider='claude'))
+            task = _row(db, "SELECT * FROM task WHERE id=?", header["taskId"])
+            role = self._dispatch_role(db, task, header["purpose"], header)
+            slot = self.active_selection(dict(provider='claude'), role)
             connection=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
             header=dict(header,provider=slot['provider'],requestedModel=connection['model'],
                         requestedEffort=connection['effort'],executorConnection=connection,
@@ -1372,7 +1381,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     pack,profile=self._episode_method(db,header['episodeId'])
                     stage=old['purpose'] if old['purpose'] in ('cold_read','comparison') else header['stage']
                     entries=dedupe_method_entries(method_entries(pack,stage,None if stage=='cold_read' else profile)+[e for e in entries if e.get('role') not in ('method','project_method')])
-                    header['methodPack']=dict(id=pack['id'],files={e['name']:e['methodSource'] for e in entries if 'methodSource' in e})
+                    header['methodPack'] = frozen_method_pack(pack['id'], entries)
                     header['methodRefresh']=dict(sourceRunId=run_id,policy='stage-responsibility-r3')
                 if old["purpose"] in ("cold_read","comparison"):
                     pending = self._active_prompt_reviews(db,header["artifactId"])
@@ -1468,7 +1477,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 target = selected["provider"] if selected else provider or old["provider"]
                 replacement=None
                 if target=='claude':
-                    replacement=self.active_selection(dict(provider=target))
+                    role = self._dispatch_role(db, task, old['purpose'], header, run_id)
+                    replacement = self.active_selection(dict(provider=target), role)
                     target=replacement['provider']
                 if not selected and old["status"] == "waiting_quota" and old['provider']!='claude' and target != old["provider"] and self.get_setting("quota_retry_policy") == "same_cli":
                     raise Rejected("限流策略只允许使用原执行器重试，可在我的模型服务中调整")
@@ -1621,7 +1631,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 trailer += '本卡落实了尚未登记的导演决定或改变原引文时，另附相应 decisionNotes 行。'
             if scope['field'] == localrevision.NOTES:
                 trailer += '每个 applied 落点在 evidence 数组给出 whereId 与该处正文逐字 quote。保留同条其他有效落点。'
-        publish_basis = publish_schema = None
+        publish_config = publish_schema = None
         if task["stage"] == "publish" and run["purpose"] == "create" and not (run["base_version_id"] or dialogue or clarify):
             from . import publishing
             inputs = {e["role"]: e for e in entries if e["role"] in ("publish_settings", "publish_basis")}
@@ -1629,11 +1639,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 cfg = publishing.settings(json.loads(inputs["publish_settings"]["text"]))
                 if cfg.get("copy_format") == "instrumental_v1":
                     publish_schema = publishing.instrumental_draft_schema(cfg)
-                    publish_basis = json.loads(inputs["publish_basis"]["text"])
+                    publish_config = cfg
                     entries = [e for e in entries if e["role"] != "stage_contract" or e["name"] != "publish.txt"]
-                    trailer = ("按输出格式直接交发布文案。title 写英文标题，body 只写正文第一行，tags 只写本集新增标签。"
-                               "tempoBpm 选择适合本集的整数速度，suno_style 写拍号、乐器和情绪变化，suno_exclude 排除 vocals。"
-                               "配乐是否启用由程序继承。cues 按发布依据的全片时窗写各段的配乐动作。")
+                    trailer = ("按输出格式直接交发布文案。title 写英文标题，body 只写正文第一行。"
+                               + publishing.tag_instruction(cfg)
+                               + "tempoBpm 选择适合本集的整数速度，suno_style 写拍号、乐器和情绪变化，suno_exclude 排除 vocals。"
+                               "music 指后期独立配乐，通常填 enabled；只有导演明确要求后期也不加音乐时填 backup。"
+                               "原片无原生配乐不等于关闭后期配乐。cues 按发布依据的全片时窗写各段的配乐动作。")
         if cold_retelling:
             trailer += ("\n第一步只依据剧本正文的冷读复述已完成（见 cold_read_retelling）。"
                         "请原样保留该冷读复述填入 retelling，不得在看过开工要求后倒推改写冷读；"
@@ -1643,23 +1655,31 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         schema = publish_schema
         if not schema and not document:
             schema = contracts.writing_schema(dialogue, clarify) if kind == "draft" else contracts.review_content_schema(review_pass)
-        return prompt, schema, document, clarify, publish_schema, publish_basis, trailer
+        return prompt, schema, document, clarify, publish_schema, publish_config, trailer
 
     def _reply_contract(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
         return self._reply_contract_parts(run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling)[:6]
 
+    @staticmethod
+    def _dispatch_role(db, task, purpose, manifest, run_id=None):
+        from .filmroles import creation_role
+        if purpose == "proposal":
+            return "expert"
+        if purpose == "image_assess":
+            return "review" if manifest.get("imageAssessment", {}).get("coarse") else "expert"
+        role = "review" if purpose in REVIEW_PASSES else creation_role(db, task, purpose, run_id)
+        return manifest.get("segmentRepair", {}).get("role", role)
+
     def _current_run_slot(self, run, task, manifest):
-        from .filmroles import creation_role, saved_roles
-        purpose = run["purpose"]
+        if manifest.get('judgmentKind') == productfacts.LOOKUP:
+            return self.active_selection(dict(provider='codex'))
+        if run["purpose"] == "proposal":
+            return self.episode_expert(task["episode_id"])
+        from .filmroles import saved_roles
         with connect(self.db_path) as db:
-            role = "review" if purpose in REVIEW_PASSES else creation_role(db, task, purpose, run["id"])
-            if purpose == "proposal":
-                role = "expert"
-            if purpose == "image_assess":
-                role = "review" if manifest.get("imageAssessment", {}).get("coarse") else "expert"
-            role = manifest.get("segmentRepair", {}).get("role", role)
-            slot = saved_roles(db,task["episode_id"]).get(role)
-        return self.active_selection(slot) if slot else None
+            role = self._dispatch_role(db, task, run["purpose"], manifest, run["id"])
+            slot = saved_roles(db, task["episode_id"]).get(role)
+        return self.active_selection(slot, role) if slot else None
 
     def _send_run_request(self, run, task, manifest, request, *, slot=None):
         from dataclasses import replace
@@ -1671,6 +1691,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             provider = slot["provider"]
             cfg = self.run_connection(provider, slot.get("model"), slot.get("effort"))
             request = replace(request, model=cfg["model"], effort=cfg["effort"], connection=cfg)
+        if manifest.get('judgmentKind') == productfacts.LOOKUP:
+            with connect(self.db_path) as db:
+                if (not productfacts.enabled(db, task['episode_id']) or task['stage'] not in productfacts.STAGES
+                        or not self._continuous_owns_run(db, task['episode_id'], run['id'])):
+                    return ExecOutcome(False, error_class='unavailable', diagnostic='商品查证仅供营销项目专家制作使用')
+            query = next(json.loads(e['text']) for e in self.store.manifest_texts(manifest)
+                         if e['role'] == 'judgment_materials')
+            problems = productfacts.request_errors(query)
+            if problems:
+                return ExecOutcome(False, error_class='schema', diagnostic='；'.join(problems))
+            request = replace(request, purpose='product_lookup', product_query=query, images=[],
+                              prompt=productfacts.SEARCH_INSTRUCTION + '\n商品：' + dumps(query)
+                              + '\n' + prompts.judgment_trailer(self._document_mode(run, task, slot)))
         if request.images and not supports_images(self.executors[provider], request.model):
             return ExecOutcome(False, error_class="unavailable", diagnostic="当前所选模型无法读取本次请求所需图片")
         from .requestimages import executor_images, record
@@ -1751,7 +1784,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             from .planwriting import shooting_segments, write_plan_segments
             with connect(self.db_path) as db:
                 segs = shooting_segments(self._adopted_content(db, task["episode_id"], "script"))
-            if segs and (run["purpose"] == "create" or manifest.get("planSegments") or len(segs) > 4):
+            if manifest.get("planSegments") or segs and (run["purpose"] == "create" or len(segs) > 4):
                 segmented_out = write_plan_segments(self, run, task, manifest, entries)
                 if segmented_out is not None:
                     return segmented_out
@@ -1886,16 +1919,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         local_review = manifest.get("judgmentKind") == "返修独审复看"
         def request_for_selection():
             slot = self._current_run_slot(run, task, manifest) or {}
-            prompt, schema, document, clarify, publish_schema, publish_basis, trailer = self._reply_contract_parts(
+            prompt, schema, document, clarify, publish_schema, publish_config, trailer = self._reply_contract_parts(
                 run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling)
             request = ExecRequest(run_id=run_id, purpose=run["purpose"], kind=kind, prompt=prompt,
                                   schema=schema,
                                   session_mode="ephemeral" if local_review else run["session_mode"], independent_review=local_review,
                                   workdir=workdir, model=run["requested_model"], effort=run["requested_effort"],
                                   timeout=int(self.get_setting("executor_timeout", 600)), images=list(images), connection=manifest.get("executorConnection",{}))
-            return request, slot, document, clarify, publish_schema, publish_basis, trailer
+            return request, slot, document, clarify, publish_schema, publish_config, trailer
 
-        request, slot, document, clarify, publish_schema, publish_basis, _trailer = request_for_selection()
+        request, slot, document, clarify, publish_schema, publish_config, _trailer = request_for_selection()
         if manifest.get("formatRepairOnly"):
             prev_text, prev_errors = formatrepair.extract_repair_source(entries)
             if prev_text is not None:
@@ -1948,8 +1981,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             )
 
         def prepare_repair(problems, envelope_only, phase='precheck'):
-            nonlocal request, slot, document, clarify, publish_schema, publish_basis
-            request, slot, document, clarify, publish_schema, publish_basis, trailer = request_for_selection()
+            nonlocal request, slot, document, clarify, publish_schema, publish_config
+            request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection()
             format_ok = _is_format_only(envelope_only, phase)
             if format_ok and envelope_only and previous_reply and document and dialogue and request.images and (slot or run)["provider"] == "antigravity":
                 # The image turn already produced the manuscript. Use print mode's native
@@ -1994,7 +2027,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             else:
                 if not images_loaded and any(e.get("binary") for e in entries):
                     load_images()
-                    request, slot, document, clarify, publish_schema, publish_basis, trailer = request_for_selection()
+                    request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection()
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems)
             return format_ok
 
@@ -2022,9 +2055,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if publish_schema:
                 try:
                     from . import publishing
-                    fields = publishing.instrumental_draft_fields(outcome.structured, publish_schema, publish_basis)
+                    fields = publishing.instrumental_draft_fields(outcome.structured, publish_schema, publish_config)
                     outcome.structured = document_to_internal(run, task, {"fields":fields})
-                except ValueError as exc:
+                except (ValueError, Rejected) as exc:
                     problems = [str(exc)]
             elif document:
                 try:
@@ -2329,10 +2362,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 except ValueError as exc:
                     raise Rejected(str(exc)) from exc
                 if task["stage"] == "stress" and isinstance(content.get("diagnosis"), str):
-                    manifest, _ = self.store.load_manifest(run["manifest_relpath"])
-                    notice = next((i for i in manifest["inputs"] if i["role"] == "stage_contract" and i["name"] == "待导演确认"), None)
-                    if notice and "待导演确认" not in content["diagnosis"]:
-                        content["diagnosis"] += "\n\n" + self.store.read_blob(notice["sha256"]).decode()
+                    content["diagnosis"] = stressrouting.complete_diagnosis(db, self._kickoff(db, task["episode_id"]), content["diagnosis"])
                 if dialogue:
                     art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
                     if art["revision"] == dialogue["revision"]:
@@ -2460,10 +2490,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 base = {}
                 if base_version_id:
                     base = json.loads(self._version_of(db, base_version_id, artifact_id)["content"])
-                unknown = set(content) - set(WRITABLE[art["stage"]])
+                if art["stage"] == "publish":
+                    # Older clients send the entire saved form, including its retired music title.
+                    content_fields = {k:v for k,v in content.items() if k != "suno_title"}
+                    base.pop("suno_title", None)
+                else:
+                    content_fields = content
+                unknown = set(content_fields) - set(WRITABLE[art["stage"]])
                 if unknown:
                     raise Rejected("不可写字段：" + "、".join(sorted(unknown)))
-                merged = dict(base, **content)
+                merged = dict(base, **content_fields)
                 if art["stage"] == "plan" and "rhythmTable" in content and "shots" not in content:
                     merged = shotrefs.apply_table_edit(merged)
                 vid = self._new_version(db, artifact_id, base_version_id, origin, merged, note=note)
@@ -2650,6 +2686,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if seg["duration_ms"]>maximum*1000:
                     gate["formatErrors"].append(f"{seg['id']} 时长超过本集每段 {maximum} 秒上限，请在分镜拆段")
         if art['stage']=='asset_design':
+            if not gate['formatErrors']:
+                gate['formatErrors'].extend(self._asset_design_errors(db,art['episode_id'],content['assets']))
             fixed=self._fixed_standards(db,art['episode_id'])
             for asset in content.get('assets',[]):
                 if isinstance(asset,dict) and asset.get('keyVisual') and asset.get('kind') in ('character','identity') and str(asset.get('roleId','')).casefold() in fixed:
@@ -2903,6 +2941,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             view["workflow"] = dict(method=workflow.METHOD_REF, stages=list(workflow.STAGES))
             entry = db.execute("SELECT source_intent,initial_stage FROM workflow_entry WHERE episode_id=?", (episode_id,)).fetchone()
             if view["kickoff"]:
+                view["kickoff"]["executor_plan"] = self.active_role_plan(view["kickoff"]["executor_plan"])
                 view["kickoff"].update(sourceIntent=entry[0] if entry else "adapt", initialStage=entry[1] if entry else "story")
             view["skippedStages"] = dict(db.execute(
                 "SELECT stage, reason FROM optional_stage_choice WHERE episode_id=? AND reason<>''", (episode_id,)))
@@ -3117,15 +3156,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             raise Rejected("运行输入清单与登记指纹不一致")
         manifest = snapshot["manifest"]
         pack = manifest.get("methodPack") or {}
-        sources = pack.get("files", {})
         result = []
-        for entry in manifest["inputs"]:
-            legacy = historical_method(entry, manifest)
-            if not legacy and entry["role"] not in ("method", "project_method"):
-                continue
-            record = legacy or sources.get(entry["name"], {})
-            if record.get("sha256",entry["sha256"]) != entry["sha256"]:
-                raise Rejected("方法来源与实际输入指纹不一致：" + entry["name"])
+        for entry, record in frozen_methods(manifest):
             try:
                 raw = self.store.read_blob(entry["sha256"])
                 text = raw.decode("utf-8")

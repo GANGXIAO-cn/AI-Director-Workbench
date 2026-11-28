@@ -28,7 +28,6 @@ async function main() {
     const settings=page.locator(".grid3 .card");
     const providers=[
       ["Codex","codex","codex","studio-model","high","ChatGPT · 已登录"],
-      ["Claude Code","claude","claude","sonnet","medium","studio@example.invalid · 已登录"],
       ["Antigravity","antigravity","agy","gemini-local-test",null,"登录状态待确认"]
     ];
     for(const [label,provider,bin,model,effort] of providers) {
@@ -40,16 +39,6 @@ async function main() {
       await card.getByRole("status").waitFor();
       await card.getByRole("button",{name:"验证连接"}).click();
       await card.getByText(provider==="antigravity"?/Google CLI 已返回可用型号/:/本机登录已验证/).waitFor();
-      if(provider==="claude") {
-        const row=page.getByRole("row").filter({has:page.getByRole("cell",{name:"Fable 5.1",exact:true})});
-        await row.getByRole("cell",{name:"本机 Claude CLI 型号清单"}).waitFor();
-        await row.getByRole("cell",{name:"清单未提供"}).waitFor();
-        const select=card.getByLabel("默认型号");
-        assert.deepEqual(await select.locator("option").allTextContents(),["执行器默认","Sonnet 5.5","Fable 5.1"]);
-        await select.selectOption("claude-fable-5-1[1m]");
-        assert.deepEqual(await card.getByLabel("默认强度").locator("option").allTextContents(),["执行器默认","high"]);
-        assert.equal((await q("validate_selection",{provider,model:"claude-fable-5-1[1m]",effort:"high"})).model,"claude-fable-5-1[1m]");
-      }
       await card.getByLabel("默认型号").selectOption(model);
       if(effort) await card.getByLabel("默认强度").selectOption(effort);
       await card.getByLabel("连接代理").selectOption("off");
@@ -71,6 +60,7 @@ async function main() {
     const menu=page.locator(".composer:visible .composer-model").filter({has:page.locator("small").getByText("创作",{exact:true})});
     for(const [,provider,,model,effort,identity] of providers) {
       await menu.locator(".model-trigger").click();
+      assert.equal(await page.getByLabel("创作执行器").locator('option[value="claude"]').count(),0);
       await page.getByLabel("创作执行器").selectOption(provider);
       await menu.getByRole("group",{name:"创作",exact:true}).filter({hasText:identity}).waitFor();
       await page.getByLabel("创作型号").selectOption(model);

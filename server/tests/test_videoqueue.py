@@ -319,6 +319,7 @@ def test_suno_uses_published_fields_and_fetches_audio(tmp_path, monkeypatch):
         and "workflow" not in calls[0]
     )
     assert calls[0]["nodeInfoList"][0]["fieldValue"] == "100 BPM\nAvoid: vocals"
+    assert all(node["fieldName"] != "title" for node in calls[0]["nodeInfoList"])
 
 
 @pytest.mark.parametrize("count", [1, 2, 7])

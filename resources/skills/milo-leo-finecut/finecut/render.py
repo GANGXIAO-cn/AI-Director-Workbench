@@ -135,6 +135,18 @@ def cutaway_video_args(rough, clip, vf):
     return [*args, "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "0:a"]
 
 
+def clip_audio_filter(c):
+    filters = []
+    for start, end, gain in c.get("audio_fixes", []):
+        filters.append(f"volume={gain}dB:enable='between(t,{max(0, start-c['src0']):.3f},{end-c['src0']:.3f})'")
+    speed = speed_of(c)
+    if speed != 1:
+        filters.append(f"atempo={speed}")
+    duration = out_dur(c)
+    filters += [f"atrim=0:{duration:.4f}", "afade=t=in:d=0.012", f"afade=t=out:st={duration-.012:.3f}:d=0.012"]
+    return ",".join(filters)
+
+
 def render_video(tl, rough, work, audio_fixes=(), fill=None):
     """audio_fixes: [(粗剪起, 粗剪止, 增益dB)]，修粗剪画内声里的爆音/杂音，只作用在重叠的段上。
     fill: {top, bottom}，素材带上下黑边时等比放大铺满（见 fill_vf）。"""
@@ -178,14 +190,10 @@ def render_video(tl, rough, work, audio_fixes=(), fill=None):
             cc = f"fontfile={FONT_MONO}:shadowcolor=black@0.8:shadowx=2:shadowy=2"
             vf += [f"drawtext={cc}:text='REC':fontcolor=0xFF3B30:fontsize=44:x=60:y=170:enable='lt(mod(t,1),0.6)'",
                    f"drawtext={cc}:text='{fx['cctv']}':fontcolor=white:fontsize=40:x=60:y=226"]
-        af = ""                       # 修音按粗剪（源）时间，放在变速之前
-        for a, b, g in audio_fixes:
-            if a < c["src1"] and b > c["src0"]:
-                af += f"volume={g}dB:enable='between(t,{max(0, a - c['src0']):.3f},{b - c['src0']:.3f})',"
-                c.setdefault("audio_fixes", []).append([a, b, g])
-        if sp != 1.0:
-            af += f"atempo={sp},"
-        af += f"atrim=0:{od:.4f},afade=t=in:d=0.012,afade=t=out:st={od - 0.012:.3f}:d=0.012"
+        fixes = [fix for fix in audio_fixes if fix[0] < c["src1"] and fix[1] > c["src0"]]
+        if fixes:
+            c["audio_fixes"] = fixes
+        af = clip_audio_filter(c)
         if sp < 1.0:                  # 慢放：最后一帧没有时长可拉伸，会少 1 帧，复制末帧补齐（-frames:v 截到准确帧数）
             vf.insert(1, "tpad=stop_mode=clone:stop_duration=0.2")   # 放在效果之前，补的帧也照常推镜/震屏
         out = os.path.join(work, "clips", f"{i:02d}.mov")
@@ -232,10 +240,10 @@ def loudness(path):
     return float(m["input_i"]), float(m["input_tp"])
 
 
-def mix(tl, work, bgm=None, music=(), sfx=(), bgm_gain_db=-7.0, duck=True, *, include_no_bgm=False):
+def mix(tl, work, bgm=None, music=(), sfx=(), bgm_gain_db=-7.0, duck=True, *, include_no_bgm=False, raw_audio=None):
     """music: [{out0, out1, bgm0, fade_in, fade_out}]（成片时间 / BGM 时间）；
     sfx: [{file, at(成片时间, 指样本起点), gain_db}]。产出 stems 与 master。"""
-    raw = os.path.join(work, "cut_raw.mov")
+    raw = raw_audio or os.path.join(work, "cut_raw.mov")
     T = tl.total
     st = os.path.join(work, "stems"); os.makedirs(st, exist_ok=True)
     # 画内声补静音到成片全长：变速段让音轨比画面短零点几秒，短的那条会让后面带 BGM 的混音提前收尾
@@ -246,12 +254,13 @@ def mix(tl, work, bgm=None, music=(), sfx=(), bgm_gain_db=-7.0, duck=True, *, in
         parts, labels = [], []
         for k, m in enumerate(music):
             d = m["out1"] - m["out0"]
-            fi, fo = m.get("fade_in", 0.01), m.get("fade_out", 0.04)
+            fi = min(d, m.get("fade_in", 0.01))
+            fo = min(d, m.get("fade_out", 0.04))
             # 前面垫真实静音再拼接：ffmpeg 8 的 adelay 只挪时间戳，wav 输出会把音乐放回 0 秒
             fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-            parts.append(f"[0:a]atrim={m['bgm0']:.4f}:{m['bgm0'] + d:.4f},asetpts=PTS-STARTPTS,{fmt},"
-                         f"afade=t=in:d={fi},afade=t=out:st={d - fo:.4f}:d={fo}"
-                         + (f"[b{k}];anullsrc=r=48000:cl=stereo,atrim=0:{m['out0']:.4f},{fmt}[z{k}];"
+            parts.append(f"[0:a]atrim={m['bgm0']:.6f}:{m['bgm0'] + d:.6f},asetpts=PTS-STARTPTS,{fmt},"
+                         f"afade=t=in:d={fi:.6f},afade=t=out:st={d - fo:.6f}:d={fo:.6f}"
+                         + (f"[b{k}];anullsrc=r=48000:cl=stereo,atrim=0:{m['out0']:.6f},{fmt}[z{k}];"
                             f"[z{k}][b{k}]concat=n=2:v=0:a=1[m{k}]" if m["out0"] > 0 else f"[m{k}]"))
             labels.append(f"[m{k}]")
         fc = ";".join(parts) + f";{''.join(labels)}amix=inputs={len(labels)}:normalize=0,apad,atrim=0:{T:.4f}[out]"

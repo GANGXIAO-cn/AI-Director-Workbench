@@ -81,6 +81,10 @@ def messages(queue, delivery, stage, status):
             saved_replies(review/"finecut_review.json", "独立评审", "成片复核")
             saved_replies(review/"finecut_decision.json", "专家", "交片决定")
         cut = status.get("cut") or {}
+        remix = cut.get("audioRemix") or {}
+        if remix.get("completedAt"):
+            add("cut/audio-remix", remix["completedAt"], "工作台", "已按导演要求重新混音",
+                "使用本集已有配乐，保留原声与片尾。视频流和剪点实测未改；本轮仅验证音轨，沿用原视觉审核。音频未人工试听。")
         add("cut/state", cut.get("endedAt"), "工作台", cut.get("state",""), cut.get("error",""))
     else:
         for job in status["jobs"]:

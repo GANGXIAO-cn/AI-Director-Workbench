@@ -34,7 +34,6 @@ def brief(episode):
         style += " " + " ".join(str(c["action"]) for c in cues if c.get("action"))
     return dict(
         publish=pub,
-        title=fields.get("suno-title") or fields["title"],
         style=style,
         exclude=fields.get("suno-exclude", ""),
         segments=[s["id"] for s in episode["segments"]],
@@ -80,7 +79,6 @@ def nodes(graph, spec):
         dict(nodeId=node, fieldName=field, fieldValue=value)
         for node, field, value in (
             ("47", "text", style),
-            ("43", "title", spec["title"]),
             ("43", "make_instrumental", "true"),
             ("43", "seed", spec["seed"]),
         )

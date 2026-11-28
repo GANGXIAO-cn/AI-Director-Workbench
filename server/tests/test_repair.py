@@ -11,24 +11,29 @@ def test_retry_uses_original_scope_images_and_closure(tmp_path):
     wb = env.wb
     ep = env.full_episode(segments={"G01": [8000]})
     for purpose in ("cold_read", "comparison", "proposal"):
-        env.claude.script = [quota_exhausted]
+        role = "expert" if purpose == "proposal" else "review"
+        env.role_executor(ep["eid"], role, "prompts").script = [quota_exhausted]
         if purpose == "proposal":
-            run = wb.start_closure(ep["delivery"]["deliveryId"], "close", provider="claude")
+            run = wb.start_closure(ep["delivery"]["deliveryId"], "close")
         else:
             run = wb.start_prompt_review(ep["prompts"], "G01", purpose, "fail-" + purpose)
             env.drain(run["runId"])
         old = wb.run_manifest(run["runId"])["manifest"]
-        replay = wb.retry_run(run["runId"], provider="codex", command_id="retry-" + purpose)
+        replay = wb.retry_run(run["runId"], command_id="retry-" + purpose)
         new = wb.run_manifest(replay["runId"])["manifest"]
-        assert {k:v for k,v in old.items() if k not in {"runId", "provider"}} == {
-            k:v for k,v in new.items() if k not in {"runId", "provider"}}
+        refreshed = new.get("methodRefresh")
+        if refreshed:
+            assert refreshed["sourceRunId"] == run["runId"]
+        varying = {"runId", "provider", "methodRefresh"}
+        assert {k:v for k,v in old.items() if k not in varying} == {
+            k:v for k,v in new.items() if k not in varying}
         env.drain(replay["runId"])
-        assert env.codex.calls[-1].kind == ("proposal" if purpose == "proposal" else "review")
+        assert env.request(replay["runId"]).kind == ("proposal" if purpose == "proposal" else "review")
         if purpose == "proposal":
             closure = wb.closure_view(run["closureId"])
             assert closure["state"] == "open" and closure["items"] and closure["run_id"] == replay["runId"]
         else:
-            assert len(env.codex.calls[-1].images) == 1
+            assert len(env.request(replay["runId"]).images) == 1
             row = wb.prompt_review_status(ep["prompts"])["G01"]["coldRead" if purpose == "cold_read" else "comparison"]
             assert row["runId"] == replay["runId"] and row["state"] == "passed"
 
@@ -117,7 +122,7 @@ def test_new_episode_is_created_only_when_kickoff_succeeds(tmp_path):
     wb = Env(tmp_path).wb
     pid = wb.create_project("_template","短片")["projectId"]
     options = dict(episode_id=None, project_id=pid, display_code="E01", source_type="idea",
-                   idea_text="一只狗把倒影当成客人", executor_plan={"create":{"provider":"codex"},"review":{"provider":"claude"}})
+                   idea_text="一只狗把倒影当成客人", executor_plan={})
     preview = wb.kickoff_preview(project_id=pid, display_code="E01")
     assert preview["episode"]["display_code"] == "E01" and not wb.project_view(pid)["episodes"]
     with pytest.raises(Rejected, match="整数秒"):

@@ -3,7 +3,7 @@
 import json, os, sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from common import FPS, probe, read_frames, read_audio
+from common import generated, FPS, probe, read_frames, read_audio
 from source_versions import assert_fingerprint, checked_analysis_source
 from analyze import detect_cuts, single_frame_flashes
 from render import loudness, fill_vf
@@ -148,7 +148,8 @@ def timeline_png(tl, dia, bgm, work, W=2400, H=540):
     for s in range(0, int(T) + 1, 5):
         dr.text((x(s) - 8, 512), f"{s}s", fill=(130, 130, 130), font=f)
     fn = os.path.join(work, "qa_timeline.png")
-    img.save(fn)
+    with generated(fn):
+        img.save(fn)
     return fn
 
 
@@ -170,7 +171,8 @@ def cut_sheet(out_v, clips, work, tw=120):
             img.paste(Image.fromarray(rgb[min(max(ff, 0), len(rgb) - 1)]), (X + j * tw, Y + 22))
         dr.text((X + 2, Y + 2), f"剪点{k + 1}  {c['out0']:.2f}s", fill=(255, 210, 80), font=f)
     fn = os.path.join(work, "qa_cuts.jpg")
-    img.save(fn, quality=85)
+    with generated(fn):
+        img.save(fn, quality=85)
     return fn
 
 

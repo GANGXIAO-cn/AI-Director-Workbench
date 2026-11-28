@@ -48,6 +48,20 @@ def requirements(db,eid,plan=None):
     return referenceops.requirements(db,eid,plan or referenceops.current_plan(db,eid),raw_requirements(db,eid))
 
 
+def drifted_shots(rule, by_shot, selected):
+    basis = rule.get('shotBasis')
+    if not isinstance(basis, dict):
+        return []
+    return sorted(sid for sid in rule['shotIds'] if sid in basis and sid in by_shot
+                  and by_shot[sid]['segment'] in selected
+                  and timeline.shot_fingerprint(by_shot[sid]) != basis[sid])
+
+
+def strategy_finding(rule,sid):
+    return dict(kind='binding_strategy',versionId=rule['versionId'],affectedSegments=[sid],file=rule['name'],
+                problem=f"{sid} 的必用图与本段参考策略不匹配，请核对目标段或制作方案")
+
+
 def check_scope(rules, plan, scope, selected, used):
     selected = set(selected)
     by_shot = {s["id"]: s for s in plan["shots"]}
@@ -62,31 +76,16 @@ def check_scope(rules, plan, scope, selected, used):
         if scope == "trial" and not expected and not hits:
             continue
         if scope == "full" and (targets - segments or set(rule["shotIds"]) - shots.keys()):
-            problems.append(dict(stage="assets", segment=None, file=rule["name"], problem="必用图的目标段或镜号已不在已采用方案中"))
-        shot_basis = rule.get("shotBasis")
-        if isinstance(shot_basis, dict):
-            drifted = sorted(
-                sid
-                for sid in rule["shotIds"]
-                if sid in by_shot
-                and by_shot[sid]["segment"] in selected
-                and sid in shot_basis
-                and timeline.shot_fingerprint(by_shot[sid]) != shot_basis[sid]
-            )
-            if drifted:
-                segs = sorted({by_shot[s]["segment"] for s in drifted})
-                problems.append(
-                    dict(
-                        stage="assets",
-                        kind="binding_drift",
-                        affectedSegments=segs,
-                        versionId=rule["versionId"],
-                        segment="、".join(segs),
-                        file=rule["name"],
-                        shotIds=drifted,
-                        problem="必用图绑定的镜头内容已变化，须核对绑定是否仍指原动作：" + "、".join(drifted),
-                    )
-                )
+            problems.append(dict(stage="assets", kind="binding_target_missing", versionId=rule['versionId'],
+                                 affectedSegments=sorted(expected), missingSegments=sorted(targets-segments),
+                                 shotIds=sorted(set(rule["shotIds"])-shots.keys()), segment=None,
+                                 file=rule["name"], problem="必用图的目标段或镜号已不在已采用方案中"))
+        drifted = drifted_shots(rule, by_shot, selected)
+        if drifted:
+            segs = sorted({by_shot[s]["segment"] for s in drifted})
+            problems.append(dict(stage="assets", kind="binding_drift", affectedSegments=segs,
+                                 versionId=rule["versionId"], segment="、".join(segs), file=rule["name"],
+                                 shotIds=drifted, problem="必用图绑定的镜头内容已变化，须核对绑定是否仍指原动作：" + "、".join(drifted)))
         missing = sorted(expected - hits)
         if missing or not hits:
             problems.append(dict(stage="assets", kind="required_reference", affectedSegments=missing, versionId=rule["versionId"], segment="、".join(missing) or None, file=rule["name"],

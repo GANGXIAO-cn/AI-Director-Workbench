@@ -42,7 +42,7 @@ async function main() {
     assert.equal(rejected.status(),422);
     const oldNext=await command("create_task",{episode_id:eid,stage:"script",goal:"旧集当前方法"});
     const {episodeId:newId}=await command("start_episode",{episode_id:null,project_id:pid,display_code:"新集",
-      source_type:"idea",idea_text:"雨中站台",executor_plan:{create:{provider:"codex"},review:{provider:"claude"}}});
+      source_type:"idea",idea_text:"雨中站台",executor_plan:{}});
     const newTask=await command("create_task",{episode_id:newId,stage:"story",goal:"新集当前方法"});
     assert.deepEqual(await query("run_methods",{run_id:first}),original);
     const cases=[];

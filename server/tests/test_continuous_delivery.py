@@ -4,6 +4,143 @@ from helpers import Env
 from workbench.continuous import Halt
 
 
+@pytest.mark.parametrize("replace_image", [False, True])
+def test_delivery_repairs_bindings_on_existing_images(tmp_path, monkeypatch, replace_image):
+    from copy import deepcopy
+    from test_continuous_wake import run_record
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01": [4000, 4000], "G02": [6000]}, deliver=False)
+    wb, eid = env.wb, case['eid']
+    plan_id = env.art(eid, 'plan')['adopted_version_id']
+    image = case['img']['versionId']
+    grid = env.image(case['pid'], eid, name='交接九宫格', grid=True)['versionId']
+    if replace_image:
+        alternate = env.image(case['pid'], eid, name='开门的参考图', rgb=(50,75,90))['versionId']
+        wb.bind_required_image(eid, image, ['S01','S03'], plan_id, 'worksheet', 'original', '旧动作用图', None)
+        wb.bind_required_image(eid, alternate, ['S02'], plan_id, 'worksheet', 'alternate', '开门动作用图', None)
+    else:
+        wb.mark_image(eid, image, 'required', ['S01', 'S03'], command_id='director-reference',
+                      requirement=dict(reason='保持制服一致'))
+    wb.set_grid_cell(eid, grid, 4, 0, plan_id, 'S01', 100, 'grid-4')
+    wb.set_grid_cell(eid, grid, 5, 0, plan_id, 'S03', 200, 'grid-5')
+    changed = deepcopy(case['plan'])
+    a, b = changed['shots'][:2]
+    a['action'], b['action'] = b['action'], a['action']
+    current, _ = env.save_adopt(eid, 'plan', changed, 'swap-actions')
+    cid = run_record(env, eid)
+    def issues():
+        return {p.get('kind'): p for p in wb.delivery_problems(eid, 'trial', ['G01'])[0]}
+
+    initial = issues()
+    unrelated = wb.grid_bindings(eid, grid)[1]
+    calls = []
+    def expert(cid, kind, obj, instruction, materials, validate, **kw):
+        calls.append(kind)
+        if kind == '交付九宫格格位核对':
+            assert materials['cell'] == 4 and materials['imageIds'] == [grid]
+            assert materials['previousAction'] == b['action']
+            answer = dict(action='bind', shotId='S02', offsetMs=300, reason='原动作现位于第二镜')
+            assert validate(dict(answer, shotId='S03')) and validate(dict(answer, offsetMs=4001))
+        else:
+            assert kind == '交付必用图绑定核对' and materials['driftedShots'] == ['S01']
+            key = materials['reference']
+            op = dict(action='add', to=key, shots=['S01'], purpose='制服', reason='两镜均需原制服')
+            answer = dict(action='revise', reason='按当前镜头核对原图', manuscriptChange=False, referenceOps=[op])
+            if replace_image:
+                other = next(c['key'] for c in materials['candidates'] if c['name']=='开门的参考图')
+                answer['referenceOps'] = [dict(op, action='replace', to=other, **{'from':key})]
+            else:
+                assert validate(dict(answer, referenceOps=[dict(action='remove', shots=['S01'],
+                                       purpose='制服', reason='移除', **{'from': key})]))
+        assert not validate(answer)
+        return answer, 'binding-test'
+    monkeypatch.setattr(wb, '_continuous_bounded_json', expert)
+    for method in ('_continuous_create', '_continuous_images', '_continuous_repair_delivery_assets'):
+        monkeypatch.setattr(wb, method, lambda *a, **kw: pytest.fail('单纯换绑不应派写稿或出图'))
+    assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
+    assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
+    cell, other = wb.grid_bindings(eid, grid)
+    assert (cell['shot_id'], cell['plan_version_id'], cell['offset_ms'], cell['revision']) == ('S02', current, 300, 2)
+    assert other == unrelated
+    issue = next(p for p in wb.delivery_problems(eid,'trial',['G01'])[0]
+                 if p.get('kind')=='binding_drift' and p['versionId']==image)
+    assert wb._continuous_delivery_problem(cid, issue)
+    assert wb._continuous_delivery_problem(cid, issue)
+    remaining = issues()
+    assert 'grid_binding_drift' not in remaining
+    assert not any(p.get('kind')=='binding_drift' and p['versionId']==image
+                   for p in wb.delivery_problems(eid,'trial',['G01'])[0])
+    if replace_image:
+        with env.db() as db:
+            refs = wb._plan_review_refs(db, eid, changed)
+        assert refs[image]['shots'] == ['S03'] and set(refs[alternate]['shots']) == {'S01','S02'}
+    assert calls == ['交付九宫格格位核对', '交付必用图绑定核对']
+    assert env.art(eid, 'plan')['adopted_version_id'] == current
+
+
+def test_delivery_dispatches_only_the_identified_plan_segments(tmp_path, monkeypatch):
+    from test_continuous_wake import run_record
+    from workbench.db import transaction
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'G01': [5000], 'G02': [9000]}, deliver=False)
+    wb, eid = env.wb, case['eid']
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE kickoff SET spec=json_set(spec,'$.segmentMaxSeconds',8) WHERE episode_id=?", (eid,))
+    cid = run_record(env, eid)
+    problem = next(p for p in wb.delivery_problems(eid,'full')[0] if '8 秒上限' in p['problem'])
+    assert problem['segment'] == 'G02' and 'G02' not in problem['problem']
+    requests = []
+    def capture(cid, stage, instruction, *, base, plan_segments):
+        assert stage == 'plan' and base == env.art(eid, 'plan')['adopted_version_id']
+        requests.append(plan_segments)
+        raise Halt()
+    monkeypatch.setattr(wb, '_continuous_create', capture)
+    for fields in ({}, dict(segment=None, shotIds=['S02']), dict(affectedSegments=['G01']),
+                   dict(segment=None, problem='本集总时长不足')):
+        with pytest.raises(Halt):
+            wb._continuous_delivery_problem(cid, dict(problem, **fields))
+    assert requests == [['G02'], ['G02'], ['G01'], None]
+
+
+def test_legacy_delivery_overrun_writes_and_merges_only_second_segment(tmp_path, monkeypatch):
+    import json
+    from test_continuous_wake import run_record
+    from workbench.db import transaction
+    from workbench.executors.fake import draft, sections
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'G01': [3000, 2000], 'G02': [3000, 3000, 3000]}, deliver=False)
+    wb, eid = env.wb, case['eid']
+    for shot in case['plan']['shots']:
+        shot.update(visibleRoles=[], propStates={})
+    env.save_adopt(eid, 'plan', case['plan'], 'reviewed-plan')
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE kickoff SET spec=json_set(spec,'$.segmentMaxSeconds',8) WHERE episode_id=?", (eid,))
+    cid = run_record(env, eid)
+    issue = next(p for p in wb.delivery_problems(eid,'full')[0] if '8 秒上限' in p['problem'])
+    calls = []
+    def writer(req):
+        batch = json.loads(sections(req.prompt)['plan_batch'])
+        calls.append(batch['segmentIds'])
+        assert batch['segmentIds'] == ['G02']
+        revised = [dict(s, duration_ms=d, visibleRoles=[], propStates={})
+                   for s,d in zip(case['plan']['shots'][2:], [3000, 2000, 2000])]
+        return draft(req, segments=json.dumps([case['plan']['segments'][1]]), shots=json.dumps(revised))
+    env.role_executor(eid, 'create', 'plan').script = [writer]
+    def stop_after_writing(*args):
+        raise Halt()
+    monkeypatch.setattr(wb, '_continuous_adopt', stop_after_writing)
+    with pytest.raises(Halt):
+        wb._continuous_delivery_problem(cid, issue)
+    assert calls == [['G02']]
+    revised = env.art(eid, 'plan')['versions'][-1]['content']
+    assert revised['segments'][0] == case['plan']['segments'][0]
+    assert revised['shots'][:2] == case['plan']['shots'][:2]
+    assert sum(s['duration_ms'] for s in revised['shots'] if s['segment'] == 'G02') == 7000
+
+
 def fixture(tmp_path):
     env=Env(tmp_path);case=env.full_episode(deliver=False);wb=env.wb
     from test_continuous_wake import run_record

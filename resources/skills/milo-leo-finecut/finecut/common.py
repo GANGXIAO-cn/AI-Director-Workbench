@@ -21,8 +21,19 @@ def landscape():
     return FRAME[0] > FRAME[1]
 
 
+def generated(path):
+    from contextlib import nullcontext
+    root = os.environ.get("ADW_GENERATED_FINECUT")
+    if root:
+        from workbench.finecutmedia import generating
+        return generating(path, root)
+    return nullcontext()
+
+
 def run(cmd):
-    subprocess.run(cmd, check=True)
+    with generated(cmd[-1]):
+        fd = os.environ.get("ADW_FINECUT_LOCK_FD")
+        subprocess.run(cmd, check=True, pass_fds=(int(fd),) if fd else ())
 
 
 def probe(path):

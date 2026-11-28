@@ -73,7 +73,8 @@ def test_B_T7_B_T8_stress_repairs(tmp_path,case,first_status):
             if verify and (first_status=='已解决' or len(verify)>1): return directed(req,'codex')
             return draft(req,retelling='值班员发现异常后交接',scope='01–05',diagnosis='核对来源',issues=json.dumps([dict(id='I01',stage='world',severity='blocking',evidence='柜台有锁',problem='钥匙来源')]),options=json.dumps([dict(issueId='I01',proposal=p,repairScope='场01',changesCore=False) for p in ('写明交接','换成直接呈现')]),productionNotes='[]')
         return directed(req,'codex')
-    env.codex.script=[reply]*50; env.claude.script=[reply]*50
+    for executor in env.wb.executors.values():
+        executor.script = [reply] * 50
     result=env.wb.start_continuous(eid,command_id='start')
     assert result['state']=='done',result['reason']
     assert len(selections)==(1 if case=='B-T7' else 2)
@@ -120,7 +121,8 @@ def test_B_T13_quota_resume_same_executor(tmp_path):
     def run(req):
         calls.append(req)
         return quota_exhausted(req) if len(calls)==3 else directed(req,'codex')
-    env.codex.script=[run]*10;env.claude.script=[run]*10
+    for executor in env.wb.executors.values():
+        executor.script = [run] * 10
     value=env.wb.start_continuous(eid,command_id='start')
     assert value['state']=='waiting_external'
     waiting=value['cursor']['queue'][0]
@@ -189,7 +191,8 @@ def repair_fixture(tmp_path, *, core=False, forbidden=False, reject_a=False, rej
         bad=reject_a and '落实此新方案' in goal or reject_b and '采用以下方案修改' in goal
         if bad:return draft(req,rules='[]')
         return directed(req,'codex')
-    env.codex.script=[reply]*100;env.claude.script=[reply]*100
+    for executor in env.wb.executors.values():
+        executor.script = [reply] * 100
     return env,eid,counts
 
 @pytest.mark.parametrize('case', ['B-T9','B-T10','B-T11','B-T28','B-T29'])
@@ -463,7 +466,8 @@ def test_mixed_repair_choices_both_receive_all_issues(tmp_path):
             assert set(meta['keys'])=={'I01','I02'}
             return discussion(req,[dict(id=k,status='已解决',note='已落实') for k in meta['keys']])
         return original(req)
-    env.codex.script=[respond]*100;env.claude.script=[respond]*100
+    for executor in env.wb.executors.values():
+        executor.script = [respond] * 100
     value=wb.start_continuous(eid,command_id='mixed')
     assert value['state']=='done',value
     with env.db() as db:

@@ -89,6 +89,14 @@ def plan(wb, db, now):
     from .storage import image_result_files
     protected.update(digest for path, digest in image_result_files(wb.store, db)
                      if path.is_relative_to(wb.store.root / "blobs"))
+    # Finecut recipes may continue to need a specific older input even after adoption changes.
+    from . import finecutmedia as media
+    for (delivery,) in db.execute("SELECT id FROM delivery"):
+        work = wb.store.root/"video-production"/delivery/"finecut"/media.WORK
+        for name in (media.RECIPE, "上一版记录.json", "历史精剪重建.json", "request.json"):
+            path = work/name
+            if path.is_file():
+                protected.update(strings(media.read(path)))
     # Current adopted documents and all assets in unfinished episodes remain live.
     for row in db.execute('SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id'):
         protected.update(strings(row[0]))

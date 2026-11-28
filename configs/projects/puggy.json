@@ -69,7 +69,19 @@
     "minimumProductPlacements": 1,
     "productPlacement": "每集视频至少有一个场景自然出现一款已上线商品（第 2 阶段启用）",
     "brandSting": "品牌片尾/",
-    "publishSettings": "发布设置.json",
+    "legacyPublishSettings": "发布设置.json",
+    "publishDefaults": {
+      "copy_format": "instrumental_v1",
+      "title_prefix": "MILO ",
+      "title_max_chars": 100,
+      "hook_emoji": "🐱",
+      "website": "https://www.puggyroom.com/",
+      "body_fixed_lines": ["New MILO & LEO chaos every day.", "Meet the cast: https://www.puggyroom.com/"],
+      "fixed_tags": ["puggyroom", "milo"],
+      "max_extra_tags": 60,
+      "tag_policy": "platform_v1",
+      "forbidden_chars": ["<", ">"]
+    },
     "publishCopyFormat": "instrumental_v1"
   }
 }

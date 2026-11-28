@@ -1,10 +1,26 @@
 """Continuous delivery verification, preview and explicit package acceptance."""
 import json
 from .db import connect,dumps,new_id
-from .errors import Rejected
+from .errors import Conflict, Rejected
 from .stressrepairs import pending_changes
 from .productionnotes import same_handoff, model_value, contains_quote
 from .workflow import needs_manuscript_review
+from . import deliverybindings
+from .planwriting import mentioned_plan_segments
+
+
+def plan_repair_segments(plan, problem):
+    segments = problem.get('affectedSegments') or ([problem['segment']] if problem.get('segment') else [])
+    if segments:
+        if not set(segments) <= {s['id'] for s in plan['segments']}:
+            raise Conflict('受影响段已变化，重新读取采用分镜')
+        return list(dict.fromkeys(segments))
+    if problem.get('shotIds'):
+        by_shot = {s['id']: s['segment'] for s in plan['shots']}
+        if not set(problem['shotIds']) <= by_shot.keys():
+            raise Conflict('受影响镜头已变化，重新读取采用分镜')
+        return list(dict.fromkeys(by_shot[sid] for sid in problem['shotIds']))
+    return mentioned_plan_segments(plan, problem['problem']) or None
 
 
 class ContinuousDelivery:
@@ -49,6 +65,9 @@ class ContinuousDelivery:
         if problem.get('localImpact'):
             from . import localrevision
             return localrevision.recheck_impact(self,cid,problem['localImpact'])
+        if problem.get('kind') in deliverybindings.KINDS:
+            deliverybindings.repair(self, cid, eid, problem)
+            return True
         if stage=='publish':
             art=self._continuous_art(eid,'publish')
             if art and art['adopted_version_id']:
@@ -90,13 +109,10 @@ class ContinuousDelivery:
             self._continuous_adopt(cid,'prompts',final)
             return True
         if stage=='plan':
-            from .planwriting import mentioned_plan_segments
             art=self._continuous_art(eid,'plan')
-            cur_plan=self._continuous_version(art['adopted_version_id']) if art and art.get('adopted_version_id') else None
-            scoped=mentioned_plan_segments(cur_plan,reason)
-            total_segs=len(cur_plan.get('segments',[])) if isinstance(cur_plan,dict) else 0
+            cur_plan=self._continuous_version(art['adopted_version_id'])
             self._continuous_create(cid,'plan','修复已有交付核验指出的问题，保留无关镜头及剧情：'+reason,base=art['adopted_version_id'],
-                                    plan_segments=scoped if scoped and total_segs and len(scoped)<total_segs else None)
+                                    plan_segments=plan_repair_segments(cur_plan, problem))
             self._continuous_adopt(cid,'plan',self._continuous_art(eid,'plan')['versions'][-1]['id'])
             self._continuous_cursor(cid,promptCandidate=None,finishingReceipt=None)
             return self._continuous_finish_stages(cid)
@@ -144,12 +160,17 @@ class ContinuousDelivery:
             problems,_=self.delivery_problems(eid,'full')
             if not problems:break
             problem=problems[0];cursor=self._continuous_record(cid)['cursor']
-            if problem.get('localImpact'):
+            if problem.get('localImpact') or problem.get('kind') in deliverybindings.KINDS:
                 if not self._continuous_delivery_problem(cid,problem):return False
                 self._continuous_checkpoint(cid)
                 continue
             key=dumps({k:problem.get(k) for k in ('stage','kind','segment','file','impactId') if k!='impactId' or problem.get('impactId') is not None});attempts=cursor.get('deliveryAttempts',{})
-            if attempts.get(key,0)>=2:self._continuous_problem(cid,problem['problem'],stage=problem['stage'],segments=problem.get('affectedSegments') or ([problem['segment']] if problem.get('segment') else None))
+            if attempts.get(key,0)>=2:
+                segments=problem.get('affectedSegments') or ([problem['segment']] if problem.get('segment') else None)
+                plan_id=cursor.get('base',{}).get('plan')
+                if problem['stage']=='plan' and plan_id:
+                    segments=plan_repair_segments(self._continuous_version(plan_id), problem)
+                self._continuous_problem(cid,problem['problem'],stage=problem['stage'],segments=segments)
             attempts[key]=attempts.get(key,0)+1
             self._continuous_cursor(cid,deliveryAttempts=attempts,stage=problem['stage'],phase='repair')
             if not self._continuous_delivery_problem(cid,problem):return False

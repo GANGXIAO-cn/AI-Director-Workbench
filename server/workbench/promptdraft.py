@@ -3,7 +3,8 @@ import json
 import re
 from . import timeline, readable, acting, imagechoices, shotrefs, referenceops
 from .db import connect
-from .errors import Rejected
+from .errors import PromptBindingRequired, Rejected
+from .workflow import binding_candidate
 from .delivery import fmt
 
 def draft(wb, eid, *, bindings_only=False):
@@ -11,6 +12,9 @@ def draft(wb, eid, *, bindings_only=False):
         ep = wb._kickoff(db, eid)
         plan = wb._adopted_content(db,eid,"plan")
         if not plan: raise Rejected("请先采用本集制作方案")
+        working = binding_candidate.get()
+        plan_id = (working['version'] if working and working['episode']==eid else
+                   db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'", (eid,)).fetchone()[0])
         files = {r["role"]:r["text"] for r in wb._source_entries(db,eid,"prompts")}
         choices = [dict(r) for r in db.execute("SELECT * FROM image_choice WHERE episode_id=? AND mark IN ('required','adopted') ORDER BY created_at,id",(eid,))]
         rules=imagechoices.requirements(db,eid,plan)
@@ -119,7 +123,8 @@ def draft(wb, eid, *, bindings_only=False):
             if requirement and not requirement["targetSegments"] and not shots and len(lay["segments"]) == 1:
                 wanted = True
             if wanted and bool(assets[vid]["grid"]) != grid:
-                raise Rejected(f"{sid} 的必用图与本段参考策略不匹配，请核对目标段或制作方案")
+                issue = imagechoices.strategy_finding(requirement,sid)
+                raise PromptBindingRequired(issue['problem'],plan_id,[issue])
             if vid in assets and bool(assets[vid]["grid"])==grid and (wanted or shots.intersection(seg["shots"])):
                 if wanted:
                     vid = next((bound for bound in refs if assets[bound]["sha256"] == assets[vid]["sha256"]), vid)
@@ -132,7 +137,16 @@ def draft(wb, eid, *, bindings_only=False):
                 present_ids = {binding.get("assetVersionId") for binding in cast.get(sid,{}).values() if binding["status"]=="ok"}
                 candidates = [a for a in candidates if a["id"] not in identity_ids or a["id"] in present_ids]
             if grid: candidates=[a for a in candidates if a["name"].split(" ")[0]==sid or a["name"].startswith(sid+"-")]
-            if len(candidates)!=1: raise Rejected(f"{sid} 请先为本段镜头明确选图：在镜卡绑定起落幅，或为本段标记必用图。")
+            if len(candidates)!=1:
+                message=f"{sid} 请先为本段镜头明确选图：在镜卡绑定起落幅，或为本段标记必用图。"
+                # An orphaned required image can itself be the reason no reference was selected.
+                _,issues=imagechoices.check_scope(requirements,plan,"full",{s["id"] for s in lay["segments"]},{})
+                unplaced={r['versionId'] for r in requirements if not r['targetSegments'] and not r['shotIds']}
+                findings=[p for p in issues if p['kind']=='binding_target_missing'
+                          or p['kind']=='binding_drift' and sid in p['affectedSegments']
+                          or p['kind']=='required_reference' and p['versionId'] in unplaced]
+                if findings:raise PromptBindingRequired(message,plan_id,findings)
+                raise Rejected(message)
             add(candidates[0]["id"],"本段九宫格" if grid else "场面参考",seg["shots"] if grid else ())
         if grid and len(refs)!=1: raise Rejected(f"{sid} 有多张九宫格匹配，请明确本段采用版本")
         def fixed(key):
@@ -182,5 +196,5 @@ def draft(wb, eid, *, bindings_only=False):
                       blocks=parts, sound=sound)
     _, missing = imagechoices.check_scope(requirements, plan, "full", out, used)
     if missing:
-        raise Rejected("请在素材页确认必用图的目标段：" + "、".join(dict.fromkeys(p["file"] for p in missing)), detail=missing)
+        raise PromptBindingRequired("请在素材页确认必用图的目标段：" + "、".join(dict.fromkeys(p["file"] for p in missing)), plan_id, missing)
     return dict(segments=out)

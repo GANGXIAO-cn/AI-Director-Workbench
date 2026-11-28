@@ -60,41 +60,46 @@ export default function Project({ id }: { id: string }) {
         </div>
       </div>
       <div className="page project-overview">
-        <div className="spread">
-          <div><h1>{project.name}</h1>
-            <div className="muted small" style={{ marginTop: 6 }}>{episodes.length} 集 · 各集规格可以不同 · 进行中 {inProduction} 集</div></div>
+        <div className="spread project-header">
+          <div>
+            <h1>{project.name}</h1>
+            <div className="muted small" style={{ marginTop: 6 }}>{episodes.length} 集 · 各集规格可以不同 · 进行中 {inProduction} 集</div>
+          </div>
           <div className="row">
             {/* 实测 124：设定从待办行移到标题右侧按钮，待办行只放待办。 */}
             <a className="btn" href={`#/p/${id}/settings`} title={`每集必须遵守 ${settings.required} 条 · 默认遵守，可按剧情调整 ${settings.variable} 条；各集只读引用，改动只对之后的集生效`}>设定 {settings.total} 条 ›</a>
-            <button className="btn" onClick={() => setAdding(true)} disabled={act.busy}>＋ 新增一集</button>
             <a className="btn" href={`#/p/${id}/groups`}>≡ 连续故事</a>
+            <button className="btn primary" onClick={() => setAdding(true)} disabled={act.busy}>＋ 新增一集</button>
           </div>
+        </div>
+        <div className="spread project-subbar">
+          <div className="row project-links">
+            {[["free", "自由对话"], ["library", "复用资产库"], ["knowledge", "知识库"], ["topics", "选题池"], ["baseline", "制作基准"]].map(([k, l]) => (
+              <a key={k} className="btn ghost" href={`#/p/${id}/${k}`}>{l}</a>))}
+          </div>
+          {todos.length === 0 && <div className="muted small project-todo-empty">没有待办 · 可以新增一集，或查看已交付的集。</div>}
         </div>
         {adding && <AddEpisode code={nextCode()} onClose={() => setAdding(false)} onAdd={(c: string, f: string, kick: boolean) => {
           setAdding(false);
           if (kick) addEpisode(c, f);
           else act.run(async () => { await cmd("create_episode", { project_id: id, display_code: c, leftover_facts: f.split("\n").map((x) => x.trim()).filter(Boolean) }); o.reload(); });
         }} />}
-        <ArchiveControls projectId={id} reload={o.reload}/><div className="project-todos">
+        <div className="project-archive-wrap"><ArchiveControls projectId={id} reload={o.reload}/></div>
+        {todos.length > 0 && <div className="project-todos">
           {todos.map((t: any, i: number) => t.kind === "continuous" ? (
-            <div key={i} className="card amber">
+            <div key={i} className="card amber project-todo-card">
               <div className="row"><Tag tone="amber">等候外部服务</Tag><b>{t.displayCode}</b></div>
               <div className="muted small project-card-detail">{t.reason}</div>
-              <a className="btn primary" href={`#/e/${t.episodeId}/${t.stage || "story"}`}>{t.action} ›</a>
+              <div className="project-todo-action"><a className="btn primary" href={`#/e/${t.episodeId}/${t.stage || "story"}`}>{t.action} ›</a></div>
             </div>) : (
-            <div key={i} className={`card ${t.kind === "closure" ? "cyan" : "amber"}`}>
+            <div key={i} className={`card ${t.kind === "closure" ? "cyan" : "amber"} project-todo-card`}>
               <div className="row"><Tag tone={t.kind === "closure" ? "cyan" : "amber"}>{t.kind === "closure" ? "下一步" : "缺口"}</Tag><b>{t.title}</b></div>
               <div className="muted small project-card-detail">{t.kind === "closure" ? "可逐条查看出处，写进设定或只留台账。" : "只阻塞依赖它的段；其他段可以继续。"}</div>
-              <a className="btn primary" href={t.kind === "closure" ? `#/p/${id}/closure/${t.objectId}` : t.kind==="reconcile" ? `#/e/${t.episodeId}/assets?batch=${t.objectId}` : `#/e/${t.episodeId}/space`}>{t.action} ›</a>
+              <div className="project-todo-action"><a className="btn primary" href={t.kind === "closure" ? `#/p/${id}/closure/${t.objectId}` : t.kind==="reconcile" ? `#/e/${t.episodeId}/assets?batch=${t.objectId}` : `#/e/${t.episodeId}/space`}>{t.action} ›</a></div>
             </div>))}
-          {todos.length === 0 && <div className="card"><b>没有待办</b><div className="muted small" style={{ marginTop: 6 }}>可以新增一集，或查看已交付的集。</div></div>}
-        </div>
-        <div className="grid2">
+        </div>}
+        <div className="project-episodes">
           {episodes.map((e: any) => <EpisodeCard key={e.id} e={e} projectId={id} onKick={() => setKick({ episodeId: e.id })} reload={o.reload} />)}
-        </div>
-        <div className="row project-links">
-          {[["free", "自由对话"], ["library", "复用资产库"], ["knowledge", "知识库"], ["topics", "选题池"], ["baseline", "制作基准"]].map(([k, l]) => (
-            <a key={k} className="btn ghost" href={`#/p/${id}/${k}`}>{l}</a>))}
         </div>
         <ErrorLine error={act.error} />
       </div>
@@ -131,20 +136,24 @@ function EpisodeCard({ e, projectId, onKick, reload }: { e: any; projectId: stri
   return (
     <div className="epcard">
       <div className={"thumb"+(cover?"":" thumb-text")} style={{ backgroundImage: cover ? `url(${cover})` : undefined }}>{cover ? "" : <><b>{e.display_code}</b><span>{e.oneline || (e.kickoff_id ? "故事构思中" : "尚未开工")}</span></>}</div>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <Tag tone={e.tone}>{e.label}</Tag>
-        <div style={{ fontWeight: 700, margin: "6px 0 4px" }}>{e.display_code} · {e.title || "未命名"}</div>
-        <div className="muted small">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"} · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></div>
-        {editing && <div className="row" style={{ marginTop: 6 }}><textarea style={{ minHeight: 40, flex: 1 }} value={facts} onChange={(x) => setFacts(x.target.value)} placeholder="每行一条遗留事实" />
-          <button className="btn" onClick={() => act.run(async () => { await cmd("record_leftovers", { episode_id: e.id, facts: facts.split("\n").map((x: string) => x.trim()).filter(Boolean), expected_revision: e.revision }); setEditing(false); reload(); })}>保存遗留</button></div>}
-        <ErrorLine error={act.error} />
-        <div style={{ margin: "10px 0" }}><SegBar total={e.progressTotal ?? 13} done={e.progress} now={!e.filmCompleted && !!e.kickoff_id} steps={e.progressSteps} /></div>
-        <div className="row actions-end">
-          {!e.kickoff_id && <button className="btn primary" onClick={onKick}>开工</button>}
-          {delivered && <a className="btn" href={`#/e/${e.id}/delivery`}>交付页</a>}
-          {delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
-          {e.kickoff_id && !e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>继续</a>}
-          {e.kickoff_id && e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>查看成片</a>}
+      <div className="epcard-body">
+        <div className="epcard-head">
+          <Tag tone={e.tone}>{e.label}</Tag>
+          <div className="epcard-title" title={`${e.display_code} · ${e.title || "未命名"}`}>{e.display_code} · {e.title || "未命名"}</div>
+          <div className="muted small epcard-meta">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"} · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></div>
+          {editing && <div className="row" style={{ marginTop: 6 }}><textarea style={{ minHeight: 40, flex: 1 }} value={facts} onChange={(x) => setFacts(x.target.value)} placeholder="每行一条遗留事实" />
+            <button className="btn" onClick={() => act.run(async () => { await cmd("record_leftovers", { episode_id: e.id, facts: facts.split("\n").map((x: string) => x.trim()).filter(Boolean), expected_revision: e.revision }); setEditing(false); reload(); })}>保存遗留</button></div>}
+          <ErrorLine error={act.error} />
+        </div>
+        <div className="epcard-foot">
+          <div className="epcard-progress"><SegBar total={e.progressTotal ?? 13} done={e.progress} now={!e.filmCompleted && !!e.kickoff_id} steps={e.progressSteps} /></div>
+          <div className="row actions-end">
+            {!e.kickoff_id && <button className="btn primary" onClick={onKick}>开工</button>}
+            {delivered && <a className="btn" href={`#/e/${e.id}/delivery`}>交付页</a>}
+            {delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
+            {e.kickoff_id && !e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>继续</a>}
+            {e.kickoff_id && e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>查看成片</a>}
+          </div>
         </div>
       </div>
     </div>

@@ -164,7 +164,9 @@ def frame_sheets(video, directory, *, whole_movie=False):
         path = directory / f"frames-{start//16+1}.jpg"
         buffer = io.BytesIO()
         sheet.save(buffer, format="JPEG", quality=86)
-        write_atomic(path, buffer.getvalue())
+        from .finecutmedia import generating
+        with generating(path):
+            write_atomic(path, buffer.getvalue())
         paths.append(path)
     return info, times, paths
 

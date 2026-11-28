@@ -104,7 +104,7 @@ class KickoffChecks:
 
     def kickoff_check_run(self, source, basis, provider, model=None, effort=None, command_id=None):
         if provider=='claude':
-            slot=self.active_selection(dict(provider=provider))
+            slot=self.active_selection(dict(provider=provider), 'expert')
             provider,model,effort=slot['provider'],slot.get('model'),slot.get('effort')
         self.validate_selection(provider, model, effort)
         connection = self.run_connection(provider, model, effort)

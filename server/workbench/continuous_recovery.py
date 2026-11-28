@@ -2,6 +2,7 @@
 import json
 import re
 from datetime import datetime
+from . import productfacts
 from .db import connect, transaction, dumps, new_id
 from .errors import Conflict, row
 from .stressrepairs import adopted
@@ -118,6 +119,17 @@ class ContinuousRecovery:
                 return None
             raise Conflict('当前状态不能继续')
         cursor = json.loads(value['cursor'])
+        if hold := cursor.get('productHold'):
+            eid = value['episode_id']
+            stamp = productfacts.evidence_stamp(db, eid)
+            if stamp == hold['evidence']:
+                if auto is not None:
+                    return None
+                # The director released their own pause. The fact is still outstanding.
+                db.execute("UPDATE continuous_run SET state='waiting_external',pause_requested=0,reason=?,updated_at=? "
+                           "WHERE id=?", (hold['reason'], self.clock(), cid))
+                return cid
+            cursor.pop('productHold')
         if value['state']=='failed':
             newer = db.execute("SELECT 1 FROM continuous_run WHERE episode_id=? AND id<>? AND (created_at>? OR state IN ('running','paused','waiting_external')) LIMIT 1",
                                (value['episode_id'],cid,value['created_at'])).fetchone()
@@ -163,8 +175,12 @@ class ContinuousRecovery:
         if value['state']=='paused' and not cursor.get('pendingUserChange'):
             self._retire_stopped_prompt_repair(db,value,cursor)
         actual = self._continuous_user_stamp(db,value['episode_id'],cursor['ownedRuns'])
-        if actual!=cursor.get('userStamp',actual) or adopted(db,value['episode_id'])!=cursor['base']:
+        if actual!=cursor.get('userStamp',actual) or adopted(db,value['episode_id'])!=cursor['base'] or (hold and cursor.get('pendingUserChange')):
             self._continuous_reconcile(db,value['episode_id'],cursor)
+        if hold:
+            current = adopted(db, value['episode_id']).get('asset_design')
+            candidate = current if current and current != hold.get('adopted') else hold['versionId']
+            cursor['resumeProductDraft'] = cursor.get('userDrafts', {}).get('asset_design') or candidate
         cursor.update(userStamp=actual, base=adopted(db,value['episode_id']), retried={},
                       resumedAt=self.clock() if now is None else now,
                       # Claude 复查：重启恢复（auto=[]）不是“只认领部分受阻项”，不能把旧受阻条目全部挂起。
@@ -172,6 +188,12 @@ class ContinuousRecovery:
         cursor.pop('resumeAfterRestart',None)
         cursor.pop('pendingBlocks',None)
         if auto is None:
+            if cursor.get('queue') and db.execute(
+                """SELECT 1 FROM run r JOIN task t ON t.id=r.task_id
+                   WHERE r.id=? AND t.stage='plan' AND r.status='failed' AND r.reason='整稿校验失败'""",
+                (cursor['queue'][0],),
+            ).fetchone():
+                cursor['reassemblePlanRun'] = cursor['queue'][0]
             cursor['formatRound']=cursor.get('formatRound',0)+1
             cursor['wakeCounts']={}
             for image in cursor.get('images',{}).values():image['interruptionRetries']=0
@@ -468,6 +490,10 @@ class ContinuousRecovery:
                     continue
                 if r['state']=='waiting_external':
                     if cursor.get('blocks')!=snapshot['cursor'].get('blocks'):continue
+                    if cursor.get('productHold'):
+                        if self._claim_resume(db,r['id'],auto=[],now=now):
+                            ready.append(r['id'])
+                        continue
                     blocks=cursor.get('blocks',[])
                     if any(b.get('scope','').startswith('run:') for b in blocks) and self._blocked_run_succeeded(db,cursor):
                         if self._claim_resume(db,r['id'],auto=[],now=now):ready.append(r['id'])

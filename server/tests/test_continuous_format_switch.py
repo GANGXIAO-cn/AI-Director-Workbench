@@ -71,6 +71,41 @@ def test_checkpoint_claims_success_without_reconcile(tmp_path):
     assert wb._continuous_checkpoint(cid)['cursor']['queue']==[child]
 
 
+def test_resume_uses_director_branch_before_old_order(tmp_path):
+    env,eid,cid,rid=make_run(tmp_path);wb=env.wb
+    wb.execute_run(rid)
+    art=env.art(eid,'story')
+    base=art['versions'][-1]
+    selected=wb.save_manual(art['id'],None,dict(base['content'],title='导演版本'),'edit')['versionId']
+    stale=wb.create_task(eid,'story','继续旧稿',base_version_id=base['id'])
+    wb.execute_run(stale['runId'])
+    sibling=env.art(eid,'story')['versions'][-1]['id']
+    job=wb.create_task(eid,'story','旧稿返修',base_version_id=sibling)
+    fail(wb,job['runId'])
+    repair=dict(stage='story',baseVersionId=sibling,method='expert',reason='只改旧稿')
+    wb._continuous_cursor(cid,queue=[job['runId']],ownedRuns=[rid,stale['runId'],job['runId']],
+                          runId=job['runId'],nextRepair=repair)
+    claim(wb,cid)
+    wb._expert_repair_step(cid)
+    cursor=wb._continuous_record(cid)['cursor']
+    assert cursor['userDrafts']['story']==selected
+    assert not cursor['queue'] and not cursor['nextRepair']
+    wb._continuous_stage(cid,'story')
+    assert env.art(eid,'story')['adopted_version_id']==selected
+
+
+def test_replayed_expert_order_uses_existing_receipt_after_model_change(tmp_path):
+    env,eid,cid,rid=make_run(tmp_path);wb=env.wb
+    wb._continuous_execute(cid,rid)
+    art=env.art(eid,'story');base=art['versions'][-1]['id']
+    old=wb.create_task(eid,'story','只修改标题\n故事稿须同时填写 title 标题。',base_version_id=base,repair_decision='order',
+                       command_id=f'{cid}:ordered-repair:order')
+    wb._continuous_execute(cid,old['runId'])
+    wb.save_stage_executor(art['id'],'create','antigravity','changed-model')
+    job=wb._continuous_create(cid,'story','只修改标题',base=base,repair_decision='order')
+    assert job==old and not env.ag.calls
+
+
 @pytest.mark.parametrize('status',['queued','running'])
 def test_manual_inflight_waits_and_wakes(tmp_path,status):
     env,eid,cid,rid=make_run(tmp_path);wb=env.wb;fail(wb,rid)

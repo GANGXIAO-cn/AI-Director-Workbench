@@ -11,7 +11,7 @@ def test_kickoff_and_message_files_reach_only_their_target(tmp_path):
     kickoff_image = png_bytes(36,42,(9,1,2))
     message_image = png_bytes(40,32,(3,7,21))
     args = dict(episode_id=None,project_id=pid,display_code="E01",idea_text="末班车离站",source_type="idea",
-                executor_plan={"create":{"provider":"codex"},"review":{"provider":"claude"}},command_id="start")
+                executor_plan={},command_id="start")
     with pytest.raises(Rejected):
         wb.start_episode(**args,files=[("坏图.png",b"bad")])
     assert wb.project_overview(pid)["episodes"] == []
@@ -34,5 +34,5 @@ def test_kickoff_and_message_files_reach_only_their_target(tmp_path):
     _, other = env.new_episode(code="E02",project_id=pid)
     env.drain(wb.create_task(other,"story","写下一集")["runId"])
     assert not env.codex.calls[-1].images
-    with pytest.raises(Rejected,match="原图输入"):
+    with pytest.raises(Rejected,match="无法传入本次原图"):
         wb.create_task(eid,"story","测试不可读图执行器",executor={"create":{"provider":"antigravity"}})

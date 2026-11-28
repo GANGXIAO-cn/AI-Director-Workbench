@@ -14,7 +14,7 @@ WRITABLE = {
     "script": ("scenes", "notes"),
     "plan": ("shots", "segments", "notes", "rhythmTable"),
     "prompts": ("segments", "notes"),
-    "publish": ("title", "body", "tags", "suno_title", "suno_style", "suno_exclude", "music", "cues", "extraFields"),
+    "publish": ("title", "body", "tags", "suno_style", "suno_exclude", "music", "cues", "extraFields"),
 }
 WRITABLE.update({s: (*WRITABLE[s], "decisionNotes") for s in workflow.ORDER if "decisionNotes" not in WRITABLE[s]})
 WRITABLE.update({s: (*WRITABLE[s], "supplements") for s in supplements.STAGES})

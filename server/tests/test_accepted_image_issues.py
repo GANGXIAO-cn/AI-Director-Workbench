@@ -27,7 +27,7 @@ def test_H_T6d_accepted_conflict_survives_observation_review_and_delivery(tmp_pa
     wb.adopt(env.art(eid,'prompts')['id'],observed,case['prompts'],'adopt')
     env.review_segments(observed,['G01'])
     assert wb.prompt_review_status(observed)['G01']['ok']
-    for executor in (env.codex,env.claude):
+    for executor in wb.executors.values():
         for request in executor.calls:
             manifest=wb.run_manifest(request.run_id)['manifest']
             if request.purpose in ('cold_read','comparison') and manifest.get('targetVersionId')==observed:
@@ -47,7 +47,7 @@ def test_H_T6d_blocking_waiver_requires_referenced_accepted_issue(tmp_path):
     env=Env(tmp_path);wb=env.wb;case=env.full_episode(segments={'G01':[8000]},deliver=False)
     eid=case['eid'];vid=case['prompts'];image=case['img']['versionId']
     wb.save_step_config(eid,'prompts',keep='保持手部实际缺陷')
-    env.claude.script=[lambda req:review(req,'return',[dict(category='clarity',reason='左手形态缺陷')])]
+    env.role_executor(eid, "review", "prompts").script=[lambda req:review(req,'return',[dict(category='clarity',reason='左手形态缺陷')])]
     env.drain(wb.start_prompt_review(vid,'G01','comparison','review')['runId'])
     issue=wb.prompt_review_status(vid)['G01']['comparison']['issues'][0]
     with transaction(wb.db_path) as db:db.execute('UPDATE issue SET blocking=1 WHERE id=?',(issue['id'],))
@@ -59,7 +59,7 @@ def test_H_T6d_blocking_waiver_requires_referenced_accepted_issue(tmp_path):
     # Review scope changed with the accepted list: obtain a current review first.
     env.review_segments(vid,['G01'],cid='fresh')
     wb.save_step_config(eid,'prompts',keep='手部实际缺陷保持原样')
-    env.claude.script=[lambda req:review(req,'return',[dict(category='clarity',reason='左手形态缺陷')])]
+    env.role_executor(eid, "review", "prompts").script=[lambda req:review(req,'return',[dict(category='clarity',reason='左手形态缺陷')])]
     env.drain(wb.start_prompt_review(vid,'G01','comparison','fresh-issue')['runId'])
     issue=wb.prompt_review_status(vid)['G01']['comparison']['issues'][0]
     with transaction(wb.db_path) as db:db.execute('UPDATE issue SET blocking=1 WHERE id=?',(issue['id'],))

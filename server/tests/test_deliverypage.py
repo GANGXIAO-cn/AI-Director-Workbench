@@ -40,7 +40,8 @@ def test_pack_preserves_media_bytes_prompt_field_and_selected_roles(tmp_path):
     entry["refs"][0]["shots"] = ["S01"]
     pv,_ = env.save_adopt(eid,"prompts",content)
     env.review_segments(pv, ["G01"])
-    for call in env.claude.calls[-2:]:
+    checks = wb.prompt_review_status(pv)["G01"]
+    for call in (env.request(checks[k]["runId"]) for k in ("coldRead", "comparison")):
         assert [p.name for p in call.images] == ["01_图片1.jpg"]
         assert call.images[0].read_bytes() == photo.getvalue()
         assert "本次文本审查未审看视频或试听音频" in call.prompt
@@ -123,27 +124,25 @@ def test_cast_status_and_grid_positions_are_validated_before_writing(tmp_path):
     assert wb.cast_matrix(eid)["rows"][0]["cells"]["guard"]["assetVersionId"] is None
 
 
-def test_prompt_receipt_preserves_review_return_and_user_waiver(tmp_path):
+def test_trial_delivery_keeps_historical_prompt_opinion_and_optional_waiver(tmp_path):
     from workbench.executors.fake import review
-    from workbench.review_records import records
 
     env = Env(tmp_path)
     wb = env.wb
     case = env.full_episode(segments={"G01":[8000]}, deliver=False)
     version = case["prompts"]
     wb.save_step_config(case["eid"], "prompts", keep="场末保留停顿")
-    env.claude.script.append(lambda req: review(req, "return", [dict(category="clarity",reason="停顿略长")]))
+    env.role_executor(case["eid"], "review", "prompts").script.append(lambda req: review(req, "return", [dict(category="clarity",reason="停顿略长")]))
     rid = wb.start_prompt_review(version,"G01","comparison","with-issue")["runId"]
     env.drain(rid)
     status = wb.prompt_review_status(version)["G01"]
     assert not status["ok"]
-    with pytest.raises(Rejected,match="交付核验未通过"):
-        wb.deliver(case["eid"],"trial","not-adopted",["G01"])
+    trial = wb.deliver(case["eid"], "trial", "trial-with-opinion", ["G01"])
+    assert wb.verify_delivery(trial["deliveryId"])["ok"]
+    text = (Path(trial["path"])/"review.md").read_text()
+    assert "未执行提示词后的整体独审" in text
     issue, = status["comparison"]["issues"]
-    wb.waive_segment_issue(issue["id"],command_id="accept")
-    accepted = wb.deliver(case["eid"],"trial","accepted",["G01"])
-    text = (Path(accepted["path"])/"review.md").read_text()
-    entry, = records(text)
-    assert entry["verdict"] == "退回" and "工作台处置 用户放行" in text
-    assert entry["issues"].startswith("已接受：") and "导演按本版放行（未填备注）" in entry["issues"]
-    assert "对照 退回" in text and wb.verify_delivery(accepted["deliveryId"])["ok"]
+    assert issue["reason"] == "停顿略长" and not issue["waiver_reason"]
+    wb.waive_segment_issue(issue["id"], "导演保留场末停顿", command_id="accept")
+    saved, = wb.prompt_review_status(version)["G01"]["comparison"]["issues"]
+    assert saved["id"] == issue["id"] and saved["waiver_reason"] == "导演保留场末停顿"

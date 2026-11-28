@@ -10,6 +10,7 @@ from workbench.db import connect
 from workbench.executors import CodexExecutor
 from workbench.executors.base import ExecOutcome
 from workbench.service import Workbench
+from workbench.methodpack import frozen_methods
 
 
 class OncePerStage(CodexExecutor):
@@ -41,11 +42,11 @@ def main(directory):
         frozen = wb.run_manifest(run_id)
         manifest = frozen["manifest"]
         assert frozen["matches"] and manifest["episodeId"] == eid
+        for entry, source in frozen_methods(manifest):
+            if entry["role"] == "method":
+                assert source["sha256"] == entry["sha256"] and not source["path"].startswith("project/")
         for entry in wb.store.manifest_texts(manifest):
             assert entry["role"] in allowed and not entry.get("binary")
-            if entry["role"] == "method":
-                source = manifest["methodPack"]["files"][entry["name"]]
-                assert source["sha256"] == entry["sha256"] and not source["path"].startswith("project/")
             if entry["role"] == "bookmarks":
                 assert not json.loads(entry["text"])
         print(f"{stage} {run_id}", flush=True)

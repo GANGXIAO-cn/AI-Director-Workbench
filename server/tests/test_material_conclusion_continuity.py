@@ -12,7 +12,7 @@ def limited_fixture(tmp_path):
     env,case,cid,vid=finishing_fixture(tmp_path,True)
     wb=env.wb;image=case['img']['versionId'];eid=case['eid']
     content=wb._continuous_version(vid)
-    content['segments']['G01']['txt']=content['segments']['G01']['txt'].replace('【参考素材】','【参考素材】\n只参考身份；服装使用本场指定的蓝衣。')
+    content['segments']['G01']['txt'] += '\n只参考身份；服装使用本场指定的蓝衣。'
     vid=wb.save_manual(env.art(eid,'prompts')['id'],vid,content,'use-scope')['versionId'];wb._continuous_internal_version(cid,vid)
     env.codex.script=[reply([assessment(image,verdict='limited',minor=[dict(where='衣服',text='原图红衣仅用于身份，不承担蓝衣服装状态')],props={},fitness='身份参考可用，服装按场景')])]
     wb.assess_images(eid,[image],'limited-assessment',continuous_id=cid)
@@ -42,12 +42,17 @@ def test_independent_review_inherits_usage_but_unrelated_issue_not_waived(tmp_pa
     final=wb._continuous_shot_observations(cid,vid,{'G01'})
     final=wb.save_shot_observation(final,'G01',image,wb.asset_version(image)['sha256'],['S01','S02'],'历史用途观察',{},[],command_id='historical-clearance')['versionId']
     wb._continuous_internal_version(cid,final)
-    env.claude.script=[lambda req:review(req,'return',[dict(category='clarity',reason='参考图是红衣，需要换蓝衣参考')])]
-    job=wb.start_prompt_review(final,'G01','cold_read','review-use');env.drain(job['runId'])
-    manifest=wb.run_manifest(job['runId'])['manifest']
-    assert any(i['role']=='material_use_conclusions' for i in manifest['inputs'])
-    assert any(i['role']=='review_boundary' for i in manifest['inputs'])
-    issue=wb.prompt_review_status(final)['G01']['coldRead']['issues'][0]
+    cold = wb.start_prompt_review(final, 'G01', 'cold_read', 'cold-use')
+    env.drain(cold['runId'])
+    assert 'material_use_conclusions' not in {i['role'] for i in wb.run_manifest(cold['runId'])['manifest']['inputs']}
+    env.role_executor(eid, "review", "prompts").script=[lambda req:review(req,'return',[dict(category='clarity',reason='参考图是红衣，需要换蓝衣参考')])]
+    job = wb.start_prompt_review(final, 'G01', 'comparison', 'review-use')
+    env.drain(job['runId'])
+    entries = wb.store.manifest_texts(wb.run_manifest(job['runId'])['manifest'])
+    assert any(i['role']=='review_boundary' for i in entries)
+    inherited = next(i['text'] for i in entries if i['role']=='material_use_conclusions')
+    assert '原图红衣仅用于身份' in inherited
+    issue=wb.prompt_review_status(final)['G01']['comparison']['issues'][0]
     with transaction(wb.db_path) as db:db.execute('UPDATE issue SET blocking=1 WHERE id=?',(issue['id'],))
     with env.db() as db:use=usage_clearances(db,eid,'G01',wb._continuous_version(final)['segments']['G01'])[0]
     match={k:use[k] for k in ('assetVersionId','assessmentId','observationId','sourceIssue')}
@@ -55,8 +60,8 @@ def test_independent_review_inherits_usage_but_unrelated_issue_not_waived(tmp_pa
     with pytest.raises(Rejected):wb.waive_segment_issue(issue['id'],'错误证据','wrong-source',usage_issue=dict(match,sourceIssue='新发现身份错误'))
     with pytest.raises(Rejected):wb.waive_segment_issue(issue['id'],'无原句','wrong-quote',usage_issue=dict(match,quote='正文没有的话'))
     env.codex.script=[reply(dict(usageIssue=match,acceptedIssue=None,provisionalIssue=None,reason='正文明确限定身份，服装另行指定'))]
-    wb._accept_known_image_review_issues(cid,final,'G01','cold_read')
-    assert wb.prompt_review_status(final)['G01']['coldRead']['issues'][0]['waiver_reason']
+    wb._accept_known_image_review_issues(cid,final,'G01','comparison')
+    assert wb.prompt_review_status(final)['G01']['comparison']['issues'][0]['waiver_reason']
     with env.db() as db:assert db.execute('SELECT count(*) FROM accepted_image_issue WHERE asset_version_id=?',(image,)).fetchone()[0]==0
 
 
@@ -80,18 +85,20 @@ def test_note_receipt_ignores_observation_metadata_but_tracks_prose():
     assert note_proof(content,b)!=proof
 
 
-def test_repeated_wording_does_not_force_structural_rewrite(tmp_path,monkeypatch):
-    env,case,cid,vid=finishing_fixture(tmp_path);wb=env.wb;calls=[];rounds=[]
-    def status(*args):
-        rounds.append(1)
-        if len(rounds)==4:return {s:dict(ok=True) for s in ('G01','G02')}
-        return {'G01':dict(ok=False,coldRead=dict(issues=[dict(blocking=True,reason='措辞问题')]),comparison=dict(issues=[])), 'G02':dict(ok=True)}
-    monkeypatch.setattr(wb,'_continuous_review_passes',status)
-    monkeypatch.setattr(wb,'_continuous_json',lambda *a,**k:dict(kind='wording',reason='仅需措辞调整'))
-    monkeypatch.setattr(wb,'_continuous_prompt_revision',lambda *a,**k:calls.append('wording') or vid)
-    monkeypatch.setattr(wb,'_continuous_structure',lambda *a,**k:pytest.fail('不能因次数升级拆镜'))
-    assert wb._continuous_prompt_reviews(cid,vid)==vid
-    assert calls==['wording']*3
+def test_repeated_wording_does_not_force_structural_rewrite(tmp_path):
+    env, case, cid, vid = finishing_fixture(tmp_path, True)
+    wb, eid = env.wb, case['eid']
+    reviewer = env.role_executor(eid, 'review', 'prompts')
+    for n in range(3):
+        reviewer.script = [lambda req: review(req, 'return', [dict(reason='措辞可精简')])]
+        job = wb.start_prompt_review(vid, 'G01', 'cold_read', f'legacy-wording-{n}')
+        env.drain(job['runId'])
+        assert wb.prompt_review_status(vid)['G01']['coldRead']['issues'][0]['reason'] == '措辞可精简'
+    plan = env.art(eid, 'plan')['versions']
+    before = sum(len(ex.calls) for ex in wb.executors.values())
+    assert wb._continuous_prompt_checks(cid, vid) == vid
+    assert env.art(eid, 'plan')['versions'] == plan
+    assert sum(len(ex.calls) for ex in wb.executors.values()) == before
 
 
 def test_exact_accepted_issue_does_not_depend_on_model_copying_receipt_key(tmp_path):

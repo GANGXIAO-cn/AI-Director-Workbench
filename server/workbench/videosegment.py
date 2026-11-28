@@ -90,10 +90,16 @@ def episode_expert(data, delivery, role="expert", stage="package"):
         provider = slot.get("provider")
         workbench = _workbenches.get((data / "workbench.sqlite").resolve())
         if workbench is not None:
-            slot = workbench.active_selection(slot)
+            slot = workbench.active_selection(slot, role)
             provider = slot['provider']
             connection = workbench.run_connection(provider, slot.get('model'), slot.get('effort'))
             return workbench.executors[provider], {**slot, **connection}, connection, data / rel
+        if provider == "claude":
+            from .connections import retired_selection
+            providers = {"codex", "antigravity"}
+            providers.update("api:" + row[0] for row in db.execute("SELECT id FROM api_provider"))
+            slot = retired_selection(role, setting("executor-defaults", {}), providers)
+            provider = slot["provider"]
         if str(provider).startswith('api:'):
             from .executors.chat_api import ChatAPIExecutor
             from .local_credentials import LocalCredentials

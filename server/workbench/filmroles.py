@@ -15,7 +15,7 @@ def creation_role(db, task, purpose, run_id):
     if role:
         return role
     # Earlier comparison jobs recorded the author only in the candidate list.
-    if task["stage"] == "story" and purpose == "revise":
+    if run_id and task["stage"] == "story" and purpose == "revise":
         candidate = db.execute("SELECT side FROM story_candidate WHERE run_id=?", (run_id,)).fetchone()
         if candidate and candidate[0] == "B":
             return "review"

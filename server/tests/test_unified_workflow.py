@@ -114,7 +114,7 @@ def test_draft_preserves_adopted_outputs_but_adoption_marks_real_dependencies(tm
     assert env.art(eid, "script")["adopted_version_id"] == before["script"]
 
 
-def test_full_delivery_keeps_stage_sources_without_requiring_publish(tmp_path):
+def test_pre_publication_delivery_keeps_sources_and_formal_delivery_requires_publish(tmp_path):
     from helpers import Env
     env = Env(tmp_path)
     wb = env.wb
@@ -126,7 +126,10 @@ def test_full_delivery_keeps_stage_sources_without_requiring_publish(tmp_path):
     image = env.image(pid, eid)
     prompts, _ = env.save_adopt(eid, "prompts", env.prompts_for(plan, image["versionId"]))
     env.review_segments(prompts, ["G01"])
-    delivery = wb.deliver(eid, "full", "without-publish")
+    with pytest.raises(Rejected) as error:
+        wb.deliver(eid, "full", "formal")
+    assert [p["stage"] for p in error.value.detail] == ["publish"]
+    delivery = wb.deliver(eid, "full", "without-publish", pre_publication=True)
     from pathlib import Path
     root = Path(delivery["path"])
     manifest = json.loads((root / "episode.json").read_text())
@@ -224,7 +227,7 @@ def test_review_source_blocks_and_delivery_becomes_stale(tmp_path):
         with pytest.raises(Rejected, match="重新核验"):
             operation()
     wb.save_step_config(eid, "prompts", keep="场末保留停顿")
-    env.claude.script.append(lambda req:review(req, "return", [dict(category="source", reason="道具与原句冲突")]))
+    env.role_executor(eid, "review", "prompts").script.append(lambda req:review(req, "return", [dict(category="source", reason="道具与原句冲突")]))
     env.drain(wb.start_prompt_review(vid, "G01", "comparison", "source-review")["runId"])
     result = wb.prompt_review_status(vid)["G01"]["comparison"]
     assert result["state"] == "blocked"
@@ -258,8 +261,8 @@ def test_grouped_labels_and_joint_palette_change(tmp_path):
     case = env.full_episode(segments={"G01":[8000]})
     wb, eid, did = env.wb, case["eid"], case["delivery"]["deliveryId"]
     labels = dict(wb.episode_view(eid)["workflow"]["stages"])
-    assert labels["acting"] == "08 表演" and labels["plan"] == "09 镜头" and labels["prompts"] == "09 提示词"
-    assert "九阶段成果/09 镜头.json" in wb.delivery_view(did)["files"]
+    assert "acting" not in labels and labels["plan"] == "08 分镜" and labels["prompts"] == "09 提示词"
+    assert "九阶段成果/08 分镜.json" in wb.delivery_view(did)["files"]
     assert wb.verify_delivery(did)["ok"]
     cid = wb.add_palette("暮色", "蓝色侧光", ["#506070"])["id"]
     wb.set_episode_palettes(eid,"assets","custom",[cid],together=True)

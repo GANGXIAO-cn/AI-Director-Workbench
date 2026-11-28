@@ -1,8 +1,8 @@
 export const FILM_STAGES: [string, string][] = [
-  ["story", "01 故事方向"], ["characters", "02 角色"], ["world", "03 世界规则"],
-  ["treatment", "04 分场"], ["script", "05 剧本"], ["stress", "06 故事审查"],
-  ["asset_design", "07 素材"], ["plan", "08 分镜"],
-  ["prompts", "09 提示词"],
+  ["story", "01 故事方向"], ["characters", "02 角色设定"], ["world", "03 世界规则"],
+  ["treatment", "04 场次划分"], ["script", "05 剧本编写"], ["stress", "06 故事审查"],
+  ["asset_design", "07 素材生成"], ["plan", "08 分镜制作"],
+  ["prompts", "09 分段提示"],
 ];
 export const OPTIONAL_FILM_STAGES = new Set(["world", "stress"]);
 export const NEXT_FILM_STAGE: Record<string, string> = Object.fromEntries(FILM_STAGES.slice(0, -1).map(([key], i) => [key, FILM_STAGES[i + 1][0]]));

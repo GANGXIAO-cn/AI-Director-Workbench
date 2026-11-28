@@ -20,6 +20,7 @@ class ExecRequest:
     connection: dict = field(default_factory=dict)
     attempt: int = 1        # initial request or the single format retry
     independent_review: bool = False  # scoped review using the discussion reply format
+    product_query: Optional[dict] = None  # official lookup only
 
 
 @dataclass

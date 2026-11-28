@@ -33,11 +33,11 @@ def test_uploaded_revision_pins_and_run_readback(tmp_path):
     part, = inspect(run["runId"])
     assert part["sha256"]==sha256(first).hexdigest() and part["text"].encode()==first
     assert part["source"]["versionId"]==one and part["source"]["path"]=="SKILL.md"
-    assert "Knock twice." in env.codex.calls[0].prompt
+    assert "Knock twice." in env.request(run["runId"]).prompt
     version = env.art(pinned,"story")["versions"][-1]
     review = wb.submit_review(version["id"],"custom-skill-review")["runId"]
     env.drain(review)
-    assert not inspect(review) and "Knock twice." not in env.claude.calls[-1].prompt
+    assert not inspect(review) and "Knock twice." not in env.request(review).prompt
     wb.set_custom_methods(pid,"story",[two],[one],episode_id=pinned)
     later = wb.create_task(pinned,"story","再写一个版本")["runId"]
     assert inspect(later)[0]["text"].encode()==second and inspect(run["runId"])==[part]

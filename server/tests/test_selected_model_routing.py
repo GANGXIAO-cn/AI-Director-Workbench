@@ -175,3 +175,68 @@ def test_legacy_page_choices_inherit_the_last_recorded_change(tmp_path):
         assert saved_roles(db,eid)['create']['model'] == 'new'
         old_page = env.wb._stage_executors(db,eid,'script')
         assert old_page['create']['model'] == 'new'
+
+
+def test_closure_uses_kickoff_expert_and_next_retry_uses_updated_expert(tmp_path):
+    from workbench.executors.fake import quota_exhausted
+
+    env = Env(tmp_path)
+    plan = dict(create=dict(provider="codex", model="writer"),
+                review=dict(provider="codex", model="reviewer"),
+                expert=dict(provider="antigravity", model="expert-one", effort="low"))
+    case = env.full_episode(segments={"G01": [6000]}, plan=plan)
+    wb = env.wb
+    env.ag.script = [quota_exhausted]
+    closure = wb.start_closure(case["delivery"]["deliveryId"], "closure")
+    rid = closure["runId"]
+    before = wb.run_manifest(rid)["manifest"]
+    assert (before["provider"], env.request(rid).model, env.request(rid).effort) == ("antigravity", "expert-one", "low")
+    wb.save_episode_expert(case["eid"], "codex", "expert-two", "high")
+    retry = wb.retry_run(rid)["runId"]
+    env.drain(retry)
+    assert (wb.run_manifest(retry)["manifest"]["provider"], env.request(retry).model, env.request(retry).effort) == ("codex", "expert-two", "high")
+    assert wb.closure_view(closure["closureId"])["state"] == "open"
+    assert wb.run_manifest(rid)["manifest"] == before
+
+
+def test_retired_cli_uses_default_for_each_role_at_dispatch(tmp_path, monkeypatch):
+    from workbench.db import dumps
+    from workbench.executors.fake import FakeExecutor
+
+    env = Env(tmp_path)
+    wb = env.wb
+    env.ag.reads_images = True
+    project = env.full_episode(segments={"G01": [6000]})
+    eid = project["eid"]
+    api = "api:" + wb.save_provider("隔离专家", "http://localhost/v1", "local")["id"]
+    wb.executors[api] = FakeExecutor(api)
+    # Route to an API selection with no outbound request.
+    wb.executors[api].config = lambda: {"binding": "local"}
+    defaults = dict(create=dict(provider="antigravity", model="writer", effort="low"),
+                    review=dict(provider="codex", model="reviewer", effort="medium"),
+                    expert=dict(provider=api, model="expert", effort="high"))
+    wb.save_executor_defaults(defaults)
+    retired = {role: dict(provider="claude", model="old-model", effort="max") for role in defaults}
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE kickoff SET executor_plan=? WHERE episode_id=?", (dumps(retired), eid))
+    draft = wb.create_task(eid, "story", "按本集要求修故事")
+    env.drain(draft["runId"])
+    version = env.art(eid, "story")["versions"][-1]["id"]
+    review = wb.submit_review(version, "separate-review")
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE run SET provider='claude' WHERE id=?", (review["runId"],))
+    child, = wb.execute_run(review["runId"])
+    env.drain(child)
+    closure = wb.start_closure(project["delivery"]["deliveryId"], "from-old-episode")
+    for role, rid in (("create", draft["runId"]), ("review", child), ("expert", closure["runId"])):
+        expected = defaults[role]
+        req = env.request(rid)
+        assert req in wb.executors[expected["provider"]].calls
+        assert (req.model, req.effort) == (expected["model"], expected["effort"])
+    assert wb.closure_view(closure["closureId"])["state"] == "open"
+    assert not env.claude.calls
+    from workbench import videosegment
+    monkeypatch.delitem(videosegment._workbenches, wb.db_path.resolve(), raising=False)
+    for role, expected in defaults.items():
+        _, slot, _, _ = videosegment.episode_expert(wb.store.root, project["delivery"]["deliveryId"], role)
+        assert slot == expected

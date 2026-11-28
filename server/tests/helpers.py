@@ -25,6 +25,18 @@ class Env:
         while queue:
             queue += self.wb.execute_run(queue.pop(0))
 
+    def role_executor(self, eid, role, stage="story"):
+        with self.db() as db:
+            plan = self.wb._kickoff(db, eid)["executor_plan"]
+            plan.update(self.wb._stage_executors(db, eid, stage))
+        return self.wb.executors[plan[role]["provider"]]
+
+    def request(self, run_id):
+        calls = [req for executor in self.wb.executors.values()
+                 for req in getattr(executor, "calls", ()) if req.run_id == run_id]
+        assert calls, f"No request dispatched for {run_id}"
+        return calls[-1]
+
     def db(self):
         conn = sqlite3.connect(self.wb.db_path)
         conn.row_factory = sqlite3.Row
@@ -41,7 +53,7 @@ class Env:
         if config == "_template" and not project_id:
             wb.set_publish_settings(pid, PUBLISH)
         eid = wb.create_episode(pid, code)["episodeId"]
-        wb.start_episode(eid, "idea", plan or {"create": {"provider": "codex"}, "review": {"provider": "claude"}},
+        wb.start_episode(eid, "idea", plan or wb.executor_defaults(),
                          idea_text=idea, relation=relation, predecessor_ids=list(predecessors),spec_overrides=spec_overrides)
         return pid, eid
 
@@ -143,9 +155,17 @@ class Env:
         img = self.image(pid, eid)
         pv, _ = self.save_adopt(eid, "prompts", self.prompts_for(plan, img["versionId"]))
         self.review_segments(pv, list(segments))
+        cues = [dict(at="00:10.000", action="压低")]
+        if config == "puggy":
+            from workbench.delivery import fmt
+            start = 0
+            cues = []
+            for sid, durations in segments.items():
+                cues.append(dict(segment=sid, at=fmt(start), action="压低"))
+                start += sum(durations)
         self.save_adopt(eid, "publish", dict(title="First Night Shift", body="Afu takes his first night shift.",
                                              tags=["shiba"], suno_title="Night Shift", suno_style="lofi, quiet, 90 BPM",
-                                             suno_exclude="vocals", cues=[dict(at="00:10.000", action="压低")]))
+                                             suno_exclude="vocals", cues=cues))
         result = dict(pid=pid, eid=eid, plan=plan, img=img, prompts=pv)
         if deliver:
             result["delivery"] = self.wb.deliver(eid, "full", f"{eid}deliver")

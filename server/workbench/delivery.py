@@ -84,37 +84,53 @@ class DeliveryMixin:
     def publish_settings(self, project_id):
         return self._effective_publish_settings(project_id, self.get_setting(f"publish:{project_id}"))
 
-    def _effective_publish_settings(self, project_id, custom):
+    def _effective_publish_settings(self, project_id, custom, *, legacy=False):
         with connect(self.db_path) as db:
             project = row(db, "SELECT config_id,production FROM project WHERE id=?", project_id)
-        prod = {**load_config(project["config_id"]).get("production", {}), **json.loads(project["production"])}
+        profile = load_config(project["config_id"]).get("production", {})
+        prod = {**profile, **json.loads(project["production"])}
         default_format = prod.get("publishCopyFormat")
         if default_format is None and project["config_id"] == "puggy":
-            default_format = load_config("puggy")["production"].get("publishCopyFormat")
+            default_format = profile.get("publishCopyFormat")
         if custom is not None and not isinstance(custom, dict):
             raise Rejected("发布设置须为对象")
-        if prod.get("publishDefaults") is not None:
-            return publishing.settings({**prod["publishDefaults"], **(custom or {})})
-        if custom is not None:
-            merged = {"copy_format": default_format, **custom}
-            if merged["copy_format"] != "instrumental_v1" or "hook_emoji" in merged:
-                return publishing.settings(merged)
-        if prod.get("publishSettings") and prod.get("assetRoot"):
-            path = Path(prod["assetRoot"]) / prod["publishSettings"]
+        defaults = prod.get("publishDefaults")
+        # Existing PUGGY projects may have frozen the earlier 8–12 default in their project profile.
+        current_defaults = profile.get("publishDefaults", {})
+        if (current_defaults.get("tag_policy") and defaults and "tag_policy" not in defaults
+                and defaults.get("target_extra_tags") == 8 and defaults.get("max_extra_tags") == 12):
+            defaults = {**defaults, "tag_policy": current_defaults["tag_policy"], "max_extra_tags": current_defaults["max_extra_tags"]}
+
+        source = prod.get("publishSettings")
+        legacy_source = prod.get("legacyPublishSettings")
+        if legacy and legacy_source:
+            source = source or legacy_source
+        elif source == legacy_source:
+            source = None
+        if source and prod.get("assetRoot"):
+            path = Path(prod["assetRoot"]) / source
             if path.is_file():
-                original = json.loads(path.read_text())
-                if custom is None:
-                    return publishing.settings(dict(original, copy_format=default_format))
-                # Older project overrides can omit the required closing marker from the profile.
-                merged["hook_emoji"] = original.get("hook_emoji", "")
-        return publishing.settings(merged if custom is not None else None)
+                defaults = json.loads(path.read_text())
+        if defaults is None and custom is None:
+            return publishing.settings(None)
+        effective = {"copy_format": default_format, **(defaults or {}), **(custom or {})}
+        if effective.get("tag_policy") == "platform_v1":
+            old_target = effective.pop("target_extra_tags", None)
+            if current_defaults.get("tag_policy") and old_target == 8 and effective.get("max_extra_tags") == 12:
+                effective["max_extra_tags"] = current_defaults["max_extra_tags"]
+        return publishing.settings(effective)
+
+    def _import_publish_settings(self, project_id, data):
+        # A pre-change package identifies its layout by its separate Suno Title block.
+        legacy = re.search(rb"(?m)^#{2,3} Title[ \t]*\r?$", data) is not None
+        return self._effective_publish_settings(project_id, self.get_setting(f"publish:{project_id}"), legacy=legacy)
 
     def set_publish_settings(self, project_id, settings):
         effective = self._effective_publish_settings(project_id, settings)
         self.put_setting(f"publish:{project_id}", effective)
 
     def import_publish_pack(self, project_id, name, data, source="upload"):
-        cfg = self.publish_settings(project_id)
+        cfg = self._import_publish_settings(project_id, data)
         if cfg.get("copy_format") != "instrumental_v1":
             raise Rejected("项目未配置配乐发布包检查")
         diagnostic = None
@@ -173,23 +189,40 @@ class DeliveryMixin:
         if emoji and not body_text.endswith(" " + emoji):
             body_text = body_text.removesuffix(emoji).rstrip() + " " + emoji
         body = [body_text, *fixed_lines]
-        extra = [t for t in (content.get("tags") or []) if t not in cfg.get("fixed_tags", [])]
-        if len(extra) > cfg.get("max_extra_tags", 2):
-            raise Rejected(f"本集标签最多 {cfg.get('max_extra_tags', 2)} 个")
-        tags = [*cfg.get("fixed_tags", []), *extra]
+        fixed = cfg.get("fixed_tags", [])
+        tags = publishing.unique_tags([*fixed, *(content.get("tags") or [])])
+        by_platform = cfg.get("tag_policy") == "platform_v1"
+        if by_platform:
+            tags = publishing.youtube_keywords(tags)
+        elif len(tags) - len(publishing.unique_tags(fixed)) > cfg["max_extra_tags"]:
+            raise Rejected(f"本集标签最多 {cfg['max_extra_tags']} 个")
         for ch in cfg.get("forbidden_chars", []):
             if ch in title or any(ch in b for b in [*body, *tags]):
                 raise Rejected(f"发布文案含禁止字符 {ch}")
         if len(title) > cfg.get("title_max_chars", 100):
             raise Rejected("发布标题过长")
         bgm = any(s["nativeBgm"] for s in basis["segments"])
-        music = content.get("music") or ("enabled" if bgm else "backup")
+        music = content.get("music") or ("enabled" if bgm or content.get("suno_style") else "backup")
         hashtags = " ".join("#" + t for t in tags)
         fields = dict(title=title, body="\n".join(body), tags=hashtags, **publishing.field_values(content,cfg))
         strict = cfg.get("copy_format") == "instrumental_v1"
         if strict:
             fields["tags"] = ", ".join(tags)
         labels = dict(publishing.CORE, **{f["key"]:f["label"] for f in cfg["additional_fields"]})
+        if by_platform:
+            candidates = content.get("tags") or []
+            public_limit = cfg["max_extra_tags"]
+            facebook_source = fields.get("facebook_topics") or fields.get("public_topics", "")
+            destinations = (
+                ("public_topics", "YouTube 简介话题", fields.get("public_topics", ""), min(public_limit, 60)),
+                ("facebook_topics", "Facebook 公开话题", facebook_source, public_limit),
+                ("instagram_topics", "Instagram 公开话题", facebook_source, min(public_limit, 5)),
+            )
+            labels["tags"] = publishing.YOUTUBE_LABEL
+            for key, label, source, limit in destinations:
+                topics = publishing.public_topics(source, candidates, fixed, title, fields["body"], limit)
+                fields[key] = " ".join("#" + t for t in topics)
+                labels[key] = label
         copy_text = publishing.pack_markdown(fields, labels, cfg)
         problems = []
         try:
@@ -206,8 +239,16 @@ class DeliveryMixin:
         platforms = dict(youtube=dict(title=title, description=platform_description),
                          facebook=dict(title=title, description=platform_description),
                          instagram=dict(caption=checked["instagram_caption"] if checked else f"{title}\n{fields['body']}\n{hashtags}"))
+        if by_platform:
+            public_description = "\n\n".join(filter(None, [fields["body"], fields["public_topics"]]))
+            facebook_description = "\n\n".join(filter(None, [fields["body"], fields["facebook_topics"]]))
+            instagram_caption = "\n\n".join(filter(None, [title, fields["body"], fields["instagram_topics"]]))
+            platforms = dict(youtube=dict(title=title, description=public_description, tags=tags),
+                             facebook=dict(title=title, description=facebook_description),
+                             instagram=dict(caption=instagram_caption))
         if cfg.get("platform") == "tiktok_shop":
-            publishing.check_tiktok_copy(title, fields["body"], tags)
+            limit = cfg["max_extra_tags"] if cfg.get("tag_policy") == "tiktok_shop_v1" else None
+            publishing.check_tiktok_copy(title, fields["body"], tags, limit)
             platforms = dict(tiktok=dict(title=title, description=platform_description))
         english_title = title[len(prefix):] if title.startswith(prefix) else title
         if strict and (not re.search("[A-Za-z]", english_title) or re.search("[\u3400-\u9fff]", english_title)):
@@ -285,7 +326,8 @@ class DeliveryMixin:
                 return problems, None
             plan = self._adopted_content(db, episode_id, "plan")
             if self.adoption_gate(adopted['plan'],db).get('bindingPending'):
-                problems.append(dict(stage='plan',segment=None,file=None,problem='当前引用修订尚待专家局部验收'))
+                problems.append(dict(stage='plan',kind='binding_acceptance',planVersionId=adopted['plan'],
+                                     segment=None,file=None,problem='当前引用修订尚待专家局部验收'))
             story = self._adopted_content(db, episode_id, "story") or {}
             directions = finecut.directions(db, episode_id) if scope == "full" else None
             if scope == "full" and adopted["publish"]:
@@ -410,11 +452,16 @@ class DeliveryMixin:
                                  problem=f"商品入景覆盖 {placements['verified']}/{placements['minimum']}："
                                          + (reason or "对应镜头须绑定商品参考，并随该段交付")))
         frozen, choice_problems = imagechoices.check_scope(required, plan, scope, [s["id"] for s in segs], image_usage)
-        problems.extend(choice_problems)
+        for issue in choice_problems:
+            if issue.get('kind') == 'binding_drift':
+                issue['planVersionId'] = adopted['plan']
+            problems.append(issue)
         for d in grid_drifts:
             problems.append(dict(stage="assets", kind="grid_binding_drift",
                                  affectedSegments=[d["segment"]] if d.get("segment") else [],
                                  segment=d.get("segment"), file=d.get("name"),
+                                 planVersionId=adopted['plan'], versionId=d['versionId'], cell=d['cell'],
+                                 bindingRevision=d['revision'], previousAction=d['oldAction'],
                                  shotIds=[d["shotId"]], problem=d["reason"]))
         for rule in frozen:
             if rule["sha256"] in image_usage:

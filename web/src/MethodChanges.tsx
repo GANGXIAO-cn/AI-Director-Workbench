@@ -55,7 +55,7 @@ export function FrozenMethods({runId}:{runId:string}) {
   return <details onToggle={e=>setOpen(e.currentTarget.open)}><summary>查看本次冻结的方法原文</summary>
     {saved.error && <p className="error">{saved.error}</p>}
     {saved.data && <div className="method-changes"><p>{saved.data.ref ?? "历史记录未注明方法包版本"} · {saved.data.sections.length} 份方法文件</p>
-      {saved.data.sections.map(row=><details key={row.role+row.name}><summary>{row.name} · {row.role==="method"?"通用":"项目专属"}</summary>
+      {saved.data.sections.map(row=><details key={JSON.stringify([row.role, row.name, row.sha256])}><summary>{row.path?.endsWith("/"+row.name) ? row.path : row.name} · {row.role==="method"?"通用":"项目专属"}</summary>
         <p>{row.source?.path || row.path || "历史记录未注明源位置"} {row.source?.lines}</p>
         <p>输入文件 SHA-256 · <code>{row.sha256}</code></p>
         {row.source?.commit && <p>源提交 · <code>{row.source.commit}</code></p>}

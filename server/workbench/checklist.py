@@ -5,6 +5,7 @@ from . import imagechoices, stages, timeline, workflow
 from .db import connect
 from .enhancements import entries
 from .errors import Rejected
+from .methodpack import frozen_methods
 from .specs import validate_spec
 from .storage import file_sha256
 
@@ -31,14 +32,10 @@ def version_methods(wb, db, version):
         manifest,digest = wb.store.load_manifest(run["manifest_relpath"])
         if digest != run["input_hash"]:
             raise Rejected("稿件来源的输入清单指纹不符")
-        files = manifest.get("methodPack",{}).get("files",{})
-        for entry in manifest["inputs"]:
-            source = files.get(entry["name"],{})
+        for entry, source in frozen_methods(manifest):
             codes = (source.get("source") or {}).get("enhancementIds",[])
-            if not codes or entry["role"]!="method":
+            if not codes or entry["role"] != "method":
                 continue
-            if source.get("sha256") != entry["sha256"]:
-                raise Rejected("增强方法来源与本版输入指纹不符")
             result[entry["sha256"],entry["name"]] = dict(name=entry["name"],methodSource=source,
                                       text=wb.store.read_blob(entry["sha256"]).decode("utf-8"))
     return list(result.values())

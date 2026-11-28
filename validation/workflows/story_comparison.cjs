@@ -39,7 +39,9 @@ async function main() {
     const paired=await story();
     const slots=paired.comparisons;
     assert.equal(slots.length,2);
-    assert.deepEqual(slots.map(s=>[s.provider,s.requested_model,s.requested_effort]),[["claude","fixture-author","low"],["codex","fixture-reviewer","high"]]);
+    const plan=(await query("episode_view",{episode_id:eid})).kickoff.executor_plan;
+    assert.deepEqual(slots.map(s=>[s.provider,s.requested_model,s.requested_effort]),
+      [plan.create,plan.review].map(s=>[s.provider,s.model,s.effort]));
     assert.ok(slots.every(s=>paired.versions.find(v=>v.id===s.version_id)?.base_id===source));
     const manifests=await Promise.all(slots.map(s=>query("run_manifest",{run_id:s.run_id}).then(x=>x.manifest)));
     assert.deepEqual(manifests[0].inputs,manifests[1].inputs);
@@ -71,8 +73,9 @@ async function main() {
     assert.equal(await settings.locator(".model-trigger").getAttribute("aria-expanded"),"false");
     await settings.locator(".model-trigger").click();
     const creator=settings.getByLabel("创作执行器");
-    assert.equal(await creator.inputValue(),"codex");
-    const chosen="claude";
+    const current=await creator.inputValue();
+    const chosen=[plan.create.provider,plan.review.provider].find(p=>p!==current);
+    assert.ok(chosen);
     const [save]=await Promise.all([page.waitForResponse(r=>r.url().endsWith("/cmd/save_stage_executor")),creator.selectOption(chosen)]);
     assert.equal(save.status(),200,await save.text());
     await page.reload();

@@ -68,6 +68,8 @@ def test_tiktok_publish_output_has_independent_caption_and_internal_posting_note
     assert '发布操作' not in pack['platforms']['tiktok']['description']
     assert '开启商业内容' not in pack['platforms']['tiktok']['description']
     assert pack['fields']['posting_notes'] == content['extraFields']['posting_notes']
+    with pytest.raises(Rejected, match='合计最多 5'):
+        env.wb._compose_publish_content({**content, 'body': '#bed #cats #comfort #pets'}, cfg, dict(segments=[]), False)
     for text in ['Shop at https://example.com', 'link in bio', 'puggyroom.com']:
         with pytest.raises(Rejected, match='站外'):
             env.wb._compose_publish_content({**content, 'body': text}, cfg, dict(segments=[]), False)
@@ -85,6 +87,22 @@ def test_project_rendering_policy_is_scoped_to_delivery_owner(tmp_path):
     assert marketing['includeBrandOutro'] is False
     assert '不带品牌片尾' in marketing['instructions']
     assert bundledfinecut.episode_editing_policy(env.wb.store.root, 'series')['includeBrandOutro'] is True
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg')
+def test_legacy_candidate_assembly_keeps_canvas_and_fractional_last_frame(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(bundledfinecut.SKILL / 'finecut'))
+    from assemble import assemble
+
+    source = tmp_path/'source.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=104x180:rate=24',
+                    '-frames:v', '7', '-c:v', 'libx264', str(source)], check=True)
+    output = tmp_path/'rough.mp4'
+    meta = assemble([str(source)], str(output), preserve_source_frame=True)
+    streams = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,nb_frames', '-of', 'json', str(output)]))
+    assert streams['streams'][0] == dict(width=104, height=180, nb_frames='9')
+    assert meta['segments'][0]['rough_t1'] == .3
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg')

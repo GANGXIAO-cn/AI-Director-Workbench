@@ -30,6 +30,24 @@ def test_new_run_reuses_boards_even_when_reference_order_changes(tmp_path):
     assert all(len(s['refs']) == 1 for s in promptdraft.draft(wb, eid, bindings_only=True)['segments'].values())
 
 
+def test_resuming_board_keeps_expert_cell_release(tmp_path):
+    env, case, old, plan_id, grids = fixture(tmp_path)
+    wb, eid = env.wb, case['eid']
+    image = grids['G01']['versionId']
+    before = wb.grid_bindings(eid, image)
+    cell = before[3]
+    wb._set_grid_cell(eid, image, cell['cell'], cell['revision'], None, None, None, 'release-cell',
+                      expert_run=old, checked_plan=plan_id, decision='本格的用途已取消',
+                      required_use=wb._continuous_image_rule(eid, image))
+    wb._continuous_update(old, state='done')
+    count = env.images.sent
+    wb._grid_artwork(run_record(env, eid), eid, plan_id)
+    after = wb.grid_bindings(eid, image)
+    assert after[3]['shot_id'] is None and after[3]['revision'] == cell['revision'] + 1
+    assert after[:3] + after[4:] == before[:3] + before[4:]
+    assert env.images.sent == count
+
+
 def test_legacy_duplicate_boards_are_reconciled_before_prompt_drafting(tmp_path):
     env, case, old, plan_id, grids = fixture(tmp_path)
     wb, eid = env.wb, case['eid']
@@ -70,7 +88,9 @@ def test_releasing_old_grid_keeps_director_scope(tmp_path):
     rule = wb._continuous_image_rule(eid, old)
     assert rule['targetSegments'] == ['G02']
     assert rule['selectedBy'] == 'user'
-    assert 'grid:G01' not in rule['autoBindings']
+    assert rule['autoBindings']['grid:G01']['inactive']
+    wb._continuous_update(cid, state='done')
+    assert 'G01' not in gridcontinuity.restore(wb, run_record(env,eid), eid)
     assert wb.asset_bytes(old)
 
 

@@ -149,7 +149,12 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
             context["支持专家重排"] = True
             if status["cut"].get("state") == "已出片":
                 edit = self.store.root/"video-production"/d["id"]/"finecut/精剪过程/edit.json"
-                if edit.is_file():
+                from .finecutmedia import recipe
+                frozen = recipe(edit.parent)
+                if frozen:
+                    context["当前采用剪点"] = frozen["edit"]["clips"]
+                    context["实际成片时间线"] = frozen["timeline"]["clips"]
+                elif edit.is_file():
                     context["当前采用剪点"] = json.loads(edit.read_bytes()).get("clips", [])
         context["交付版本"] = d["id"] if d else None
         context["故事梗概"] = content("story").get("synopsis","")
@@ -160,7 +165,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
         context["采用分镜"] = [{k:s[k] for k in ("id","segment","action","cut") if k in s}
                               for s in content("plan").get("shots",[])]
         publication = content("publish")
-        context["发布与配乐要求"] = {k:publication[k] for k in ("title","body","suno_title","suno_style","suno_exclude","cues") if k in publication}
+        context["发布与配乐要求"] = {k:publication[k] for k in ("title","body","tags","suno_style","suno_exclude","cues") if k in publication}
         context["导演决定"] = [dict(r) for r in db.execute("SELECT code,text,scope_kind,scope_value FROM director_decision "
                                                          "WHERE episode_id=? AND state='active' ORDER BY code",(eid,))]
         messages = self._episode_messages(db,eid,limit=24)["messages"]
@@ -176,14 +181,17 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
     def _film_chat_inputs(self, db, eid, stage, delivery_id):
         context = self._film_context(db,eid,stage,delivery_id)
         from . import filmroles
-        expert = self.active_selection(filmroles.selections(db, eid, stage)["expert"])
+        expert = self.active_selection(filmroles.selections(db, eid, stage)["expert"], "expert")
         header = dict(episodeId=eid,stage=stage,stageBasis=dict(label="本集"+context["阶段"]+"制作依据",deliveryId=context["交付版本"]),
                       creator=expert)
         return header,[dict(role="film_context",name="本次提问时的实际制作记录",text=dumps(context))]
 
     def send_free_chat(self, project_id, text, provider, thread_id=None, previous=None, methods=(), images=(),
                        canvas=None, canvas_revision=None, command_id=None, baseline=None, episode_id=None, stage=None, source_version=None, delivery_id=None, finecut_mode=None, model=None, effort=None):
-        if provider=='claude':provider=self.active_selection(dict(provider=provider))['provider']
+        if provider == 'claude':
+            role = 'expert' if stage in ('package', 'finecut') else 'create'
+            slot = self.active_selection(dict(provider=provider), role)
+            provider, model, effort = slot['provider'], slot.get('model'), slot.get('effort')
         if not isinstance(text,str) or not text.strip():
             raise Rejected("请输入对话内容")
         if not isinstance(provider,str) or provider not in self.executors:
@@ -409,15 +417,17 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 choice = manifest.get("executorConnection", manifest.get("creator", {}))
                 provider = manifest["provider"]
                 with transaction(self.db_path) as db:
+                    role = "expert" if manifest.get("stage") in ("package", "finecut") else "create"
                     if manifest.get("episodeId"):
-                        role = "expert" if manifest.get("stage") in ("package", "finecut") else "create"
                         slot = saved_roles(db, manifest["episodeId"]).get(role)
                     elif not any(e["role"] == "baseline" for e in manifest["inputs"]):
                         slot = self.get_setting(f"chat-selection:{manifest['projectId']}:{purpose}")
                     else:
                         slot = None
+                    if not slot and provider == "claude":
+                        slot = {"provider": provider}
                     if slot:
-                        slot = self.active_selection(slot)
+                        slot = self.active_selection(slot, role)
                         provider = slot["provider"]
                         choice = self.run_connection(provider, slot.get("model"), slot.get("effort"))
                     if not db.execute("UPDATE free_turn SET provider=? WHERE id=? AND attempt=? AND status='running'",

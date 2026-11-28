@@ -43,7 +43,7 @@ if __name__ == "__main__":
         from test_kickoff_checks import setup_case, report
         setup_case(env)
         env.codex.script = [report]
-        env.claude.script = [report]
+        env.ag.script = [report]
     elif os.environ.get("ADW_TEST_TOPIC_RESEARCH"):
         from topic_research_fixture import prepare
         prepare(env)
@@ -199,10 +199,10 @@ if __name__ == "__main__":
         env.wb.deliver(eid,"full",eid+"-delivery-page")
     elif os.environ.get("ADW_TEST_STORY_COMPARE"):
         from workbench.executors.fake import draft
-        plan = {"create":{"provider":"claude","model":"fixture-author","effort":"low"},
+        plan = {"create":{"provider":"antigravity","model":"fixture-author","effort":"low"},
                 "review":{"provider":"codex","model":"fixture-reviewer","effort":"high"}}
         seed = env.full_episode(segments={"G01":[8000]},plan=plan)
-        env.claude.script = [lambda req: draft(req,synopsis="阿福循着湿脚印找回门后的雨伞。故事结束。",handoff="近景看湿脚印。")]
+        env.ag.script = [lambda req: draft(req,synopsis="阿福循着湿脚印找回门后的雨伞。故事结束。",handoff="近景看湿脚印。")]
         env.codex.script = [lambda req: draft(req,synopsis="阿福推开门，雨伞滑到他的脚边。故事结束。",handoff="用门缝的光交代伞的位置。")]
     elif os.environ.get("ADW_TEST_PUBLISH_HANDOFF"):
         seed=env.full_episode(segments={"G01":[8000],"G02":[7000]})
@@ -234,7 +234,7 @@ if __name__ == "__main__":
         pid = sample["pid"]
         _, older = env.new_episode(project_id=pid, code="E02")
         env.drain(env.wb.create_task(older, "story", "另一集专属的夜班记录")["runId"])
-        _, eid = env.new_episode(project_id=pid, code="E03", plan={"create":{"provider":"claude"},"review":{"provider":"codex"}})
+        _, eid = env.new_episode(project_id=pid, code="E03", plan={"create":{"provider":"antigravity"},"review":{"provider":"codex"}})
         first = env.adopt_story(eid)
         env.drain(env.wb.create_task(eid, "script", "将抽屉关上的动作放在第二场")["runId"])
         env.drain(env.wb.create_task(eid, "story", "改写本集开场动作")["runId"])

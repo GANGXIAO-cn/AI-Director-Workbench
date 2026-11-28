@@ -579,7 +579,7 @@ class VideoQueue:
                         db.execute('UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?',
                                    (delivery, job['segment'], job['round']))
                 finecut_dir = self.root / delivery / 'finecut'
-                if mediarequests.pending_media(finecut_dir):
+                if filmedit.status(finecut_dir).get('state') == '修改受阻' or mediarequests.pending_media(finecut_dir):
                     filmedit.authorize_recovery(finecut_dir)
             db.execute(
                 "INSERT INTO episode_control(delivery,paused,ended) VALUES(?,?,0) "

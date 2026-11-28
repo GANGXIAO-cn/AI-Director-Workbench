@@ -28,7 +28,7 @@ async function main() {
     const bound = await cmd("add_topic",{project_id:pid,code:"USED",premise:"已开工候选"});
     const incoming = await cmd("add_topic",{project_id:pid,code:"OPEN",premise:"站台末班车"});
     await cmd("start_episode",{episode_id:null,project_id:pid,display_code:"E02",topic_id:bound.topicId,source_type:"topic",
-      executor_plan:{create:{provider:"claude"},review:{provider:"codex"}}});
+      executor_plan:{}});
     const before = await episodes();
     const errors = [];
     page.on("pageerror",err=>errors.push(err.message));

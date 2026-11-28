@@ -1,9 +1,13 @@
 """Versioned, read-only method packs and project configs."""
+from collections import Counter
 from difflib import unified_diff
 import hashlib
 import json
 import re
 from pathlib import Path
+
+from .errors import Rejected
+from .story_skill import historical_method
 
 REPO = Path(__file__).resolve().parents[2]
 METHODS = REPO / "methods"
@@ -103,6 +107,43 @@ def method_entries(pack, stage, profile=None):
             items.append(dict(role="method" if key in pack["files"] else "project_method",
                               name=Path(entry["path"]).name, text=section_text(pack,key,profile), methodSource=entry))
     return items
+
+
+def frozen_method_pack(pack_id, entries):
+    methods = [entry for entry in entries if "methodSource" in entry]
+    names = Counter(entry["name"] for entry in methods)
+    files = {}
+    for entry in methods:
+        name, source = entry["name"], entry["methodSource"]
+        key = name
+        if names[name] > 1:
+            digest = hashlib.sha256(entry["text"].encode("utf-8")).hexdigest()
+            key = f"{entry['role']}/{digest}/{name}"
+        files[key] = source
+    return dict(id=pack_id, files=files)
+
+
+def frozen_methods(manifest):
+    """Yield recorded inputs and their own provenance, without reading today's pack."""
+    files = (manifest.get("methodPack") or {}).get("files", {})
+    inputs = manifest["inputs"]
+    last_named = {item["name"]: item for item in inputs if item["role"] in ("method", "project_method")}
+    for entry in inputs:
+        if entry["role"] not in ("method", "project_method"):
+            legacy = historical_method(entry, manifest)
+            if legacy:
+                yield entry, legacy
+            continue
+        name, digest = entry["name"], entry["sha256"]
+        key = f"{entry['role']}/{digest}/{name}"
+        source = files.get(key, files.get(name, {}))
+        # Old receipts stored the last same-named source only. Do not attribute
+        # it to an earlier body, even if both roles happened to use identical text.
+        if key not in files and last_named[name] is not entry and source.get("sha256") == last_named[name]["sha256"]:
+            source = {}
+        if source.get("sha256", digest) != digest:
+            raise Rejected("方法来源与实际输入指纹不一致：" + name)
+        yield entry, source
 
 
 def dedupe_method_entries(entries: list[dict]) -> list[dict]:

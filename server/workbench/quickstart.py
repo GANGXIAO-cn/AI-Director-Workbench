@@ -67,7 +67,7 @@ class QuickStartMixin:
         _,pictures=prepare(files,images_only=True)
         frozen=[dict(name=name,sha256=self.store.put_blob(raw)) for name,raw in files]
         plan=selected.get('executor_plan',selected.get('executorPlan',self.executor_defaults()))
-        plan={**self.executor_defaults(),**plan}
+        plan=self.active_role_plan({**self.executor_defaults(),**plan})
         for role in ('create','review','expert'):
             slot=plan.get(role,{})
             if not slot.get('provider'): raise Rejected('缺少开工默认项：executor_plan.'+role)
@@ -133,7 +133,7 @@ class QuickStartMixin:
                 plan[role] = current
         with connect(self.db_path) as db:
             plan.update(saved_roles(db, episode_id))
-        return plan
+        return self.active_role_plan(plan)
 
     def _continuous_kickoff(self,cid):
         value=self._continuous_record(cid);cursor=value['cursor'];args=cursor['startArgs'];source=self._kickoff_source(args)

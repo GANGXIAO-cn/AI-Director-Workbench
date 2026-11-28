@@ -34,7 +34,7 @@ def test_01_puggy_import_kickoff(env):
     imp = wb.import_file(pid, "N07_洗车店.md", "MILO 给车洗澡。".encode(), "story_source", n07)["importId"]
     preview = wb.kickoff_preview(n07, "continue", [n06])      # N07 开工页先出现
     assert preview["episode"]["display_code"] == "N07" and preview["carriedFacts"] == ["厨房门上了锁"]
-    wb.start_episode(n07, "import", {"create": {"provider": "codex"}, "review": {"provider": "claude"}},
+    wb.start_episode(n07, "import", {},
                      source_import_id=imp, relation="continue", predecessor_ids=[n06])
     t = wb.create_task(n07, "story", "写故事")
     env.drain(t["runId"])
@@ -49,7 +49,7 @@ def test_02_script_import_is_story_source(env):
     pid = wb.create_project("_template", "雨巷")["projectId"]
     ep = wb.create_episode(pid, "E01")["episodeId"]
     imp = wb.import_file(pid, "雨巷.md", "场01 雨巷，阿岚撑伞。".encode(), "script_source", ep)["importId"]
-    wb.start_episode(ep, "import", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, source_import_id=imp)
+    wb.start_episode(ep, "import", {}, source_import_id=imp)
     assert wb.read_import(imp)["parsed_text"] == "场01 雨巷，阿岚撑伞。"
     t = wb.create_task(ep, "story", "整理故事")
     env.drain(t["runId"])
@@ -99,7 +99,6 @@ def test_04_reference_film_to_script(env):
     wb.save_pack(pack["packId"])
     with env.db() as db:                                                       # 只保存参考包时无故事任务
         assert db.execute("SELECT count(*) FROM task").fetchone()[0] == 0
-    env.claude.script = [lambda r: review(r, "return", [dict(anchor="第3段", reason="阿岚认出她缺少可见依据")])]
     t = wb.adapt_from_pack(eid, pack["packId"], "保留揭示顺序，把徽记换成船票", "adapt")
     env.drain(t["runId"])
     _, text = manifest_text(wb, t["runId"])
@@ -107,6 +106,7 @@ def test_04_reference_film_to_script(env):
     story = env.art(eid, "story")
     r1 = story["versions"][0]["id"]
     rv = wb.submit_review(r1, "rv1")
+    env.role_executor(eid, "review").script = [lambda req: review(req, "return", [dict(anchor="第3段", reason="阿岚认出她缺少可见依据")])]
     env.drain(rv["runId"])
     _, rtext = manifest_text(wb, rv["runId"])
     assert "节拍 B03" in rtext                                                 # 独审读取固定版本的参考包
@@ -206,7 +206,8 @@ def test_story_review_uses_manuscript_ancestry_and_updates_topic_when_structure_
     pid = wb.create_project("_template","待审稿状态核对")["projectId"]
     topic = wb.add_topic(pid,"B07","两张交接单")["topicId"]
     eid = wb.create_episode(pid,"E01")["episodeId"]
-    wb.start_episode(eid,"topic",{"create":{"provider":"codex"},"review":{"provider":"claude"}},topic_id=topic)
+    reviewer = {"provider": "antigravity", "model": "ancestry-reviewer"}
+    wb.start_episode(eid,"topic",dict(wb.executor_defaults(),review=reviewer),topic_id=topic)
     task = wb.create_task(eid,"story","写故事")
     env.drain(task["runId"])
     base = env.art(eid,"story")["versions"][0]["id"]
@@ -218,7 +219,8 @@ def test_story_review_uses_manuscript_ancestry_and_updates_topic_when_structure_
     assert len(gate["formatErrors"]) == 4 and not gate["adoptable"]
     queued = wb.submit_review(manual,"review-invalid")
     assert queued["taskId"] == task["taskId"]
-    assert wb.run_manifest(queued["runId"])["manifest"]["provider"] == "claude"
+    manifest = wb.run_manifest(queued["runId"])["manifest"]
+    assert (manifest["provider"], manifest["requestedModel"]) == (reviewer["provider"], reviewer["model"])
     def status():
         return next(t for t in wb.topics(pid) if t["id"] == topic)["status"]
     assert status() == "开发中"
@@ -362,7 +364,7 @@ def test_10_leave_after_delivery(env):
     assert wb.project_todos(r["pid"]) == []                                   # 未启动整理时没有沉淀待办
     e2 = wb.create_episode(r["pid"], "E02")["episodeId"]
     assert wb.kickoff_preview(e2)["canContinue"]
-    wb.start_episode(e2, "idea", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, idea_text="第二夜")
+    wb.start_episode(e2, "idea", {}, idea_text="第二夜")
 
 
 # 11 ---------------------------------------------------------------------------------------------
@@ -376,7 +378,7 @@ def test_11_continue_then_independent_then_continue(env):
     c = wb.kickoff_preview(e2, "continue", [e1])
     assert a["carriedFacts"] == c["carriedFacts"] == ["鹦鹉学会了收银提示音"] and b["carriedFacts"] == []
     assert a["settings"] == b["settings"] == c["settings"]                    # 项目设定始终显示
-    wb.start_episode(e2, "idea", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, idea_text="第二夜",
+    wb.start_episode(e2, "idea", {}, idea_text="第二夜",
                      relation="continue", predecessor_ids=[e1])
     _, text = manifest_text(wb, wb.create_task(e2, "story", "写")["runId"])
     assert "鹦鹉学会了收银提示音" in text
@@ -391,10 +393,10 @@ def test_12_second_episode_required_violation(env):
     keys = wb.confirm_closure(c["closureId"], "c")["settings"]
     e2 = wb.create_episode(r["pid"], "E02")["episodeId"]
     assert len(wb.kickoff_preview(e2)["settings"]) == 3                       # 第二集读取设定
-    wb.start_episode(e2, "idea", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, idea_text="第二夜")
+    wb.start_episode(e2, "idea", {}, idea_text="第二夜")
     t = wb.create_task(e2, "story", "写")
     env.drain(t["runId"])
-    env.claude.script = [lambda req: review(req, "return", [
+    env.role_executor(e2, "review").script = [lambda req: review(req, "return", [
         dict(category="setting", settingId=keys[0], anchor="第2段", reason="阿福发现收银异常却随手走开"),
         dict(category="clarity", anchor="结尾", reason="结尾笑点有分歧")])]
     story = env.art(e2, "story")
@@ -415,7 +417,7 @@ def test_13_spec_and_setting_change_separately(env):
     wb = env.wb
     pid = wb.create_project("puggy")["projectId"]
     eid = wb.create_episode(pid, "N05")["episodeId"]
-    wb.start_episode(eid, "idea", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, idea_text="浣熊")
+    wb.start_episode(eid, "idea", {}, idea_text="浣熊")
     wb.update_preset(pid, dict(aspectRatio="16:9"), "preset")
     assert wb.episode_view(eid)["kickoff"]["spec"]["aspectRatio"] == "9:16"  # 本集画幅不变
     res = wb.propose_setting_change(pid, "milo-active", "MILO 主动、有真本领，偶尔失手", "required", "补充失手", "chg")
@@ -659,13 +661,13 @@ def test_23_two_pass_review_and_partial_recheck(env):
     r = env.full_episode(deliver=False)
     eid = r["eid"]
     pv = r["prompts"]
-    cold_run = env.claude.calls[-2] if env.claude.calls[-2].purpose == "cold_read" else None
-    cold = next(c for c in env.claude.calls if c.purpose == "cold_read")
+    checks = wb.prompt_review_status(pv)["G01"]
+    cold = env.request(checks["coldRead"]["runId"])
     m, text = manifest_text(wb, cold.run_id)
-    assert [e["role"] for e in m["inputs"]] == ["method", "method", "segment_txt", "reference_order", "image"]   # 冷读只见本段 TXT 与原图
-    assert [e["name"] for e in m["inputs"][:2]] == ["visual-continuity-audit.md", "cold_read.md"]
+    assert [e["role"] for e in m["inputs"]] == ["method", "segment_txt", "reference_order", "image", "review_boundary"]
+    assert m["inputs"][0]["name"] == "cold_read.md"
     assert "便利店夜" in text and "一只过分认真" not in text and len(cold.images) == 1
-    comp = next(c for c in env.claude.calls if c.purpose == "comparison")
+    comp = env.request(checks["comparison"]["runId"])
     cm, _ = manifest_text(wb, comp.run_id)
     assert any(e["role"] == "method" and e["name"] == "comparison.md" for e in cm["inputs"])
     assert {"cold_read_observations", "adopted_story", "project_settings", "plan_segment"} <= {e["role"] for e in cm["inputs"]}
@@ -688,14 +690,14 @@ def test_24_publish_pack_and_output(env):
     r = env.full_episode()
     pub = wb.compose_publish(r["eid"])
     f = pub["fields"]
-    assert set(f) == {"title", "body", "tags", "suno_title", "suno_style", "suno_exclude"}
+    assert set(f) == {"title", "body", "tags", "suno_style", "suno_exclude"}
     assert f["title"] == "NIGHT First Night Shift" and f["body"].splitlines() == ["Afu takes his first night shift.",
                                                                                  *PUBLISH["body_fixed_lines"]]
-    assert pub["music"] == "备用"                                             # 无 BGM 仍标备用
+    assert pub["music"] == "启用"                                             # 本集有独立后期配乐
     root = Path(r["delivery"]["path"])
     md = (root / "01_发布包.md").read_text()
     for value in f.values():
-        assert value in md                                                    # 六个字段与源文件相符
+        assert value in md                                                    # 各字段与源文件相符
     assert (root / "03_精剪交接.md").is_file() and (root / "episode.json").is_file()
     assert not (root / "补选区").exists() or all(p.suffix == ".png" for p in (root / "补选区").iterdir())
     assert "NIGHT First Night Shift" in (root / "00_图文对照.html").read_text()
@@ -785,18 +787,17 @@ def test_27_thread_readback(env):
 # 28 ---------------------------------------------------------------------------------------------
 def test_28_models_and_image_channel(env):
     wb = env.wb
-    with pytest.raises(Rejected, match="不支持强度"):
-        wb.validate_selection("antigravity", "gemini-3.8-flash-high", "high")    # 强度编码在型号里
-    assert wb.validate_selection("claude", "sonnet", "xhigh")["status"] == "pending"
+    selected = ("antigravity", "fixture-writer", "high")
+    assert wb.validate_selection(*selected)["status"] == "pending"
     pid, eid = env.new_episode()
     t = wb.create_task(eid, "story", "写")
-    wb.set_task_executor(t["taskId"], "create", "claude", "sonnet", "high")
+    wb.set_task_executor(t["taskId"], "create", *selected)
     msg = wb.post_message(t["taskId"], "改结尾", "m")
     m, _ = manifest_text(wb, msg["runId"])
-    assert (m["provider"], m["requestedModel"], m["requestedEffort"]) == ("claude", "sonnet", "high")
+    assert (m["provider"], m["requestedModel"], m["requestedEffort"]) == selected
     env.drain(msg["runId"])
     run = next(r for r in wb.task_records(episode_id=eid)[0]["runs"] if r["id"] == msg["runId"])
-    assert run["requested_model"] == "sonnet" and run["reported_model"] is None   # 服务报告值未报告则留空
+    assert run["requested_model"] == selected[1] and run["reported_model"] is None   # 服务报告值未报告则留空
     items = [dict(prompt="图", target=dict(name="x", category="state"))]
     b1 = wb.create_batch(eid, "fake-image", "generate", items, "64x64", budget_cents=10)
     env.wb.image_providers_map["fake-image-2"] = type(env.images)("fake-image-2", price_cents=None)
@@ -856,7 +857,7 @@ def test_31_knowledge_and_dedup(env):
     topics = wb.topics(r["pid"])
     assert topics[0]["similar"] and topics[0]["similar"][0]["episode"] == "E01"   # 看得到相似位置与差异
     e2 = wb.create_episode(r["pid"], "E02")["episodeId"]
-    wb.start_episode(e2, "topic", {"create": {"provider": "codex"}, "review": {"provider": "claude"}}, topic_id=t2)
+    wb.start_episode(e2, "topic", {}, topic_id=t2)
     t = wb.create_task(e2, "story", "按选题写")
     kid = res[0]["id"]
     wb.cite(t["taskId"], kid, "原例：三次失败机制，本集改成假提示音")

@@ -21,7 +21,7 @@ def test_projects_share_story_method_and_only_receive_their_own_materials(tmp_pa
             args = {"topic_id":wb.add_topic(pid, "T01", cue)["topicId"]}
         else:
             args = {"idea_text":cue}
-        wb.start_episode(eid, source, {"create":{"provider":"codex"}, "review":{"provider":"claude"}}, **args)
+        wb.start_episode(eid, source, {}, **args)
         task = wb.create_task(eid, "story", "写本集故事")
         env.drain(task["runId"])
         req = env.codex.calls[-1]

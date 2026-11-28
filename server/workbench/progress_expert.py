@@ -21,8 +21,7 @@ class ProgressExpert:
     def film_executors(self, episode_id, stage):
         from . import filmroles
         with connect(self.db_path) as db:
-            return {role: self.active_selection(slot) for role, slot in
-                    filmroles.selections(db, episode_id, stage).items()}
+            return self.active_role_plan(filmroles.selections(db, episode_id, stage))
 
     def save_film_executor(self, episode_id, stage, role, provider, model=None, effort=None, command_id=None):
         from . import filmroles
@@ -40,7 +39,7 @@ class ProgressExpert:
     def executor_defaults(self):
         saved = self.get_setting('executor-defaults', {})
         create = saved.get('create', dict(provider='codex', model=None, effort=None))
-        return {role:self.active_selection(slot) for role,slot in dict(create=create,
+        return {role:self.active_selection(slot, role) for role,slot in dict(create=create,
                     review=saved.get('review', dict(provider='codex', model=None, effort=None)),
                     expert=saved.get('expert', dict(create))).items()}
 
@@ -57,7 +56,7 @@ class ProgressExpert:
             rec = db.execute('SELECT executor_plan FROM kickoff WHERE episode_id=?', (episode_id,)).fetchone()
             from .filmroles import saved_roles
             plan = json.loads(rec[0]) if rec else saved_roles(db, episode_id)
-        return self.active_selection(plan.get('expert') or self.executor_defaults()['expert'])
+        return self.active_selection(plan.get('expert') or self.executor_defaults()['expert'], 'expert')
 
     def save_episode_expert(self, episode_id, provider, model=None, effort=None, command_id=None):
         self.validate_selection(provider, model, effort)

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { cmd } from "./api";
-import { ErrorLine, useAction } from "./ui";
+import { ErrorLine, Modal, useAction } from "./ui";
 import { NEXT_FILM_STAGE } from "./workflow";
 
 export function CooperationSelect({value, onChange, disabled}: {
@@ -18,8 +18,8 @@ export function EpisodeCooperation({eid, mode, reload}: {eid:string; mode:string
   })}/><ErrorLine error={act.error}/></div>;
 }
 
-export function OptionalStage({eid, stage, skippedReason, reload}: {
-  eid:string; stage:string; skippedReason:string; reload:()=>Promise<void>;
+export function OptionalStage({eid, stage, skippedReason, reload, compact=false}: {
+  eid:string; stage:string; skippedReason:string; reload:()=>Promise<void>; compact?:boolean;
 }) {
   const [editing,setEditing] = useState(false);
   const [reason,setReason] = useState("");
@@ -28,15 +28,35 @@ export function OptionalStage({eid, stage, skippedReason, reload}: {
     await cmd("set_optional_stage",{episode_id:eid,stage,skipped,reason,expected_reason:skippedReason});
     await reload(); setEditing(false); setReason("");
   });
-  if (skippedReason) return <section className="card"><p>本步已跳过 · {skippedReason}</p>
-    <button className="btn" disabled={act.busy} onClick={()=>save(false)}>恢复这一步</button>
-    {NEXT_FILM_STAGE[stage] && <a className="btn primary" href={`#/e/${eid}/${NEXT_FILM_STAGE[stage]}`}>继续下一阶段</a>}
-    <ErrorLine error={act.error}/></section>;
-  return <section className="card">{editing ? <form onSubmit={e=>{e.preventDefault();save(true);}}>
-    <label>跳过原因 <input value={reason} onChange={e=>setReason(e.target.value)} autoFocus placeholder="可不填"/></label>
-    <button className="btn" disabled={act.busy}>确认跳过</button>
-    <button type="button" className="btn ghost" disabled={act.busy} onClick={()=>{setEditing(false);setReason("");act.clear();}}>取消</button>
-  </form> : <button className="btn ghost" onClick={()=>setEditing(true)}>跳过这一步</button>}<ErrorLine error={act.error}/></section>;
+  if (skippedReason) {
+    if (compact) return null;
+    return <section className="card optional-stage-skipped"><div className="spread">
+      <div><strong>本步已跳过</strong><span className="muted small" style={{ marginLeft: 8 }}>{skippedReason}</span></div>
+      <div className="row">
+        <button className="btn" disabled={act.busy} onClick={()=>save(false)}>恢复这一步</button>
+        {NEXT_FILM_STAGE[stage] && <a className="btn primary" href={`#/e/${eid}/${NEXT_FILM_STAGE[stage]}`}>继续下一阶段</a>}
+      </div>
+    </div><ErrorLine error={act.error}/></section>;
+  }
+  if (!compact) return null;
+  return <>
+    <button className="btn ghost" onClick={()=>setEditing(true)}>跳过这一步</button>
+    {editing && <Modal onClose={()=>{if(!act.busy){setEditing(false);setReason("");act.clear();}}} width={460}>
+      <h2 style={{ marginTop: 0 }}>跳过这一步</h2>
+      <p className="muted small">跳过后可直接进入下一阶段，之后随时可以恢复。</p>
+      <form onSubmit={e=>{e.preventDefault();save(true);}}>
+        <div className="col" style={{ marginTop: 12 }}>
+          <label className="small muted">跳过原因（可不填）</label>
+          <input value={reason} onChange={e=>setReason(e.target.value)} autoFocus placeholder="例如：本集无需单独设定规则"/>
+        </div>
+        <ErrorLine error={act.error}/>
+        <div className="row actions-end" style={{ marginTop: 16 }}>
+          <button type="button" className="btn" disabled={act.busy} onClick={()=>{setEditing(false);setReason("");act.clear();}}>取消</button>
+          <button className="btn primary" disabled={act.busy}>确认跳过</button>
+        </div>
+      </form>
+    </Modal>}
+  </>;
 }
 
 type StageEdit = {id:string; revision:number;editState:"open"|"protected"|"editing"};

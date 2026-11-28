@@ -32,12 +32,15 @@ def prepare(work, request):
     if signature != [c["sha256"] for c in request["clips"]] or sha256(bgm) != request["bgmSha256"]:
         raise ValueError("实际素材和本集采用的版本不同")
     stamp = [signature, request["bgmSha256"]]
+    preserve_frame = request.get("preserveSourceFrame", False)
+    if preserve_frame:
+        stamp.append("preserveSourceFrame")
     receipt = work / "prepared.json"
     if receipt.exists() and read(receipt) == stamp and rough.exists():
         report = read(work / "体检/analysis.json")
         if report["source"] == str(rough) and sha256(rough) == report["source_fingerprint"]["sha256"]:
             return
-    assemble([c["file"] for c in request["clips"]], str(rough))
+    assemble([c["file"] for c in request["clips"]], str(rough), preserve_source_frame=preserve_frame)
     analyze(str(rough), str(work / "体检"))
     write(work / "bgm_beats.json", beat_grid(bgm))
     write(receipt, stamp)
@@ -62,6 +65,19 @@ def cutaway_frames(clip, source_map, edits):
     return windows
 
 
+def music_break_window(gap, clip, cut, offset):
+    """Map source seconds to the rendered cut, including its frame-rounded endpoints."""
+    def output_time(second):
+        source = offset + second
+        if source <= cut["src0"] or (second <= clip["start"] and round((offset + clip["start"])*FPS) == round(cut["src0"]*FPS)):
+            return cut["out0"]
+        if source >= cut["src1"] or (second >= clip["end"] and round((offset + clip["end"])*FPS) == round(cut["src1"]*FPS)):
+            return cut["out1"]
+        return min(cut["out1"], cut["out0"] + (source-cut["src0"])/clip["speed"])
+
+    return output_time(gap["start"]), output_time(gap["end"])
+
+
 def finish(work, request, plan):
     rough = str(work / "source.mp4")
     segments = read(work / "segments.json")["segments"]
@@ -74,6 +90,12 @@ def finish(work, request, plan):
         if start < 0 or end - start < .08 or end > source["rough_t1"] - offset + .05:
             raise ValueError(f"{clip['segment']} 的剪点超出采用片长")
         a, b = offset + start, min(offset + end, source["rough_t1"])
+        if request.get("preserveSourceFrame"):
+            source_first = round(offset * FPS)
+            a = (source_first + math.floor(start * FPS + .5)) / FPS
+            b = (source_first + math.floor(end * FPS + .5)) / FPS
+            if round(b * FPS) > round(source["rough_t1"] * FPS):
+                raise ValueError(f"{clip['segment']} 的原出点未完整保留")
         fx = {"speed":clip["speed"]} if clip["speed"] != 1 else None
         windows = []
         for win in plan.get("reframes", []):
@@ -120,10 +142,9 @@ def finish(work, request, plan):
         for clip, cut in zip(plan["clips"], tl.clips):
             if clip["segment"] != gap["segment"]:
                 continue
-            lo, hi = max(cut["src0"], offset + gap["start"]), min(cut["src1"], offset + gap["end"])
+            lo, hi = music_break_window(gap, clip, cut, offset)
             if hi > lo:
-                gaps.append((cut["out0"] + (lo-cut["src0"])/clip["speed"],
-                             cut["out0"] + (hi-cut["src0"])/clip["speed"]))
+                gaps.append((lo, hi))
     music = []
     at = 0.
     for pause, resume in sorted(gaps) + [(tl.total, tl.total)]:
@@ -146,6 +167,10 @@ def finish(work, request, plan):
     for a,b in gaps:
         events.extend([dict(name="配乐让位", kind="music_stop", out=a), dict(name="配乐重进",kind="music_start",out=b)])
     render_video(tl, rough, str(work), fixes)
+    if (work/"临时媒体清单.json").is_file():
+        from rebuild import pcm_hash, sample_count, video_seek_points
+        write(work/"原声校验.json", dict(pcm=pcm_hash(work/"cut_raw.mov"), seek=video_seek_points(rough),
+              samples=[sample_count(work/"clips"/f"{i:02d}.mov") for i in range(len(tl.clips))]))
     mix(tl, str(work), bgm=request["bgm"], music=music, bgm_gain_db=plan["gain"])
     outro = outro_clip(plan.get("product")) if request.get("includeBrandOutro", True) else None
     output_dir = work/"待核验"
@@ -178,5 +203,8 @@ if __name__ == "__main__":
         prepare(work, request)
     elif mode == "finish":
         finish(work, request, read(work / "edit.json"))
+    elif mode == "remix":
+        from remix import remix
+        remix(work, request)
     else:
         raise ValueError(mode)

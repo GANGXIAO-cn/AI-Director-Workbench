@@ -3,7 +3,7 @@
 import argparse, json, os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from common import FPS, read_frames, probe
+from common import generated, FPS, read_frames, probe
 from source_versions import fingerprint, assert_fingerprint
 from draft_association import associate
 
@@ -154,7 +154,8 @@ def contact_sheets(path, shots, out_dir, per_sheet=8, tw=180):
             dr.text((10, r * (th + 8) + 44), f"{s['t0']:.2f}–{s['t1']:.2f}", fill="white", font=font)
             dr.text((10, r * (th + 8) + 78), f"{s['t1'] - s['t0']:.2f}s", fill=(170, 170, 170), font=font)
         fn = os.path.join(out_dir, f"shots_{k // per_sheet + 1:02d}.jpg")
-        sheet.save(fn, quality=85)
+        with generated(fn):
+            sheet.save(fn, quality=85)
         files.append(fn)
     return files
 
@@ -175,7 +176,8 @@ def pair_image(path, shots, pairs, out_dir, tw=200):
         dr.text((8, r * (th + 40) + 4), f"#{p['a']:02d} {shots[p['a']]['t0']:.1f}s  vs  #{p['b']:02d} "
                 f"{shots[p['b']]['t0']:.1f}s   相似度 {p['score']:.2f}", fill=(255, 210, 80), font=font)
     fn = os.path.join(out_dir, "dup_pairs.jpg")
-    img.save(fn, quality=85)
+    with generated(fn):
+        img.save(fn, quality=85)
     return fn
 
 

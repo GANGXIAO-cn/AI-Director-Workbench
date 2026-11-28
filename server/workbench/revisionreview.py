@@ -333,7 +333,20 @@ def prepare(wb, cid, stage, vid):
                 order=db.execute('SELECT * FROM ai_decision WHERE id=?',(binding['orderId'],)).fetchone()
                 detail=json.loads(order['detail'])
                 root=(detail.get('acceptance') or {}).get('firstReviewId') or (detail.get('review') or {}).get('id')
-                first=db.execute('SELECT r.*,v.display_no FROM review r JOIN version v ON v.id=r.version_id WHERE r.id=?',(root,)).fetchone()
+                if not root:
+                    # Old orders can omit the link even when this version was already accepted locally.
+                    prior = db.execute("SELECT json_extract(detail,'$.acceptance.firstReviewId') FROM ai_decision "
+                                       "WHERE ref=? AND kind='expert_judgment' AND reverted_at IS NULL "
+                                       "AND json_extract(detail,'$.decision')='adopt' "
+                                       "AND json_extract(detail,'$.acceptance.firstReviewId') IS NOT NULL "
+                                       "ORDER BY rowid DESC LIMIT 1", (vid,)).fetchone()
+                    if not prior:
+                        prior = db.execute("SELECT id FROM review WHERE version_id=? AND pass='plan' AND scope='' "
+                                           "ORDER BY pass_no DESC LIMIT 1", (vid,)).fetchone()
+                    root = prior[0] if prior else None
+                first=db.execute("SELECT r.*,v.display_no FROM review r JOIN version v ON v.id=r.version_id "
+                                 "WHERE r.id=? AND v.artifact_id=? AND r.pass='plan' AND r.scope=''",
+                                 (root,version['artifact_id'])).fetchone()
                 if first:
                     new=json.loads(version['content'])
                     requested=[s['id'] for s in new['segments'] if any(sh['segment']==s['id'] and sh['id'] in binding['execution']['shots'] for sh in new['shots'])]

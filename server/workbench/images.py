@@ -366,8 +366,24 @@ class ImagesMixin:
 
     def set_grid_cell(self, episode_id, version_id, cell, expected_revision, plan_version_id=None,
                       shot_id=None, offset_ms=None, command_id=None):
+        return self._set_grid_cell(episode_id, version_id, cell, expected_revision, plan_version_id,
+                                   shot_id, offset_ms, command_id)
+
+    def _set_grid_cell(self, episode_id, version_id, cell, expected_revision, plan_version_id,
+                       shot_id, offset_ms, command_id, *, expert_run=None, checked_plan=None, decision=None, required_use=None):
         with transaction(self.db_path) as db:
             def run():
+                if expert_run:
+                    active = db.execute("SELECT 1 FROM continuous_run c JOIN artifact a ON a.episode_id=c.episode_id "
+                                        "WHERE c.id=? AND c.episode_id=? AND c.state='running' AND c.pause_requested=0 "
+                                        "AND a.stage='plan' AND a.adopted_version_id=?",
+                                        (expert_run, episode_id, checked_plan)).fetchone()
+                    if not active:
+                        raise Conflict("本集派发或采用分镜已变化，重新核对格位")
+                    current_rule = next((r for r in imagechoices.requirements(db, episode_id)
+                                         if r['versionId'] == version_id), None)
+                    if current_rule != required_use:
+                        raise Conflict("本图指定用途已变化，重新核对格位")
                 self._episode_grid(db, episode_id, version_id)
                 if type(cell) is not int or not 1 <= cell <= 9 or type(expected_revision) is not int:
                     raise Rejected("请指定格号和当前记录版本")
@@ -388,6 +404,12 @@ class ImagesMixin:
                            "DO UPDATE SET plan_version_id=excluded.plan_version_id,shot_id=excluded.shot_id,"
                            "offset_ms=excluded.offset_ms,revision=excluded.revision",
                            (version_id, cell, plan_version_id, shot_id, offset_ms, revision + 1))
+                if expert_run:
+                    detail = dict(recordKind='delivery_grid_binding', planVersionId=checked_plan,
+                                  cell=cell, revision=revision+1, shotId=shot_id, offsetMs=offset_ms)
+                    db.execute("INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+                               (new_id(), expert_run, episode_id, 'plan', 'choose_image', version_id,
+                                decision, dumps(detail), self.clock()))
                 return dict(versionId=version_id, cell=cell, revision=revision + 1)
             payload = [episode_id, version_id, cell, expected_revision, plan_version_id, shot_id, offset_ms]
             return self._command(db, command_id, "grid_cell", payload, run)

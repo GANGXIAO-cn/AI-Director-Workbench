@@ -2,7 +2,7 @@
 from collections import defaultdict
 import json
 
-from . import imagechoices, referenceops
+from . import imagechoices, referenceops, timeline
 from .db import connect
 from .worksheet import CATEGORIES
 
@@ -164,6 +164,18 @@ def select(wb, cid, eid, plan_id, plan, matrix):
         products={r[0] for r in db.execute('SELECT version_id FROM episode_product WHERE episode_id=?',(eid,))}
         unchanged=referenceops.unchanged_segments(db,eid,plan)
     old = {vid: rule for vid, rule in rules.items() if 'worksheet' in rule.get('autoBindings', {})}
+    by_shot = {s['id']: s for s in plan.get('shots', [])}
+    adopted_vids = {n['adopted_version_id'] for n in needs}
+    drifted_segments = set()
+    for vid, rule in old.items():
+        shot_basis = rule.get('shotBasis') if isinstance(rule.get('shotBasis'), dict) else {}
+        for sid in rule.get('shotIds', []):
+            sh = by_shot.get(sid)
+            if not sh:
+                continue
+            if vid not in adopted_vids or (sid in shot_basis and timeline.shot_fingerprint(sh) != shot_basis[sid]):
+                drifted_segments.add(sh['segment'])
+    unchanged = unchanged - drifted_segments
     fixed = [r for r in rules.values() if not owned(r)]
     segments = []
     by_key = {n['need_key']: n for n in needs}
@@ -205,7 +217,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
             shareable = (not rule or rule.get('selectedBy') == 'agent'
                          and not any(rule.get('bindingBase', {}).values())
                          and set(rule.get('autoBindings', {})) <= {'scene', 'worksheet'}
-                         and bool(rule.get('autoBindings')))
+                         and (bool(rule.get('autoBindings')) or bool(rule.get('effectiveScope'))))
             if vid in reserved or (seg['strategy'] != 'grid' and not shareable):
                 continue
             if vid in products and any(k.startswith('product:') for k in (rule or {}).get('autoBindings',{})):
@@ -238,6 +250,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
     need_keys = {}
     grid = defaultdict(list)
     for vid,rule in old.items():
+        if vid not in adopted_vids:continue
         kept=[s['id'] for s in shots if s['segment'] in unchanged and s['id'] in rule['shotIds']]
         if kept:flex[vid].extend(kept)
     if segments:
@@ -262,9 +275,20 @@ def select(wb, cid, eid, plan_id, plan, matrix):
                     need_keys[vid] = key
                     flex[vid].extend(pick['shots'])
         for vid, ids in flex.items():
-            if vid not in need_keys:continue
+            deduped = list(dict.fromkeys(ids))
+            if vid not in need_keys:
+                old_rule = old.get(vid)
+                old_ids = list(dict.fromkeys((old_rule or {}).get('autoBindings', {}).get('worksheet', {}).get('shotIds', [])))
+                if not old_rule or set(deduped) == set(old_ids):
+                    continue
+                key = (old_rule.get('autoBindings', {}).get('worksheet', {}).get('needKey')
+                       or next((n['need_key'] for n in needs if n['adopted_version_id'] == vid), None))
+                title = by_key[key]['title'] if key in by_key else old_rule.get('name', '参考图')
+                wb._continuous_bind(cid, vid, deduped, plan_id, 'worksheet', fingerprint([plan_id, deduped]),
+                                    '按分镜选用：' + title, rules.get(vid), need_key=key)
+                continue
             key = need_keys[vid]
-            wb._continuous_bind(cid, vid, list(dict.fromkeys(ids)), plan_id, 'worksheet', basis,
+            wb._continuous_bind(cid, vid, deduped, plan_id, 'worksheet', basis,
                                 '按分镜选用：' + by_key[key]['title'], rules.get(vid), need_key=key)
     for vid, rule in old.items():
         if vid not in flex:

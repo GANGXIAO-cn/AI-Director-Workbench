@@ -5,7 +5,7 @@ def kickoff(env, idea):
     pid = env.wb.create_project("_template", "渡轮")["projectId"]
     args = dict(episode_id=None, project_id=pid, display_code="E01", source_type="idea", idea_text=idea,
                 start_story=True, command_id="homepage-submit",
-                executor_plan={"create":{"provider":"codex"},"review":{"provider":"claude"}})
+                executor_plan={})
     return pid, args
 
 

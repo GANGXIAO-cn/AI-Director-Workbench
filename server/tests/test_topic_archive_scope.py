@@ -111,7 +111,7 @@ def test_topic_runtime_survives_kickoff_and_legacy_topics(tmp_path):
     assert topics[tid]["runtime"] == card["runtime"] == dict(form="短篇", minSeconds=60, maxSeconds=90)
     assert topics[old]["runtime"] is None
     eid = wb.create_episode(pid, "E01")["episodeId"]
-    wb.start_episode(eid, "topic", dict(create=dict(provider="codex"), review=dict(provider="claude")), topic_id=tid)
+    wb.start_episode(eid, "topic", wb.executor_defaults(), topic_id=tid)
     view = wb.episode_view(eid)
     assert view["topicRuntime"] == card["runtime"]
     with env.db() as db:

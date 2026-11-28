@@ -95,7 +95,7 @@ async function main() {
       await openMenu();
       const providers=Object.keys(models.text);
       for(const role of ['创作','独审'])assert.deepEqual(await menu.getByLabel(role+'执行器').locator('option').evaluateAll(nodes=>nodes.map(n=>n.value)),providers);
-      assert(providers.includes('claude') && providers.includes('antigravity'));
+      assert(!providers.includes('claude') && providers.includes('antigravity'));
       const initialReview=await read('独审');
       const create={provider:'codex',model:'gpt-6.1-sol',effort:'low'};
       const review={provider:'antigravity',model:models.text.antigravity.models.find(m=>m.id)?.id??null,effort:null};

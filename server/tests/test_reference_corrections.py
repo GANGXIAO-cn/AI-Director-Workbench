@@ -98,11 +98,12 @@ def test_constraints_survive_new_version_only_for_unchanged_shots(tmp_path):
         assert not active and len(stale)==1
 
 
-def test_same_manuscript_binding_acceptance_and_stale_receipt(tmp_path,monkeypatch):
+@pytest.mark.parametrize("order_has_review", [True, False])
+def test_same_manuscript_binding_acceptance_and_stale_receipt(tmp_path,monkeypatch,order_has_review):
     env,eid,cid,vid,plan,old,new=fixture(tmp_path);wb=env.wb
     job=wb.submit_review(vid,'first-review');env.drain(job['runId'])
     gate=wb.adoption_gate(vid)
-    oid=order(wb,cid,vid,plan,old,new,review=gate['review'])
+    oid=order(wb,cid,vid,plan,old,new,review=gate['review'] if order_has_review else None)
     referenceops.apply(wb,cid,vid,oid)
     before=wb.adoption_gate(vid)
     assert before['bindingPending'] and not before['adoptable']
@@ -117,8 +118,9 @@ def test_same_manuscript_binding_acceptance_and_stale_receipt(tmp_path,monkeypat
         assert new in materials['imageIds']
         return answer,'acceptance'
     monkeypatch.setattr(wb,'_continuous_bounded_json',expert)
-    version=next(v for v in env.art(eid,'plan')['versions'] if v['id']==vid)
-    wb._stage_ruling(cid,'plan',version,before,revision)
+    issue=next(p for p in wb.delivery_problems(eid,'full')[0] if p.get('kind')=='binding_acceptance')
+    assert wb._continuous_delivery_problem(cid,issue)
+    assert wb._continuous_delivery_problem(cid,issue)
     accepted=wb.adoption_gate(vid)
     assert accepted['review'] and accepted['revisionAcceptance'] and not accepted['bindingPending']
     with env.db() as db:
@@ -447,3 +449,136 @@ def test_paused_transaction_does_not_adopt_catalog(tmp_path,monkeypatch):
         wb.set_asset_need(eid,'pillow',wb._need(eid,'pillow')['revision'],'reuse','paused-reuse',product_code='P1',continuous_id=cid)
     assert wb._need(eid,'pillow')['adopted_version_id'] is None
     assert env.images.sent==0
+
+
+def test_worksheet_reselects_drifted_and_replaced_segments_despite_unchanged(tmp_path,monkeypatch):
+    from workbench import imagechoices, workflow, worksheetrefs
+    from workbench.db import dumps, new_id
+
+    env,eid,cid,vid,plan,old,new=fixture(tmp_path);wb=env.wb
+    pid=env.art(eid,'plan')['project_id']
+    coat=env.image(pid,eid,name='女主人服装',category='prop')['versionId']
+    env.save_adopt(eid,'asset_design',dict(assets=[
+        dict(id='coat',kind='prop',description='服装',imagePrompt='女主人服装'),
+        dict(id='boat',kind='prop',description='小船结构',imagePrompt='小船'),
+    ]),'coat-boat-worksheet')
+    with transaction(wb.db_path) as db:
+        for nk,img_vid in (('coat',coat),('boat',old),('boat',new)):
+            need=db.execute('SELECT id FROM asset_need WHERE episode_id=? AND need_key=?',(eid,nk)).fetchone()
+            db.execute('INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)',(need['id'],img_vid))
+    wb.adopt_asset_needs(eid,{
+        'coat':dict(versionId=coat,revision=wb._need(eid,'coat')['revision']),
+        'boat':dict(versionId=old,revision=wb._need(eid,'boat')['revision']),
+    },'adopt-v1',continuous_id=cid)
+
+    wb._continuous_bind(cid,coat,['S01'],vid,'worksheet','b-coat','按分镜选用：女主人服装',wb._continuous_image_rule(eid,coat),need_key='coat')
+    wb._continuous_bind(cid,old,['S03'],vid,'worksheet','b-old','按分镜选用：船的旧参考',wb._continuous_image_rule(eid,old),need_key='boat')
+
+    # Replace old -> new in worksheet and record image_replacement on v1.
+    wb.adopt_asset_needs(eid,{'boat':dict(versionId=new,revision=wb._need(eid,'boat')['revision'])},'adopt-new',continuous_id=cid)
+    with transaction(wb.db_path) as db:
+        db.execute(
+            'INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',
+            (new_id(),cid,eid,'plan','expert_judgment',new,'换新图',
+             dumps(dict(recordKind='image_replacement',
+                        operations=[dict(action='replace',shots=['S03'],purpose='船结构',reason='换图',**{'from':old,'to':new})],
+                        shotBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']})),
+             wb.clock()),
+        )
+
+    plan2=json.loads(json.dumps(plan))
+    plan2['shots'][0]['action']='修改后的第一镜动作'
+    plan2['shots'][2]['action']='修改后的第三镜动作'
+    vid2=wb.save_manual(env.art(eid,'plan')['id'],vid,plan2,'revise-v2')['versionId']
+    wb._continuous_internal_version(cid,vid2)
+    with transaction(wb.db_path) as db:
+        db.execute(
+            'INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',
+            (new_id(),cid,eid,'plan','expert_judgment',vid2,'对齐引用',
+             dumps(dict(recordKind='reference_edit',orderId='ord-1',operations=[],
+                        shotBasis={s['id']:referenceops.shot_basis(s) for s in plan2['shots']})),
+             wb.clock()),
+        )
+
+    seen=[]
+    def choose(cid,kind,obj,instruction,materials,validate,**kw):
+        seen.extend(s['segment'] for s in materials['segments'])
+        answer={'segments':{}}
+        for seg in materials['segments']:
+            keys={c['key']:c['shots'] for c in seg['candidates']}
+            if seg['segment']=='G01' and 'coat' in keys:
+                answer['segments']['G01']=[dict(key='coat',shots=['S01'])]
+            elif seg['segment']=='G02' and 'boat' in keys:
+                answer['segments']['G02']=[dict(key='boat',shots=['S03'])]
+            else:
+                answer['segments'][seg['segment']]=[]
+        assert not validate(answer)
+        return answer,'basis-v2'
+    monkeypatch.setattr(wb,'_continuous_bounded_json',choose)
+
+    token=workflow.binding_candidate.set(dict(episode=eid,version=vid2,base=vid))
+    try:
+        worksheetrefs.select(wb,cid,eid,vid2,plan2,dict(rows=[],roster={}))
+        with env.db() as db:
+            rules=imagechoices.requirements(db,eid,plan2)
+    finally:
+        workflow.binding_candidate.reset(token)
+    assert set(seen)=={'G01','G02'}
+    vids={r['versionId'] for r in rules}
+    assert {coat,new} <= vids
+    # Verify no binding_drift remains for either coat or new.
+    scoped=[r for r in rules if r['versionId'] in (coat,new)]
+    used={r['sha256']:set(r['targetSegments']) for r in scoped}
+    _,problems=imagechoices.check_scope(scoped,plan2,'full',{'G01','G02'},used)
+    assert not problems
+
+
+def test_continuous_bind_refreshes_shot_basis_when_shot_content_drifted(tmp_path):
+    from workbench import imagechoices, workflow
+    env,eid,cid,vid,plan,_,_=fixture(tmp_path);wb=env.wb
+    pid=env.art(eid,'plan')['project_id']
+    prod_img=env.image(pid,eid,name='商品主图',category='prop')['versionId']
+    wb._continuous_bind(cid,prod_img,['S01'],vid,'product:P1','same-basis','商品主图',None)
+    plan2=json.loads(json.dumps(plan))
+    plan2['shots'][0]['action']='镜头动作已更新，重新绑定须刷新指纹'
+    vid2=wb.save_manual(env.art(eid,'plan')['id'],vid,plan2,'revise-product-shot')['versionId']
+    wb._continuous_internal_version(cid,vid2)
+    token=workflow.binding_candidate.set(dict(episode=eid,version=vid2,base=vid))
+    try:
+        with env.db() as db:
+            expected=next(r for r in imagechoices.requirements(db,eid,plan2) if r['versionId']==prod_img)
+        wb._continuous_bind(cid,prod_img,['S01'],vid2,'product:P1','same-basis','商品主图',expected)
+        with env.db() as db:
+            rules=[r for r in imagechoices.requirements(db,eid,plan2) if r['versionId']==prod_img]
+    finally:
+        workflow.binding_candidate.reset(token)
+    used={r['sha256']:{'G01'} for r in rules}
+    _,problems=imagechoices.check_scope(rules,plan2,'full',{'G01','G02'},used)
+    assert not problems
+
+
+def test_required_image_rejected_does_not_dispatch_plan_rewrite(tmp_path,monkeypatch):
+    env,eid,cid,vid,_,_,_=fixture(tmp_path);wb=env.wb
+    wb._continuous_cursor(cid,stage='plan',phase='draft',queue=[],nextRepair=None)
+    monkeypatch.setattr(wb,'_continuous_execute',lambda *_a,**_kw: (_ for _ in ()).throw(Rejected('请在素材页确认必用图的目标段：女主人服装')))
+    record=wb._run_continuous(cid)
+    assert record['state']=='failed'
+    assert '未派发改稿' in record['reason']
+    assert record['cursor'].get('nextRepair') is None
+    assert not record['cursor'].get('queue')
+
+
+def test_legacy_misdispatched_required_image_plan_rewrite_is_cancelled_on_resume(tmp_path):
+    env,eid,cid,vid,_,_,_=fixture(tmp_path);wb=env.wb
+    rid=wb.create_task(
+        eid,'plan','只修复被指出的字段或引用。具体问题：请在素材页确认必用图的目标段：女主人服装',
+        base_version_id=vid,workspace_revision=env.art(eid,'plan')['revision'],
+        command_id='legacy-misdispatched-plan-rewrite',
+    )['runId']
+    with transaction(wb.db_path) as db:
+        wb._finish(rid,'failed',reason='服务重启时中断',db=db)
+    wb._continuous_cursor(cid,stage='plan',phase='draft',queue=[rid],runId=rid)
+    before=len(env.codex.calls)
+    wb._continuous_execute(cid)
+    assert len(env.codex.calls)==before
+    assert not wb._continuous_record(cid)['cursor']['queue']

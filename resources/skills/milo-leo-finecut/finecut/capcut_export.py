@@ -101,7 +101,27 @@ def _seg_proto(j, ttype):
 
 
 def build(work, name):
-    tl = json.load(open(os.path.join(work, "timeline.json"), encoding="utf-8"))
+    from tempfile import TemporaryDirectory
+    from rebuild import baked_clips, sources, transferred_recipe
+    from assemble import sha256
+    work = Path(work)
+    published = work/"成片配方.json"
+    frozen = json.loads(published.read_bytes()) if published.is_file() else transferred_recipe(work)
+    if not frozen:
+        return build_tracks(work, name, json.loads((work/"timeline.json").read_bytes()), {})
+    sources(frozen)
+    tl = frozen["timeline"]
+    for path, digest in {**frozen["assets"], frozen["request"]["bgm"]: frozen["request"]["bgmSha256"]}.items():
+        if sha256(path) != digest:
+            raise ValueError("剪映草稿引用的配乐、音效或片尾版本已变化")
+    indices = [i for i, clip in enumerate(tl["clips"]) if clip.get("fx") or clip.get("audio_fixes")]
+    with TemporaryDirectory(prefix="adw-draft-") as scratch:
+        rendered = baked_clips(frozen, Path(scratch), indices) if indices else {}
+        return build_tracks(work, name, tl, rendered, frozen["segments"]["segments"],
+                            preserve_frame=frozen["request"].get("preserveSourceFrame", False))
+
+
+def build_tracks(work, name, tl, rendered, sources=None, preserve_frame=False):
     vt = at = str(DRAFT_TEMPLATE)
     if not name or os.path.basename(name) != name or name in (".", ".."):
         raise ValueError("草稿名称不能包含路径")
@@ -180,13 +200,34 @@ def build(work, name):
     for i, c in enumerate(tl["clips"]):
         d = c["out1"] - c["out0"]          # 变速/震屏/推镜都烤进了渲染段，按成片时长引用
         baked = c.get("fx") or c.get("audio_fixes")
-        src = os.path.join(work, "clips", f"{i:02d}.mov") if baked else tl["rough"]
-        _, mid, _, _ = add_media(src, "video")
-        seg = add_segment(v_seg, v_extra, mid, 0.0 if baked else c["src0"], d, c["out0"], 1.0, 0)
-        if tl.get("fill") and not baked:   # 渲染过的段已经放大过；直接引用粗剪的段在 CapCut 里等比放大去黑边
-            k = fill_scale(tl["fill"])
-            seg.setdefault("clip", {})["scale"] = {"x": k, "y": k}
-        vtrack["segments"].append(seg)
+        if sources and not baked:
+            start, end = round(c["src0"]*FPS), round(c["src1"]*FPS)
+            used = 0
+            for source in sources:
+                first, last = round(source["rough_t0"]*FPS), round(source["rough_t1"]*FPS)
+                lo, hi = max(start, first), min(end, last)
+                if hi <= lo:
+                    continue
+                _, mid, _, _ = add_media(source["file"], "video")
+                seg = add_segment(v_seg, v_extra, mid, (lo-first)/FPS, (hi-lo)/FPS, c["out0"]+used/FPS, 1.0, 0)
+                # CapCut fits sources inside the canvas; reproduce the rough's centre crop when needed.
+                ratio = source["width"]/source["height"]
+                scale = 1.0 if preserve_frame else max(ratio/(FW/FH), (FW/FH)/ratio)
+                if tl.get("fill"):
+                    scale *= fill_scale(tl["fill"])
+                seg.setdefault("clip", {})["scale"] = {"x":scale, "y":scale}
+                vtrack["segments"].append(seg)
+                used += hi-lo
+            if used != end-start:
+                raise ValueError("剪映源片段未覆盖该剪点")
+        else:
+            src = rendered.get(i) or (os.path.join(work, "clips", f"{i:02d}.mov") if baked else tl["rough"])
+            _, mid, _, _ = add_media(src, "video")
+            seg = add_segment(v_seg, v_extra, mid, 0.0 if baked else c["src0"], d, c["out0"], 1.0, 0)
+            if tl.get("fill") and not baked:
+                scale = fill_scale(tl["fill"])
+                seg.setdefault("clip", {})["scale"] = {"x":scale, "y":scale}
+            vtrack["segments"].append(seg)
     if outro_d:                            # 片尾自带提示音，跟视频段一起
         _, mid, _, _ = add_media(tl["outro"], "video")
         vtrack["segments"].append(add_segment(v_seg, v_extra, mid, 0.0, outro_d, tl["total"], 1.0, 0))

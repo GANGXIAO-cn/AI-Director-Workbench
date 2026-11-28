@@ -24,7 +24,7 @@ class Page(HTMLParser):
         self.main_count = 0
         self.publish_count, self.in_publish = 0, False
         self.publish_fields, self.publish_notes, self.publish_rows = [], [], []
-        self.publish_navigation, self.publish_sources = [], []
+        self.publish_navigation, self.publish_sources, self.publish_websites = [], [], []
         self.publish_pre = self.publish_note = self.publish_cell = False
 
     def handle_starttag(self, tag, attrs):
@@ -41,6 +41,8 @@ class Page(HTMLParser):
         if self.in_publish:
             if 'data-publish-source' in attrs:
                 self.publish_sources.append(attrs.get('href'))
+            if tag == 'a' and 'data-publish-website' in attrs and self.publish_pre and self.publish_fields[-1]['key'] == 'body':
+                self.publish_websites.append(attrs.get('href'))
             if tag == 'pre':
                 self.publish_pre = True
                 self.publish_fields.append({'key': attrs.get('data-publish-field'),
@@ -258,6 +260,9 @@ def check(root, page, data, scope, expected_docs, publish_pack, gallery_fragment
             raise ValueError('网页缺少发布包正文或导航锚点')
         expected_fields = [{'key': key, 'label': label, 'text': value}
                            for key, _, label, value in publish_pack['fields']]
+        website = publish_pack.get('website')
+        if parsed.publish_websites != ([website] if website else []) or (website and urlsplit(website).scheme not in ('http', 'https')):
+            raise ValueError('发布正文的官网链接与本次交付不符')
         if parsed.publish_fields != expected_fields:
             raise ValueError('发布包复制字段缺失、顺序错误或与MD原文不一致')
         if parsed.publish_notes != publish_pack['notes'] or parsed.publish_rows != publish_pack['table']:
@@ -285,10 +290,10 @@ def check(root, page, data, scope, expected_docs, publish_pack, gallery_fragment
     cast_nav = 1 if data.get('character_contract_version') == 1 else 0
     if cast_nav and parsed.links.count('#episode-cast') != 1:
         raise ValueError('缺本集角色设定导航')
-    if len(parsed.media) != input_count + cast_count or len(parsed.links) != (input_count + cast_count) * 2 + cast_nav + len(data['segments']) + len(parsed.documents) + len(parsed.navigation) + (2 if publish_pack else 0):
+    if len(parsed.media) != input_count + cast_count or len(parsed.links) != (input_count + cast_count) * 2 + cast_nav + len(data['segments']) + len(parsed.documents) + len(parsed.navigation) + (2 if publish_pack else 0) + len(parsed.publish_websites):
         raise ValueError('页面存在额外或缺少的预览/链接')
     for url in parsed.links:
-        if url not in [u for _, u in parsed.navigation] + parsed.publish_navigation + (['#episode-cast'] if cast_nav else []): target(url)
+        if url not in [u for _, u in parsed.navigation] + parsed.publish_navigation + parsed.publish_websites + (['#episode-cast'] if cast_nav else []): target(url)
     script = (TEMPLATES / 'prompt-copy.js').read_text()
     expected_scripts = [script]
     if gallery:
@@ -296,7 +301,7 @@ def check(root, page, data, scope, expected_docs, publish_pack, gallery_fragment
         for url in gallery.links: target(url)
     if parsed.scripts != expected_scripts:
         raise ValueError('复制脚本不符或存在其他脚本')
-    return {'ok': True, 'segments': len(parsed.sections), 'local_links': len(parsed.links),
+    return {'ok': True, 'segments': len(parsed.sections), 'local_links': len(parsed.links) - len(parsed.publish_websites),
             'layout_check': TEMPLATE,
             'document_links': len(parsed.documents), 'segment_links': len(parsed.navigation),
             'publish_pack': 'passed' if publish_pack else 'not_provided',

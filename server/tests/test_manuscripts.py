@@ -27,7 +27,7 @@ def test_manuscript_import(tmp_path, name, content, expected, method, warning):
     assert record["parsed_text"] == expected
     assert warning in record["diagnostic"] if warning else record["diagnostic"] is None
     args = dict(episode_id=None, project_id=pid, display_code="E01", source_type="import",
-                source_import_id=result["importId"], executor_plan={"create":{"provider":"codex"},"review":{"provider":"claude"}})
+                source_import_id=result["importId"], executor_plan={})
     if expected:
         kickoff = wb.start_episode(**args)
         view = wb.episode_view(kickoff["episodeId"])

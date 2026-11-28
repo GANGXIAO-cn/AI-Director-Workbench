@@ -15,13 +15,18 @@ function ScopePicker({scope, scenes, change}:{scope:Scope;scenes:string[];change
       onChange={e=>change({...scope,scopeValue:e.target.checked?[...scope.scopeValue,id]:scope.scopeValue.filter(s=>s!==id)})}/>{id}</label>)}</>;
 }
 
+export function decisionEvidence(note:any) {
+  return note.status === "applied" && Array.isArray(note.additionalEvidence)
+    ? [note, ...note.additionalEvidence] : [note];
+}
+
 export function Decisions({eid,stage,records,scenes,refresh,close}:any) {
   const [edit,setEdit]=useState<any>(null);
   const act=useAction();
   function card(d:any) {
     return <article key={d.id}><p><b>{d.code}</b> {d.text}</p>
       <small>{d.origin_kind==="keep"?"本步必须保留":d.origin_kind==="dialogue"?"阶段对话":"手工录入"} · {d.scope_kind==="episode"?"整集":d.scenes.join("、")}</small>
-      {d.placements.map(n=><p key={JSON.stringify([n.stage,n.segmentId])}><a href={`#/e/${eid}/${n.stage}?v=${n.versionId}`} onClick={close}>{labels[n.stage]} · {n.where||"不适用"}</a> {n.quote||n.reason}</p>)}
+      {d.placements.flatMap(n=>decisionEvidence(n).map((point,i)=><p key={JSON.stringify([n.stage,n.segmentId,i])}><a href={`#/e/${eid}/${n.stage}?v=${n.versionId}`} onClick={close}>{labels[n.stage]} · {point.where||"不适用"}</a> {point.quote||n.reason}</p>))}
       {d.state==="active" && <div><button className="btn" onClick={()=>setEdit({id:d.id,text:d.text,origin:d.origin_stage,scopeKind:d.scope_kind,scopeValue:d.scenes})}>修改</button>
         <button className="btn" onClick={()=>act.run(async()=>{await cmd("revoke_decision",{decision_id:d.id});await refresh();})}>撤销</button></div>}
     </article>;
@@ -91,8 +96,11 @@ export function DecisionAdoption({art,version,onDone,children,disabled=false,con
 
 function NoteFields({note,update}:any) {
   return <div><label>落实情况<select value={note.status} onChange={e=>update({status:e.target.value})}><option value="applied">已落实</option><option value="not_applicable">本步不适用</option></select></label>
-    {note.status==="applied"?<><input aria-label="落实位置" placeholder="场号、镜号或段号" value={note.where??""} onChange={e=>update({where:e.target.value})}/>
-      <textarea aria-label="本稿逐字引文" placeholder="本稿逐字引文" value={note.quote??""} onChange={e=>update({quote:e.target.value})}/></>:
+    {note.status==="applied"?decisionEvidence(note).map((point,i)=>{
+      const edit=patch=>update(i===0?patch:{additionalEvidence:note.additionalEvidence.map((p,j)=>j===i-1?{...p,...patch}:p)});
+      return <div key={i}><input aria-label="落实位置" placeholder="场号、镜号或段号" value={point.where??""} onChange={e=>edit({where:e.target.value})}/>
+        <textarea aria-label="本稿逐字引文" placeholder="本稿逐字引文" value={point.quote??""} onChange={e=>edit({quote:e.target.value})}/></div>;
+    }):
       <input aria-label="不适用理由" value={note.reason??""} onChange={e=>update({reason:e.target.value})}/>}</div>;
 }
 

@@ -69,7 +69,7 @@ def compare():
     reference_evidence = {role:dict(name=r["name"], sha256=r["sha256"]) for role,r in selected.items()}
 
     from workbench.executors.fake import review
-    env.claude.script.append(lambda req: review(req, "return", [dict(category="clarity",reason="停顿略长")]))
+    env.role_executor(case["eid"], "review", "prompts").script.append(lambda req: review(req, "return", [dict(category="clarity",reason="停顿略长")]))
     blocked = wb.start_prompt_review(case["prompts"], "G02", "comparison", "waiver-check")
     env.drain(blocked["runId"])
     status = wb.prompt_review_status(case["prompts"])["G02"]

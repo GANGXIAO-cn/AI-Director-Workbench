@@ -21,15 +21,16 @@ async function main() {
     await page.waitForURL("**/#/e/"+eid+"/story");
     const log=page.getByRole("log",{name:"本阶段对话"});
     const models=page.locator(".assistant:visible .composer-model");
-    async function checkModels(create,review) {
-      for(const [label,provider] of [["创作",create],["独审",review]]) {
+    async function checkModels(episodeId) {
+      const {create,review}=(await query("episode_view",{episode_id:episodeId})).kickoff.executor_plan;
+      for(const [label,provider] of [["创作",create.provider],["独审",review.provider]]) {
         const model=models.filter({has:page.locator("small").getByText(label,{exact:true})});
         await model.locator(".model-trigger").click();
         assert.equal(await model.getByLabel(label+"执行器").inputValue(),provider);
         await model.locator(".model-trigger").click();
       }
     }
-    await checkModels("claude","codex");
+    await checkModels(eid);
     for(const row of await log.locator("details > summary").filter({hasText:"条对话"}).all())await row.click();
     await log.getByText("退回 · 1 条意见",{exact:true}).first().waitFor();
     assert.doesNotMatch(await log.innerText(),/诊断包含 pass/);
@@ -44,7 +45,7 @@ async function main() {
     await page.waitForURL("**/#/e/"+eid+"/story?v="+old);
     await page.locator(".modal:visible").getByText(data.artifacts.find(a=>a.stage==="story").versions.find(v=>v.id===old).content.synopsis,{exact:true}).first().waitFor();
     await page.goto(base+"/#/e/"+episode("E02")+"/story");
-    await checkModels("codex","claude");
+    await checkModels(episode("E02"));
     assert.deepEqual(await log.locator(".msg.user").evaluateAll(els=>els.map(el=>Array.from(el.childNodes).filter(n=>n.nodeType===Node.TEXT_NODE).map(n=>n.textContent).join(""))),["另一集专属的夜班记录"]);
     await page.goto(base+"/#/p/"+project.id+"/groups");
     for (let i=0;i<2;i++) {

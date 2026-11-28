@@ -16,6 +16,7 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib.request import getproxies
 
+from .. import productfacts
 from ..connections import launch_env
 from ..errors import Rejected
 from .base import ExecOutcome, Executor, ExecRequest
@@ -226,10 +227,11 @@ class CodexExecutor(CliExecutor):
         if req.effort:
             opts += ["-c", "model_reasoning_effort=" + json.dumps(req.effort)]
         isolation = ["--ephemeral", "--disable", "memories", "--enable", "skip_host_skill_discovery", "-c", "project_doc_max_bytes=0"]
+        research = req.purpose == "product_lookup"
         args = [str(binary), "exec", *opts, "--json", "--sandbox", "read-only", *isolation,
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
                 "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
-                "--disable", "multi_agent", "--disable", "skill_search", "-c", 'web_search="disabled"',
+                "--disable", "multi_agent", "--disable", "skill_search", "-c", 'web_search="live"' if research else 'web_search="disabled"',
                 *[a for p in req.images for a in ("--image", str(Path(p).absolute()))],
                 *(["--output-schema", str(schema_path)] if req.schema is not None else []), "-"]
         # Keep discovery outside both the operator's profile and the project checkout.
@@ -247,6 +249,7 @@ class CodexExecutor(CliExecutor):
             cwd.mkdir()
             rc, out, err = invoke(args, cwd, req.prompt, req.timeout, req.run_id,
                                   extra_env={**env, "HOME":str(home), "CODEX_HOME":str(state)})
+        web_items = []
         events, session, messages, failed = [], None, [], []
         for line in out.splitlines():
             try:
@@ -262,12 +265,14 @@ class CodexExecutor(CliExecutor):
             if event.get("type") in ("error", "turn.failed") and not transient:
                 failed.append(json.dumps(event, ensure_ascii=False))
             item = event.get("item") or {}
+            if research and event.get("type") == "item.completed" and item.get("type") == "web_search":
+                web_items.append(item)
             if event.get("type") == "item.completed" and item.get("type") == "agent_message":
                 messages.append(item.get("text", ""))
         if messages:
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(messages[-1], encoding="utf-8")
         base = dict(session_id=session, events=events, executable=str(binary),
-                    isolation=dict(session=req.session_mode, sandbox="read-only", tools="disabled", ephemeral=True, profile="isolated",
+                    isolation=dict(session=req.session_mode, sandbox="read-only", tools="web_search" if research else "disabled", ephemeral=True, profile="isolated",
                                    user_config="ignored", rules="ignored", cwd="empty run dir"))
         if rc or failed or not events or events[-1] != "turn.completed" or not messages:
             text = "\n".join(failed) + "\n" + err
@@ -277,6 +282,13 @@ class CodexExecutor(CliExecutor):
             structured = json.loads(messages[-1])
         except ValueError:
             return ExecOutcome(ok=False, error_class="schema", diagnostic="final message is not JSON", **base)
+        if research:
+            try:
+                structured = productfacts.attach_receipt(structured, web_items, req.product_query)
+            except ConnectionError as exc:
+                return ExecOutcome(ok=False, error_class="network", diagnostic=str(exc), **base)
+            except (AttributeError, ValueError, TypeError, KeyError) as exc:
+                return ExecOutcome(ok=False, error_class="schema", diagnostic=str(exc), **base)
         return ExecOutcome(ok=True, structured=structured, **base)
 
 

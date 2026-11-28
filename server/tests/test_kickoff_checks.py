@@ -3,7 +3,7 @@ import pytest
 from helpers import Env
 from workbench.errors import Conflict, NotFound, Rejected
 
-PLAN = dict(create={"provider":"claude"}, review={"provider":"codex"})
+PLAN = {}
 IDEA = "让主角说出最后一句台词。"
 RULE = "全片无对白"
 

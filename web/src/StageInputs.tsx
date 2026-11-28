@@ -1,8 +1,8 @@
 import { Drawer } from "./Drawer";
-import { DecisionNotes } from "./Decisions";
+import { DecisionNotes, decisionEvidence } from "./Decisions";
 import { useEffect, useState } from "react";
 import { blob, q } from "./api";
-import { rno, useQuery } from "./ui";
+import { Modal, rno, useQuery } from "./ui";
 import { FILM_STAGES } from "./workflow";
 
 type Entry = {name:string; role:string; sha256:string; bytes:number; runId:string;
@@ -38,7 +38,7 @@ export function InputGroups({groups}:{groups:Group[]}) {
   </>;
 }
 
-export function StageInputs({versionId,art,records,onSave}:{versionId:string;art:any;records:any[];onSave:(vid:string)=>void}) {
+export function StageInputs({versionId,art,records,onSave,close}:{versionId:string;art:any;records:any[];onSave:(vid:string)=>void;close:()=>void}) {
   const {data,error}=useQuery("version_inputs",{version_id:versionId});
   const groups:Group[]=data?.groups ?? [];
   const version=art.versions.find(v=>v.id===versionId);
@@ -53,22 +53,27 @@ export function StageInputs({versionId,art,records,onSave}:{versionId:string;art
     return ()=>{active=false;};
   },[data]);
   const frozen=new Set(decisions.map(d=>d.code));
-  return <details className="card stage-inputs"><summary>本步用了什么
-    {data && (groups.length ? " · 本稿读取了："+groups.map(g=>{
-      const versions=g.items.map(upstream).filter(Boolean);
-      return groupLabel(g)+" "+g.items.length+" 份"+(versions.length?"（"+versions.join("、")+"）":"");
-    }).join(" · ") : " · 无创作任务输入")}</summary>
+  const summary = !data ? "读取中…" : groups.length ? "本稿读取了："+groups.map(g=>{
+    const versions=g.items.map(upstream).filter(Boolean);
+    return groupLabel(g)+" "+g.items.length+" 份"+(versions.length?"（"+versions.join("、")+"）":"");
+  }).join(" · ") : "无创作任务输入";
+  return <Modal onClose={close} width={760}>
+    <div className="spread" style={{ marginBottom: 10 }}>
+      <h2 style={{ margin: 0 }}>本步用了什么</h2>
+      <button className="btn" onClick={close}>关闭</button>
+    </div>
+    <div className="muted small" style={{ marginBottom: 14 }}>{summary}</div>
     {error && <p role="alert">{error}</p>}
-    {data?.derivedFrom && <p>手工编辑，基于 {rno(data.derivedFrom.display_no)}；下列为其起草时读取的内容。</p>}
+    {data?.derivedFrom && <p className="small">手工编辑，基于 {rno(data.derivedFrom.display_no)}；下列为其起草时读取的内容。</p>}
     <InputGroups groups={groups}/>
     {version?.content.supplements?.map((s,i)=><p key={i}>本稿新报制作补充 · {s.subject} · {s.statement} · {s.scenes?.join("、")}</p>)}
     {readError && <p role="alert">{readError}</p>}
     {decisions.map(d=>{
       const notes=version?.content.decisionNotes?.filter(n=>n.decision===d.code)??[];
       return <div key={d.code}><p>{d.code} · {d.text}</p>{notes.length
-        ?notes.map((n,i)=><p key={n.segmentId??i}>{n.segmentId && n.segmentId+" · "}{n.quote||n.reason}</p>)
+        ?notes.flatMap((n,i)=>decisionEvidence(n).map((point,j)=><p key={`${i}-${j}`}>{(n.segmentId || point.where) && (n.segmentId || point.where)+" · "}{point.quote||n.reason}</p>))
         :<p>待填写落点</p>}</div>;
     })}
     {version && data && <DecisionNotes records={records} art={art} version={version} onSave={onSave} frozen={frozen}/>}
-  </details>;
+  </Modal>;
 }

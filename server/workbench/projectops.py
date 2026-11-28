@@ -77,6 +77,7 @@ def bigrams(text):
 class ProjectOpsMixin(HistoryMixin):
     # ============================================================ closure (整理本集设定)
     def start_closure(self, delivery_id, command_id, provider=None):
+        """Older callers may supply provider. The episode expert owns this proposal."""
         with transaction(self.db_path) as db:
             d = row(db, "SELECT * FROM delivery WHERE id=?", delivery_id)
             if d["scope"] != "full":
@@ -98,7 +99,7 @@ class ProjectOpsMixin(HistoryMixin):
                        for s in ("story", "script") if versions.get(s)]
             entries.append(dict(role="project_settings", name="settings.txt",
                                 text=prompts.render_settings(self._settings(db, ep["project_id"])[1])))
-            run_id = self._queue_run(db, tid, "proposal", None, "", entries=entries, provider=provider,
+            run_id = self._queue_run(db, tid, "proposal", None, "", entries=entries,
                                      extra_header=dict(deliveryId=delivery_id))
             cid = new_id()
             db.execute("INSERT INTO closure VALUES(?,?,?,?,?,?,?)", (cid, ep["id"], delivery_id, run_id, "proposing",
@@ -741,7 +742,7 @@ class ProjectOpsMixin(HistoryMixin):
         from .filmroles import saved_roles
         legacy = {role:json.loads(slot) for role,slot in db.execute(
             "SELECT role,selection FROM stage_executor WHERE episode_id=? AND stage=?", (episode_id,stage))}
-        return {role:self.active_selection(slot) for role,slot in {**legacy, **saved_roles(db,episode_id)}.items()}
+        return self.active_role_plan({**legacy, **saved_roles(db,episode_id)})
 
 
     def save_stage_executor(self, artifact_id, role, provider, model=None, effort=None, command_id=None):

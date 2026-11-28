@@ -59,7 +59,7 @@ def publish_snapshot(publish):
     fields = []
     for key, value in publish["fields"].items():
         heading = publish["fieldLabels"][key]
-        if strict:
+        if strict and not (key == "tags" and publish["settings"].get("tag_policy") == "platform_v1"):
             heading = publishing.COPY_HEADINGS.get(key, heading)
         label = MUSIC_LABELS.get(key, "复制"+heading) if strict else "复制"+heading
         fields.append((key.replace("_","-") if key in MUSIC_LABELS else key, heading, label, value))
@@ -71,17 +71,29 @@ def publish_snapshot(publish):
         table.append([str(cue.get("segment") or cue.get("scene") or "全片"), str(cue.get("at", "")), str(cue.get("action", ""))])
     if len(table) == 1:
         table.append(["全片", "未指定", "未登记剪辑对位"])
-    return dict(fields=fields, notes=notes, table=table, strict=strict)
+    pack = dict(fields=fields, notes=notes, table=table, strict=strict)
+    site = publish.get("website")
+    if isinstance(site, str) and site.startswith(("https://", "http://")) and site in publish["fields"]["body"]:
+        pack["website"] = site
+    return pack
 
 
 def publish_markdown(title, pack):
     parts = ["# "+title]
-    for index, (_, heading, _, value) in enumerate(pack["fields"]):
-        if index == 3:
+    fields = pack["fields"]
+    if any(key == "instagram_topics" for key, *_ in fields):
+        # Keep each platform's copy above the separate soundtrack section.
+        copy_keys = {"title", "body", "tags", "public_topics", "facebook_topics", "instagram_topics"}
+        fields = sorted(fields, key=lambda f: f[0] not in copy_keys)
+        music_start = sum(f[0] in copy_keys for f in fields)
+    else:
+        music_start = 3
+    for index, (_, heading, _, value) in enumerate(fields):
+        if index == music_start:
             parts.extend(["## Suno BGM" if pack["strict"] else "## 音乐", *pack["notes"]])
         block = "```text\n"+value+"\n```" if pack["strict"] else value
-        parts.append(("## " if index < 3 else "### ")+heading+"\n\n"+block)
-    if len(pack["fields"]) <= 3:
+        parts.append(("## " if index < music_start else "### ")+heading+"\n\n"+block)
+    if len(fields) <= music_start:
         parts.extend(["## 音乐", *pack["notes"]])
     parts.append("### 剪辑对位")
     rows = [pack["table"][0], ["---"]*3, *pack["table"][1:]]
@@ -174,7 +186,11 @@ def publish_html(pack):
     parts = ['<article id="publish-pack" class="publish-pack" data-publish-pack="v1"><h2>发布包</h2>',
              '<a data-publish-source href="'+link("01_发布包.md")+'">发布包源文件</a>']
     for key, heading, label, text in pack["fields"]:
-        parts.append(f'<div class="card publish-card"><h3>{h(heading)}</h3><pre data-publish-field="{h(key)}" data-copy-label="{h(label)}">{verbatim(text)}</pre></div>')
+        field_html = verbatim(text)
+        if key == "body" and pack.get("website"):
+            url = h(pack["website"])
+            field_html = field_html.replace(url, f'<a data-publish-website href="{url}" target="_blank" rel="noreferrer">{url}</a>', 1)
+        parts.append(f'<div class="card publish-card"><h3>{h(heading)}</h3><pre data-publish-field="{h(key)}" data-copy-label="{h(label)}">{field_html}</pre></div>')
     parts.extend('<p class="status" data-publish-note>'+h(note)+'</p>' for note in pack["notes"])
     parts.append('<h3>剪辑对位</h3><div class="publish-table-scroll"><table>')
     for index, row in enumerate(pack["table"]):

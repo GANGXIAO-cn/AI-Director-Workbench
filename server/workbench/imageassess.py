@@ -212,7 +212,7 @@ class ImageAssessmentMixin:
                 slot = self.episode_expert(episode_id)
                 if episode_review:
                     selections={**self._kickoff(db,episode_id)['executor_plan'],**self._stage_executors(db,episode_id,'asset_design')}
-                    slot=self.active_selection(selections['review'])
+                    slot=self.active_selection(selections['review'], 'review')
                 provider = slot['provider']
                 plan = dict(create=slot, review=slot)
                 tid,_=self._draft_thread(db,ep['project_id'],episode_id,art['id'],'asset_design',contract,plan)

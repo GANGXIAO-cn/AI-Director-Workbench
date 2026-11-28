@@ -23,7 +23,7 @@ def test_named_presets_pin_versions_and_scope(tmp_path):
     assert wb.kickoff_preview(project_id=pid)["spec"] == original["values"]
     with pytest.raises(Conflict):
         wb.update_preset(**dict(copy, command_id="duplicate"))
-    plan=dict(create={"provider":"codex"}, review={"provider":"claude"})
+    plan=wb.executor_defaults()
     args=dict(episode_id=None, source_type="idea",executor_plan=plan, project_id=pid, display_code="E02",
               idea_text="盒子打开",preset_name=pic,preset_revision=1, spec_overrides={"sound":"只有雨声"},command_id="start")
     result=wb.start_episode(**args)

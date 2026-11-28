@@ -36,5 +36,6 @@ def prepare(env):
                 for change in value['changes']:
                     if change['field']=='synopsis':change['value']=('\n\n'.join([change['value']+tail]*8))
         return value
-    env.codex.script=[run]*200;env.claude.script=[run]*200
+    for executor in env.wb.executors.values():
+        executor.script = [run]*200
     return first,second

@@ -194,6 +194,12 @@ def router(queue, external, wb=None):
         queue.wake.set()
         return status(did)
 
+    @api.post("/{delivery}/finecut/remix")
+    def remix_finecut(delivery: str):
+        from .audioremix import remix_existing_music
+        call(remix_existing_music, queue, call(safe_id, delivery))
+        return status(delivery)
+
     @api.post("/{delivery}/start/retry")
     def retry_start(delivery: str):
         from . import filmauto

@@ -41,6 +41,20 @@ def _text_fields(value):
             yield from _text_fields(child)
 
 
+def _plan_location_rows(content, where):
+    def mentioned(identifier):
+        return isinstance(identifier, str) and identifier and re.search(
+            r"(?<![A-Za-z0-9_-])" + re.escape(identifier) + r"(?![A-Za-z0-9_-])", where)
+
+    segments = [s for s in content.get("segments", []) if isinstance(s, dict)
+                and (mentioned(s.get("id")) or mentioned(s.get("sceneId")))]
+    segment_ids = {s.get("id") for s in segments}
+    shots = [s for s in content.get("shots", []) if isinstance(s, dict)
+             and (s.get("segment") in segment_ids or mentioned(s.get("id"))
+                  or mentioned((s.get("origin") or {}).get("scene")))]
+    return segments + shots
+
+
 def decision_errors(db, art, content, plan):
     decisions = applicable_decisions(db, art["episode_id"], art["stage"])
     return check_decision_notes(decisions, art["stage"], content, plan)
@@ -76,22 +90,39 @@ def check_decision_notes(decisions, stage, content, plan):
                 return n[key].strip() if isinstance(n.get(key), str) else ""
             if n.get("status") == "not_applicable" and field("reason"):
                 continue
-            if n.get("status") != "applied" or not field("where"):
+            if n.get("status") != "applied":
                 errors.append(prefix + f"决定 {code} 须填写落点或不适用理由")
                 continue
-            quote = re.sub(r'\s+', '', field("quote"))
-            if not quote or not any(quote in t for t in body):
-                errors.append(prefix + f"决定 {code} 的引文不在本稿中")
+            additional = n.get("additionalEvidence", []) if stage == "plan" else []
+            if not isinstance(additional, list) or any(not isinstance(p, dict) for p in additional):
+                errors.append(f"决定 {code} 的补充落点格式无效")
+                continue
+            allowed = None
             if d.get("scope_kind", d.get("scope")) == "scenes":
-                ids = set() if sid else set(d["scenes"])
+                allowed = set() if sid else set(d["scenes"])
                 for shot in (plan or {}).get("shots", []):
                     if not isinstance(shot,dict) or (sid and shot.get("segment") != sid):
                         continue
                     scene = (shot.get("origin") or {}).get("scene")
                     if scene in d["scenes"]:
-                        ids.add(scene)
-                        ids.update([shot.get("id"), shot.get("segment")])
-                if not any(re.search(r"(?<![A-Za-z0-9])"+re.escape(i)+r"(?![A-Za-z0-9])",field("where")) for i in ids if i):
+                        allowed.update([scene, shot.get("id"), shot.get("segment")])
+            for point in [n, *additional]:
+                where, quote = point.get("where"), point.get("quote")
+                if not isinstance(where, str) or not where.strip():
+                    errors.append(prefix + f"决定 {code} 须填写落点或不适用理由")
+                    continue
+                source = body
+                if additional:
+                    rows = _plan_location_rows(content, where)
+                    if not rows:
+                        errors.append(f"{where}：决定 {code} 的落点不在本分镜中")
+                        continue
+                    source = [re.sub(r'\s+', '', t) for t in _text_fields(rows)]
+                quote = re.sub(r'\s+', '', quote) if isinstance(quote, str) else ""
+                if not quote or not any(quote in t for t in source):
+                    label = f"{where}：" if additional else prefix
+                    errors.append(label + f"决定 {code} 的引文不在本稿中")
+                if allowed is not None and not any(re.search(r"(?<![A-Za-z0-9])"+re.escape(i)+r"(?![A-Za-z0-9])",where) for i in allowed if i):
                     errors.append(prefix + f"决定 {code} 的落点不在指定场次")
     return errors
 

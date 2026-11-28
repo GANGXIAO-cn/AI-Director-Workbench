@@ -4,10 +4,29 @@ import json
 from . import workflow
 from .db import dumps
 from .errors import Conflict, row
+from .topicruntime import read_runtime
 
 
 REPORT_LIMIT = 3
 REPORT_FIELDS = set(workflow.FIELDS['stress'])
+
+
+def pending_spec_notice(db, kickoff):
+    spec = kickoff['spec']
+    topic = read_runtime(db, kickoff['topic_id']) if kickoff.get('topic_id') else None
+    pending = []
+    if spec.get('targetDuration', 'story_driven') == 'story_driven':
+        pending.append('开工时全片时长随故事决定，未指定硬性目标秒数。可按选题建议与已采用分场预算核对文字节奏，实际片长留待粗剪核对。')
+    if not (spec.get('filmFormat') or '').strip() and not (topic and topic.get('form')):
+        pending.append('开工规格未单列作品形态。采用稿已明确形态时据此核对节奏，材料仍缺时保留形态适配判断。')
+    return '待导演确认：' + ''.join(pending) if pending else ''
+
+
+def complete_diagnosis(db, kickoff, diagnosis):
+    if '待导演确认' in diagnosis:
+        return diagnosis
+    notice = pending_spec_notice(db, kickoff)
+    return diagnosis + '\n\n' + notice if notice else diagnosis
 
 
 def register_dispatch(db, cid, eid, rid):
@@ -64,6 +83,7 @@ def recover_legacy(wb, db, record, cursor):
 
 INSTRUCTION = (
     '06 报告采用决定：你只决定这份诊断报告是否准确可用。报告准确、所列正文有错，应 adopt 报告，'
+    '开工未定的规格只影响相应判断，已采用的文字预算及作品形态可作为审查依据。规格缺项本身不派返修。'
     '保留问题交给后续专家按问题编号选择方案、放行或派回01至05，采用诊断不代表正文过关。'
     '已能逐项裁决全部必改问题时，可随 adopt 提交 issueDecisions 数组，每项 issueId、waive、reason、'
     'optionIndex 或 newProposal，需要同步别阶段时列 alsoStages（01至05）。改法和具体场次写明。'
@@ -135,12 +155,8 @@ def correct_report_fields(wb, cid, report, order, fields):
             if upstream_basis(db,eid)!=basis:
                 raise Conflict('正文已更新，须按当前采用稿核对报告')
             content = {**report['content'], **changes}
-            if 'diagnosis' in changes and '待导演确认' not in content['diagnosis']:
-                # The ordinary review receiver appends the original pending-spec notice.
-                # A local correction inherits the same notice as its base report.
-                _, marker, note = report['content']['diagnosis'].partition('\n\n待导演确认：')
-                if marker:
-                    content['diagnosis'] += marker + note
+            if 'diagnosis' in changes:
+                content['diagnosis'] = complete_diagnosis(db, wb._kickoff(db, eid), changes['diagnosis'])
             status=row(db,'SELECT state,pause_requested FROM continuous_run WHERE id=?',cid)
             if status['state']!='running' or status['pause_requested']:
                 raise Conflict('连续制作已暂停，勘误从已有回执继续')

@@ -36,7 +36,7 @@ async function main(){
     const name="雨棚下的停顿", testProject="技能上传验证";
     const {projectId:pid}=await cmd("create_project",{config_id:"_template",name:testProject});
     const start=async code=>(await cmd("start_episode",{episode_id:null,project_id:pid,display_code:code,
-      source_type:"idea",idea_text:"雨棚前有人收伞。",executor_plan:{create:{provider:"codex"},review:{provider:"claude"}}})).episodeId;
+      source_type:"idea",idea_text:"雨棚前有人收伞。",executor_plan:{}})).episodeId;
     const first=Buffer.from("\uFEFF---\r\nname: umbrella-pause\r\n---\r\n# 雨棚\r\n先停半拍，再收伞。\r\n");
     const second=Buffer.from(first.toString().replace("半拍","一拍"));
     const digest=b=>createHash("sha256").update(b).digest("hex");

@@ -2,7 +2,7 @@
 import json
 from .db import connect, dumps
 from .storage import canonical, sha256_bytes
-from . import imagechoices, referenceops
+from . import imagechoices, referenceops, productfacts
 from .productionnotes import contains_quote
 from .worksheet import CATEGORIES
 
@@ -58,6 +58,8 @@ class ContinuousJudgments:
                     with connect(self.db_path) as db:
                         slots = {**self._kickoff(db,eid)['executor_plan'], **self._stage_executors(db,eid,stage)}
                     role, expert = 'review', slots['review']
+                if kind == productfacts.LOOKUP:
+                    expert = self.active_selection(dict(provider='codex'))
                 options=dict(creation_role=role,executor=dict(create=expert),bounded_judgment=dict(kind=kind,materials=materials))
                 if legacy is not None:
                     # Retain the original stage role, source context and image mode.
@@ -113,15 +115,20 @@ class ContinuousJudgments:
         return values[-1]['body'] if values else None
 
     def _continuous_bind(self, cid, vid, shots, plan_id, source, basis, reason, expected, need_key=None):
+        from . import timeline
         run=self._continuous_record(cid)
         if run['state']!='running' or run['pause_requested']:self._continuous_checkpoint(cid)
         eid=run['episode_id']
+        plan_obj=self._continuous_version(plan_id)
         with connect(self.db_path) as db:
-            operations,_=referenceops.decisions(db,eid,self._continuous_version(plan_id))
+            operations,_=referenceops.decisions(db,eid,plan_obj)
         shots=referenceops.permitted(operations,vid,shots)
         if not shots:return
+        by_shot_obj={s['id']:s for s in plan_obj.get('shots',[])}
+        shot_basis=(expected or {}).get('shotBasis') if isinstance((expected or {}).get('shotBasis'),dict) else {}
+        drifted=any(sid in by_shot_obj and sid in shot_basis and timeline.shot_fingerprint(by_shot_obj[sid])!=shot_basis[sid] for sid in shots)
         old = (expected or {}).get('autoBindings', {}).get(source, {})
-        if old.get('basisHash') == basis and old.get('shotIds') == shots and set(shots) <= set((expected or {}).get('shotIds', [])):
+        if not drifted and old.get('basisHash') == basis and old.get('shotIds') == shots and set(shots) <= set((expected or {}).get('shotIds', [])):
             return
         # Materials and the prior binding can recur across plan revisions while
         # the chosen shots differ. Identify the complete persisted operation,
@@ -187,11 +194,21 @@ class ContinuousJudgments:
         needs = {r.get('adopted_version_id'): r for r in self.asset_worksheet(eid)['rows'] if r.get('adopted_version_id')}
         with connect(self.db_path) as db:
             rules = imagechoices.requirements(db, eid)
-            operations,_=referenceops.decisions(db,eid,plan)
+            operations,stale=referenceops.decisions(db,eid,plan)
+            accepted_edits=set()
+            if operations:
+                from . import revisionreview
+                acceptance=revisionreview.acceptance(db,plan_id)
+                if acceptance:
+                    execution=acceptance.get('bindingExecution') or {}
+                    accepted_edits={vid for op in operations if op['decisionId']==execution.get('decisionId')
+                                    for vid in (op.get('from'),op.get('to')) if vid}
+                    accepted_edits.difference_update(vid for op in stale for vid in (op.get('from'),op.get('to')))
         pending = []; expected = {}; cached = []; unresolved=[]
         saved = self._continuous_record(cid)['cursor'].get('materialJudgments', {})
         for rule in rules:
             if rule.get('autoBindings', {}).get('worksheet') and not rule['autoBindings']['worksheet'].get('inactive'):continue
+            if rule['versionId'] in accepted_edits and rule['shotIds']:continue
             vid = rule['versionId']; asset = self.asset_version(vid)
             need = needs.get(vid, {})
             role_reference=CATEGORIES.get(need.get('kind')) in ('identity','state','costume') and need.get('role_id')
@@ -291,7 +308,7 @@ class ContinuousJudgments:
                 self._continuous_bind(cid,item['versionId'],item['shotIds'],plan_id,'material',next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),item['reason'],expected[item['versionId']],need_key=needs.get(item['versionId'],{}).get('need_key'))
         if unresolved:self._resolve_unmatched_required_images(cid,eid,plan_id,plan,unresolved)
 
-    def _resolve_unmatched_required_images(self,cid,eid,plan_id,plan,items):
+    def _resolve_unmatched_required_images(self,cid,eid,plan_id,plan,items,*,binding_basis=None):
         """An expert resolves the scope conflict before any manuscript or binding edit."""
         from .materialcontext import material_context
         from .errors import Conflict
@@ -317,10 +334,12 @@ class ContinuousJudgments:
                     if not isinstance(v.get('reason'),str) or not v['reason'].strip():return ['reason 须说明具体依据与最小改法']
                     if action=='drop_requirement':
                         if src['directorRequired']:return ['不能解除导演显式必用要求']
-                        if not src['scopeShotIds']:return ['无现有范围可解除，须核对具体分镜段']
+                        if not src.get('dropShotIds',src['scopeShotIds']):return ['无现有范围可解除，须核对具体分镜段']
                     elif action=='bind_shots':
                         selected=v.get('shots')
                         if not isinstance(selected,list) or not selected or any(not isinstance(s,str) or s not in src['candidateShotIds'] for s in selected):return ['shots 只选该图现有合法候选镜头']
+                        if set(src.get('requiredSegments',[])) - {shots[s]['segment'] for s in selected}:
+                            return ['每个仍有效的导演指定目标段都须保留']
                     else:
                         segments=v.get('segments');allowed={shots[s]['segment'] for s in src['scopeShotIds']}
                         if not isinstance(segments,list) or not segments or any(not isinstance(s,str) or s not in allowed for s in segments):return ['segments 只列冲突范围内确需修改的拍摄段']
@@ -328,7 +347,7 @@ class ContinuousJudgments:
             answer,_=self._continuous_bounded_json(cid,'未匹配必用图裁决',fingerprint([plan_id,list(byid)]),
                 '核对必用图与当前镜头用途的冲突，先独立决定再执行。不复审图片质量，不因有一张图就新增剧情。'
                 'reply {"resolutions":[{"versionId":"本批图短代号如I1","action":"drop_requirement/bind_shots/revise_plan","reason":"具体依据与最小改法","shots":[],"segments":[]}]}。'
-                'drop_requirement 仅可解除非导演显式必用图在所列 scopeShotIds 内的要求；bind_shots 仅选 candidateShotIds；'
+                'drop_requirement 仅可解除非导演显式必用图在 dropShotIds（未列时为 scopeShotIds）内的要求；bind_shots 仅选 candidateShotIds；'
                 '确需改正文才选 revise_plan，点名 segments，保留导演决定和采用剧情。',material,validate,stage='plan')
             self._continuous_checkpoint(cid)
             if self._continuous_art(eid,'plan')['adopted_version_id']!=plan_id:raise Conflict('分镜采用版已变化，重新核对用途冲突')
@@ -339,12 +358,23 @@ class ContinuousJudgments:
                 if v['action']=='revise_plan':segments.update(v['segments']);instructions.append(v['reason'])
                 else:
                     dropping=v['action']=='drop_requirement'
-                    ops.append(dict(action='remove' if dropping else 'add',shots=src['scopeShotIds'] if dropping else v['shots'],
+                    ops.append(dict(action='remove' if dropping else 'add',shots=src.get('dropShotIds',src['scopeShotIds']) if dropping else v['shots'],
                         **({'from':vid} if dropping else {'to':vid}),purpose=src['reason'] or '素材参考',reason=v['reason']))
             reason='；'.join(instructions) if instructions else '；'.join(v['reason'] for v in answer['resolutions'])
             detail=dict(decision='revise',referenceOps=ops,manuscriptChange=bool(segments),segments=sorted(segments),
                 referencePlanBase=plan_id,referenceBasis={s['id']:referenceops.shot_basis(s) for s in plan['shots']},versionId=plan_id)
+            if binding_basis is not None:
+                from .workflow import binding_candidate
+                working=binding_candidate.get()
+                if working and working['episode']==eid:detail['referencePlanBase']=working['base']
+                gate=self.adoption_gate(plan_id)
+                detail.update(review=gate['review'],acceptance=gate.get('revisionAcceptance'))
+                if not segments:
+                    detail.update(expectedBindingBasis=binding_basis,segments=sorted({shots[s]['segment'] for s in scope}))
             oid=referenceops.record_order(self,cid,plan_id,reason,detail)
+            if binding_basis is not None and not segments:
+                referenceops.apply(self,cid,plan_id,oid)
+                continue
             self._continuous_problem(cid,reason,stage='plan',repair_base=plan_id,segments=sorted(segments),expert_revision=True,repair_decision=oid)
 
     def _continuous_reference_props(self, cid, sid, ref, shots, assessed, identity_roles=(), prompt_text="", usage_conclusion=None):
@@ -403,12 +433,25 @@ class ContinuousJudgments:
         self._continuous_log(cid,'prompts','fill_observation',assessed['versionId'],'保留原始观察，核对道具编号与参考用途',dict(segment=sid,basisHash=basis,mappings=answer['mappings']))
         return aligned,answer['combined'],answer['otherUses'] or None
 
-    def _continuous_reference_gaps(self, eid, content):
+    def _continuous_reference_gaps(self, eid, content, *, cid=None):
         """A finishing receipt cannot hide newly changed required scope."""
         with connect(self.db_path) as db:
             rules=imagechoices.requirements(db,eid)
             plan=self._adopted_content(db,eid,'plan') or {}
+            ops,_=referenceops.decisions(db,eid,plan)
         byid={s['id']:s['segment'] for s in plan.get('shots',[])}
+        if cid:
+            from . import promptbindings, promptdraft
+            from .errors import PromptBindingRequired
+            shots={s['id']:s for s in plan['shots']}
+            segments={s['id'] for s in plan['segments']}
+            if any(imagechoices.drifted_shots(r,shots,segments) or set(r['shotIds'])-shots.keys()
+                   or set(r['targetSegments'])-segments or not (r['shotIds'] or r['targetSegments']) for r in rules):
+                try:
+                    promptdraft.draft(self,eid,bindings_only=True)
+                except PromptBindingRequired as exc:
+                    promptbindings.repair_scaffold(self,cid,eid,exc)
+                    return self._continuous_reference_gaps(eid,content)
         gaps={}
         for rule in rules:
             required={byid[s] for s in rule['shotIds'] if s in byid} | set(rule['targetSegments'])
@@ -420,4 +463,13 @@ class ContinuousJudgments:
                 expected={s for s in rule['shotIds'] if byid.get(s)==sid}
                 if not matching or (expected and not any(expected<=set(r.get('shots',[])) for r in matching)):
                     gaps.setdefault(sid,[]).append(dict(versionId=rule['versionId'],name=rule['name'],shotIds=sorted(expected),reason=rule['reason']))
+        watched={r['versionId'] for r in rules} | {op.get('from') for op in ops}
+        for sid,entry in content.get('segments',{}).items():
+            for ref in entry.get('refs',[]):
+                if ref.get('kind')!='image' or ref['assetVersionId'] not in watched:continue
+                claimed=ref.get('shots') or [s for s in byid if byid[s]==sid]
+                if (any(byid.get(s)!=sid for s in claimed)
+                        or set(claimed)-set(referenceops.permitted(ops,ref['assetVersionId'],claimed))):
+                    if not any(i['versionId']==ref['assetVersionId'] for i in gaps.get(sid,[])):
+                        gaps.setdefault(sid,[]).append(dict(versionId=ref['assetVersionId'],reason='本段仍有过期的镜头引用'))
         return gaps

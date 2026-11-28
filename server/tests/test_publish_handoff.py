@@ -13,6 +13,9 @@ def test_published_music_and_handoff_use_frozen_sources(tmp_path):
     episode=env.full_episode(segments={"G01":[8000],"G02":[7000]}, deliver=False)
     wb=env.wb
     eid=episode["eid"]
+    # Explicitly opting out of the independent score still produces a frozen no-music handoff.
+    prior = env.art(eid, "publish")["versions"][-1]["content"]
+    env.save_adopt(eid, "publish", dict(prior, music="backup"), "explicit-no-post-music")
     artifact=env.art(eid,"publish")
     original=artifact["adopted_version_id"]
     settings=wb.compose_publish(eid,original)
@@ -126,14 +129,64 @@ def test_legacy_project_settings_use_the_same_validation_on_save_and_read(tmp_pa
     assert wb.publish_settings(generic)["additional_fields"] == []
 
 
-def test_instrumental_first_draft_records_tempo_and_inherits_music_state():
+def test_instrumental_score_state_is_independent_of_native_clip_music():
     cfg = publishing.settings(dict(copy_format="instrumental_v1", hook_emoji="🐱"))
     schema = publishing.instrumental_draft_schema(cfg)
     draft = dict(title="Midnight", body="A cat arrives.", tags=[], tempoBpm=112, cues=[],
-                 suno_title="Night", suno_style="4/4, banjo", suno_exclude="vocals")
-    for native, expected in [(False, "backup"), (True, "enabled")]:
-        fields = publishing.instrumental_draft_fields(draft, schema, {"segments":[{"nativeBgm":native}]})
-        assert fields["music"] == expected and fields["suno_style"] == "112 BPM, 4/4, banjo"
-        assert "tempoBpm" not in fields
+                 suno_style="4/4, banjo", suno_exclude="vocals")
+    for native in (False, True):
+        for music in ("enabled", "backup"):
+            fields = publishing.instrumental_draft_fields(dict(draft, music=music), schema, {"segments":[{"nativeBgm":native}]})
+            assert fields["music"] == music and fields["suno_style"] == "112 BPM, 4/4, banjo"
+            assert "tempoBpm" not in fields
     with pytest.raises(ValueError, match="tempoBpm"):
-        publishing.instrumental_draft_fields(dict(draft, tempoBpm="fast"), schema, {"segments":[]})
+        publishing.instrumental_draft_fields(dict(draft, music="enabled", tempoBpm="fast"), schema, {"segments":[]})
+
+
+def test_puggy_episode_tags_website_and_titleless_delivery(tmp_path):
+    from workbench.deliverypage_check import Page
+
+    env = Env(tmp_path)
+    wb = env.wb
+    pid = wb.create_project("puggy")["projectId"]
+    cfg = wb.publish_settings(pid)
+    schema = publishing.instrumental_draft_schema(cfg)
+    assert "suno_title" not in schema["properties"]
+    assert "maxItems" not in schema["properties"]["tags"]
+    assert "public_topics" in schema["properties"]["extraFields"]["properties"]
+    episode_tags = ["western cat chase", "canyon escape", "buffalo herd", "bison trail", "western adventure", "stampede", "bison", "canyon", "wildwest", "dustcloud", "cattletrail", "cowboycat", "herd"]
+    content = dict(title="Escapes the Stampede", body="The herd thunders into the canyon.",
+                   tags=[" #MILO ", *episode_tags, "BISON"], extraFields=dict(public_topics="stampede, bison, dustcloud, cowboys, canyon, wildwest", facebook_topics="canyon, bison, herd, cowboycat, stampede, cattledrive"), suno_style="110 BPM, banjo", suno_exclude="vocals")
+    pack = wb._compose_publish_content(content, cfg, {"segments":[]}, True)
+    fields = pack["fields"]
+    assert fields["tags"].split(", ") == ["puggyroom", "milo", *episode_tags]
+    assert "suno_title" not in fields
+    site = "https://www.puggyroom.com/"
+    assert fields["body"].endswith(site)
+    for platform in pack["platforms"].values():
+        assert site in platform.get("description", platform.get("caption", ""))
+    snapshot = deliverypage.publish_snapshot(pack)
+    parsed = Page()
+    parsed.feed(deliverypage.publish_html(snapshot))
+    assert parsed.publish_websites == [site]
+    assert next(f["text"] for f in parsed.publish_fields if f["key"] == "body") == fields["body"]
+    md = deliverypage.publish_markdown("Escapes the Stampede", snapshot)
+    assert "### Title" not in md and wb.import_publish_pack(pid, "publish.md", md.encode())["parseStatus"] == "parsed"
+
+
+    assert pack["platforms"]["youtube"]["tags"] == ["puggyroom", "milo", *episode_tags]
+    assert "western cat chase" not in pack["platforms"]["youtube"]["description"]
+    assert fields["instagram_topics"] == "#canyon #bison #herd #cowboycat #stampede"
+    assert "#cattledrive" in pack["platforms"]["facebook"]["description"]
+    assert "#wildwest" in pack["platforms"]["youtube"]["description"]
+    assert "#wildwest" not in pack["platforms"]["instagram"]["caption"]
+    assert publishing.youtube_keywords(["a" * 490, "too long to fit", "cat paw"]) == ["a" * 490, "cat paw"]
+    assert publishing.youtube_keywords(["a" * 491, "cat paw", "cat"]) == ["a" * 491, "cat"]
+    assert len(publishing.public_topics("", ["tag" + str(i) for i in range(70)], [], "title", "#already", 60)) == 59
+    assert publishing.public_topics("already, stampede, bison, canyon, dustcloud, wildwest", [], [], "#Already", "", 5) == ["stampede", "bison", "canyon", "dustcloud"]
+    episode = env.full_episode(segments={"G01":[8000]}, deliver=False)
+    wb.set_publish_settings(episode["pid"], cfg)
+    cue = dict(segment="G01", at="00:00.000", action="野牛出现时进入")
+    env.save_adopt(episode["eid"], "publish", dict(content, cues=[cue]), "release-with-site")
+    delivery = wb.deliver(episode["eid"], "full", "verify-website")
+    assert wb.verify_delivery(delivery["deliveryId"])["ok"]

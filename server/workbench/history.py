@@ -144,7 +144,7 @@ class HistoryMixin:
                                                include_image_inventory=include_image_inventory)
         if fixed_error:
             archive["fixedError"] = fixed_error
-        cfg = self.publish_settings(project_id)
+        cfg = self._import_publish_settings(project_id, files.get(PACK, b""))
         material_checks = self._archive_checks(hashes, archive)
         checks = check_files(files, cfg, material_checks)
         payload = dict(project=project_id, folder=folder, files=hashes, settings=cfg, checks=checks,

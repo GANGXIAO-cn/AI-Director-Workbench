@@ -129,7 +129,7 @@ async function main() {
     assert.ok((await query("run_manifest",{run_id:run.runId})).manifest.inputs.some(i=>i.role==="citation"));
     const {projectId: branded}=await command("create_project",{config_id:"puggy",name:"项目原件回归"});
     const {episodeId: sample}=await command("start_episode",{episode_id:null, project_id:branded, display_code:"T01",
-      source_type:"idea",idea_text:"后院的雨伞",executor_plan:{create:{provider:"codex"},review:{provider:"claude"}}});
+      source_type:"idea",idea_text:"后院的雨伞",executor_plan:{}});
     await page.goto(base+"/#/e/"+sample+"/assets");
     await page.getByText("项目商品主图",{exact:true}).click();
     await page.getByLabel("商品快照").selectOption("15");

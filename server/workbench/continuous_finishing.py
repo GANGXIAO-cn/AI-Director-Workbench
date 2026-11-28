@@ -297,13 +297,19 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                     impacted=True
             if not art or not art['adopted_version_id'] or impacted:self._continuous_stage(cid,stage)
         self._continuous_cast(cid)
+        prompt_art=self._continuous_art(eid,'prompts')
+        if prompt_art and prompt_art['adopted_version_id']:
+            from . import promptbindings
+            promptbindings.repair_known_targets(self,cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
         self._continuous_required_bindings(cid)
         self._continuous_empty_scene_bindings(cid)
         self._continuous_products(cid)
         cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
         receipt=cursor.get('finishingReceipt')
         if receipt and art and receipt==dict(worksheetRefs=1,plan=self._continuous_art(eid,'plan')['adopted_version_id'],prompts=art['adopted_version_id']):
-            if not self.adoption_gate(art['adopted_version_id'])['formatErrors'] and not self._continuous_reference_gaps(eid,self._continuous_version(art['adopted_version_id'])):return True
+            if (not self.adoption_gate(art['adopted_version_id'])['formatErrors']
+                    and not self._continuous_reference_gaps(eid,self._continuous_version(art['adopted_version_id']),cid=cid)
+                    and not self.adoption_gate(receipt['plan']).get('bindingPending')):return True
         # Last whole-content review belongs to 08, after actual reference bindings.
         plan_art=self._continuous_art(eid,'plan')
         plan_id=plan_art['adopted_version_id']
@@ -343,9 +349,12 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         if set(self._continuous_version(vid)['segments'])!={s['id'] for s in plan['segments']}:
             missing={s['id'] for s in plan['segments']} - self._continuous_version(vid)['segments'].keys()
             vid=self._continuous_prompt_revision(cid,vid,missing,'按已采用方案直接接续拆分后的生成段。',sync_layout=True)
-        gaps=self._continuous_reference_gaps(eid,self._continuous_version(vid))
+        gaps=self._continuous_reference_gaps(eid,self._continuous_version(vid),cid=cid)
         if gaps:
-            vid=self._continuous_prompt_revision(cid,vid,set(gaps),'将已匹配的必用图落实到引用和说明，保留原镜头动作及其他段。'+dumps(gaps))
+            from . import promptbindings
+            vid,remaining=promptbindings.sync_shot_scopes(self,cid,eid,vid,gaps)
+            if remaining:
+                vid=self._continuous_prompt_revision(cid,vid,remaining,'将已匹配的必用图落实到引用和说明，保留原镜头动作及其他段。'+dumps({sid:gaps[sid] for sid in remaining}))
         self._continuous_cursor(cid,promptCandidate=vid)
         vid=self._continuous_prepare_supplements(cid,'prompts',vid)
         self._set_prompt_candidate(cid,vid)

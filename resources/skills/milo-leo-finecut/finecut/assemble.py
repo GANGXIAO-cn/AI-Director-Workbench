@@ -5,7 +5,7 @@
 #   $P assemble.py <段落目录> <输出.mp4> [--files 01·a_V2.mp4 02·b_V1.mp4 …]
 # 同一序号有多个版本（V1/V2）时不自行挑选：报错，由 --files 写明用哪几个（按用户选择和实际交接确认）。
 import argparse, hashlib, json, math, os, re, subprocess, sys
-from common import FPS, probe
+from common import FPS, probe, run
 
 FRAMES = {False: (1080, 1920), True: (1920, 1080)}   # 是否横屏 → 成片画幅
 
@@ -40,20 +40,27 @@ def main():
     assemble(paths, a.out)
 
 
-def assemble(paths, output):
+def assemble(paths, output, *, preserve_source_frame=False, audio_only=False):
     infos = [probe(p) for p in paths]
     land = {i["width"] > i["height"] for i in infos}
     if len(land) != 1:
         sys.exit("段落里横竖混用，先确认成片画幅")
     W, H = FRAMES[land.pop()]
+    if preserve_source_frame:
+        W, H = infos[0]["width"], infos[0]["height"]
     args, fc, cat, segs, t0 = [], "", "", [], 0.0
     for k, (p, info) in enumerate(zip(paths, infos)):
         nf = math.floor(info["duration"] * FPS + 1e-6)
+        if preserve_source_frame:
+            nf = math.floor(info["duration"] * FPS + .5)
         t = nf / FPS
         args += ["-i", p]
         # 先把短的一边放满（另一边 -2 取偶数），再居中裁：与 10-28 起各期 concat.sh 逐帧一致
         fit = f"{W}:-2" if info["width"] / info["height"] < W / H else f"-2:{H}"
-        fc += (f"[{k}:v]scale={fit}:flags=lanczos,crop={W}:{H},setsar=1,"
+        framing = f"scale={fit}:flags=lanczos,crop={W}:{H}"
+        if preserve_source_frame:
+            framing = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2"
+        fc += (f"[{k}:v]{framing},setsar=1,"
                f"fps={FPS},trim=end_frame={nf},setpts=PTS-STARTPTS[v{k}];"
                )
         audio = f"[{k}:a]aresample=48000,aformat=channel_layouts=stereo,apad" if info.get("has_audio") else "anullsrc=r=48000:cl=stereo"
@@ -64,9 +71,13 @@ def assemble(paths, output):
         print(f"{k + 1:02d} {os.path.basename(p)}  {info['width']}×{info['height']}  {nf} 帧 → {t0 + t:.3f}s")
         t0 += t
     fc += f"{cat}concat=n={len(paths)}:v=1:a=1[v][a]"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-                    "-c:v", "libx264", "-crf", "14", "-preset", "medium", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", output], check=True)
+    if audio_only:
+        fc += ";[v]nullsink"
+        video = []
+    else:
+        video = ["-map", "[v]", "-c:v", "libx264", "-crf", "14", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    run(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", fc, *video, "-map", "[a]",
+                    "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", output])
     meta = dict(frame=[W, H], total=round(t0, 4), segments=segs)
     with open(os.path.join(os.path.dirname(os.path.abspath(output)), "segments.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)

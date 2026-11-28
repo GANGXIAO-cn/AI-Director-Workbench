@@ -93,7 +93,9 @@ def requirements(db,eid,plan,raw):
     refs={r['versionId']:dict(assetVersionId=r['versionId'],role=r.get('reason','参考图'),shots=scope_shots(r,plan)) for r in raw}
     effective=effective_refs(db,eid,plan,refs)
     rules={r['versionId']:copy.deepcopy(r) for r in raw}
+    touched={op.get(k) for op in operations for k in ('from','to')}
     for vid,ref in effective.items():
+        if vid not in touched:continue  # Preserve missing targets on other images for their own expert check.
         if vid not in rules:
             asset=db.execute('SELECT a.name,v.sha256 FROM asset_version v JOIN asset a ON a.id=v.asset_id WHERE v.id=?',(vid,)).fetchone()
             rules[vid]=dict(versionId=vid,name=asset['name'],sha256=asset['sha256'],selectedBy='agent',fitness='not_tested',limitations='',reason=ref['role'])
@@ -110,7 +112,6 @@ def requirements(db,eid,plan,raw):
             rules[vid].pop('shotBasis',None)
         rules[vid].update(updates)
     # A user reference with no scope still needs ordinary matching, unless explicitly changed.
-    touched={op.get(k) for op in operations for k in ('from','to')}
     return [r for vid,r in rules.items() if vid in effective or vid not in touched]
 
 
@@ -204,7 +205,7 @@ def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segm
     if active_grids:
         plan_shot_cache = {}
         rows = db.execute(
-            "SELECT g.asset_version_id, g.cell, g.plan_version_id, g.shot_id, g.offset_ms, a.name "
+            "SELECT g.asset_version_id, g.cell, g.plan_version_id, g.shot_id, g.offset_ms, a.name, g.revision "
             "FROM grid_cell_binding g JOIN asset_version v ON v.id=g.asset_version_id "
             "JOIN asset a ON a.id=v.asset_id "
             "WHERE a.episode_id=? AND g.shot_id IS NOT NULL ORDER BY a.name, v.version_no, g.cell",
@@ -229,7 +230,7 @@ def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segm
             moved = moved_to(bound_sh)
             if not new_sh:
                 drifts.append(dict(
-                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell,
+                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell, revision=r[6],
                     segment=seg_id, shotId=sid, oldAction=(bound_sh or {}).get("action", ""),
                     newAction="", movedToShotId=moved,
                     reason=f"九宫格 {name} 第 {cell} 格绑定的镜头 {sid} 已不在当前方案中" + (f"（原动作现位于 {moved}）" if moved else ""),
@@ -238,7 +239,7 @@ def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segm
                 offset_ms is not None and offset_ms > (new_sh.get("duration_ms") or 0)
             ):
                 drifts.append(dict(
-                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell,
+                    kind="grid_cell_binding", versionId=vid, name=name, cell=cell, revision=r[6],
                     segment=seg_id, shotId=sid, oldAction=(bound_sh or {}).get("action", ""),
                     newAction=new_sh.get("action", ""), movedToShotId=moved,
                     reason=f"九宫格 {name} 第 {cell} 格绑定的镜头 {sid} 动作或时长已变化，须核对格位绑定" + (f"（原动作现位于 {moved}）" if moved else ""),
@@ -367,6 +368,8 @@ def apply(wb,cid,vid,order_id):
                 for key in ('from','to'):
                     if op.get(key):wb._episode_image(db,eid,op[key])
             plan=json.loads(db.execute('SELECT content FROM version WHERE id=?',(vid,)).fetchone()[0])
+            if detail.get('expectedBindingBasis') and binding_basis(db,eid,plan,detail['segments'])!=detail['expectedBindingBasis']:
+                raise Conflict('专家核对期间引用已变化，重新按当前绑定核对')
             basis={s['id']:shot_basis(s) for s in plan['shots']}
             if any(basis.get(s)!=detail['referenceBasis'].get(s) for op in ops for s in op['shots']):raise Conflict('点名镜头已变化，需专家重新确认引用范围')
             from .imagechoices import raw_requirements

@@ -210,11 +210,11 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps([dict(versionId=i,verdict='usable') for i in ids]))
     if stage_reply and "reply" in req.schema.get("properties", {}):
         if "你是本集写稿人" in request:
-            proposal = dict(analysis="观众先看见送错蛋糕，悬念是学徒怎样发现失误。",directions=[
+            direction_proposal = dict(analysis="观众先看见送错蛋糕，悬念是学徒怎样发现失误。",directions=[
                 dict(key="A",title="追船",story="学徒追上渡船，靠盒上店章找到寿星。"),
                 dict(key="B",title="认错人",story="两个同名收件人争执，学徒用生日蜡烛找到真正的寿星。")],
                 recommendation="A",reason="追船给行动一个可见的期限。")
-            return dict(draft(req),kind="discussion",changes=[],directorRequest="",reply=_json.dumps(proposal,ensure_ascii=False))
+            return dict(draft(req),kind="discussion",changes=[],directorRequest="",reply=_json.dumps(direction_proposal,ensure_ascii=False))
         if "你是本集定案专家" in request:
             return dict(draft(req),kind="discussion",changes=[],directorRequest="",reply="选 B，把两人拿出同名票根作为中段转折，结尾由蜡烛兑现。")
         if "removedIds" in req.schema["properties"] and ("导演已经选择按讨论生成新稿" in p or "【测试：改稿】" in request):
@@ -235,7 +235,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     if req.kind == "proposal":
         ctx = context(p)
         src = dict(objectId="story", versionId="adopted", unit="paragraph", anchor="第2段", evidence="见采用稿")
-        return proposal(req, [dict(category=c, content=t, source=src, suggestedStrength=s, rationale=r) for c, t, s, r in [
+        return proposal(req, [dict(category=c, content=t, source=dict(src), suggestedStrength=s, rationale=r) for c, t, s, r in [
             ("character", "主角认真过头、照章办事", "required", "笑点来自把小事当正式流程"),
             ("signature", "鹦鹉模仿收银提示音，常常帮倒忙", "variable", "首集结尾留下了假提示音"),
             ("space", "便利店通宵营业，夜班由主角和鹦鹉值守", "required", "夜间人手有限")]])
@@ -332,13 +332,17 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     if "tempoBpm" in (req.schema or {}).get("properties", {}):
         props = req.schema["properties"]
         result = dict(title="First Night Shift", body="Afu takes his first night shift.", tags=[],
-                      tempoBpm=90, suno_title="Night Shift", suno_style="quiet lofi", suno_exclude="vocals")
+                      tempoBpm=90, music="enabled", suno_style="quiet lofi", suno_exclude="vocals")
+        sample_tags = ["nightshift", "storeclerk", "tilldrawer", "shopcounter", "closingtime", "cashregister", "nightaudit", "shopkeys"]
+        result["tags"] = sample_tags[:props["tags"].get("minItems", 0)]
+        if "public_topics" in props.get("extraFields", {}).get("properties", {}):
+            result["tags"] = [*sample_tags, "late night store", "shop closing routine"]
         basis = _json.loads(sec["publish_basis"])
         result["cues"] = [dict(segment=s["segment"], at=s["at"], action="轻柔进入") for s in basis["segments"]]
         if "extraFields" in props:
-            result["extraFields"] = {k:"本集补充" for k in props["extraFields"]["properties"]}
+            result["extraFields"] = {k:("nightshift, closingtime" if k in ("public_topics", "facebook_topics") else "本集补充") for k in props["extraFields"]["properties"]}
         return result
     if "title" in writable:
-        return draft(req, title="First Night Shift", body="Afu takes his first night shift.", suno_title="Night Shift",
+        return draft(req, title="First Night Shift", body="Afu takes his first night shift.",
                      suno_style="lofi, quiet, 90 BPM", suno_exclude="vocals")
     return draft(req)

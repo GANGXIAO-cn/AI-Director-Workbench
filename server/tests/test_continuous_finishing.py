@@ -40,9 +40,9 @@ def test_I_T2_observations_chain_final_review_and_adoption(tmp_path,monkeypatch)
     content=wb._continuous_version(final)
     assert all(not e['refs'][0].get('visualReviewId') for e in content['segments'].values())
     assert not wb.adoption_gate(final)['formatErrors']
-    before=len(env.codex.calls)+len(env.claude.calls)
+    before=sum(len(adapter.calls) for adapter in wb.executors.values())
     assert wb._continuous_prompt_checks(cid,final)==final
-    assert len(env.codex.calls)+len(env.claude.calls)==before
+    assert sum(len(adapter.calls) for adapter in wb.executors.values())==before
     wb._continuous_adopt(cid,'prompts',final)
     assert env.art(eid,'prompts')['adopted_version_id']==final
     assert not wb._continuous_record(cid)['cursor'].get('pendingUserChange')
@@ -50,9 +50,9 @@ def test_I_T2_observations_chain_final_review_and_adoption(tmp_path,monkeypatch)
 
 def test_plain_prompt_needs_no_extra_model_review(tmp_path):
     env,case,cid,vid=finishing_fixture(tmp_path);wb=env.wb
-    before=tuple(len(e.calls) for e in (env.codex,env.claude))
+    before=tuple(len(e.calls) for e in wb.executors.values())
     assert wb._continuous_prompt_checks(cid,vid)==vid
-    assert tuple(len(e.calls) for e in (env.codex,env.claude))==before
+    assert tuple(len(e.calls) for e in wb.executors.values())==before
 
 
 def test_I_T1_unclear_cast_bound_and_unbound_resolved(tmp_path):

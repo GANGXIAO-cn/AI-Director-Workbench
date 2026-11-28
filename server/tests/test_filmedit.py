@@ -9,6 +9,172 @@ from workbench import filmedit
 from workbench.videoqueue import VideoQueue
 
 
+def test_music_break_uses_rendered_cut_edges_and_preserves_interior_cues(monkeypatch):
+    from workbench.bundledfinecut import SKILL
+    monkeypatch.syspath_prepend(str(SKILL / "finecut"))
+    from workbench_run import music_break_window
+
+    offset = 70.2333
+    clip = dict(start=9.5, end=10.733333, speed=1)
+    cut = dict(src0=2392/30, src1=2429/30, out0=65.6333, out1=66.8667)
+    gap = dict(start=clip["start"], end=clip["end"])
+    assert music_break_window(gap, clip, cut, offset) == (cut["out0"], cut["out1"])
+    sped = dict(clip, speed=2)
+    assert music_break_window(gap, sped, dict(cut, out1=66.2667), offset) == (65.6333, 66.2667)
+    # A beat adjustment extended the cut. The original music cue is now inside it.
+    longer = dict(cut, src1=cut["src1"]+1/30, out1=66.9)
+    expected = cut["out0"] + offset + gap["end"] - cut["src0"]
+    assert music_break_window(gap, clip, longer, offset)[1] == pytest.approx(expected)
+    brief = dict(start=10, end=10.00012)
+    start, end = music_break_window(brief, sped, cut, offset)
+    assert end-start == pytest.approx(.00006)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
+def test_mixer_renders_very_short_fades(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from workbench.bundledfinecut import SKILL
+    monkeypatch.syspath_prepend(str(SKILL / "finecut"))
+    from render import mix
+
+    audio = str(tmp_path/"tone.wav")
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=2",audio], check=True)
+    music = [dict(out0=0, out1=1.25, bgm0=0, fade_in=.00005),
+             dict(out0=1.5, out1=1.5001, bgm0=.5, fade_out=.00005)]
+    stems = mix(SimpleNamespace(total=2), str(tmp_path), bgm=audio, music=music, raw_audio=audio)
+    samples = subprocess.check_output(["ffmpeg","-v","error","-i",stems["bgm"],"-ac","1","-ar","48000","-f","s16le","-"])
+    assert len(samples)==2*48000*2 and any(samples[:48000])
+    assert not any(samples[round(1.51*48000)*2:])
+
+
+def test_local_hold_repair_requires_original_cuts_outside_window():
+    from workbench.bundledfinecut import check_hold_revision
+
+    first = dict(segment="s1", start=0, end=7.5, speed=1)
+    next_cut = dict(segment="s2", start=0, end=9.25, speed=1)
+    scope = dict(segment="s1", previousCuts=[first, next_cut], window=[2.1, 4.25], retainSeconds=.7)
+    revised = [dict(first, end=2.6), dict(first, start=4.05), next_cut]
+    check_hold_revision(revised, scope)
+    for wrong in ([*revised[:2], dict(next_cut, end=9)],
+                  [dict(first, end=1.9), dict(first, start=3.55), next_cut],
+                  [first, next_cut], [*revised[:1], dict(revised[1], speed=2), next_cut]):
+        with pytest.raises(ValueError):
+            check_hold_revision(wrong, scope)
+
+
+@pytest.mark.parametrize("state,recovered", [("修改受阻", True), ("精剪待恢复", False), ("渲染中", False), ("已出片", False)])
+def test_finecut_recovery_clears_local_validation_failure_only(tmp_path, state, recovered):
+    receipt = dict(state=state, error="声音事件超出保留画面", published="previous", revision="current")
+    path = tmp_path / "render.json"
+    path.write_text(json.dumps(receipt))
+    assert filmedit.authorize_recovery(tmp_path) is recovered
+    saved = json.loads(path.read_text())
+    assert saved["published"] == "previous" and saved["revision"] == "current"
+    if recovered:
+        assert saved["state"] == "等待恢复精剪" and saved["error"] == ""
+    else:
+        assert saved == receipt
+
+
+def test_resume_dispatch_releases_blocked_finecut_only_once(tmp_path):
+    queue = VideoQueue(tmp_path)
+    folder = queue.root / "episode" / "finecut"
+    folder.mkdir(parents=True)
+    receipt = dict(state="修改受阻", error="配乐混音失败", revision="original", hasUserChanges=False)
+    path = folder / "render.json"
+    path.write_text(json.dumps(receipt))
+    queue.pause("episode", True)
+    assert filmedit.status(folder) == receipt
+    queue.pause("episode", False)
+    resumed = filmedit.status(folder)
+    assert resumed["state"] == "等待恢复精剪" and not resumed["error"]
+    assert resumed["revision"] == "original"
+    queue.pause("episode", False)
+    assert filmedit.status(folder) == resumed
+
+
+def test_scheduler_recovers_saved_mixer_failure_without_manual_retry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from workbench import bundledfinecut
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01": [8000]})
+    delivery = case["delivery"]["deliveryId"]
+    with env.db() as db:
+        db.execute("UPDATE project SET config_id='puggy' WHERE id=?", (case["pid"],))
+    queue = VideoQueue(env.wb.store.root)
+    folder = queue.root / delivery / "finecut"
+    work = folder / "精剪过程"
+    work.mkdir(parents=True)
+    source = folder / "inputs.json"
+    source.write_text('{"clips":[]}')
+    with queue.db() as db:
+        db.execute("INSERT INTO soundtrack(delivery,state,handoff,brief) VALUES(?,'已就绪',?,'{}')",
+                   (delivery, str(source.relative_to(queue.data))))
+    error = "subprocess.CalledProcessError: Command '['ffmpeg', '-filter_complex', '[0:a]atrim=0:2,afade=t=in'"
+    old = dict(state="修改受阻", revision=filmedit.revision_for(source, []), recoveryVersion=2, error=error)
+    path = folder / "render.json"
+    path.write_text(json.dumps(old))
+    # The scheduler must respect a director pause even for a recognized old failure.
+    queue.pause(delivery, True)
+    filmedit.advance(env.wb, queue)
+    assert filmedit.status(folder) == old
+    # An already active queue, as on installations that resumed before the fix.
+    with queue.db() as db:
+        db.execute("UPDATE episode_control SET paused=0 WHERE delivery=?", (delivery,))
+    attempts = []
+
+    def encode(data, did, inputs, changes, output):
+        attempts.append(did)
+        if len(attempts) == 1:
+            with monkeypatch.context() as patch:
+                patch.setattr(bundledfinecut.subprocess, "run", lambda *a, **kw: SimpleNamespace(
+                    returncode=1, stderr="Invalid audio duration\nTraceback (most recent call last):\n"+error))
+                bundledfinecut.run_skill("finish",work)
+        output.write_bytes(b"reviewed")
+    monkeypatch.setattr(bundledfinecut, "render", encode)
+    filmedit.advance(env.wb, queue)
+    waiting = filmedit.status(folder)
+    assert waiting["state"] == "等待自动重试" and "Invalid audio duration" in waiting["error"]
+    filmedit.advance(env.wb, queue)
+    assert attempts == [delivery]
+    monkeypatch.setattr(filmedit.time, "time", lambda: waiting["retryAt"]+1)
+    filmedit.advance(env.wb, queue)
+    assert filmedit.status(folder)["state"] == "已出片"
+    filmedit.advance(env.wb, queue)
+    assert attempts == [delivery, delivery]
+
+
+@pytest.mark.parametrize("start,end", [(0, 4.1), (1, 4.1), (6.5, 8.9)])
+def test_music_break_can_end_with_retained_cut(start, end):
+    from workbench.bundledfinecut import check_plan
+
+    plan = dict(summary="", events=[dict(segment="s1", second=0, name="动作声")],
+                cuts=[dict(segment="s1", start=a, end=b, speed=1, note="保留动作")
+                      for a, b in [(0, 4.1), (6.5, 8.9)]],
+                musicBreaks=[dict(segment="s1", start=start, end=end)])
+    check_plan(plan, {"s1": dict(review=dict(usableStart=0, usableEnd=9))})
+
+
+@pytest.mark.parametrize("field,item,label", [
+    ("events", dict(segment="s1", second=4.1, name="动作声"), "声音事件"),
+    ("events", dict(segment="s1", second=5, name="动作声"), "声音事件"),
+    ("musicBreaks", dict(segment="s1", start=0, end=8.9), "停乐区间"),
+    ("musicBreaks", dict(segment="s1", start=0, end=4.2), "停乐区间"),
+    ("musicBreaks", dict(segment="s1", start=2, end=2), "停乐区间"),
+    ("musicBreaks", dict(segment="s1", start=3, end=2), "停乐区间"),
+])
+def test_sound_timing_rejects_removed_frames_and_reports_the_item(field, item, label):
+    from workbench.bundledfinecut import check_plan
+
+    plan = dict(summary="", events=[], musicBreaks=[],
+                cuts=[dict(segment="s1", start=a, end=b, speed=1, note="保留动作")
+                      for a, b in [(0, 4.1), (6.5, 8.9)]])
+    plan[field] = [item]
+    with pytest.raises(ValueError, match=f"s1 第 1 项{label}.*本段保留区间：0–4.1 秒、6.5–8.9 秒"):
+        check_plan(plan, {"s1": dict(review=dict(usableStart=0, usableEnd=9))})
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),reason="requires FFmpeg")
 def test_revision_from_chat_reuses_media_and_changes_movie(tmp_path):
     env=Env(tmp_path)
@@ -303,7 +469,8 @@ def test_story_driven_episode_skips_sixty_second_floor_while_over_60_enforces_it
         cut.editing_plan(tmp_path, "d-60", work60, inputs)
 
 
-def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["puggy", "marketing_tiktok"])
+def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, monkeypatch, profile):
     from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -317,7 +484,7 @@ def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, 
     case = env.full_episode(segments={"G01": [8000]})
     eid, delivery = case["eid"], case["delivery"]["deliveryId"]
     with env.db() as db:
-        db.execute("UPDATE project SET config_id='puggy' WHERE id=?", (case["pid"],))
+        db.execute("UPDATE project SET config_id=? WHERE id=?", (profile, case["pid"]))
         db.execute("UPDATE film_start SET state='已开工',delivery=? WHERE episode_id=?", (delivery, eid))
         db.commit()
     data = wb.store.root
@@ -370,6 +537,7 @@ def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, 
 
     filmedit.advance(wb, queue)
     assert filmedit.status(folder)["state"] == "精剪待恢复"
+    assert json.loads((work / "request.json").read_bytes())["includeBrandOutro"] == (profile == "puggy")
     assert attempts == [1]
     # Repeated scheduler ticks must NOT spin or overwrite the unknown receipt.
     filmedit.advance(wb, queue)

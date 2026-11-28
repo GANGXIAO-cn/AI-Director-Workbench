@@ -192,6 +192,48 @@ def test_choose_product_master_replaces_worksheet_image_without_generation(tmp_p
         assert not db.execute("SELECT 1 FROM image_batch WHERE episode_id=?", (eid,)).fetchone()
 
 
+def test_reuse_only_design_uses_originals_without_image_requests(tmp_path,monkeypatch):
+    from test_continuous_wake import run_record
+    env, eid, _, _ = prepare(tmp_path)
+    wb = env.wb
+    pid = wb.episode_view(eid)['episode']['project_id']
+    costume = env.image(pid,eid,'C01服装','costume')['versionId']
+    with env.db() as db:
+        db.execute("INSERT INTO library_entry(id,project_id,asset_version_id,usage,status,created_at) VALUES(?,?,?,?,?,?)",
+                   ('outfit',pid,costume,'owner-home-outfit-c01@v1 · C01服装','approved',0))
+    items = [dict(id=r,roleId=r,kind='character',stateId='default',description=r+' 身份原图',evidenceStatus='candidate')
+             for r in ('milo','leo','woman')]
+    items += [dict(id='outfit',kind='state',roleId='woman',stateId='c01',description='复用 owner-home-outfit-c01@v1，连续服装',
+                   evidenceStatus='candidate',dependsOn=['woman']),
+              dict(id='notebook',kind='prop',productCode='05',description='目录商品原图',evidenceStatus='planned')]
+    design = dict(strategy='lightweight',assets=items)
+    with env.db() as db:
+        art = dict(db.execute("SELECT * FROM artifact WHERE episode_id=? AND stage='asset_design'",(eid,)).fetchone())
+        def errors(extra):
+            return wb._content_gate(db,art,dict(design,assets=[*items,extra]))['formatErrors']
+        assert errors(dict(id='new',kind='prop',description='需新绘的围栏'))
+        assert errors(dict(items[-1],id='missing',productCode='unknown'))
+        assert errors(dict(items[-2],id='bad',stateId='c02',libraryEntryId='unknown'))
+        assert not errors(dict(items[-2],id='explicit',stateId='other',description='沿用服装原图',libraryEntryId='outfit'))
+    env.save_adopt(eid,'asset_design',design,'original-design')
+    cid = run_record(env,eid)
+    # Stop verification at the handoff to state observation; selection and requests are real worksheet operations.
+    monkeypatch.setattr(wb,'_image_fill_records',lambda *args: True)
+    for _ in range(2):
+        assert wb._continuous_images(cid)
+        rows = {r['need_key']:r for r in wb.asset_worksheet(eid)['rows']}
+        assert all(r['decision']=='reuse' and not r['generation_requested'] for r in rows.values())
+        with env.db() as db:
+            fixed = dict(db.execute('SELECT role,asset_version_id FROM fixed_role_asset WHERE episode_id=?',(eid,)))
+            for role in ('milo','leo','woman'):
+                assert rows[role]['adopted_version_id']==fixed[role]
+            selected = wb.asset_version(rows['outfit']['adopted_version_id'],db)
+            assert selected['source_version_id']==costume and selected['sha256']==wb.asset_version(costume,db)['sha256']
+            assert rows['notebook']['adopted_version_id']==db.execute("SELECT version_id FROM episode_product WHERE episode_id=? AND code='05'",(eid,)).fetchone()[0]
+            assert db.execute("SELECT count(*) FROM asset_version WHERE library_entry_id='outfit'").fetchone()[0]==1
+        assert not wb.episode_batches(eid) and env.images.sent==0
+
+
 def test_fixed_role_alias_reuses_project_baseline_instead_of_generating(tmp_path):
     from workbench.images import png_bytes
     from workbench.storage import sha256_bytes

@@ -16,7 +16,8 @@ def test_active_order_and_loaded_methods():
     pack=load()
     text='\n'.join(pack['texts'][k] for k in pack['stages']['plan'])
     assert '同表完成的表演设计' in text and '动作中的表情' in text
-    assert '本次写作内完成结果检查' in pack['texts']['prompts_contract']
+    contract = pack['texts']['prompts_contract']
+    assert all(term in contract for term in ('通读本段', '角色', '拍摄方向', '声音', '时序', '实际参考图片'))
 
 
 def test_plan_can_start_without_independent_acting(tmp_path):
@@ -179,13 +180,24 @@ def test_expert_plan_minor_note_does_not_create_another_revision(tmp_path):
     from workbench.executors.fake import review
     env,eid,plan,vid,content=new_flow_case(tmp_path)
     art=env.art(eid,'plan');plan_id=art['adopted_version_id']
-    env.codex.script=[lambda request:review(request,'return',[dict(reason='表情文字可略精简')])]
+    from test_continuous_wake import run_record
+    from test_image_assess import reply
+    reviewer = env.role_executor(eid, 'review', 'plan')
+    reviewer.script = [lambda req: review(req, 'return', [dict(reason='表情文字可略精简')])]
     job=env.wb.submit_review(plan_id,'minor-note');env.drain(job['runId'])
-    version=next(v for v in env.art(eid,'plan')['versions'] if v['id']==plan_id)
-    calls=len(env.codex.calls)
-    assert env.wb._expert_text_review(dict(id='test'),eid,'plan',version,None) is False
-    assert len(env.codex.calls)==calls
+    gate = env.wb.adoption_gate(plan_id)
+    assert gate['unresolved'] or gate['blocking']
+    versions = env.art(eid, 'plan')['versions']
+    version = next(v for v in versions if v['id'] == plan_id)
+    cid = run_record(env, eid, stage='plan')
+    reason = '当前表演清楚可拍，保留原表情说明'
+    expert = env.role_executor(eid, 'expert', 'plan')
+    expert.script = [reply(dict(action='adopt', reason=reason))]
+    assert env.wb._stage_ruling(cid, 'plan', version, gate) == reason
+    assert '表情文字可略精简' in expert.calls[-1].prompt
+    assert [v['id'] for v in env.art(eid, 'plan')['versions']] == [v['id'] for v in versions]
     assert not env.wb.adoption_gate(plan_id)['unresolved']
+    assert not env.wb._continuous_record(cid)['cursor'].get('nextRepair')
 
 
 def test_prompt_writer_receives_windows_not_concatenated_final_prose(tmp_path):
@@ -194,14 +206,16 @@ def test_prompt_writer_receives_windows_not_concatenated_final_prose(tmp_path):
     job=env.wb.create_task(eid,'prompts','按分镜撰写自然正文',prompt_images=True)
     manifest=env.wb.run_manifest(job['runId'])['manifest']
     entries=env.wb.store.manifest_texts(manifest)
-    template=next(e['text'] for e in entries if e['role']=='method' and e['name']=='prompt-format.md')
-    assert '## flex五栏' in template and '## grid' in template
-    scaffold=json.loads(next(e['text'] for e in entries if e['role']=='prompt_scaffold'))
-    for entry in scaffold.values():
-        assert 'txt' not in entry
-        assert len(entry['timeWindows'])==2
-        assert entry['refs'] and 'fixedSections' in entry
-        assert '不拼接字段' in entry['blocks']['【镜头与动作】']
+    methods = {e['name'] for e in entries if e['role'] == 'method'}
+    assert {'base-en.txt', 'ref-en.txt'} <= methods
+    scaffold = json.loads(next(e['text'] for e in entries if e['role']=='prompt_scaffold'))
+    timing = json.loads(next(e['text'] for e in entries if e['role']=='shot_rhythm'))
+    assert set(scaffold) == {'seg-01', 'seg-02'}
+    for sid, entry in scaffold.items():
+        assert 'txt' not in entry and entry['refs'] and entry['prompt_format'] == 'h3_official'
+        windows = [(row['镜头S'], row['段内区间']) for row in timing if row['段ID'] == sid]
+        shots = [shot['id'] for shot in plan['shots'] if shot['segment'] == sid]
+        assert windows == list(zip(shots, ['0–3', '3–5']))
 
 
 def test_old_prompt_review_queue_is_retired_without_model_call(tmp_path):
@@ -235,8 +249,18 @@ def test_registered_episode_identity_is_visible_and_reused_by_07(tmp_path):
         appearance=db.execute('SELECT appearance FROM episode_role_baseline WHERE episode_id=?',(eid,)).fetchone()[0]
     assert env.wb.cast_matrix(eid)['roster']['afu']['appearance']==appearance
     # An inventory description is not a replacement for the registered identity.
-    run=env.wb.start_continuous(eid,command_id='identity-resume')
-    env.wb._image_fill_records(run['id'])
+    from test_continuous_wake import run_record
+    from test_image_assess import reply, assessment
+    cid = run_record(env, eid, stage='assets')
+    expert = env.role_executor(eid, 'expert', 'asset_design')
+    expert.script = [reply([assessment(baseline, observation='柴犬阿福正面站立')])]
+    needs = [r for r in env.wb.asset_worksheet(eid)['rows'] if r['need_key'] == 'identity']
+    calls = len(expert.calls)
+    assert env.wb._image_fill_records(cid, scoped_rows=needs)
+    assert env.wb._image_fill_records(cid, scoped_rows=needs)
+    assert [request.purpose for request in expert.calls[calls:]] == ['image_assess']
+    state, = env.wb.cast_matrix(eid)['roleStates']
+    assert state['confirmed'] and state['imageId'] == baseline
     with env.db() as db:
         assert db.execute('SELECT appearance FROM episode_role_baseline WHERE episode_id=?',(eid,)).fetchone()[0]==appearance
 

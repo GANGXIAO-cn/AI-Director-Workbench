@@ -695,7 +695,7 @@ class ProductionMixin:
                 FROM episode_role_baseline f JOIN asset_version v ON v.id=f.asset_version_id JOIN asset a ON a.id=v.asset_id
                 WHERE f.episode_id=?""",(task['episode_id'],))]
             fixed=list({item['roleId']:item for item in [*fixed,*baselines]}.values())
-            library = [dict(r) for r in db.execute("""SELECT a.name,a.category,l.usage,l.limits FROM library_entry l
+            library = [dict(r) for r in db.execute("""SELECT l.id AS libraryEntryId,a.name,a.category,l.usage,l.limits FROM library_entry l
                 JOIN asset_version v ON v.id=l.asset_version_id JOIN asset a ON a.id=v.asset_id
                 WHERE l.project_id=? AND l.status IN ('approved','limited') ORDER BY a.name""",(task["project_id"],))]
             extra.append(dict(role="asset_inventory",name="已有身份图和复用库摘要",text=dumps(dict(fixed=fixed,library=library))))

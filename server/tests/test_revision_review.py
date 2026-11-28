@@ -163,8 +163,8 @@ def test_plan_repair_consult_uses_separate_reviewer_and_survives_handoff(tmp_pat
             return draft(req, shots=json.dumps(shots, ensure_ascii=False))
         return directed(req, manifest["provider"])
 
-    env.codex.script = [respond] * 35
-    env.claude.script = [respond] * 35
+    for executor in wb.executors.values():
+        executor.script = [respond] * 35
     with pytest.raises(UserChange):
         wb._continuous_adopt(cid, "plan", candidate)
     wb._expert_repair_step(cid)

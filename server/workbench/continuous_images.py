@@ -761,6 +761,14 @@ class ContinuousImages(ProgressExpert):
                 raise UserChange()
             if waiting:
                 self._continuous_problem(cid,'九宫格原请求尚未返回',blocks=[self._recovery_block('run:plan:grid','image_wait',role='image',batchIds=[bid]) for bid in waiting])
+        decided = set()
+        if current_grids:
+            with connect(self.db_path) as db:
+                decided = {tuple(r) for r in db.execute(
+                    "SELECT ref,json_extract(detail,'$.cell'),json_extract(detail,'$.revision') FROM ai_decision "
+                    "WHERE episode_id=? AND kind='choose_image' AND reverted_at IS NULL "
+                    "AND json_extract(detail,'$.recordKind')='delivery_grid_binding' "
+                    "AND json_extract(detail,'$.planVersionId')=?", (eid,plan_id))}
         for seg in plan['segments']:
             if seg['strategy']!='grid':continue
             sid=seg['id'];g=owned[sid];vid=g['versionId'];shots=[s['id'] for s in plan['shots'] if s['segment']==sid]
@@ -772,6 +780,7 @@ class ContinuousImages(ProgressExpert):
             existing={r['cell']:r for r in self.grid_bindings(eid,vid)}
             for cell,frame in enumerate(frames,1):
                 old=existing.get(cell,{})
+                if (vid, cell, old.get('revision')) in decided:continue
                 if (old.get('plan_version_id'),old.get('shot_id'))!=(plan_id,frame['shotId']):
                     self.set_grid_cell(eid,vid,cell,old.get('revision',0),plan_id,frame['shotId'],0,f'{cid}:grid-cell:{vid}:{plan_id}:{cell}')
             replacements=self._continuous_record(cid)['cursor'].get('reviewReplacements',{})
@@ -1166,7 +1175,8 @@ class ContinuousImages(ProgressExpert):
         value=self._continuous_checkpoint(cid);eid=value['episode_id']
         self._continuous_cursor(cid,stage='assets',phase='images')
         design=self._continuous_art(eid,'asset_design')
-        if not design or not design['adopted_version_id']:self._continuous_stage(cid,'asset_design')
+        if not design or not design['adopted_version_id'] or value['cursor'].get('resumeProductDraft'):
+            self._continuous_stage(cid,'asset_design')
         design=self._continuous_art(eid,'asset_design');vid=design['adopted_version_id']
         content=next(v['content'] for v in design['versions'] if v['id']==vid)
         note_errors=self._continuous_note_errors(eid,'asset_design',content)
@@ -1188,7 +1198,26 @@ class ContinuousImages(ProgressExpert):
                 if not required:break
                 selected.update(required)
             rows=[n for n in rows if n['need_key'] in selected]
-        self._image_product_links(cid,eid,rows)
+        # Explicit library originals are already selected in the adopted design. Resolve
+        # them before the generic candidate search or any fallback that drafts a prompt.
+        with connect(self.db_path) as db:
+            library_sources, source_errors = self._asset_library_sources(db,eid,content['assets'])
+        if source_errors:
+            raise Rejected('；'.join(source_errors))
+        for need in rows:
+            source = library_sources.get(need['need_key'])
+            if not source or need['adopted_version_id'] or need['decision']=='text_only' or need['generation_requested']:
+                continue
+            if self._image_fixed_role(cid,need):
+                continue
+            key = need['need_key']
+            self.set_asset_need(eid,key,need['revision'],'reuse',
+                f'{cid}:library-original:{need["id"]}:{source["id"]}:{need["revision"]}',entry_id=source['id'],
+                reason='沿用已采用素材清单指定的复用库原图',continuous_id=cid)
+            vid = self._need(eid,key)['adopted_version_id']
+            self._image_state(cid,key,selected=vid)
+            self._continuous_log(cid,'assets','choose_image',vid,'沿用素材清单指定的复用库原图',dict(needKey=key,libraryEntryId=source['id']))
+        self._image_product_links(cid,eid,[n for n in rows if n['need_key'] not in library_sources])
         for need in rows:
             try:self._image_catalog_reuse(cid,self._need(eid,need['need_key']))
             except (OSError,Rejected) as exc:

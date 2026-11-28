@@ -1,4 +1,3 @@
-import {RunningHubWorkflows} from "./RunningHubWorkflows";
 import {ProductionChat} from "./ProductionChat";
 import {VideoProduction,FilmStatusScope} from "./VideoProduction";
 import {TopicRuntimeTag} from "./TopicRuntime";
@@ -99,8 +98,9 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
   const [batch, setBatch] = useState<any>(null);
   const [showPalettes, setShowPalettes] = useState(false);
   const [showMethod, setShowMethod] = useState(false);
+  const [showStageInputs, setShowStageInputs] = useState(false);
   const [trialRoute,setTrialRoute] = useState("");
-  useEffect(()=>{setTrialRoute("");setCheckStage("");},[id,stage]);
+  useEffect(()=>{setTrialRoute("");setCheckStage("");setShowStageInputs(false);},[id,stage]);
   const decisions=useQuery<any[]>("director_decisions",{episode_id:id},[stage]);
   const [showDecisions,setShowDecisions]=useState(false);
   const [requirements,setRequirements]=useState(false);
@@ -200,17 +200,22 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
             {canvasMode && <button className="btn" onClick={()=>setRequirements(true)}>{needsLabel}</button>}
             <span className="title">{v.episode.display_code} · {v.episode.title || "未命名"}</span>
             <span className="muted small">{frameOrientation(v.kickoff.spec.aspectRatio)}</span>
-            <span style={{ marginLeft: "auto" }} className="chip">◐ {v.kickoff.relation === "continue" ? "承接前集" : "独立成集"}</span>
-            <span className="chip">▯ {v.kickoff.spec.aspectRatio}</span>
+            <div className="row" style={{ marginLeft: "auto" }}>
+              {(["space","cast"].includes(stage) || OPTIONAL_FILM_STAGES.has(stage)) && <OptionalStage compact key={id+stage+"-btn"} eid={id} stage={stage} skippedReason={v.skippedStages[stage] || ""} reload={view.reload}/>}
+              {stageArtifact && inputVersion && <button className="btn" onClick={() => setShowStageInputs(true)}>本步用了什么</button>}
+              <span className="chip">◐ {v.kickoff.relation === "continue" ? "承接前集" : "独立成集"}</span>
+              <span className="chip">▯ {v.kickoff.spec.aspectRatio}</span>
+            </div>
           </div>
           {[MATERIAL_TABS,SHOT_TABS].filter(tabs=>tabs.some(([key])=>key===stage)).map(tabs=><nav key={tabs[0][0]} aria-label="阶段页签" className="row">{tabs.map(([key,label])=><a key={key} className={"pill "+(stage===key?"on":"")} aria-current={stage===key?"page":undefined} href={`#/e/${id}/${key}`}>{label}</a>)}</nav>)}
           {stageArtifact && <RevisionBar art={stageArtifact} reload={view.reload}/>}
           </header>
-          {["plan","prompts","assets"].includes(stage) && !!v.pendingShotImages?.length && <section className="card amber"><strong>还有状态图或九宫格待出</strong><p>{v.pendingShotImages.join("、")}</p><a className="btn" href={`#/e/${id}/asset_design`}>追加素材条目</a> <a className="btn" href={`#/e/${id}/assets`}>去 07 出图</a></section>}
-          {routeParams.get("report") && <StressRepair ctx={ctx} stage={stage} reportId={routeParams.get("report")!} optionIndex={routeParams.get("option")}/>}
-          {stageArtifact && inputVersion && <StageInputs key={inputVersion} versionId={inputVersion} records={decisions.data??[]} art={stageArtifact} onSave={async vid=>{await reload();setFocus(vid);}}/>}
-          {(["space","cast"].includes(stage) || OPTIONAL_FILM_STAGES.has(stage)) && <OptionalStage key={id+stage} eid={id} stage={stage} skippedReason={v.skippedStages[stage] || ""} reload={view.reload}/>}
-          {productionPage?<PackageView ctx={ctx} finecut={stage==="finecut"} onSelectFilm={setFilmSelection}/>:!v.skippedStages[stage] && <StageView key={id+stage+String(ctx.locked)} stage={stage} ctx={ctx} />}
+          <div className={canvasMode ? undefined : "stage-body"}>
+            {["plan","prompts","assets"].includes(stage) && !!v.pendingShotImages?.length && <section className="card amber"><strong>还有状态图或九宫格待出</strong><p>{v.pendingShotImages.join("、")}</p><a className="btn" href={`#/e/${id}/asset_design`}>追加素材条目</a> <a className="btn" href={`#/e/${id}/assets`}>去 07 出图</a></section>}
+            {routeParams.get("report") && <StressRepair ctx={ctx} stage={stage} reportId={routeParams.get("report")!} optionIndex={routeParams.get("option")}/>}
+            {(["space","cast"].includes(stage) || OPTIONAL_FILM_STAGES.has(stage)) && <OptionalStage key={id+stage} eid={id} stage={stage} skippedReason={v.skippedStages[stage] || ""} reload={view.reload}/>}
+            {productionPage?<PackageView ctx={ctx} finecut={stage==="finecut"} onSelectFilm={setFilmSelection}/>:!v.skippedStages[stage] && <StageView key={id+stage+String(ctx.locked)} stage={stage} ctx={ctx} />}
+          </div>
         </div>
         {/* 实测 122：备图工作单也保留导演助手，切换素材页签时对话不消失。 */}
         {productionPage && <ProductionChat key={id+stage} view={v} reload={reload} project={v.episode.project_id} episode={id} stage={stage}
@@ -233,6 +238,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
       {showDecisions && <Decisions eid={id} stage={stage} records={decisions.data??[]} scenes={episodeScenes(v)} refresh={reload} close={()=>setShowDecisions(false)}/>}
       {showPalettes && <EpisodePaletteSettings key={stage} eid={id} stage={stage} close={() => setShowPalettes(false)}/>}
       {showMethod && <StageMethods key={id+stage} pid={v.episode.project_id} eid={id} stage={stage} close={() => setShowMethod(false)} />}
+      {showStageInputs && stageArtifact && inputVersion && <StageInputs key={inputVersion} versionId={inputVersion} records={decisions.data??[]} art={stageArtifact} onSave={async vid=>{await reload();setFocus(vid);}} close={() => setShowStageInputs(false)}/>}
       {requirements && <StepRequirements key={stage} pid={v.episode.project_id} eid={id} stage={["space","cast"].includes(stage)?"assets":versionStage} close={()=>{setRequirements(false); void reload();}} toComposer={stage==="review"?undefined:text=>{composeRef.current?.(text); if (window.matchMedia("(max-width: 1120px)").matches) setFocusChat(true);}}/>}
       {batch && <BatchModal batch={batch} assets={ctx.assets} close={() => { setBatch(null); reload(); }} />}
     </div></LocateStory.Provider></FilmStatusScope>
@@ -310,12 +316,15 @@ function VersionTabs({ ctx, art, current, extra }: { ctx: Ctx; art: any; current
   const { go } = useProjectRoute();
   const act=useAction();
   const refs=useQuery<any>(show && current ? "version_sources":null,{version_id:current?.id});
-  return <div className="row version-controls">{art.versions.length > 4 ? <select aria-label="选择稿件版本" value={current?.id ?? ""} onChange={e=>ctx.setFocus(e.target.value)}>
+  return <div className="row version-controls">{art.versions.length > 4 ? <select className={art.adopted_version_id === current?.id ? "version-select is-adopted" : "version-select"} aria-label="选择稿件版本" value={current?.id ?? ""} onChange={e=>ctx.setFocus(e.target.value)}>
     {[...art.versions].reverse().map(v=><option key={v.id} value={v.id}>{rno(v.display_no)}{v.aiAdopted?" · AI 采用":""}{v.origin==="manual"?" 手稿":v.origin==="combined"?" 组合":""}{v.id===art.adopted_version_id?" · 已采用":""}</option>)}
-  </select> : art.versions.map((v: any) => (
-    <button key={v.id} title={rno(v.display_no)+" · "+new Date(v.created_at*1000).toLocaleString()} className={`pill ${v.id === current?.id ? "on" : ""}`} onClick={() => ctx.setFocus(v.id)}>
-      {rno(v.display_no)}{v.aiAdopted?" · AI 采用":""}{v.origin === "manual" ? " 手稿" : v.origin === "combined" ? " 组合" : ""}{art.adopted_version_id === v.id ? " ✓" : ""}</button>))}
-    {current && <time className="muted small" dateTime={new Date(current.created_at*1000).toISOString()}>{new Date(current.created_at*1000).toLocaleString()}</time>}
+  </select> : art.versions.map((v: any) => {
+    const isCurrent = v.id === current?.id;
+    const isAdopted = art.adopted_version_id === v.id;
+    return <button key={v.id} title={rno(v.display_no)+" · "+new Date(v.created_at*1000).toLocaleString()} className={`pill version-pill${isCurrent ? " on is-current" : ""}${isAdopted ? " is-adopted" : ""}`} onClick={() => ctx.setFocus(v.id)}>
+      {rno(v.display_no)}{v.aiAdopted?" · AI 采用":""}{v.origin === "manual" ? " 手稿" : v.origin === "combined" ? " 组合" : ""}{isAdopted ? " ✓" : ""}</button>;
+  })}
+    {current && <time className="version-time" dateTime={new Date(current.created_at*1000).toISOString()}>{new Date(current.created_at*1000).toLocaleString()}</time>}
     {art.versions.length>1 && <button className="btn" onClick={()=>setCompare(true)}>比较版本</button>}
     {compare && <VersionCompare versions={art.versions} current={current.id} adopted={art.adopted_version_id} close={()=>setCompare(false)}/>}
     <button className="btn" disabled={!current} onClick={()=>setShow(true)}>版本来源</button>
@@ -337,7 +346,7 @@ function VersionTabs({ ctx, art, current, extra }: { ctx: Ctx; art: any; current
 }
 
 function storyAdoptionHint(version:any,adopted:boolean) {
-  if(adopted) return "本版已采用，可到「02 角色」起草人物小传。";
+  if(adopted) return "本版已采用，可到「02 角色设定」起草人物小传。";
   const gate=version.gate;
   if(gate.formatErrors.length) return "暂不能采用："+gate.formatErrors[0];
   const issues=gate.blocking.length+gate.unresolved.length;
@@ -599,14 +608,21 @@ function StoryResult({ctx}:{ctx:Ctx}) {
     if(hit) hit.scrollIntoView({block:"nearest",inline:"nearest"});
   },[ctx.location]);
   const preview=ctx.focus || new URLSearchParams(hash.split("?")[1]).get("run");
-  return <><h1>{FILM_STAGES[0][1]}</h1><TopicRuntimeTag target={ctx.view.topicRuntime}/>{final?<article ref={body} className="story-result"><small className={final.id===adopted?.id?"ok":"muted"}>{rno(final.display_no)} · {final.id===adopted?.id?"已采用":"草稿 · 待采用"}</small>
+  return <section className="stage-doc">
+    <div className="stagehead">
+      <div><h1>{FILM_STAGES[0][1]}</h1><div className="row" style={{ marginTop: 6 }}><TopicRuntimeTag target={ctx.view.topicRuntime}/></div></div>
+    </div>
+    {art && final && <VersionTabs ctx={ctx} art={art} current={final} extra={<>
+      <a className="btn" href={`#/e/${ctx.eid}/story?v=${final.id}`}>查看与编辑</a>
+      <a className="btn ghost" href={"/api/story/"+final.id+"/markdown"} download="故事梗概.md">下载故事梗概</a>
+    </>}/>}
+    {final?<article ref={body} className="story-result">
     <div className="story-reading">{storyText(final.content.synopsis).split(/\n\s*\n/).map((para,i)=><p key={i}>{para.split("\n").map((line,j)=><span key={j}>{j>0 && <br/>}<MarkPassage text={line} passage={passages.find(p=>p.field==="synopsis" && p.text===line)}/></span>)}</p>)}
       {passages.filter(p=>p.field!=="synopsis").map((p,i)=><p key={"source"+i}><small>{p.label}</small><br/><MarkPassage text={p.text} passage={p}/></p>)}</div>
-    <a href={`#/e/${ctx.eid}/story?v=${final.id}`}>查看稿件与版本</a> · <a href={"/api/story/"+final.id+"/markdown"} download="故事梗概.md">下载故事梗概</a>
     <AdoptBar ctx={ctx} art={art} version={final} hint="确认完整梗概后采用；人物小传在02另存" next="characters"/>
     </article>:
     <p className="muted">还没有生成故事稿。起草完成后，正文会显示在这里。</p>}
-    {preview && <Modal width={980} onClose={()=>go("#/e/"+ctx.eid+"/story")}><div className="spread"><strong>稿件预览与版本管理</strong><button className="btn" onClick={()=>go("#/e/"+ctx.eid+"/story")}>关闭预览</button></div><StoryView ctx={ctx}/></Modal>}</>;
+    {preview && <Modal width={980} onClose={()=>go("#/e/"+ctx.eid+"/story")}><div className="spread"><strong>稿件预览与版本管理</strong><button className="btn" onClick={()=>go("#/e/"+ctx.eid+"/story")}>关闭预览</button></div><StoryView ctx={ctx}/></Modal>}</section>;
 }
 function StoryView({ ctx }: { ctx: Ctx }) {
   const { art, current } = useVersion(ctx, "story");
@@ -879,12 +895,12 @@ function ScriptView({ ctx }: { ctx: Ctx }) {
   const others = art.versions.filter((v: any) => v.id !== current.id);
   const other=others.find(v=>v.id===otherId) ?? others.find(v=>v.id===current.base_id) ?? others.at(-1);
   return (
-    <div ref={scriptBody}>
+    <div ref={scriptBody} className="stage-doc">
       <div className="stagehead">
-        <div><h1>剧本</h1><div className="muted small">{rno(current.display_no)} {current.id === adoptedId ? "已采用" : "草稿"}{current.base_id ? `（基于 ${rno(art.versions.find((v: any) => v.id === current.base_id)?.display_no)}）` : ""} · {baseScenes ? `改动 ${changedCount} 处 · 绿色新增 / 红色删除` : `${scenes.length} 场`}</div></div>
-        <VersionTabs ctx={ctx} art={art} current={current} />
+        <div><h1>05 剧本编写</h1><div className="muted small">{rno(current.display_no)} {current.id === adoptedId ? "已采用" : "草稿"}{current.base_id ? `（基于 ${rno(art.versions.find((v: any) => v.id === current.base_id)?.display_no)}）` : ""} · {baseScenes ? `改动 ${changedCount} 处 · 绿色新增 / 红色删除` : `${scenes.length} 场`}</div></div>
       </div>
-      <div className="spread"><div className="tabs">{[["full", "全文"], ["outline", "阶段大纲"], ["budget", "分段与时长预算"], ["diff", "差异"], ["side", "并排比较"]].filter(([t])=>t==="side" ? !!other : t==="diff" ? !!adoptedId && adoptedId!==current.id : true).map(([t, l]) => (
+      <VersionTabs ctx={ctx} art={art} current={current} />
+      <div className="spread stage-subbar"><div className="tabs">{[["full", "全文"], ["outline", "阶段大纲"], ["budget", "分段与时长预算"], ["diff", "差异"], ["side", "并排比较"]].filter(([t])=>t==="side" ? !!other : t==="diff" ? !!adoptedId && adoptedId!==current.id : true).map(([t, l]) => (
         <button key={t} className={`tab ${tab === t ? "on" : ""}`} onClick={() => t === "side" ? openSide() : setTab(t)}>{l}</button>))}</div>
         <div className="row">{editScenes ? <><button className="btn" onClick={() => setEditScenes(null)}>取消</button>
           <button className="btn primary" onClick={() => act.run(async () => { const r = await ctx.write("save_manual", { artifact_id: art.id, base_version_id: current.id, content: { ...current.content, scenes: editScenes } }); setEditScenes(null); await ctx.reload(); ctx.setFocus(r.versionId); })}>保存为手稿</button></>
@@ -993,7 +1009,7 @@ function PlanView({ ctx }: { ctx: Ctx }) {
   if (!art) return <div className="empty"><p>正式镜头表会引用已采用的剧本。</p><button className="btn" onClick={ctx.openTrial}>先试写本阶段</button></div>;
   const latestPlanRun = art.tasks?.flatMap((t: any) => t.runs).filter((r: any) => ["create", "revise"].includes(r.purpose)).at(-1);
   const planProgress = latestPlanRun?.segmentProgress;
-  if (!current) return <div><div className="stagehead"><h1>08 分镜</h1></div>
+  if (!current) return <div><div className="stagehead"><h1>08 分镜制作</h1></div>
     {planProgress ? <div className="card" style={{ marginTop: 10 }}>
       <b>分批起草进度：已完成 {Object.keys(planProgress.saved ?? {}).length}/{planProgress.total} 段</b>
       <div className="muted small" style={{ marginTop: 4 }}>{["running", "queued"].includes(latestPlanRun.status)
@@ -1009,13 +1025,15 @@ function PlanView({ ctx }: { ctx: Ctx }) {
   const over = lay.segments.filter((s: any) => s.duration > segmentLimit * 1000);
   const belowTarget = ctx.view.kickoff.spec.targetDuration === "over_60" && lay.total <= 60000;
   return (
-    <div>
+    <div className="stage-doc">
       <div className="stagehead">
-        <div><h1>08 分镜</h1><div className="muted small">{rno(current.display_no)} {current.id === art.adopted_version_id ? "已采用" : "草稿"} · {shots.length} 动作窗口 · {lay.segments.length} 段 · {Math.round(lay.total / 1000)} 秒 · 镜头时长加总等于段长</div></div>
+        <div><h1>08 分镜制作</h1><div className="muted small">{rno(current.display_no)} {current.id === art.adopted_version_id ? "已采用" : "草稿"} · {shots.length} 动作窗口 · {lay.segments.length} 段 · {Math.round(lay.total / 1000)} 秒 · 镜头时长加总等于段长</div></div>
+      </div>
+      <VersionTabs ctx={ctx} art={art} current={current} />
+      <div className="spread stage-subbar">
         <div className="tabs">{[["shots", "镜头"], ["segments", "生成段"], ["acting", "表演与台词读秒"], ["table", "表格"]].map(([t, l]) => (
           <button key={t} className={`tab ${tab === t ? "on" : ""}`} onClick={() => setTab(t)}>{l}</button>))}</div>
       </div>
-      <VersionTabs ctx={ctx} art={art} current={current} />
       {planProgress && ["running", "queued"].includes(latestPlanRun.status) && <div className="card" style={{ marginTop: 10 }}>
         <b>分批修订进度：已完成 {Object.keys(planProgress.saved ?? {}).length}/{planProgress.total} 段</b>
         <span className="muted small"> · {Object.keys(planProgress.saved ?? {}).length >= planProgress.total ? "正在汇总…" : `正在写 ${planProgress.current}`}</span>
@@ -1289,7 +1307,7 @@ function AssetsView({ ctx }: { ctx: Ctx }) {
     <div className="asset-stage">
       {!!cleanedImages.length && <details className="small"><summary>已清理的中间图片 · {cleanedImages.length} 张</summary>{cleanedImages.map(a=><p key={a.id}>{a.name} v{a.version_no} · {new Date(a.cleanedAt*1000).toLocaleString()} · 制作记录保留</p>)}</details>}
       <div className="stagehead">
-        <div><h1>素材与选图</h1><div className="muted small">{images.length} 张 · 提示词已引用 {cited.size} 张 · 手动已采用 {images.filter((a) => marked(a, "adopted")).length} · 本集图像批次 {ctx.batches.length}</div></div>
+        <div><h1>07 素材生成</h1><div className="muted small">{images.length} 张 · 提示词已引用 {cited.size} 张 · 手动已采用 {images.filter((a) => marked(a, "adopted")).length} · 本集图像批次 {ctx.batches.length}</div></div>
         <div className="row"><div className="tabs">{[["needs", "需求"], ["round", "本轮出图"], ["backup", "补选区"], ["canvas", "画布"]].filter(([t])=>t!=="needs" || artifactFor(ctx.view,"plan")?.adopted_version_id).map(([t, l]) => (
           <button key={t} className={`tab ${tab === t ? "on" : ""}`} onClick={() => setTab(t)}>{l}</button>))}</div>
           <button className="btn primary" onClick={() => setNewBatch({ operation: "generate" })}>出图</button>
@@ -1735,10 +1753,10 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
     setPreview({ order, ...(await ctx.write("reorder_refs", { version_id: current.id, segment_id: seg, new_order: order, draft })) });
   });
   return (
-    <div>
-      <div className="stagehead"><div><h1>提示词</h1><div className="muted small">{current ? `${rno(current.display_no)} ${current.id === art.adopted_version_id ? "已采用" : "草稿"}` : "尚无"} · 分段参考与提示词</div></div>
-        {current && <VersionTabs ctx={ctx} art={art} current={current} />}</div>
-      <div className="row">{lay.segments.map((s: any) => <button key={s.id} className={`pill ${seg === s.id ? "on" : ""}`} onClick={() => {
+    <div className="stage-doc">
+      <div className="stagehead"><div><h1>09 分段提示</h1><div className="muted small">{current ? `${rno(current.display_no)} ${current.id === art.adopted_version_id ? "已采用" : "草稿"}` : "尚无"} · 分段参考与提示词</div></div></div>
+      {current && <VersionTabs ctx={ctx} art={art} current={current} />}
+      <div className="row stage-subbar">{lay.segments.map((s: any) => <button key={s.id} className={`pill ${seg === s.id ? "on" : ""}`} onClick={() => {
         const params=new URLSearchParams(hash.split("?")[1]);
         params.set("segment",s.id);
         go(hash.split("?")[0]+"?"+params.toString());
@@ -1870,7 +1888,7 @@ function ReviewView({ ctx }: { ctx: Ctx }) {
     <div className="stagehead"><div><h1>08 分镜审核</h1><div className="muted small">检查本版分镜和实际参考用途，沿用已接受素材差异。09仍检查自己的提示词结果，不再整体独审。</div></div>
       <div className="row"><button className="btn" disabled={act.busy || ctx.locked} onClick={()=>act.run(async()=>{
         await cmd("submit_review",{version_id:current.id}); await ctx.reload();
-      })}>审核当前分镜</button><button className="btn primary" onClick={()=>go(`#/e/${ctx.eid}/prompts`)}>进入09提示词</button></div>
+      })}>审核当前分镜</button><button className="btn primary" onClick={()=>go(`#/e/${ctx.eid}/prompts`)}>进入 09 分段提示</button></div>
     </div>
     <VersionTabs ctx={ctx} art={art} current={current}/>
     {latest || current.gate.revisionAcceptance || current.gate.revisionAssessment ? <StoryReview ctx={ctx} version={current} review={latest}/> : <p className="muted">本版未执行独立审核，不标记为已审通过。</p>}
@@ -1897,27 +1915,29 @@ function PublishView({ ctx }: { ctx: Ctx }) {
   const segments=layout(adoptedContent("plan")).segments;
   const bgm=Object.values(adoptedContent("prompts")?.segments ?? {}).some((entry:any)=>entry.sound?.bgm);
   const f = composed.data?.fields;
+  const site = composed.data?.website;
+  const bodyLink = typeof site === "string" && /^https?:\/\//i.test(site) ? f?.body?.indexOf(site) ?? -1 : -1;
   return (
-    <div>
-      {ctx.view.completion?.completed && <div className="ok small">本集发布文案已采用</div>}
-      <div className="stagehead"><h1>发布文案</h1>
-        {current && <VersionTabs ctx={ctx} art={art} current={current} />}</div>
+    <div className="stage-doc">
+      {ctx.view.completion?.completed && <div className="ok small" style={{ marginTop: 12 }}>本集发布文案已采用</div>}
+      <div className="stagehead"><h1>10 发布文案</h1></div>
+      {current && <VersionTabs ctx={ctx} art={art} current={current} />}
       <div className="grid2">
         <fieldset disabled={ctx.locked} className="col edit-fields">
           {[["title", "发布标题"], ["body", settings.data?.body_fixed_lines?.length ? "正文第一行" : "正文"],
             ...(settings.data?.additional_fields ?? []).map((v: any) => [v.key, v.label])].map(([k, l]) => {
-              const nested = !["title","body","suno_title","suno_style","suno_exclude"].includes(k);
+              const nested = !["title","body","suno_style","suno_exclude"].includes(k);
               return <label key={k} className="col" style={{gap:4}}><span className="muted small">{l}</span>
                 <textarea rows={k==="body"?3:1} value={(nested ? form.extraFields?.[k] : form[k]) ?? ""}
                   onChange={e => setForm(nested ? {...form, extraFields:{...form.extraFields,[k]:e.target.value}} : {...form,[k]:e.target.value})}/></label>;
             })}
-          <label className="col" style={{ gap: 4 }}><span className="muted small">本集话题标签（逗号分隔）</span><input value={(form.tags ?? []).join(",")} onChange={(e) => setForm({ ...form, tags: e.target.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean) })} /></label>
+          <label className="col" style={{ gap: 4 }}><span className="muted small">{settings.data?.tag_policy === "platform_v1" ? "YouTube 后台搜索词候选（逗号分隔）" : "本集话题标签（逗号分隔）"}</span><input value={(form.tags ?? []).join(",")} onChange={(e) => setForm({ ...form, tags: e.target.value.split(/[,，]/) })} /></label>
           <PublishCues form={form} segments={segments} bgm={bgm} change={patch=>setForm({...form,...patch})}/>
-          <button className="btn primary" onClick={() => act.run(async () => { const r = await ctx.write("save_manual", { artifact_id: art.id, base_version_id: current?.id ?? null, content: form }); await ctx.reload(); ctx.setFocus(r.versionId); })}>保存为新版本</button>
+          <button className="btn primary" onClick={() => act.run(async () => { const r = await ctx.write("save_manual", { artifact_id: art.id, base_version_id: current?.id ?? null, content: {...form, tags: (form.tags ?? []).map((t:string) => t.trim()).filter(Boolean)} }); await ctx.reload(); ctx.setFocus(r.versionId); })}>保存为新版本</button>
         </fieldset>
         <div className="col">
           {f ? Object.entries(f).map(([k, v]) => (
-            <div key={k} className="card"><div className="spread"><span className="muted small">{composed.data.fieldLabels[k]}</span><button className="btn ghost" onClick={() => copy(v as string)}>复制</button></div><div className="small" style={{ whiteSpace: "pre-wrap", userSelect: "all" }}>{v as string}</div></div>))
+            <div key={k} className="card"><div className="spread"><span className="muted small">{composed.data.fieldLabels[k]}</span><button className="btn ghost" onClick={() => copy(v as string)}>复制</button></div><div className="small" style={{ whiteSpace: "pre-wrap", userSelect: "all" }}>{k === "body" && bodyLink >= 0 ? <>{f.body.slice(0, bodyLink)}<a href={site} target="_blank" rel="noreferrer">{site}</a>{f.body.slice(bodyLink + site.length)}</> : v as string}</div></div>))
             : <div className="error small">{composed.error ?? "保存后预览拼接后的平台文案"}</div>}
           {composed.data && <div className="card"><div className="spread"><span className="muted small">音乐</span><Tag tone={composed.data.music === "启用" ? "green" : ""}>{composed.data.music}</Tag></div>
             {composed.data.basisFrozen===false && <p className="muted small">此旧版没有保存当时的分段时间依据。此处保留已登记的对位行。</p>}
@@ -1977,6 +1997,7 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
   const choosingSegments = scope === "trial" && segs.length === 0;
   const problems = useQuery<any>(choosingSegments ? null : "delivery_checklist", { episode_id: ctx.eid, scope, segments: scope === "trial" ? segs : null }, [scope, segs.join(), adoptionKey,ctx.view.expertAdvancing]);
   const [deliveries, setDeliveries] = useState<any[]>([]);
+  const [showMissingFrames, setShowMissingFrames] = useState(false);
   const act = useAction();
   const plan = artifactFor(ctx.view, "plan");
   const adoptedPlan = plan?.versions.find((v: any) => v.id === plan.adopted_version_id)?.content;
@@ -2014,18 +2035,26 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
       : "下一步：可先生成制作材料交接包，或先完成并采用发布文案后再登记正式图文包。";
   return (
     <div>
-      <div className="stagehead"><div><h1>交付核验</h1><div className="muted small">核对本次交付所用的稿件、时长与参考文件，完成后登记交付号</div></div>
-        {automatic ? <Tag>整集</Tag> : <Pills value={scope} onChange={setScope} options={[["full", "整集"], ["trial", "限定试验范围"]]} />}</div>
+      <div className="stagehead"><div><h1>11 交付核验</h1><div className="muted small">核对本次交付所用的稿件、时长与参考文件，完成后登记交付号</div></div>
+        <div className="row">
+          {missingFrames.length > 0 && <button className="btn" onClick={() => setShowMissingFrames(true)}>未绑定起落幅 {missingFrames.length}</button>}
+          {automatic ? <Tag>整集</Tag> : <Pills value={scope} onChange={setScope} options={[["full", "整集"], ["trial", "限定试验范围"]]} />}
+        </div></div>
       {scope === "trial" && <div className="row">{lay.segments.map((s: any) => <button key={s.id} className={`pill ${segs.includes(s.id) ? "on" : ""}`} onClick={() => setSegs(segs.includes(s.id) ? segs.filter((x) => x !== s.id) : [...segs, s.id])}>{s.id}</button>)}<span className="muted small">{choosingSegments ? "请选择要核验的拍摄段。" : "试验范围从零计时，不更新整集完成状态"}</span></div>}
       {problems.error ? <ErrorLine error={{message:problems.error}}/> : !choosingSegments && !problems.data ? <p>正在核验本次材料…</p> : problems.data && <div className="card"><b>本次核验 · {purpose}</b>{problems.data.groups.map((g:any)=><p className="small" key={g.title}>{g.title} · {g.state}</p>)}{problems.data.evidence?.segments && <p>本次核对 {problems.data.evidence.segments.join("、")} · {problems.data.evidence.shots} 镜 · 共 {problems.data.evidence.durationMs/1000} 秒</p>}
         {problems.data.roleReceipts?.filter((r:any)=>["plan","prompts"].includes(r.stage)).map((r:any)=><a key={r.stage} className="btn ghost" href={`#/e/${ctx.eid}/${r.stage}?v=${r.version}`}>{r.stage==="plan"?"分镜":"提示词"} · 第 {r.number} 版</a>)}
         {problems.data.evidence?.promptSegments && <p className="small">已核对 {problems.data.evidence.promptSegments.length} 段提示词，成功读取 {problems.data.evidence.readableImages} 张不同版本的参考图。{problems.data.evidence.requiredImages.map((r:any)=>r.name+" · "+(r.used.join("、") || "尚未落实到输入段")).join("；")}</p>}
         {problems.data.roleReceipts?.length>0 && <details><summary>查看采用稿的评审与决定</summary>{problems.data.roleReceipts.map((r:any)=><p className="small" key={r.stage}>{({story:"故事",script:"剧本",stress:"故事诊断",plan:"分镜",prompts:"分段提示词",publish:"发布文案"} as Record<string,string>)[r.stage]} · {r.stage==="prompts" ? "按段写作与校验" : r.revisionAcceptance ? "沿用首审，专家已验收返修" : r.review ? "有本版独审" : r.stage==="stress" ? "诊断稿" : "无单独独审记录"} · {r.stage==="prompts" ? "已采用" : r.ruling || "无专家决定记录"}</p>)}</details>}</div>}
-      {missingFrames.length > 0 && <details className="card">
-        <summary>未单独绑定起落幅 · {missingFrames.length} 个动作窗口（可选）</summary>
-        <p className="small">{missingFrames.join("；")}</p>
-        <a href={`#/e/${ctx.eid}/plan?v=${plan.adopted_version_id}`}>查看采用的分镜</a>
-      </details>}
+      {showMissingFrames && missingFrames.length > 0 && <Modal onClose={() => setShowMissingFrames(false)} width={620}>
+        <div className="spread" style={{ marginBottom: 10 }}>
+          <h2 style={{ margin: 0 }}>未单独绑定起落幅 · {missingFrames.length} 个动作窗口（可选）</h2>
+          <button className="btn" onClick={() => setShowMissingFrames(false)}>关闭</button>
+        </div>
+        <p className="small" style={{ lineHeight: 1.7 }}>{missingFrames.join("；")}</p>
+        <div className="row actions-end" style={{ marginTop: 14 }}>
+          <a className="btn" href={`#/e/${ctx.eid}/plan?v=${plan.adopted_version_id}`} onClick={() => setShowMissingFrames(false)}>查看采用的分镜</a>
+        </div>
+      </Modal>}
       {list.length > 0 ? (
         <div className="card red" style={{ marginTop: 14 }}>
           <b className="error">结构阻断 · {list.length} 项</b><span className="muted small"> · 不能放行，逐条定位到出错的阶段</span>
@@ -2091,7 +2120,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
     return {delivery_id:did,segments:segs,overrides:packageOverrides(batch),segment_overrides:Object.fromEntries(entries)};
   }
   const [copied,setCopied]=useState("");
-  if(finecut) return <section><div className="spread"><h1>精剪</h1><a className="btn" href="#/sys/settings/runninghub">RunningHub API Key 管理</a></div>{d && !d.cleanedAt ? <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/> : <p>等待本集采用的视频和配乐。</p>}</section>;
+  if(finecut) return <section><div className="spread"><h1>13 导演精剪</h1></div>{d && !d.cleanedAt ? <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/> : <p>等待本集采用的视频和配乐。</p>}</section>;
   const controls=d && d.state!=="needs_recheck" && <div className="package-controls">
     <h2>交给 H3 打包工具</h2>
     <p>{d.scope==="full"?"整集交付":"试验交付"} · 本次选择 {segs.length} / {d.segments.length} 段</p>
@@ -2119,8 +2148,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
   </div>;
   return (
     <div>
-      <div className="spread"><h1>生成视频 + BGM</h1><a className="btn" href="#/sys/settings/runninghub">RunningHub API Key 管理</a></div>
-      <RunningHubWorkflows/>
+      <div className="spread"><h1>12 影音制作</h1></div>
       {ctx.view.filmStart?.state==="开工受阻" && <p className="error">自动开工受阻 · {ctx.view.filmStart.error}</p>}
       {!d ? <div className="muted">{requestedDelivery ? "未找到指定交付，请从本集交付记录重新选择。" : "先完成图文交付。"}</div> : d.cleanedAt ? <div className="muted">这份中间交付文件已清理，请返回交付记录选择最终版本。</div> : <>
         <div className="row"><select aria-label="选择交付版本" value={did} onChange={e=>go(`#/e/${ctx.eid}/package?delivery=${encodeURIComponent(e.target.value)}`)}>{deliveries.map((x) => <option key={x.id} value={x.id}>{x.scope === "full" ? "整集" : "试验"} {x.id.slice(0, 8)}</option>)}</select>

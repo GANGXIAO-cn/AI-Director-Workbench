@@ -49,7 +49,7 @@ def test_E_T3_F_T4_explicit_import_style_spec_and_attachment(tmp_path):
     from workbench.images import png_bytes
     env,pid=quick_env(tmp_path);env.codex.script=[]
     imp=env.wb.import_file(pid,'原文.md','一位学徒送错蛋糕，最终找到生日的主人。'.encode(),'story_source')['importId']
-    result=env.wb.quick_start(pid,'按原文拍','start',dict(source_import_id=imp,source_intent='adapt',spec_overrides={'aspectRatio':'16:9','style':'墨绿夜景'},executor_plan={'create':{'provider':'codex'},'review':{'provider':'claude'}}),files=[('夜色.png',png_bytes(16,16))])
+    result=env.wb.quick_start(pid,'按原文拍','start',dict(source_import_id=imp,source_intent='adapt',spec_overrides={'aspectRatio':'16:9','style':'墨绿夜景'},executor_plan={}),files=[('夜色.png',png_bytes(16,16))])
     view=env.wb.episode_view(result['episodeId']);art=env.art(result['episodeId'],'story')
     assert art['adopted_version_id']
     manifest=env.wb.run_manifest(art['versions'][0]['source_run_id'])['manifest']

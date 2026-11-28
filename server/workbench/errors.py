@@ -18,6 +18,14 @@ class ExecutorUnavailable(Rejected):
     """A dispatch problem; rewriting a manuscript cannot resolve it."""
 
 
+class PromptBindingRequired(Rejected):
+    """The prompt scaffold could not place a specific required image on this board."""
+
+    def __init__(self, message, plan_version, findings):
+        super().__init__(message, detail=findings)
+        self.plan_version = plan_version
+
+
 class Conflict(Exception):
     status = 409
 

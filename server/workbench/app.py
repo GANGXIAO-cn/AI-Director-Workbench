@@ -357,7 +357,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     @app.post("/api/episodes/{eid}/start")
     def start(eid: str, body: dict = Body(...)):
-        wb.check_role_models(body["executorPlan"].values())
+        wb.check_role_models(wb.active_role_plan(body["executorPlan"]).values())
         return wb.start_episode(eid, body["sourceType"], body["executorPlan"], body.get("sourceImportId"),
                                 body.get("ideaText"), body.get("topicId"), body.get("goal", ""),
                                 body.get("relation", "independent"), body.get("predecessorIds", []),
@@ -431,10 +431,10 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
         if name == "save_executor_defaults":
             slots = args["plan"].values() if isinstance(args["plan"], dict) else []
         elif name == "start_episode":
-            slots = args["executor_plan"].values()
+            slots = wb.active_role_plan(args["executor_plan"]).values()
         elif name == "quick_start":
             chosen = args.get("selections") or {}
-            slots = {**wb.executor_defaults(), **chosen.get("executor_plan",chosen.get("executorPlan",{}))}.values()
+            slots = wb.active_role_plan({**wb.executor_defaults(), **chosen.get("executor_plan", chosen.get("executorPlan", {}))}).values()
         elif name == "create_task":
             slots = (args.get("executor") or {}).values()
         elif name == "post_message" and args.get("create_executor"):

@@ -70,7 +70,7 @@ STAGE_CONTRACT = {
     "prompts": "segments 按段号提交，每段写 txt（MiniMax 官方 H3 完整英文正文）和 sound（bgm、silent 布尔值，ambience、dialogue 字符串数组）。引用与作用窗口由程序从冻结骨架继承。沿用采用分镜、风格、原语言台词。每段独立编号，全参考用 Ref2VA 六栏，保持官方标签与 Shot 切点格式。",
     "publish": "根据本集内容与发布设置写 title、body、tags、"
                "music 和 cues。tags 为字符串数组，cues 为逐段含 segment、at、action 的数组。使用发布依据中的真实段号、全片设计时窗和可见动作，写明配乐进入、压低、硬停或不放的事件。"
-               "无背景音乐时 music 填 backup。按 additional_fields 逐项填写，标准配乐字段以其 key 保存，自定义字段使用 extraFields 对象。不要虚构商品、品牌链接或平台数据。",
+               "music 指精剪使用的独立配乐，与原片是否自带配乐无关。有独立配乐时填 enabled；导演明确要求后期也不加配乐时填 backup，不得因 H3 原片无原生配乐而关闭后期配乐。按 additional_fields 逐项填写，标准配乐字段以其 key 保存，自定义字段使用 extraFields 对象。不要虚构商品、品牌链接或平台数据。",
 }
 
 
@@ -138,6 +138,8 @@ def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False)
     head = ("你是本次任务的独立审查者。只依据下列材料审查，不使用任何工具，不读取其他文件。"
             if purpose in ("review", "cold_read", "comparison") else
             "你是本次短片制作任务的作者。只依据下列材料写作，不使用任何工具，不读取其他文件。")
+    if purpose == "proposal":
+        head = "你是本集专家。依据本集采用稿及项目设定，提出可长期复用的设定。只使用下列材料。"
     if purpose == "bounded_judgment":
         head = "你负责本次限定范围的只读判断。只依据提供的材料，不使用工具，不读取其他文件。"
     if production_notes:
@@ -152,14 +154,16 @@ def draft_trailer(stage, entries=(), mode="changes", dialogue=False) -> str:
     writable = WRITABLE[stage]
     if stage == "publish":
         import json
-        from .publishing import LEGACY_KEYS, settings
+        from .publishing import LEGACY_KEYS, settings, tag_instruction
         cfg = next((json.loads(e["text"]) for e in entries if e["role"] == "publish_settings"), None)
-        enabled = {f["key"] for f in settings(cfg)["additional_fields"]}
+        cfg = settings(cfg)
+        enabled = {f["key"] for f in cfg["additional_fields"]}
         writable = [k for k in writable if k not in LEGACY_KEYS or k in enabled]
     fields = ", ".join(writable)
     if stage == "publish":
         fields += "\nmusic 只填 backup（备用）或 enabled（启用）。配乐描述写入对应风格字段，分段处理写入 cues。"
-        if settings(cfg).get("copy_format") == "instrumental_v1":
+        fields += "\n" + tag_instruction(cfg)
+        if cfg.get("copy_format") == "instrumental_v1":
             fields += "\nsuno_style 写出具体速度，例如 112 BPM；suno_exclude 包含 vocals。tags 只填本集新增标签。"
     if mode == "document":
         return (f"可写字段：{fields}\n"

@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import acting, contracts, formatrepair, prompts, shooting, shotrefs, timeline
+from . import acting, contracts, decisions, formatrepair, prompts, shooting, shotrefs, timeline
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .replyformat import bind_writing_reply, document_to_internal
@@ -297,6 +297,8 @@ def normalize_and_validate_batch(
     batch_specs: list[dict],
     silent_roles: set[str],
     report_version_id: str | None = None,
+    legacy_max_ms: int | None = None,
+    legacy_base: dict | None = None,
 ) -> tuple[dict[str, dict], dict]:
     """System-owned ID/order assignment and strict per-batch validation.
 
@@ -304,6 +306,26 @@ def normalize_and_validate_batch(
     """
     spec_by_id = {s["id"]: s for s in batch_specs}
     batch_ids = [s["id"] for s in batch_specs]
+    old_by_id = {}
+    if legacy_base:
+        # A legacy revision can update just one field and can echo unchanged rows.
+        fields = dict(fields)
+        for field, scope_key in (('segments', 'id'), ('shots', 'segment')):
+            original = {row['id']: row for row in legacy_base[field]}
+            if field == 'shots':
+                old_by_id = original
+                if field not in fields and any(seg.get('shots') for seg in fields['segments']):
+                    continue
+            rows = fields.get(field, legacy_base[field])
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError(f'{field} 须为本批段落的记录数组')
+            if field == 'segments' and len(rows) == len(batch_ids) and all(not row.get('id') for row in rows):
+                rows = [dict(row, id=sid) for row, sid in zip(rows, batch_ids)]
+            if field == 'shots' and len(batch_ids) == 1:
+                rows = [row if row.get('segment') else dict(row, segment=batch_ids[0]) for row in rows]
+            if any(row.get(scope_key) not in spec_by_id and row != original.get(row.get('id')) for row in rows):
+                raise ValueError('局部返修不能改动其他段')
+            fields[field] = [row for row in rows if row.get(scope_key) in spec_by_id]
 
     raw_segments = fields.get("segments")
     if not isinstance(raw_segments, list) or not raw_segments:
@@ -384,8 +406,13 @@ def normalize_and_validate_batch(
 
         alias_map: dict = {}
         clean_shots: list[dict] = []
+        inherited = sorted((s for s in old_by_id.values() if s['segment'] == sid), key=lambda s: s['order'])
+        same_positions = len(inherited) == len(seg_shots) and all(not s.get('id') for s in seg_shots)
         for local_idx, raw_shot in enumerate(seg_shots, 1):
             sys_id = canonical_shot_id(sid, seg_order, local_idx)
+            old_shot = inherited[local_idx-1] if same_positions else old_by_id.get(raw_shot.get('id'))
+            if old_shot and old_shot['segment'] == sid:
+                sys_id = old_shot['id']
             alias_map[local_idx] = sys_id
             alias_map[str(local_idx)] = sys_id
             alias_map[sys_id] = sys_id
@@ -405,7 +432,8 @@ def normalize_and_validate_batch(
             shot.pop("rhythmShot", None)
 
             dur = shot.get("duration_ms")
-            if type(dur) is not int or dur not in (1000, 2000, 3000):
+            inherited_duration = old_shot and old_shot['segment'] == sid and dur == old_shot['duration_ms']
+            if type(dur) is not int or dur <= 0 or (dur not in (1000, 2000, 3000) and not inherited_duration):
                 raise ValueError(f"{sys_id} 观看窗口须为 1000、2000 或 3000 毫秒整数，当前为 {dur!r}")
 
             if not isinstance(shot.get("action"), str) or not shot["action"].strip():
@@ -478,7 +506,10 @@ def normalize_and_validate_batch(
             seg_out["cells"] = fixed_cells
 
         total_ms = sum(s["duration_ms"] for s in clean_shots)
-        if total_ms != spec["duration_ms"]:
+        if legacy_max_ms is not None:
+            if not timeline.MIN_SEGMENT_MS <= total_ms <= legacy_max_ms:
+                raise ValueError(f"{sid} 段内窗口合计 {total_ms}ms，超出本集拍摄段时长范围")
+        elif total_ms != spec["duration_ms"]:
             raise ValueError(f"{sid} 段内窗口合计 {total_ms}ms，与剧本拍摄预算 {spec['duration_ms']}ms 不一致")
 
         normalized_segments.append(seg_out)
@@ -488,7 +519,8 @@ def normalize_and_validate_batch(
     mini_plan = dict(segments=normalized_segments, shots=normalized_shots)
     problems = [p["problem"] if not p["segment"] else f"{p['segment']}：{p['problem']}" for p in timeline.check(mini_plan)]
     problems.extend(acting.report(mini_plan)["errors"])
-    problems.extend(shooting.writing_problems("plan", mini_plan, {"shootingSegments": batch_specs}))
+    if legacy_max_ms is None:
+        problems.extend(shooting.writing_problems("plan", mini_plan, {"shootingSegments": batch_specs}))
     try:
         shotrefs.board_rows(mini_plan)
     except (ValueError, KeyError, TypeError) as exc:
@@ -503,14 +535,20 @@ def normalize_and_validate_batch(
     if isinstance(fields.get("supplements"), list) and fields["supplements"]:
         meta["supplements"] = fields["supplements"]
     if isinstance(fields.get("decisionNotes"), list) and fields["decisionNotes"]:
+        decision_aliases = {k: v for k, v in batch_alias_map.items() if k not in spec_by_id}
         fixed_decisions = []
         for note in fields["decisionNotes"]:
             if not isinstance(note, dict):
                 continue
             item = dict(note)
-            where = item.get("where")
-            if isinstance(where, str) and where in batch_alias_map and where not in spec_by_id:
-                item["where"] = batch_alias_map[where]
+            points = item.get("additionalEvidence", [])
+            if not isinstance(points, list) or any(not isinstance(p, dict) for p in points):
+                raise ValueError("导演决定的补充落点须为记录数组")
+            if "where" in item:
+                item["where"] = _decision_location(item["where"], decision_aliases)
+            if points:
+                item["additionalEvidence"] = [dict(p, where=_decision_location(p.get("where"), decision_aliases))
+                                              for p in points]
             fixed_decisions.append(item)
         meta["decisionNotes"] = fixed_decisions
     if isinstance(fields.get("productionNoteResponses"), list) and fields["productionNoteResponses"]:
@@ -541,17 +579,36 @@ def normalize_and_validate_batch(
     return per_segment, meta
 
 
+def _decision_location(where, aliases):
+    if isinstance(where, str):
+        return aliases.get(where, where)
+    if isinstance(where, list) and where and all(isinstance(w, str) and w.strip() for w in where):
+        return "、".join(dict.fromkeys(aliases.get(w, w) for w in where))
+    return where
+
+
 def _merge_decision_notes(all_notes: list[dict]) -> list[dict]:
     applied_codes = {n.get("decision") for n in all_notes if isinstance(n, dict) and n.get("status") == "applied"}
     merged: list[dict] = []
+    groups = {}
     seen_na: set[str] = set()
     for note in all_notes:
         if not isinstance(note, dict):
             continue
         code = note.get("decision")
         if note.get("status") == "applied":
-            if note not in merged:
-                merged.append(note)
+            # Saved batches from older versions may still contain a list of locations.
+            primary = dict(where=_decision_location(note.get("where"), {}), quote=note.get("quote"))
+            if code not in groups:
+                record = dict(note, **primary)
+                record.pop("additionalEvidence", None)
+                groups[code] = record
+                merged.append(record)
+            record = groups[code]
+            first = dict(where=record["where"], quote=record["quote"])
+            for point in [primary, *(note.get("additionalEvidence") or [])]:
+                if point != first and point not in record.get("additionalEvidence", []):
+                    record.setdefault("additionalEvidence", []).append(point)
         elif code not in applied_codes:
             if code not in seen_na:
                 seen_na.add(code)
@@ -664,15 +721,27 @@ def write_plan_segments(wb, run, task, manifest, entries):
     rid, tid = run["id"], task["id"]
     basis = sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
     with connect(wb.db_path) as db:
-        script = wb._adopted_content(db, task["episode_id"], "script")
+        script = wb._adopted_content(db, task["episode_id"], "script") or {}
         ep = wb._episode_in(db, task["episode_id"])
         production = json.loads(db.execute("SELECT production FROM project WHERE id=?", (ep["project_id"],)).fetchone()[0])
         base_plan = json.loads(db.execute("SELECT content FROM version WHERE id=?", (run["base_version_id"],)).fetchone()[0]) if run["base_version_id"] else None
-    all_segments = shooting_segments(script)
+        scope = manifest.get("planSegments")
+        all_segments = shooting_segments(script)
+        legacy_max_ms = None
+        if scope and not all_segments:
+            if script.get('shootingSegments') or not base_plan:
+                return wb._finish(rid, "failed", reason="局部修订找不到有效的拍摄段依据")
+            # Older episodes recorded their first segment list in the adopted board.
+            spec = json.loads(db.execute("SELECT spec FROM kickoff WHERE episode_id=?", (task['episode_id'],)).fetchone()[0])
+            legacy_max_ms = int(spec.get('segmentMaxSeconds', 15)) * 1000
+            shots = {s['id']: s for s in base_plan['shots']}
+            for order, seg in enumerate(timeline.layout(base_plan)['segments'], 1):
+                scenes = {(shots[sid].get('origin') or {}).get('scene') for sid in seg['shots']}
+                all_segments.append(dict(id=seg['id'], order=order, duration_ms=seg['duration_ms'],
+                                         sceneId=next(iter(scenes)) if len(scenes)==1 else None))
     if not all_segments:
         return None  # Caller falls back to standard single-call flow.
 
-    scope = manifest.get("planSegments")
     if scope:
         all_id_set = {s["id"] for s in all_segments}
         if set(scope) - all_id_set:
@@ -685,7 +754,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
     silent_roles_list = list(production.get("silentRoles") or [])
     silent_roles = {str(name).strip().casefold() for name in silent_roles_list if str(name).strip()}
     values = {e["role"]: e for e in entries}
-    decisions_required = [d["code"] for d in (json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []) if isinstance(d, dict) and d.get("code")]
+    decision_specs = json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []
+    decision_specs = [d for d in decision_specs if isinstance(d, dict) and d.get("code")]
+    decisions_required = [d["code"] for d in decision_specs]
     report_entry = values.get("production_note_assignments")
     report_info = json.loads(report_entry["text"]) if report_entry else {}
     report_version_id = report_info.get("reportVersionId")
@@ -770,11 +841,14 @@ def write_plan_segments(wb, run, task, manifest, entries):
             )
             trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes")
             seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
+            budget_rule = "各段内窗口合计必须精确等于该段预算。"
+            if legacy_max_ms is not None:
+                budget_rule = f"所列毫秒数是旧版分镜实长。按返修要求安排本段，合计须在 {timeline.MIN_SEGMENT_MS} 至 {legacy_max_ms} 毫秒内。"
             trailer += (
                 f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
                 "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
                 "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
-                "每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数，各段内窗口合计必须精确等于该段预算。"
+                f"每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数。{budget_rule}"
                 "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
                 "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
                 "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
@@ -857,8 +931,26 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     fields[key] = normalize("plan", key, c["value"])
                 failure_stage = "content"
                 per_seg_result, batch_meta = normalize_and_validate_batch(
-                    fields, unsaved_batch, silent_roles, report_version_id=report_version_id,
+                    fields, unsaved_batch, silent_roles, report_version_id=report_version_id, legacy_max_ms=legacy_max_ms,
+                    legacy_base=base_plan if legacy_max_ms is not None else None,
                 )
+                if not scope and decision_specs and (batch_meta.get("decisionNotes") or is_last_batch):
+                    # Catch a bad quote while the writer can still correct this batch.
+                    # A scoped revision may legitimately cite the unchanged base.
+                    notes = _merge_decision_notes(batch_meta.get("decisionNotes", []))
+                    submitted = {n.get("decision") for n in notes}
+                    if is_last_batch:
+                        answered = {n.get("decision") for rec in saved_by_seg.values()
+                                    for n in (rec.get("meta") or {}).get("decisionNotes", [])}
+                        submitted.update(set(decisions_required) - answered)
+                    batch_plan = dict(batch_meta, decisionNotes=notes,
+                                      segments=[part["segment"] for part in per_seg_result.values()],
+                                      shots=[shot for part in per_seg_result.values() for shot in part["shots"]])
+                    problems = decisions.check_decision_notes(
+                        [d for d in decision_specs if d["code"] in submitted], "plan", batch_plan, batch_plan,
+                    )
+                    if problems:
+                        raise ValueError("；".join(problems))
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 previous = outcome.structured

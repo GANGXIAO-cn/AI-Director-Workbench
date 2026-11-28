@@ -126,11 +126,34 @@ def check_revision(plan, baseline, previous_timeline=None, source_frames=None):
                 raise ValueError(sid + " 不在本次反馈对应的旧成片区间，请保留该段原剪法")
 
 
+class MusicMixError(Exception):
+    """Local music encoding failed after the edit plan was saved."""
+
+
+def is_music_mix_failure(error):
+    # Older receipts contain only the first 500 characters of the subprocess exception.
+    return ("subprocess.CalledProcessError" in error and "ffmpeg" in error
+            and "-filter_complex" in error and "[0:a]atrim=" in error and "afade=" in error)
+
+
 def run_skill(action, work):
+    from .finecutmedia import active_work, operation_fd
+    env = {**os.environ, "PYTHONUNBUFFERED":"1"}
+    root = active_work.get()
+    if root:
+        env.update(ADW_GENERATED_FINECUT=str(root), PYTHONPATH=os.pathsep.join(
+            (str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH", ""))))
+    fd = operation_fd.get()
+    if fd is not None:
+        env["ADW_FINECUT_LOCK_FD"] = str(fd)
     result = subprocess.run([sys.executable, str(SKILL/"launch.py"), "finecut/workbench_run.py", action, str(work)],
-                            env={**os.environ, "PYTHONUNBUFFERED":"1"}, capture_output=True, text=True, timeout=3600)
+                            env=env, pass_fds=(fd,) if fd is not None else (), capture_output=True, text=True, timeout=3600)
     if result.returncode:
-        raise ValueError(result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "精剪工具未能完成")
+        error = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "精剪工具未能完成"
+        if action == "finish" and is_music_mix_failure(error):
+            diagnostic = result.stderr.partition("Traceback (most recent call last):")[0].strip().splitlines()
+            raise MusicMixError("精剪配乐混音失败：" + (diagnostic[-1] if diagnostic else error))
+        raise ValueError(error)
 
 
 def check_plan(plan, clips):
@@ -153,14 +176,52 @@ def check_plan(plan, clips):
         last_index, last_end = i, cut["end"]
     if not plan["cuts"]:
         raise ValueError("剪辑表中没有可用画面")
-    for item in [*plan["events"], *plan["musicBreaks"]]:
-        times = [item["second"]] if "second" in item else [item["start"], item["end"]]
-        if not any(c["segment"] == item["segment"] and c["start"] <= times[0] <= times[-1] < c["end"]
-                   for c in plan["cuts"]):
-            raise ValueError("声音事件超出保留画面")
+    for field, label in (("events", "声音事件"), ("musicBreaks", "停乐区间")):
+        for index, item in enumerate(plan[field], 1):
+            cuts = [c for c in plan["cuts"] if c["segment"] == item["segment"]]
+            # A sound anchor needs a retained frame; an interval may end at the cut's end.
+            if field == "events":
+                valid = any(c["start"] <= item["second"] < c["end"] for c in cuts)
+                timing = f'{item["second"]} 秒'
+            else:
+                valid = any(c["start"] <= item["start"] < item["end"] <= c["end"] for c in cuts)
+                timing = f'{item["start"]}–{item["end"]} 秒'
+            if not valid:
+                retained = "、".join(f'{c["start"]}–{c["end"]} 秒' for c in cuts) or "无"
+                raise ValueError(f'{item["segment"]} 第 {index} 项{label}（{timing}）超出保留画面；'
+                                 f'本段保留区间：{retained}。声音节点须落在保留画面内；'
+                                 '停乐区间须分别落在单个保留镜头内，可随镜头结束，不得跨过删掉的画面。')
 
 
-def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previous_timeline=None, retry_finding=None):
+def check_hold_revision(cuts, scope):
+    """A local hold repair may only remove source frames inside the named window."""
+    sid = scope["segment"]
+    start, end = scope["window"]
+    baseline = scope["previousCuts"]
+    def points(rows):
+        return [(c["segment"], round(c["start"]*30), round(c["end"]*30), c["speed"]) for c in rows]
+    if points(c for c in cuts if c["segment"] != sid) != points(c for c in baseline if c["segment"] != sid):
+        raise ValueError("未点名的分段必须逐刀沿用原起止和速度")
+    original, = [c for c in baseline if c["segment"] == sid]
+    local = [c for c in cuts if c["segment"] == sid]
+    if (original["speed"] != 1 or not original["start"] <= start < end <= original["end"]
+            or not local or points(local)[0][1] != round(original["start"]*30)
+            or points(local)[-1][2] != round(original["end"]*30)):
+        raise ValueError("须保留停顿前后的全部原片和原出点")
+    for left, right in zip(local, local[1:]):
+        if round(left["end"]*30) != round(right["start"]*30) and not (
+                round(start*30) <= round(left["end"]*30) < round(right["start"]*30) <= round(end*30)):
+            raise ValueError("只能在指定停顿范围内收紧剪点")
+    for c in local:
+        if c["speed"] != 1 and not (start <= c["start"] < c["end"] <= end):
+            raise ValueError("停顿以外必须保留原速")
+    retained = sum(max(0, min(c["end"], end) - max(c["start"], start)) / c["speed"] for c in local)
+    if abs(retained - scope["retainSeconds"]) > 1/30:
+        raise ValueError(f"指定停顿须保留约 {scope['retainSeconds']} 秒，当前为 {retained:.3f} 秒")
+
+
+def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previous_timeline=None, retry_finding=None,
+                 hold_revision=None):
     from .filmedit import script_material
     executor, slot, conn, root = episode_expert(data, delivery, "create", "finecut")
     script = (root/"03_精剪交接.md")
@@ -187,6 +248,17 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     context = dict(minFinalSeconds=min_seconds, outroSeconds=outro_seconds, handoff=brief, clips=inputs["clips"], segments=segments,
                    adoptedScript=screenplay, dialogueDurations=protected, directorCorrections=corrections,
                    issues=reports["issues"], shots=reports["shots"], music={k:beats[k] for k in ("bpm","downbeats","duration")})
+    if hold_revision:
+        context["已审核候选片的局部返修"] = hold_revision
+        rules += ("\n接续上次专家裁决。previousCuts 为候选片实际剪点，只修改点名段在 window 内的停顿，"
+                  "以原片秒数填写 cuts，可跳过静止画面中间一段，使停顿合计为 retainSeconds。"
+                  "其余画面、段序、剪点、原速和配乐安排沿用，musicBreaks 填空数组。")
+    audio_correction = work/"音轨修复/result.json"
+    if audio_correction.is_file():
+        context["directorAudioCorrection"] = (
+            "导演已确认使用本集已生成的独立配乐；原片无原生配乐不等于关闭后期配乐。"
+            "此前交接中因原生配乐状态产生的全片停乐安排已纠正，不再沿用。"
+        )
     policy = episode_editing_policy(data, delivery)
     if policy["instructions"]:
         context["projectEditingPolicy"] = policy
@@ -234,6 +306,7 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                       "全部分段都有真实视频。依据实际表演、剧情和接点优先选优秀镜头，采用剧本是最高剪辑依据。逐段保留剧情因果、关键动作、人物反应、全部对白及先后次序。不得自行删戏、改意或新增剧情。只可在不影响这些内容的前提下收紧停顿。视觉审片建议不能覆盖剧本。按 directorCorrections 基于 previousBaseCuts 修改，保留无关剪点。已记录的数值微调由渲染器单独应用。dialogueDurations 中的分段没有实测逐句时间，整段保留原速原声，从0到所列时长；不得依据嘴型猜剪点。cuts 按原段顺序，每段可含多个保留镜头，起止用各段原片秒数，其余分段落在 usableStart/End 内。"
                       + duration_rule +
                       "events 只写确有依据的画内声锚点，musicBreaks 可指定为动作让位的停乐区间，均用各段原片秒数。"
+                      "声音节点必须位于保留镜头内（不含结束点）；停乐区间起点须小于终点，可恰好覆盖一个保留镜头，不能跨过已删画面，跨镜头时分项填写。"
                       "按每刀 (end-start)/speed 核算正片时长，再加 outroSeconds 得到成片时长。speed 默认 1，只在动作或喜剧反应需要时适度变速。不要虚报时长。体检测得的疑点须结合图像判断。注明未验证的录音细节。\n" + rules + "\n" +
                       revision_guidance + "\n" + json.dumps(context, ensure_ascii=False), schema, "ephemeral", task, slot.get("model"),
                       slot.get("effort"), images=[Path(p) for p in reports["contact_sheets"]], connection=conn)
@@ -271,6 +344,12 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                 if is_revision:
                     source_frames = {sid:round(s["rough_t1"]*30)-round(s["rough_t0"]*30) for sid,s in zip(source_ids,segments)}
                     check_revision(plan, baseline, previous_timeline, source_frames)
+                if hold_revision:
+                    check_hold_revision(adjusted, hold_revision)
+                    if plan["musicBreaks"]:
+                        raise ValueError("本次只收紧停顿，保留原配乐安排")
+                    plan["exactTiming"] = source_ids
+                    plan["baseGain"] = hold_revision["bgmGain"]
                 missing = (required or set(source_ids)).difference(c["segment"] for c in adjusted)
                 if missing:
                     raise ValueError("剪辑表漏掉采用剧本分段：" + "、".join(sorted(missing)))
@@ -311,7 +390,9 @@ def feedback_sheet(movie, window, path):
         x,y = i%4*w, i//4*(h+20)
         sheet.paste(Image.frombytes("RGB", (w,h), frames[i*stride:(i+1)*stride]), (x,y))
         draw.text((x+3,y+h), f"{start+i/rate:.2f}s", fill="white")
-    sheet.save(path, quality=90)
+    from .finecutmedia import generating
+    with generating(path):
+        sheet.save(path, quality=90)
 
 
 class FeedbackMismatch(ValueError):
@@ -391,11 +472,16 @@ def render(data, delivery, inputs, changes, output):
     request = dict(clips=[dict(c, file=str(data/c["video"])) for c in inputs["clips"]],
                    bgm=str(data/inputs["bgm"]), bgmSha256=inputs["bgmSha256"],
                    includeBrandOutro=policy["includeBrandOutro"])
+    from .filmedit import status
+    recovery_path = work/"局部返修交接.json"
+    scoped = json.loads(recovery_path.read_bytes()) if recovery_path.is_file() else {}
+    hold_revision = scoped if scoped and scoped["revision"] == status(output.parent).get("revision") else None
+    if scoped and scoped.get("inputSha256") == sha256_bytes(canonical(inputs)):
+        request["preserveSourceFrame"] = True
     write_atomic(work/"request.json", canonical(request))
     step("工作台正在检查原片与配乐")
     run_skill("prepare", work)
     # Keep the plan of the last published movie across blocked or interrupted attempts.
-    from .filmedit import status
     from .storage import file_sha256
     published = status(output.parent).get("published")
     previous = work/"published-plan.json"
@@ -407,6 +493,11 @@ def render(data, delivery, inputs, changes, output):
         timeline = json.loads(timeline_path.read_bytes())["clips"] if timeline_path.is_file() else []
         saved = dict(revision=published, plan=baseline, timeline=timeline)
         write_atomic(previous, canonical(saved))
+    from .finecutmedia import recipe
+    frozen = recipe(work) if published else {}
+    if frozen:
+        baseline = frozen["expert"]["plan"]
+        saved = dict(revision=published, plan=baseline, timeline=frozen["timeline"]["clips"])
     pending = changes
     if published:
         input_hash = file_sha256(output.parent/"inputs.json")
@@ -419,9 +510,23 @@ def render(data, delivery, inputs, changes, output):
     retry = None
     min_seconds = episode_min_final_seconds(data, delivery)
     for attempt in range(2):
-        plan = editing_plan(data, delivery, work, inputs, changes, baseline, saved.get("timeline"), retry)
+        reuse_scoped = False
+        if hold_revision and not retry and published == hold_revision["revision"] and baseline:
+            try:
+                check_hold_revision(baseline["cuts"], hold_revision)
+                reuse_scoped = True
+            except ValueError:
+                pass  # Published cuts predate this local repair.
+        if reuse_scoped:
+            plan = baseline
+        else:
+            plan = editing_plan(data, delivery, work, inputs, changes, baseline, saved.get("timeline"), retry,
+                                **({"hold_revision": hold_revision} if hold_revision else {}))
         receipt = work/"待核验成片.json"
-        stamp = sha256_bytes(canonical([inputs, changes, plan, policy]))
+        render_inputs = [inputs, changes, plan, policy]
+        if request.get("preserveSourceFrame"):
+            render_inputs.append("preserveSourceFrame")
+        stamp = sha256_bytes(canonical(render_inputs))
         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
         movie = work/encoded.get("file", "")
         if not (encoded.get("plan")==stamp and movie.resolve().is_relative_to(work.resolve())
@@ -446,10 +551,11 @@ def render(data, delivery, inputs, changes, output):
                     protectedDialogue=sorted(plan.get("dialogueDurations") or []),
                     projectEditingPolicy=policy,
                     feedback=feedback_result,
+                    **({"已审核候选片的局部返修": hold_revision} if hold_revision else {}),
                     reviewRound=attempt + 1,
                     maxRounds=2,
                 ),
-                final_round=(attempt == 1 and not feedback),
+                final_round=(attempt == 1 and not feedback and not hold_revision),
             )
 
             break
@@ -458,11 +564,15 @@ def render(data, delivery, inputs, changes, output):
                 raise
             retry = dict(验收意见=str(exc), 未通过的剪辑安排=executable(plan))
 
-    os.replace(movie, output)
+    from .finecutmedia import generating
+    with generating(output):
+        os.replace(movie, output)
     timeline_path = work/"timeline.json"
     timeline = json.loads(timeline_path.read_bytes())
     timeline["outputs"] = [str(output.with_name("final.mp4"))]
     write_atomic(timeline_path, canonical(timeline))
+    if hold_revision and published == hold_revision["revision"]:
+        write_atomic(previous, canonical(dict(revision=published, plan=plan, timeline=timeline["clips"])))
     return finding
 
 
@@ -471,7 +581,8 @@ def render_plan(work, plan, changes, min_final_seconds=MIN_FINAL_SECONDS):
     cuts = [dict(c, source_db=0) for c in plan["cuts"]]
     protected = plan["dialogueDurations"]
     check_dialogue_changes(changes, protected)
-    gain, timing = -7, set(protected)
+    gain = plan.get("baseGain", -7)
+    timing = set(protected).union(plan.get("exactTiming", ()))
     for change in changes:
         for op in operations(change["edits"], {c["segment"] for c in cuts}):
             action, val, sid = op["action"], op["value"], op["segment"]

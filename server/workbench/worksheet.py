@@ -1,5 +1,6 @@
 """Episode image preparation from an adopted script-level asset list."""
 import json
+import re
 
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, row
@@ -40,14 +41,47 @@ def dependency_errors(assets):
 
 
 class WorksheetMixin:
+    def _asset_library_sources(self, db, episode_id, assets):
+        """Resolve declared originals, including version references in pre-ID drafts."""
+        wanted = [a for a in assets if a.get('libraryEntryId') is not None or
+                  (a.get('evidenceStatus') == 'candidate' and not a.get('imagePrompt'))]
+        if not wanted:
+            return {}, []
+        entries = db.execute("""SELECT l.id,l.usage,a.category,a.roles FROM library_entry l
+            JOIN asset_version v ON v.id=l.asset_version_id JOIN asset a ON a.id=v.asset_id
+            JOIN episode e ON e.project_id=l.project_id WHERE e.id=? AND l.status IN ('approved','limited')""",
+            (episode_id,)).fetchall()
+        sources, errors = {}, []
+        for item in wanted:
+            category = CATEGORIES.get(item.get('kind'), item.get('kind'))
+            explicit = item.get('libraryEntryId')
+            # Older inventories supplied stable versioned references in usage, without entry IDs.
+            refs = set(re.findall(r'(?<![A-Za-z0-9_@.-])[A-Za-z0-9_-]+@[A-Za-z0-9_-]+(?![A-Za-z0-9_@.-])',
+                                  str(item.get('description') or '')))
+            matches = [e for e in entries if
+                       (e['id'] == explicit if explicit is not None else (e['usage'] or '').partition(' · ')[0] in refs)
+                       and (e['category'] == category or (category == 'state' and e['category'] == 'costume'))
+                       and (category != 'identity' or item.get('roleId') in json.loads(e['roles']))]
+            if explicit is not None and (asset_product_code(item) or item.get('sourceVersionIds') or item.get('sourceMode') == 'uploaded_original'):
+                errors.append(f"{item['id']} 请明确选用商品原图或复用库原图")
+            elif len(matches) == 1:
+                sources[item['id']] = matches[0]
+            elif explicit is None and category == 'identity' and item.get('stateId') in (None,'','base','default') and self._resolve_fixed_role_id(db, episode_id, item.get('roleId')):
+                continue  # Worksheet initialization takes the project's registered identity original.
+            else:
+                errors.append(f"{item['id']} 须引用本项目已核准、类别对应的复用库编号；需新出图时填写出图提示词")
+        return sources, errors
+
     def _worksheet_active(self,db,eid,continuous_id):
         if continuous_id is None:return
         run=row(db,'SELECT episode_id,state,pause_requested FROM continuous_run WHERE id=?',continuous_id)
         if run['episode_id']!=eid or run['state']!='running' or run['pause_requested']:
             raise Conflict('制作已暂停，图片结果保留为候选')
 
-    def _asset_design_errors(self, db, episode_id, assets):
+    def _asset_design_errors(self, db, episode_id, assets, *, reuse=None):
         errors = dependency_errors(assets)
+        _, source_errors = reuse if reuse is not None else self._asset_library_sources(db, episode_id, assets)
+        errors.extend(source_errors)
         ep = self._episode_in(db, episode_id)
         _, catalog = self._project_resources(db, ep['project_id'], episode_id)
         codes = {p['code'] for p in catalog['products']}
@@ -79,7 +113,9 @@ class WorksheetMixin:
         if previous_id:
             old_version = row(db,"SELECT content FROM version WHERE id=?",previous_id)
             previous = {a['id']:a for a in json.loads(old_version['content'])['assets']}
-        errors = self._asset_design_errors(db,episode_id,assets)
+        reuse = self._asset_library_sources(db, episode_id, assets)
+        sources, _ = reuse
+        errors = self._asset_design_errors(db,episode_id,assets,reuse=reuse)
         if errors:
             raise Rejected("；".join(errors))
         existing = {r["need_key"]:r for r in db.execute("SELECT * FROM asset_need WHERE episode_id=?", (episode_id,))}
@@ -93,9 +129,11 @@ class WorksheetMixin:
                 continue
             prompt = item.get("imagePrompt") or ""
             from .productoriginals import original_item
-            direct_product=bool(original_item(item) and item['kind'] in ('prop','product'))
+            direct_original = key in sources or (original_item(item) and item['kind'] in ('prop','product'))
             title = item.get("title") or item.get("name") or key
-            fields = (item["kind"], item.get("roleId"), item.get("stateId"), dumps(item.get("sceneIds", [])),
+            source = sources.get(key)
+            kind = 'costume' if source and source['category']=='costume' else item['kind']
+            fields = (kind, item.get("roleId"), item.get("stateId"), dumps(item.get("sceneIds", [])),
                       title, item["description"], dumps(item.get("dependsOn", [])), version_id, position)
             if old:
                 custom = old["image_prompt"] != old["source_prompt"]
@@ -104,6 +142,12 @@ class WorksheetMixin:
                     depends_on=?,source_version_id=?,sort=?,source_prompt=?,image_prompt=?,prompt_changed=?,
                     removed=0,revision=revision+1,updated_at=? WHERE id=?""",
                     (*fields, prompt, old["image_prompt"] if custom else prompt, bool(changed), now, old["id"]))
+                if source and old['source_version_id'] != version_id and CATEGORIES.get(kind) != 'identity':
+                    prior_sources, _ = self._asset_library_sources(db, episode_id, [previous[key]] if key in previous else [])
+                    prior = prior_sources.get(key)
+                    if not prior or prior['id'] != source['id']:
+                        db.execute("""UPDATE asset_need SET decision='pending',adopted_version_id=NULL,
+                            base_version_id=NULL,generation_requested=0 WHERE id=?""",(old['id'],))
                 continue
             fixed = None
             if CATEGORIES.get(item["kind"]) == "identity" and item.get("stateId") in (None, "", "default", "base"):
@@ -132,9 +176,9 @@ class WorksheetMixin:
             db.execute("""INSERT INTO asset_need(id,episode_id,need_key,kind,role_id,state_id,scene_ids,title,description,
                 depends_on,source_version_id,sort,source_prompt,image_prompt,decision,adopted_version_id,asset_id,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (new_id(), episode_id, key, *fields, prompt, prompt, "reuse" if fixed else "generate" if prompt.strip() and not direct_product else "pending",
+                (new_id(), episode_id, key, *fields, prompt, prompt, "reuse" if fixed else "generate" if prompt.strip() and not direct_original else "pending",
                  fixed["asset_version_id"] if fixed else None, fixed["asset_id"] if fixed else None, now, now))
-            if not fixed and prompt.strip() and not direct_product:
+            if not fixed and prompt.strip() and not direct_original:
                 db.execute("UPDATE asset_need SET generation_requested=1 WHERE episode_id=? AND need_key=?", (episode_id, key))
         for old in existing.values():
             if not old["removed"]:

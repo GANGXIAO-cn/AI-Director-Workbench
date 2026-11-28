@@ -71,15 +71,17 @@ def test_http_generic_commands_and_queries(tmp_path):
                                                         "command_id": "ui-always-sends-one"}, headers=h)
     assert ok.status_code == 200      # regression: UI-added command_id used to crash commands that don't take one
     r = client.post("/api/cmd/start_episode", json={"episode_id": eid, "source_type": "idea", "idea_text": "柴犬值夜班",
-                                                     "executor_plan": {"create": {"provider": "codex"}, "review": {"provider": "claude"}},
+                                                     "executor_plan": {},
                                                      "relation": "continue", "predecessor_ids": []}, headers=h)
     assert r.status_code == 422 and r.json()["error"]
+    # A plan restored from an old client is checked against the active reviewer.
     client.post("/api/cmd/start_episode", json={"episode_id": eid, "source_type": "idea", "idea_text": "柴犬值夜班",
-                                                "executor_plan": {"create": {"provider": "codex"}, "review": {"provider": "claude"}}},
+                                                "executor_plan": {"review": {"provider": "claude", "model": "retired"}}},
                 headers=h).raise_for_status()
     t = client.post("/api/cmd/create_task", json={"episode_id": eid, "stage": "story", "goal": "写"}, headers=h).json()
     view = client.get("/api/q/episode_view", params={"args": json.dumps({"episode_id": eid})}).json()
     assert view["artifacts"][0]["versions"] and t["runId"]
+    assert view["kickoff"]["executor_plan"]["review"] == env.wb.executor_defaults()["review"]
     ov = client.get("/api/q/project_overview", params={"args": json.dumps({"project_id": pid})}).json()
     assert ov["episodes"][0]["label"] == "开发中"
     preview = client.get("/api/q/adoption_preview", params={"args": json.dumps({"version_id": view["artifacts"][0]["versions"][0]["id"]})})

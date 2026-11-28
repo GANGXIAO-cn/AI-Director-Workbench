@@ -216,6 +216,10 @@ class PromptReviewMixin(ImageAssessmentMixin):
         plan_exec = json.loads(row(db, "SELECT executor_plan FROM task WHERE id=?", tid)["executor_plan"])
         review_slot = self._stage_executors(db,art["episode_id"],"prompts").get("review",plan_exec["review"])
         prov = provider or review_slot["provider"]
+        if prov == "claude":
+            review_slot = self.active_selection({"provider": prov}, "review")
+            provider = prov = review_slot["provider"]
+            model, effort = review_slot.get("model"), review_slot.get("effort")
         if prov not in self.executors:
             raise Rejected("所选独审执行器未配置")
         if refs and not supports_images(self.executors[prov], model or review_slot.get("model")):

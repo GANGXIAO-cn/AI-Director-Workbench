@@ -9,6 +9,22 @@ from test_stress_repairs import discussion
 from workbench.db import dumps, transaction
 from workbench.executors.fake import directed, draft, sections
 from workbench.service import Workbench
+from workbench.stressrouting import complete_diagnosis
+
+
+def test_pending_spec_respects_topic_and_review_evidence(tmp_path):
+    env = Env(tmp_path)
+    pid, _ = env.new_episode()
+    tid = env.wb.add_topic(pid, '短01', '压路机抄近路', runtime=dict(form='短篇',minSeconds=60,maxSeconds=80))['topicId']
+    kickoff = dict(topic_id=tid, spec=dict(targetDuration='story_driven'))
+    with env.db() as db:
+        result = complete_diagnosis(db, kickoff, '五场文字预算共78秒。')
+        assert '78秒' in result and '未指定硬性目标秒数' in result and '作品形态' not in result
+        assert complete_diagnosis(db, kickoff, result) == result
+        kickoff['spec']['targetDuration'] = 'over_60'
+        assert complete_diagnosis(db, kickoff, '已核对预算') == '已核对预算'
+        kickoff['topic_id'] = None
+        assert '开工规格未单列作品形态' in complete_diagnosis(db, kickoff, '已核对预算')
 
 
 def prepare(tmp_path):
@@ -37,11 +53,11 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
     env,eid,cid=prepare(tmp_path)
     wb=env.wb
     # Populate the pre-upgrade command ledger without exercising the new report limit.
-    env.codex.script=[report]*20
-    env.claude.script=[report]*20
+    for executor in wb.executors.values():
+        executor.script = [report]*20
     for n in range(9):
         job=wb.create_task(eid,'stress','诊断钥匙来源',creation_role='review',
-            executor=dict(create=dict(provider='claude')),
+            executor=dict(create=wb.episode_view(eid)['kickoff']['executor_plan']['review']),
             command_id=f'{cid}:ordered-repair:legacy-{n}')
         if n<8:
             env.drain(job['runId'])
@@ -108,8 +124,8 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
                 full.update(reply='',directorRequest=m['stageDialogue']['request'])
             return full
         return directed(req,'codex')
-    env.codex.script=[respond]*60
-    env.claude.script=[respond]*60
+    for executor in wb.executors.values():
+        executor.script = [respond]*60
     result=wb.resume_continuous(cid,'resume')
     assert result['state']=='done',result['reason']
     assert scopes==[('story','revise'),('characters','check'),('treatment','check'),('script','check'),('stress','verify')]
@@ -141,6 +157,8 @@ def test_report_errors_stay_with_reviewer(tmp_path,returns):
         if kind=='06诊断勘误':
             assert m['contextProfile']=='bounded_judgment'
             return discussion(req,dict(diagnosis='本轮专家点名的诊断已订正'))
+        if returns==3 and m['stage']=='stress' and m.get('repairDecision'):
+            return draft(req,diagnosis='旧版报告\n\n待导演确认：作品形态未写明，时长预算待确认')
         if returns==1 and m['stage']=='stress':
             if kind=='故事审查处理决定':
                 return discussion(req,[dict(issueId=k,waive=True,reason='专家已核实前文交接动作') for k in ('I1','I2')])
@@ -149,9 +167,9 @@ def test_report_errors_stay_with_reviewer(tmp_path,returns):
             if m.get('repairDecision'):
                 # The reviewer sent extra fields. Only diagnosis was commissioned.
                 return draft(req,diagnosis='已订正诊断',issues='[]',options='[]',notes='越界改动')
-        return directed(req,'claude')
-    env.codex.script=[respond]*50
-    env.claude.script=[respond]*50
+        return directed(req,m['provider'])
+    for executor in wb.executors.values():
+        executor.script = [respond]*50
     result=wb._advance_continuous(cid)
     assert result['state']=='done',result['reason']
     assert seen==([1,2] if returns==1 else [1,2,3,3])
@@ -161,6 +179,12 @@ def test_report_errors_stay_with_reviewer(tmp_path,returns):
         old,new=env.art(eid,'stress')['versions']
         assert {k:v for k,v in old['content'].items() if k!='diagnosis'}=={k:v for k,v in new['content'].items() if k!='diagnosis'}
         assert new['content']['diagnosis'].startswith('已订正诊断')
+    else:
+        old,new=env.art(eid,'stress')['versions'][-2:]
+        assert '作品形态未写明' in old['content']['diagnosis']
+        assert '作品形态未写明' not in new['content']['diagnosis']
+        assert new['content']['diagnosis'].startswith('本轮专家点名的诊断已订正')
+        assert '待导演确认' in new['content']['diagnosis']
     assert upstream=={a['stage']:a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts'] if a['stage']!='stress'}
 
 
