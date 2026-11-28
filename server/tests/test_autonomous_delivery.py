@@ -241,17 +241,20 @@ def test_missing_state_keeps_image_and_original_dependencies(tmp_path):
     env,case,cid,_=finishing_fixture(tmp_path)
     wb,eid=env.wb,case['eid']
     items=[dict(id='base',kind='prop',description='雨衣',imagePrompt='雨衣'),
-           dict(id='wet',kind='state',roleId='阿福',stateId='wet',description='湿透的雨衣',imagePrompt='湿透的雨衣',dependsOn=['base']),
+           dict(id='wet',kind='state',roleId='afu',stateId='wet',description='湿透的雨衣',imagePrompt='湿透的雨衣',dependsOn=['base']),
            dict(id='detail',kind='prop',description='下摆',imagePrompt='下摆近景',dependsOn=['wet'])]
     env.save_adopt(eid,'asset_design',dict(assets=items,notes=''),'wet-design')
     with env.db() as db:
         wb._continuous_cursor(cid,base=adopted(db,eid),userStamp=wb._continuous_user_stamp(db,eid,[]),pendingUserChange=False)
+    assert wb._image_need_round(cid,wb._need(eid,'base')) is None
+    assert wb._need(eid,'wet')['missing']==[]
     assert not wb._material_bottleneck(cid,wb._need(eid,'wet'),dict(reason='未取得文件'))
-    assert wb._need(eid,'wet')['decision']!='text_only'
+    wet=wb._need(eid,'wet')
+    assert wet['decision']=='generate' and wet['depends_on']==['base'] and wet['adopted_version_id'] is None
     dep=wb._need(eid,'detail')
     assert dep['depends_on']==['wet'] and dep['image_prompt']=='下摆近景'
     state=next(s for s in wb.cast_matrix(eid)['roleStates'] if s['stateId']=='wet')
-    assert not state['textOnly'] and not state['confirmed']
+    assert state['role']=='afu' and not state['textOnly'] and not state['confirmed']
 
 
 def test_readable_checks_use_derived_presence(tmp_path,monkeypatch):

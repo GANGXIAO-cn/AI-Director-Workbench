@@ -1,7 +1,7 @@
 """Key-point checks only: isolate the material step, no full production run."""
 import json
 import pytest
-from test_image_assess import fixture, assessment
+from test_image_assess import fixture, assessment, reply
 from test_continuous_images import image_reply, key_fixture
 from workbench.db import transaction, connect
 from workbench.continuous import Halt, UserChange
@@ -35,18 +35,19 @@ def test_key_visual_auto_selects_without_expert(tmp_path,monkeypatch):
     assert env.wb._continuous_record(cid)['choice'] is None
 
 
-def test_three_repairs_then_scoped_provisional_and_user_acceptance(tmp_path,monkeypatch):
+def test_historical_image_issue_stays_scoped_and_can_be_accepted(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path);cid=material_run(env,eid,monkeypatch)
+    env.ag.reads_images=True
     env.wb.save_episode_expert(eid,'antigravity',command_id='expert')
-    env.codex.script=[lambda req:image_reply(req,'blocked')]*24
-    env.ag.script=[expert_reply]
     assert env.wb._continuous_images(cid)
     assert len(env.wb.episode_batches(eid))==1 and not env.wb.material_issues(eid)
+    assert not env.wb.image_assessments(eid)
     need=env.wb._need(eid,'bell');vid=need['adopted_version_id']
     # Existing assessments and explicit acceptance remain readable for historical episodes.
     body=assessment(vid,verdict='blocked',critical=[dict(type='usage',where='支撑',text='关键支撑悬空')])
-    env.codex.script=[lambda req:image_reply(req,'blocked')]
-    env.wb.assess_images(eid,[vid],'historical-assessment',need_key='bell')
+    env.ag.script=[reply([body])]
+    assert env.wb.assess_images(eid,[vid],'historical-assessment',need_key='bell')==[body]
+    assert env.ag.calls[-1].purpose=='image_assess' and env.ag.calls[-1].images
     env.wb._material_issue(cid,need,body,'历史暂用记录')
     issues=env.wb.material_issues(eid)
     assert env.wb._material_usable(eid,body,'bell')
@@ -132,45 +133,54 @@ def test_legacy_visual_continue_rechecks_candidates(tmp_path,monkeypatch):
     assert env.wb.asset_worksheet(eid)['rows'][0]['adopted_version_id']!='obsolete'
 
 
-def test_independent_asset_finishes_before_expert_handles_missing(tmp_path,monkeypatch):
+def test_independent_asset_finishes_before_missing_prompt_is_filled(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path)
     env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=[dict(id='missing',kind='prop',title='缺提示词',description='铃',imagePrompt='门铃',sceneIds=['场01']),dict(id='good',kind='prop',title='可做',description='门铃',imagePrompt='门铃',sceneIds=['场01'])]),'two-assets')
     n=env.wb._need(eid,'missing');env.wb.set_asset_need(eid,'missing',n['revision'],'edit_prompt','clear',prompt='')
     cid=material_run(env,eid,monkeypatch)
-    env.codex.script=[image_reply]*10
-    env.wb.save_episode_expert(eid,'antigravity')
-    def answer(req):
+    fill=env.wb._material_bottleneck
+    def check_fill(cid,need,wait):
+        assert need['need_key']=='missing'
         assert env.wb._need(eid,'good')['adopted_version_id']
-        return expert_reply(req)
-    env.ag.script=[answer]
+        return fill(cid,need,wait)
+    monkeypatch.setattr(env.wb,'_material_bottleneck',check_fill)
     assert env.wb._continuous_images(cid)
-    assert env.wb._need(eid,'missing')['decision']=='text_only'
+    recovered=env.wb._need(eid,'missing')
+    assert recovered['adopted_version_id'] and recovered['decision']=='generate'
+    assert recovered['image_prompt'] and len(env.wb.episode_batches(eid))==2
 
 
-def test_text_only_updates_dependencies_before_set_and_replays(tmp_path,monkeypatch):
-    from workbench.executors.fake import draft
-    from workbench.continuous_images import MaterialWait
+def test_missing_prompt_resume_preserves_dependent_image_inputs(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path)
     items=[dict(id='source',kind='prop',title='缺图',description='门铃',imagePrompt='门铃',sceneIds=['场01'])]
     items += [dict(id=key,kind='scene',title=key,description='门厅',imagePrompt='引用门铃',sceneIds=['场01'],dependsOn=['source']) for key in ('left','right')]
     env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=items),'deps')
     n=env.wb._need(eid,'source');env.wb.set_asset_need(eid,'source',n['revision'],'edit_prompt','clear',prompt='')
     cid=material_run(env,eid,monkeypatch)
-    revised=[dict(i,dependsOn=[],imagePrompt='文字描述门铃') if i['id']!='source' else i for i in items]
-    env.codex.script=[lambda req:draft(req,assets=json.dumps(revised,ensure_ascii=False))]
-    action=dict(action='text_only',summary='没有候选，改为文字描述')
-    actual=env.wb.set_asset_need;failed=[]
-    def interrupt(episode_id,key,revision,mode,*args,**kwargs):
-        if key=='source' and mode=='text_only' and not failed:
-            assert not any('source' in n['depends_on'] for n in env.wb.asset_worksheet(eid)['rows'])
-            failed.append(True);raise MaterialWait('中断后接续',running=True)
-        return actual(episode_id,key,revision,mode,*args,**kwargs)
-    monkeypatch.setattr(env.wb,'set_asset_need',interrupt)
-    with pytest.raises(MaterialWait):env.wb._material_text_only(cid,env.wb._need(eid,'source'),action)
-    calls=len(env.codex.calls)
-    assert env.wb._material_text_only(cid,env.wb._need(eid,'source'),action)
-    assert len(env.codex.calls)==calls
-    assert env.wb._need(eid,'source')['decision']=='text_only'
+    run_need=env.wb._image_need_round
+    def interrupt(cid,need,**kwargs):
+        if need['need_key']=='source' and need['image_prompt']:
+            raise Halt('已补提示词，出图前中断')
+        return run_need(cid,need,**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(env.wb,'_image_need_round',interrupt)
+        with pytest.raises(Halt,match='出图前中断'):
+            env.wb._continuous_images(cid)
+    assert not env.wb.episode_batches(eid)
+    assert env.wb._need(eid,'source')['image_prompt']
+    assert env.wb._continuous_images(cid)
+    source=env.wb._need(eid,'source')
+    assert source['decision']=='generate' and source['adopted_version_id']
+    batches=[b['id'] for b in env.wb.episode_batches(eid)]
+    assert len(batches)==3
+    inputs={item['target']['needKey']:item['inputs'] for bid in batches
+            for item in env.wb.batch_view(bid)['spec']['items']}
+    for key in ('left','right'):
+        need=env.wb._need(eid,key)
+        assert need['depends_on']==['source'] and need['adopted_version_id']
+        assert inputs[key]==[source['adopted_version_id']]
+    assert env.wb._continuous_images(cid)
+    assert [b['id'] for b in env.wb.episode_batches(eid)]==batches
 
 
 def test_progress_migration_preserves_rows_and_foreign_keys(tmp_path):
