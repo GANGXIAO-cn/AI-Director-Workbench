@@ -9,11 +9,11 @@ from .storage import canonical, write_atomic
 
 
 @contextmanager
-def request_lock(folder, purpose):
+def request_lock(folder, purpose, *, wait=False):
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / (purpose + ".lock")).open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("本次请求仍在处理中，请等待原请求") from None
         try:

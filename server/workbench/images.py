@@ -762,22 +762,28 @@ class ImagesMixin:
         prov = self.image_providers_map[b["provider"]]
         with connect(self.db_path) as db:
             pending = db.execute("SELECT count(*) FROM image_request WHERE batch_id=? AND state='pending'", (batch_id,)).fetchone()[0]
+            command = json.loads(b['authorization']).get('command','') or ''
+            automatic = bool(db.execute("SELECT 1 FROM continuous_run WHERE episode_id=? AND id=?",
+                             (b['episode_id'],command.partition(':')[0])).fetchone())
         workers = min(getattr(prov, "max_concurrency", 1), pending)
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="image-batch") as pool:
-                futures = [pool.submit(self._execute_image_batch_loop, b, prov) for _ in range(workers)]
+                futures = [pool.submit(self._execute_image_batch_loop, b, prov, automatic) for _ in range(workers)]
                 for future in futures:
                     future.result()
         else:
-            self._execute_image_batch_loop(b, prov)
+            self._execute_image_batch_loop(b, prov, automatic)
         return self.batch_view(batch_id)
 
-    def _execute_image_batch_loop(self, b, prov):
+    def _execute_image_batch_loop(self, b, prov, automatic):
         batch_id = b["id"]
         spec = json.loads(b["spec"])
         while True:
             with transaction(self.db_path) as db:
                 if row(db, "SELECT state FROM image_batch WHERE id=?", batch_id)["state"] == "cancelled":
+                    break
+                from .expertrules import active_hold
+                if automatic and active_hold(db, b['episode_id']):
                     break
                 req = db.execute("SELECT * FROM image_request WHERE batch_id=? AND state='pending' ORDER BY ordinal LIMIT 1",
                                  (batch_id,)).fetchone()
@@ -803,6 +809,13 @@ class ImagesMixin:
             except Exception as exc:   # transport error after sending: outcome unknown, never re-sent
                 out = ImageOutcome("unknown", error=repr(exc)[:300])
             self._land(batch_id, req["id"], out, b, item)
+            if automatic and out.state == "succeeded":
+                with connect(self.db_path) as db:
+                    pending=db.execute("SELECT i.cid FROM expert_rule_item i JOIN image_request r ON r.asset_version_id=i.ref "
+                                       "WHERE r.id=? AND i.cid IS NOT NULL AND EXISTS (SELECT 1 FROM image_request "
+                                       "WHERE batch_id=? AND state='pending')",(req['id'],batch_id)).fetchone()
+                if pending:
+                    self._continuous_checkpoint(pending[0])
             if out.state == "unknown":
                 self.settle_unknown_requests([batch_id])
 
@@ -850,6 +863,16 @@ class ImagesMixin:
                                         for c in bindings])
                     if target.get("needKey"):
                         self._land_asset_need(db, b["episode_id"], target["needKey"], res)
+                    from . import expertrules
+                    active = db.execute("SELECT r.id FROM continuous_run r "
+                                        "WHERE r.episode_id=? "
+                                        "AND r.state IN ('running','waiting_external','paused')",(b['episode_id'],)).fetchone()
+                    if active and target.get('grid') and len(item.get('segments',[]))==1:
+                        sid=item['segments'][0]
+                        expertrules.image_result(db,b['episode_id'],'plan','grid:'+sid,res['versionId'],'08 九宫格 '+sid,active[0])
+                    elif active and target.get('needKey'):
+                        key=target['needKey']
+                        expertrules.image_result(db,b['episode_id'],'assets',key,res['versionId'],'07 素材图 '+target.get('name',key),active[0])
                     db.execute("UPDATE image_request SET state='succeeded', provider_request_id=?, asset_version_id=?, sha256=?, "
                                "ended_at=? WHERE id=?", (out.provider_request_id, res["versionId"], res["sha256"],
                                                          self.clock(), request_id))

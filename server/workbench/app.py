@@ -92,7 +92,7 @@ COMMANDS = {
     "apply_project_profile",
     "repair_plan_order",
     "storage_scan", "set_storage_cleanup", "save_executor_defaults", "save_episode_expert", "save_film_executor", "save_episode_image_channel", "accept_material_issue",
-    "quick_start", "start_continuous", "pause_continuous", "resume_continuous", "cancel_continuous",
+    "expert_release_instruction", "quick_start", "start_continuous", "pause_continuous", "resume_continuous", "cancel_continuous",
     "carry_stress_issue", "start_repair_plan", "advance_repair_plan", "initialize_asset_worksheet", "set_asset_need", "prepare_asset_batch", "adopt_asset_needs",
     "decide_supplement", "confirm_role_state", "add_decision", "revoke_decision", "replace_decision", "record_decisions", "record_message_decision",
     "kickoff_check_view", "kickoff_check_run", "kickoff_check_decide",
@@ -207,7 +207,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
                 worker.pool.shutdown(wait=True)
 
     app = FastAPI(title="AI Director Workbench",lifespan=lifespan)
-    app.include_router(video_router(videos, external, wb))
+    app.include_router(video_router(videos, external, wb, worker))
     from starlette.middleware.gzip import GZipMiddleware
     class QueryGZipMiddleware(GZipMiddleware):
         async def __call__(self, scope, receive, send):

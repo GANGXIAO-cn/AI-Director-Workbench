@@ -245,7 +245,9 @@ class VideoQueue:
             ).fetchone()
             source_changes = videoimports.pending(db, delivery)
             imported = [dict(r) for r in db.execute('SELECT * FROM video_import WHERE delivery=? ORDER BY created_at', (delivery,))]
-        paused = bool(control and control["paused"])
+        from .expertrules import media_hold
+        expert_hold = media_hold(self.data, delivery)
+        paused = bool(expert_hold or (control and control["paused"]))
         ended = bool(control and control["ended"])
         items = []
         for r in rows:
@@ -322,7 +324,8 @@ class VideoQueue:
             cut["published"] = None
             if cut.get("state") == "已出片":
                 cut["state"] = "等待恢复成片文件"
-        return dict(jobs=items, cut=cut, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
+        from .expertrules import media_editions
+        return dict(jobs=items, cut=cut, editions=media_editions(self.data,delivery), expertRuleHold=expert_hold, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
 
     def segments(self, delivery):
         safe_id(delivery)
@@ -559,8 +562,16 @@ class VideoQueue:
     def stop_signal(self, delivery):
         return _CancelWait(self, delivery)
 
-    def pause(self, delivery, value):
+    def pause(self, delivery, value, expected_hold=None, release_text=None):
         safe_id(delivery)
+        if not value and not self.is_ended(delivery):
+            from .expertrules import media_hold, inspect_imports
+            held = media_hold(self.data, delivery, expected=expected_hold, instruction=release_text)
+            if held and not expected_hold:
+                raise ValueError('请先核对页面显示的专家暂停成果和版号')
+            if inspect_imports(self.data, delivery):
+                self.wake.set()
+                return
         with self.db() as db:
             ctrl = db.execute("SELECT paused,ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
             if ctrl and ctrl["ended"]:
@@ -700,6 +711,9 @@ class VideoQueue:
                     "SELECT delivery FROM episode_control WHERE paused=1 OR ended=1"
                 )
             }
+            from .expertrules import held_deliveries
+            expert_paused = held_deliveries(self.data)
+            paused.update(expert_paused)
             ended = {
                 r[0]
                 for r in db.execute(
@@ -746,7 +760,7 @@ class VideoQueue:
             music_jobs = [
                 dict(r, segment=None, deps="[]", adopted=None)
                 for r in db.execute(
-                    "SELECT delivery,state,account FROM soundtrack WHERE state IN ('排队中','生成中','待核对') ORDER BY rowid"
+                    "SELECT delivery,state,account,task FROM soundtrack WHERE state IN ('排队中','生成中','待核对') ORDER BY rowid"
                 )
             ]
             jobs = music_jobs + jobs
@@ -783,12 +797,25 @@ class VideoQueue:
             launches = []
             for job in jobs:
                 ident = (job["delivery"], job["segment"])
-                if ident[0] in paused or (ident[0],ident[1],job.get("round")) in deferred or ident in self.running or job["state"] not in ("排队中", "生成中", "审片中"):
+                if ident in self.running or (ident[0],ident[1],job.get("round")) in deferred or job["state"] not in ("排队中", "生成中", "审片中"):
+                    continue
+                if ident[0] in paused:
+                    if ident[0] not in expert_paused or ident[0] in ended or job['state'] != '生成中':
+                        continue
+                    if job['segment'] is None:
+                        submitted = job.get('task')
+                    else:
+                        receipt = self.directory(*ident,job['round'])/'trial.json'
+                        submitted = receipt.is_file() and json.loads(receipt.read_bytes()).get('task')
+                    if not submitted:
+                        continue
+                    job['receiveOnly'] = True
+                if ident[0] in ended:
                     continue
                 if job['state'] == '排队中' and ident in changed_joins:
                     continue
                 # If a source produced video but has no usable frame, keep the target's original reference.
-                deps = json.loads(job["deps"])
+                deps = [] if job.get("receiveOnly") else json.loads(job["deps"])
                 if any((ident[0], d["source"]) not in adopted for d in deps):
                     continue
                 account = None
@@ -1008,6 +1035,9 @@ class VideoQueue:
         self.wake.set()
 
     def check_dispatch(self, delivery):
+        from .expertrules import media_hold
+        if media_hold(self.data, delivery):
+            raise PollInterrupted()
         # A point read avoids taking the dispatcher's write lock while a model is starting.
         path = self.root / "queue.sqlite"
         if path.is_file():
@@ -1029,10 +1059,28 @@ class VideoQueue:
         with production_steps.observe(report):
             self._execute(job, account, deps, sources)
 
+    def _video_received(self,job,out):
+        delivery,segment=job['delivery'],job['segment']
+        with self.db() as db:
+            videobudget.mark(db,delivery,segment,job["round"],"success")
+            if self._ended_in(db, delivery):
+                db.execute(
+                    "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
+                    (delivery, segment),
+                )
+                return False
+            production_steps.save_step(out, "视频已取回，等待独立评审")
+            db.execute("UPDATE job SET state='审片中' WHERE delivery=? AND segment=?", (delivery,segment))
+        return True
+
     def _execute(self, job, account, deps, sources):
         delivery, segment = job["delivery"], job["segment"]
         out = self.directory(delivery, segment, job["round"])
         try:
+            if job.get('receiveOnly'):
+                videosegment.receive_existing(delivery,segment,out,account,self.stop_signal(delivery))
+                self._video_received(job,out)
+                return
             prepared, bindings = videosegment.prepare(
                 self.data,
                 delivery,
@@ -1043,6 +1091,9 @@ class VideoQueue:
                 json.loads(job["changes"]),
             )
             if job["state"] == "生成中":
+                # An in-flight task can still return its receipt during a director stop.
+                if not (out/'trial.json').is_file():
+                    self.check_dispatch(delivery)
                 videosegment.generate(
                     self.data,
                     delivery,
@@ -1053,16 +1104,10 @@ class VideoQueue:
                     prepared=prepared,
                     stop=self.stop_signal(delivery),
                 )
-                with self.db() as db:
-                    videobudget.mark(db,delivery,segment,job["round"],"success")
-                    if self._ended_in(db, delivery):
-                        db.execute(
-                            "UPDATE job SET state='已结束',error='导演已结束制作' WHERE delivery=? AND segment=? AND state NOT IN ('已采用','已出片待选剪','已止损')",
-                            (delivery, segment),
-                        )
-                        return
-                    production_steps.save_step(out, "视频已取回，等待独立评审")
-                    db.execute("UPDATE job SET state='审片中' WHERE delivery=? AND segment=?", (delivery,segment))
+                if not self._video_received(job,out):
+                    return
+            from .expertrules import check_media_hold
+            check_media_hold(self.data,delivery)
             images, continuity = [], []
             for binding in bindings:
                 folder = sources[binding["source"]]
@@ -1078,6 +1123,7 @@ class VideoQueue:
             review = videosegment.review(
                 self.data, delivery, segment, out, continuity, images, future
             )["visualReview"]
+            check_media_hold(self.data,delivery)
             if review["decision"] == "局部返工":
                 changes = json.loads(job["changes"])
                 next_round = job["round"] + 1

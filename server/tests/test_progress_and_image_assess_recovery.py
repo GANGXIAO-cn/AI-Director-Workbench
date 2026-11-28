@@ -130,7 +130,7 @@ def test_external_13_step_progress_and_stage_entries(tmp_path):
     assert by_key["asset_design"] == "now"
     assert by_key["plan"] == "pending"
     assert ep["currentStage"] == "asset_design"
-    assert ep["currentStageLabel"] == "07 素材"
+    assert ep["currentStageLabel"] == "07 素材生成"
 
     # 3. 07 素材清单已采用但备图未确认 → 入口进入备图工作单；暂停时保留暂停标签
     versions["asset_design"] = _adopt_stage(env, eid, "asset_design")
@@ -167,16 +167,19 @@ def test_external_13_step_progress_and_stage_entries(tmp_path):
     assert ep["currentStage"] == "package"
     assert not ep["filmCompleted"]
 
-    # 首页与侧栏 recent 也携带同一当前入口
+    # 首页与侧栏 recent 也携带同一当前入口与状态标签
     listed = env.wb.list_projects()[0]["recent"][0]
     assert listed["currentStage"] == "package"
+    assert listed["label"] == ep["label"] and listed["tone"] == ep["tone"]
 
-    # 5. 启动视频生成（film_start 已开工）→ 标签变为“视频制作中”
+    # 5. 启动视频生成（film_start 已开工）→ 标签变为“视频制作中”，首页与详情一致
     with transaction(env.wb.db_path) as db:
         db.execute("INSERT INTO film_start(episode_id,publish,state,delivery,error) VALUES(?,?,'已开工','del-cur','')", (eid, versions["publish"]))
     ep = env.wb.project_overview(pid)["episodes"][0]
     assert ep["label"] == "视频制作中"
     assert ep["currentStage"] == "package"
+    listed = env.wb.list_projects()[0]["recent"][0]
+    assert listed["label"] == "视频制作中" and listed["tone"] == ep["tone"]
 
     # 6. 视频就绪（关闭 BGM 无配乐场景），进入精剪 → 标签“精剪中”，入口进 finecut
     _setup_queue_handoff(env, "del-cur", finished=False, with_bgm=False)
@@ -185,6 +188,7 @@ def test_external_13_step_progress_and_stage_entries(tmp_path):
     assert by_key["package"] == "done" and by_key["finecut"] == "now"
     assert ep["label"] == "精剪中"
     assert ep["currentStage"] == "finecut"
+    assert env.wb.list_projects()[0]["recent"][0]["label"] == "精剪中"
 
     # 7. 精剪成片完成 → 13 格全完成，标签“已成片”
     _setup_queue_handoff(env, "del-cur", finished=True, with_bgm=False)
@@ -194,6 +198,7 @@ def test_external_13_step_progress_and_stage_entries(tmp_path):
     assert all(s["state"] in ("done", "skipped") for s in ep["progressSteps"])
     assert ep["label"] == "已成片"
     assert ep["currentStage"] == "finecut"
+    assert env.wb.list_projects()[0]["recent"][0]["label"] == "已成片"
 
 
 def test_old_delivery_video_and_finecut_do_not_complete_current_version(tmp_path):
@@ -453,7 +458,7 @@ def test_locked_screenplay_progress_starts_at_script_and_reaches_full_completion
     assert ep["progressTotal"] == 9
     assert [s["key"] for s in ep["progressSteps"]][0] == "script"
     assert ep["currentStage"] == "script"
-    assert ep["currentStageLabel"] == "05 剧本"
+    assert ep["currentStageLabel"] == "05 剧本编写"
     assert ep["progressSteps"][0]["state"] == "now"
 
     # 2. 走完 05、07~09、发布文案、有效交付、视频与精剪 → 9/9 全满，已成片

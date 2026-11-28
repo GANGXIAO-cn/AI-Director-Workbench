@@ -62,6 +62,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             old = row(db, "SELECT state,episode_id,cursor,pause_requested FROM continuous_run WHERE id=?", cid)
             if old['state'] in ('cancelled','failed','done'):
                 return
+            if old['state'] == 'paused' and json.loads(old['cursor']).get('expertRuleHold'):
+                return
             if changes.get('state')=='waiting_external' and old['pause_requested'] and changes.get('pause_requested')!=0:
                 reason = changes.get('reason')
                 changes['state'] = 'paused'
@@ -212,10 +214,45 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             queue.end(did)
         return record
 
-    def resume_continuous(self, continuous_id, command_id=None):
+    def expert_release_instruction(self, episode_id, expected_hold, text):
+        from . import expertrules
+        from .executors.base import ExecRequest
+        from .mediarequests import request_lock, run_call
+        from .storage import canonical, write_atomic
+        with connect(self.db_path) as db:
+            hold=expertrules.active_hold(db,episode_id)
+            if not hold or hold['id']!=expected_hold:
+                raise Conflict('停点已变化，请刷新后核对当前成果')
+            material=expertrules.context(db,episode_id,hold['stage'],ref=hold['ref'])
+            material.update(stopped=expertrules.identity(hold),reason=hold['reason'],directorMessage=text)
+        if text.strip().rstrip('。！') in ('放行这版','放行当前版本','同意放行'):
+            return dict(release=True)
+        slot=self.episode_expert(episode_id)
+        conn=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
+        folder=self.store.root/'runs'/'expert-rules'/expected_hold/'director'/fingerprint(material)
+        folder.mkdir(parents=True,exist_ok=True)
+        schema=dict(type='object',additionalProperties=False,properties=dict(release=dict(type='boolean')),required=['release'])
+        with request_lock(folder,'director_release',wait=True):
+            result_path=folder/'result.json'
+            if result_path.is_file():
+                return json.loads(result_path.read_bytes())
+            work=folder/'work'
+            work.mkdir(exist_ok=True)
+            write_atomic(folder/'input.json',canonical(material))
+            prompt='判断导演这句话是否明确、无条件同意从显示的当前停点继续。询问、假设、否定、要求先修改或指向其他成果，均保留停点。只返回 release 布尔值。'
+            req=ExecRequest('director-'+folder.name[:16],'director_release','draft',prompt+'\n'+dumps(material),schema,
+                            'ephemeral',work,conn.get('model'),conn.get('effort'),connection=conn)
+            result,_=run_call(self.executors[slot['provider']],req)
+            answer=result.structured
+            if not isinstance(answer,dict) or type(answer.get('release')) is not bool:
+                raise Rejected('专家未能确认导演的意思，当前成果继续暂停')
+            write_atomic(result_path,canonical(answer))
+            return answer
+
+    def resume_continuous(self, continuous_id, command_id=None, expected_hold=None, release_text=None):
         with transaction(self.db_path) as db:
-            result=self._command(db,command_id,'resume_continuous',continuous_id,
-                                 lambda:dict(continuousId=self._claim_resume(db,continuous_id)))
+            result=self._command(db,command_id,'resume_continuous',[continuous_id, expected_hold] if expected_hold else continuous_id,
+                                 lambda:dict(continuousId=self._claim_resume(db,continuous_id,expected_hold=expected_hold,release_text=release_text)))
         return self._advance_continuous(result['continuousId'])
 
     def _continuous_changed(self, db, eid, stage=None):
@@ -657,7 +694,69 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_update(cid,state='paused',reason='已按你的要求暂停')
             raise Halt()
         if changed:raise UserChange()
+        from . import expertrules
+        with connect(self.db_path) as db:
+            pending = [dict(r) for r in db.execute("SELECT * FROM expert_rule_item WHERE cid=? AND action IS NULL AND inherited IS NULL ORDER BY rowid",(cid,))]
+            hold = expertrules.active_hold(db,value['episode_id'])
+        if hold:
+            self._expert_rule_stop(cid,dict(hold))
+        for item in pending:
+            self._expert_rule_inspect(cid,item)
+        if pending:
+            latest = self._continuous_record(cid)
+            if latest['state']!='running' or latest['pause_requested']:
+                return self._continuous_checkpoint(cid)
         return value
+
+    def _expert_rule_result(self, cid, stage, subject, ref, label, *, number=None):
+        from . import expertrules
+        with transaction(self.db_path) as db:
+            eid = row(db, 'SELECT episode_id FROM continuous_run WHERE id=?', cid)['episode_id']
+            if stage in ('assets','plan'):
+                item = expertrules.image_result(db,eid,stage,subject,ref,label,cid)
+            else:
+                item = expertrules.register(db,eid,stage,subject,ref,label,number=number,cid=cid)
+        self._expert_rule_inspect(cid, item)
+
+    def _expert_rule_stop(self,cid,hold):
+        from . import expertrules
+        from .continuous_images import cursor_lock
+        with cursor_lock(cid), transaction(self.db_path) as db:
+            run = row(db,'SELECT state,episode_id,cursor FROM continuous_run WHERE id=?',cid)
+            if run['state'] not in ('running','paused','waiting_external'):
+                raise Halt()
+            current = expertrules.active_hold(db,run['episode_id'])
+            if not current:
+                return
+            cursor = json.loads(run['cursor'])
+            if cursor.get('expertRuleHold') != current['id']:
+                cursor['expertRuleHold'] = current['id']
+                reason = expertrules.stop_message(current)
+                now = self.clock()
+                cursor.setdefault('pauseHistory',[]).append(dict(state='paused',stage=current['stage'],actor='expert',reason=reason,at=now))
+                db.execute("UPDATE continuous_run SET state='paused',pause_requested=1,cursor=?,reason=?,updated_at=? WHERE id=?",
+                           (dumps(cursor),reason,now,cid))
+        raise Halt()
+
+    def _expert_rule_inspect(self,cid,item):
+        from . import expertrules
+        from .videoreview import MediaCallError, MediaSubmissionUnknown
+        def selection():
+            slot=self.episode_expert(item['episode_id'])
+            conn=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
+            return self.executors[slot['provider']],dict(slot,**{k:conn[k] for k in ('model','effort') if k in conn}),conn
+        try:
+            hold=expertrules.inspect_item(self.store.root,item,selection)
+        except MediaSubmissionUnknown as exc:
+            work = getattr(exc,'rule_workdir',None)
+            if work:
+                self._continuous_cursor(cid,unknownExpertRequest=dict(path=str(work.relative_to(self.store.root)),purpose='expert_rule'))
+            self._continuous_update(cid,state='failed',reason=str(exc))
+            raise Halt() from exc
+        except (MediaCallError,OSError,ValueError) as exc:
+            self._continuous_problem(cid,str(exc),blocks=[self._recovery_block('expert-rule:'+item['id'],'transient',role='expert')])
+        if hold:
+            self._expert_rule_stop(cid,hold)
 
     def _continuous_log(self, cid, stage, kind, ref, reason, detail):
         value=self._continuous_record(cid)
@@ -856,8 +955,15 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         new_order=referenceops.record_order(self,cid,vid,answer.get('reason') or order['reason'],detail)
         referenceops.apply(self,cid,vid,new_order)
 
+    def _inspect_manuscript(self,cid,vid):
+        from . import expertrules
+        with transaction(self.db_path) as db:
+            item = expertrules.manuscript(db,vid,cid)
+        self._expert_rule_inspect(cid,item)
+
     def _stage_ruling(self,cid,stage,version,gate,revision=None):
         vid=version['id']
+        self._inspect_manuscript(cid,vid)
         review=gate.get('review')
         with connect(self.db_path) as db:
             eid=self._continuous_record(cid)['episode_id']
@@ -1185,6 +1291,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 checked.add(vid)
 
     def _continuous_adopt(self,cid,stage,vid):
+        self._continuous_checkpoint(cid)
+        self._inspect_manuscript(cid,vid)
         original=vid
         vid=self._continuous_prepare_supplements(cid,stage,vid)
         if stage=='prompts' and vid!=original:
@@ -1381,6 +1489,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if not pending:
             self._continuous_create(cid,stage)
         art=self._continuous_art(eid,stage); version=pending or art['versions'][-1]
+        self._inspect_manuscript(cid,version['id'])
         prepared=self._continuous_prepare_supplements(cid,stage,version['id'])
         if prepared!=version['id']:
             art=self._continuous_art(eid,stage)
@@ -1603,6 +1712,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 return
             art=self._continuous_art(eid,'stress')
             report=next(v for v in art['versions'] if v['id']==art['adopted_version_id'])
+            self._inspect_manuscript(cid,report['id'])
             content=report['content']
             keys={i['id'] for i in issues}
             options={key:[o for o in content['options'] if o['issueId']==key] for key in keys}

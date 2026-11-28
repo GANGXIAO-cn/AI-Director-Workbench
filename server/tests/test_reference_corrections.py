@@ -249,7 +249,8 @@ def test_image_replacement_reuses_finished_selection_after_duplicate_disconnect(
     assert worksheetrefs.retained_selection(wb,cid,eid,vid,changed) is None
     before=len(env.codex.calls)
     wb._continuous_execute(cid)
-    assert not wb._continuous_record(cid)['cursor']['queue'] and len(env.codex.calls)==before
+    assert not wb._continuous_record(cid)['cursor']['queue']
+    assert all(r.purpose=='expert_rule' for r in env.codex.calls[before:])
     with env.db() as db:
         assert db.execute('SELECT reason FROM run WHERE id=?',(interrupted,)).fetchone()[0]=='submission_unknown'
 

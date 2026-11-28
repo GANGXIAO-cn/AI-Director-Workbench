@@ -19,7 +19,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
     await cmd("resume_continuous",{continuous_id:run.id});
     await reload();
   });
-  const execute=(name:string,target_stage="stress")=>act.run(async()=>{await cmd(name,run && name!=="start_continuous"?{continuous_id:run.id}:{episode_id:data.episodeId,target_stage});await reload();});
+  const execute=(name:string,target_stage="stress")=>act.run(async()=>{await cmd(name,run && name!=="start_continuous"?{continuous_id:run.id,...(name==="resume_continuous" && run.cursor?.expertRuleHold?{expected_hold:run.cursor.expertRuleHold}:{})}:{episode_id:data.episodeId,target_stage});await reload();});
   const stage=({assets:"07 出图",delivery:"交付核验",publish:"发布文案",package:"H3 出包"} as Record<string,string>)[run?.cursor?.stage]??FILM_STAGES.find(([s])=>s===run?.cursor?.stage)?.[1]??"01 故事方向";
   const progress=run?.cursor?.progress;
   const imaging=["images","image_review","image_fix"].includes(run?.cursor?.phase);
@@ -70,7 +70,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
         <p>替代拍法 · {run.cursor.productHold.decision.alternatives}</p>
         <p>补充后继续 · {run.cursor.productHold.decision.needed}</p>
       </details>}<div className="row continuous-actions">{run.cursor?.productHold && run.state==="waiting_external" &&
-        <button className="btn" disabled={act.busy} onClick={()=>execute("pause_continuous")}>保持手动暂停</button>}{run.state==="failed" && <button className="btn primary" disabled={act.busy} onClick={resubmitUnknown?resubmit:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}{run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>恢复我的任务</button>}{endButton}</div>
+        <button className="btn" disabled={act.busy} onClick={()=>execute("pause_continuous")}>保持手动暂停</button>}{run.state==="failed" && <button className="btn primary" disabled={act.busy} onClick={resubmitUnknown?resubmit:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}{run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>{run.cursor?.expertRuleHold?"放行当前版本并继续":"恢复我的任务"}</button>}{endButton}</div>
     </>}
     {run?.cursor.kickoffAdjustment && <>
       <button className="btn ghost" onClick={()=>setShowAdjustment(true)}>查看开工调整</button>

@@ -94,6 +94,11 @@ class ContinuousFixes:
 
     def _fix_stage(self,cid,stage,task):
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,stage);base=art['adopted_version_id'];old=self._continuous_version(base)
+        cursor=self._continuous_record(cid)['cursor']
+        step=f"{cursor.get('fixIndex',0)}:{stage}"
+        completed=cursor.get('fixedStages',{}).get(step)
+        if completed and completed==base:
+            return completed
         instruction=task['instruction']+'\n只改以下范围，未列出的场次、段、素材条目保持原样：'+dumps(task)
         scoped=sorted((set(task['segments'])|set(task.get('targets',[]))) & old.get('segments',{}).keys()) if stage=='prompts' else []
         notes_only = stage == 'prompts' and set(task.get('targets', [])) & set(stages.WRITABLE[stage]) == {'notes'}
@@ -109,12 +114,15 @@ class ContinuousFixes:
                     vid=localrevision.route_note(self,cid,stage,base,next(iter(keys)),instruction)
                     self._continuous_adopt(cid,stage,vid)
                     return vid
-        job = self._continuous_create(cid,stage,instruction,base=base,local_edit=local,prompt_images=stage=='prompts' and not notes_only,
+        job = self._continuous_create(cid,stage,instruction,base=base,command_id=f'{cid}:fix:{step}:{base}',local_edit=local,prompt_images=stage=='prompts' and not notes_only,
                                 **({'prompt_segments':scoped} if scoped else {}),
                                 **({'prompt_notes_only':True} if notes_only else {}))
         vid=self._written_candidate(job)
         if local:
             self._continuous_adopt(cid,stage,vid)
+            fixed=dict(self._continuous_record(cid)['cursor'].get('fixedStages',{}))
+            fixed[step]=vid
+            self._continuous_cursor(cid,fixedStages=fixed)
             return vid
         candidate=next(v for v in self._continuous_art(eid,stage)['versions'] if v['id']==vid)
         content=dict(candidate['content'])
@@ -146,13 +154,16 @@ class ContinuousFixes:
             if required and any(not any(ref['assetVersionId']==required for ref in content['segments'][sid]['refs']) for sid in task['segments']):
                 self._continuous_problem(cid,'连续性修订未让两段都引用标准场景图')
         if content!=candidate['content']:
-            with transaction(self.db_path) as db:new=self._new_version(db,art['id'],candidate['id'],'manual',content,baseline_from=candidate['id'])
+            with transaction(self.db_path) as db:new=self._new_version(db,art['id'],candidate['id'],'manual',content,baseline_from=candidate['id'],same_edition=True)
             vid=self._continuous_internal_version(cid,new)
         else:vid=candidate['id']
         if stage=='prompts':
             vid=self._continuous_shot_observations(cid,vid,segment_ids)
             vid=self._continuous_prompt_checks(cid,vid)
         self._continuous_adopt(cid,stage,vid)
+        fixed=dict(self._continuous_record(cid)['cursor'].get('fixedStages',{}))
+        fixed[step]=vid
+        self._continuous_cursor(cid,fixedStages=fixed)
         return vid
 
     def _fix_images(self,cid,task):

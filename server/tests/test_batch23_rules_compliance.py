@@ -611,7 +611,7 @@ def test_finecut_decision_gives_expert_frames_and_override_authority(tmp_path, m
     assert captured["images"] == [sheet]
 
 
-def test_finecut_final_round_delivers_current_movie_instead_of_blocking(tmp_path, monkeypatch):
+def test_finecut_final_round_preserves_expert_revision(tmp_path, monkeypatch):
     from workbench import videoreview, videosegment
     from workbench.storage import file_sha256
 
@@ -636,15 +636,12 @@ def test_finecut_final_round_delivers_current_movie_instead_of_blocking(tmp_path
         return {"result": {"action": "revise", "reason": "可再压缩 16–18 秒重复停留"}}
 
     monkeypatch.setattr(videoreview, "media_verdict", fake_verdict)
-    out = videoreview.verify_movie(
-        tmp_path, "d1", movie, folder, {"script": "测试剧本", "protectedDialogue": ["SEG01"]}, final_round=True
-    )
+    from workbench.bundledfinecut import FeedbackMismatch
+    import pytest
+    with pytest.raises(FeedbackMismatch, match="可再压缩 16–18 秒重复停留"):
+        videoreview.verify_movie(tmp_path, "d1", movie, folder, {"script": "测试剧本", "protectedDialogue": ["SEG01"]}, final_round=True)
     assert "SEG01" in prompts["finecut_review"] and "保留整段原速原声" in prompts["finecut_review"]
-    assert "SEG01" in prompts["finecut_decision"] and "最后一次复核" in prompts["finecut_decision"]
-    assert out["decision"]["action"] == "adopt"
-    assert out["decision"]["limitAdopted"] is True
-    assert "已达自动精剪返修上限" in out["decision"]["reason"]
-    assert "可再压缩 16–18 秒重复停留" in out["decision"]["reason"]
+    assert "最后一次复核" not in prompts["finecut_decision"]
 
 
 def test_image_review_expert_can_reject_repair_on_critical_item(tmp_path):

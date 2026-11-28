@@ -273,12 +273,12 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
         baseline = json.loads(path.read_bytes())["plan"]
     is_revision = bool(corrections and baseline is not None)
     schema = REPLAN if is_revision else PLAN
-    stamp = sha256_bytes(canonical([schema, context, rules, slot, inputs["bgmSha256"]]))
     if retry_finding:
         context["未通过的成片验收"] = retry_finding
+    stamp = sha256_bytes(canonical([schema, context, rules, slot, inputs["bgmSha256"]]))
     if has_prior_plan:
         saved = json.loads(path.read_bytes())
-        if saved["stamp"] == stamp and not retry_finding:
+        if saved["stamp"] == stamp:
             return saved["plan"]
     if is_revision:
         context["previousBaseCuts"] = baseline["cuts"]
@@ -395,6 +395,10 @@ def feedback_sheet(movie, window, path):
         sheet.save(path, quality=90)
 
 
+class FinecutRevisionPending(Exception):
+    """The expert named a further edit. The next scheduler pass continues that edit."""
+
+
 class FeedbackMismatch(ValueError):
     pass
 
@@ -507,7 +511,11 @@ def render(data, delivery, inputs, changes, output):
                 break
     feedback = "\n".join(change["text"] for change in pending if any(op["action"]=="replan" for op in change["edits"]))
     finding = None
-    retry = None
+    revision = sha256_bytes(canonical([inputs, changes, policy, hold_revision]))
+    feedback_path = work / "专家续修.json"
+    state = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
+    state = state if state.get('revision') == revision else {}
+    retry = state.get('retry')
     min_seconds = episode_min_final_seconds(data, delivery)
     for attempt in range(2):
         reuse_scoped = False
@@ -527,12 +535,15 @@ def render(data, delivery, inputs, changes, output):
         if request.get("preserveSourceFrame"):
             render_inputs.append("preserveSourceFrame")
         stamp = sha256_bytes(canonical(render_inputs))
+        from .expertrules import media_item
+        media_item(data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')
         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
         movie = work/encoded.get("file", "")
         if not (encoded.get("plan")==stamp and movie.resolve().is_relative_to(work.resolve())
                 and movie.is_file() and file_sha256(movie)==encoded.get("sha256")):
             movie = render_plan(work, plan, changes, min_seconds)
             write_atomic(receipt, canonical(dict(plan=stamp, file=str(movie.relative_to(work)), sha256=file_sha256(movie))))
+        media_item(data, delivery, 'finecut', 'movie', file_sha256(movie), '13 候选成片')
         try:
             has_published = bool(published and output.with_name("final.mp4").is_file())
             feedback_result = verify_feedback(data, delivery, work, output.with_name("final.mp4"), movie, feedback, plan) if (feedback and has_published) else None
@@ -552,17 +563,17 @@ def render(data, delivery, inputs, changes, output):
                     projectEditingPolicy=policy,
                     feedback=feedback_result,
                     **({"已审核候选片的局部返修": hold_revision} if hold_revision else {}),
-                    reviewRound=attempt + 1,
-                    maxRounds=2,
+                    reviewRound=state.get("round", 0) + 1,
                 ),
-                final_round=(attempt == 1 and not feedback and not hold_revision),
             )
 
             break
         except FeedbackMismatch as exc:
-            if attempt:
-                raise
             retry = dict(验收意见=str(exc), 未通过的剪辑安排=executable(plan))
+            state = dict(revision=revision, round=state.get('round', 0)+1, retry=retry)
+            write_atomic(feedback_path, canonical(state))
+            if attempt:
+                raise FinecutRevisionPending(str(exc)) from exc
 
     from .finecutmedia import generating
     with generating(output):

@@ -308,13 +308,17 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 "(SELECT count(*) FROM setting_entry s WHERE s.project_id=p.id AND retired_revision IS NULL) AS settingsCount,"
                 "(SELECT v.sha256 FROM asset a JOIN asset_version v ON v.asset_id=a.id WHERE a.project_id=p.id AND a.kind='image' "
                 "ORDER BY v.grid,v.created_at DESC LIMIT 1) AS cover FROM project p LEFT JOIN project_recent pr ON pr.project_id=p.id WHERE NOT EXISTS(SELECT 1 FROM project_archive a WHERE a.project_id=p.id AND a.archived) ORDER BY p.created_at DESC")}
-            from .completion import episode_progress
-            for r in db.execute("SELECT e.id,e.project_id,e.title,e.display_code,e.created_at,e.state FROM active_episodes e JOIN kickoff k "
+            from .completion import episode_progress, episode_status_badge
+            for r in db.execute("SELECT e.id,e.project_id,e.title,e.display_code,e.created_at,e.state,k.id AS kickoff_id FROM active_episodes e JOIN kickoff k "
                                 "ON k.episode_id=e.id ORDER BY e.created_at DESC"):
                 recent = projects[r["project_id"]]["recent"]
                 if len(recent)<5:
                     prog = episode_progress(self, db, r["id"])
-                    recent.append(dict(r, currentStage=prog["currentStage"], currentStageLabel=prog["currentStageLabel"]))
+                    label, tone = episode_status_badge(db, r["id"], r["kickoff_id"], prog)
+                    recent.append(dict(
+                        r, currentStage=prog["currentStage"], currentStageLabel=prog["currentStageLabel"],
+                        label=label, tone=tone, filmCompleted=prog["allCompleted"],
+                    ))
             for r in db.execute("SELECT d.id,d.episode_id,d.scope,d.created_at,e.title,e.display_code,e.project_id "
                                 "FROM delivery d JOIN active_episodes e ON e.id=d.episode_id ORDER BY d.created_at DESC"):
                 projects[r["project_id"]]["deliveries"].append(dict(r))
@@ -1201,6 +1205,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 frozen_names = {(e["role"],e["name"]) for e in prior}
                 entries = [e for e in entries if (e["role"],e["name"]) not in frozen_names]
                 entries.extend(dict(role=e["role"],name=e["name"],text=e["text"]) for e in prior)
+        if (plan.get('creationRole') == 'expert' or purpose == 'proposal') and purpose not in REVIEW_PASSES:
+            from . import expertrules
+            if expertrules.delegated(db,task['episode_id']):
+                material = bounded_judgment['materials'] if bounded_judgment else {}
+                ref = material.get('version') if isinstance(material,dict) else None
+                facts = expertrules.context(db, task['episode_id'], task['stage'], ref=ref if isinstance(ref,str) else target_version_id or base_version_id)
+                entries.append(dict(role='expert_rules', name='专家兜底规则与本次成果', text=dumps(facts)))
         if bounded_judgment is None and task['stage'] in (*productfacts.STAGES, 'stress') and productfacts.enabled(db, task['episode_id']):
             facts = productfacts.records(db, task['episode_id'])
             if facts:
@@ -2427,9 +2438,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         return follow
 
     def _display_no(self, db, vid):
-        return db.execute("SELECT display_no FROM version WHERE id=?", (vid,)).fetchone()[0]
+        return db.execute("SELECT coalesce(i.number,v.display_no) FROM version v LEFT JOIN expert_rule_item i "
+                          "ON i.subject=v.artifact_id AND i.ref=v.id WHERE v.id=?", (vid,)).fetchone()[0]
 
-    def _new_version(self, db, artifact_id, base_id, origin, content, run_id=None, note="", baseline_from=None):
+    def _new_version(self, db, artifact_id, base_id, origin, content, run_id=None, note="", baseline_from=None, same_edition=False):
         self._check_editor_guard(db, artifact_id)
         if "segments" in content and isinstance(content["segments"], dict):
             from . import readable
@@ -2447,6 +2459,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         db.execute("INSERT INTO version VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (vid, artifact_id, no, base_id, origin, run_id, dumps(content), blob, note, self.clock()))
         art = _row(db, "SELECT stage,project_id,episode_id FROM artifact WHERE id=?", artifact_id)
+        from . import expertrules
+        active = db.execute("SELECT id FROM continuous_run WHERE episode_id=? AND state IN ('running','waiting_external','paused')",(art["episode_id"],)).fetchone()
+        expertrules.manuscript(db,vid,active[0] if active else None,inherit=same_edition)
         for continuous in db.execute("SELECT id,cursor FROM continuous_run WHERE episode_id=? AND state IN ('running','waiting_external')",(art["episode_id"],)).fetchall():
             cursor=json.loads(continuous['cursor'])
             # A manual retry may finish before resume/checkpoint gets to claim it.
@@ -2483,6 +2498,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ manual drafts and review
     def save_manual(self, artifact_id, base_version_id, content, command_id, origin="manual", note=""):
+        return self._save_manual(artifact_id,base_version_id,content,command_id,origin,note)
+
+    def _save_manual(self,artifact_id,base_version_id,content,command_id,origin,note,*,same_edition=False):
         payload = dict(artifact_id=artifact_id, base=base_version_id, content=content, origin=origin)
         with transaction(self.db_path) as db:
             def run():
@@ -2502,7 +2520,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 merged = dict(base, **content_fields)
                 if art["stage"] == "plan" and "rhythmTable" in content and "shots" not in content:
                     merged = shotrefs.apply_table_edit(merged)
-                vid = self._new_version(db, artifact_id, base_version_id, origin, merged, note=note)
+                vid = self._new_version(db, artifact_id, base_version_id, origin, merged, note=note, same_edition=same_edition)
                 return dict(versionId=vid, displayNo=self._display_no(db, vid))
             return self._command(db, command_id, "save_manual", payload, run)
 
@@ -2973,8 +2991,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     "SELECT ref,reason FROM ai_decision WHERE episode_id=? AND stage=? AND kind='expert_judgment' AND json_extract(detail,'$.recordKind') IS NULL AND reverted_at IS NULL ORDER BY rowid",
                     (episode_id,art["stage"]))}
                 art["versions"] = []
-                for v in db.execute("SELECT * FROM version WHERE artifact_id=? ORDER BY display_no", (art["id"],)):
+                for v in db.execute("SELECT v.*,coalesce(i.number,v.display_no) AS edition FROM version v "
+                                    "LEFT JOIN expert_rule_item i ON i.ref=v.id AND i.subject=v.artifact_id "
+                                    "AND i.episode_id=? AND i.stage=? WHERE v.artifact_id=? ORDER BY v.display_no",
+                                    (episode_id,art['stage'],art['id'])):
                     v = _loads(dict(v), "content")
+                    v['display_no'] = v.pop('edition')
                     v["aiAdopted"] = bool(db.execute("SELECT 1 FROM ai_decision d JOIN adoption a ON a.id=d.ref WHERE d.kind='adopt' AND a.version_id=?",(v["id"],)).fetchone())
                     v["expertReason"] = rulings.get(v["id"])
                     v["gate"] = self.adoption_gate(v["id"], db, reference_cache=reference_cache)

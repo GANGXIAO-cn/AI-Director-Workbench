@@ -341,10 +341,10 @@ function ProjectCard({ p }: { p: any }) {
     <div className="project-card-wrap" ref={wrapper} onContextMenu={e=>{if (!editing) { e.preventDefault(); setMenu(true); }}}>
     <a className="projcard" href={`#/p/${p.id}`}>
       <div className="cover" style={{ backgroundImage: cover ? `linear-gradient(transparent 50%, rgba(0,0,0,.7)), url(${cover})` : undefined }}>
-        {ep && <span className="tag" style={{ position: "absolute", left: 10, top: 10 }}>{ep.state==="delivered"?"已交付":"制作中"}</span>}
+        {ep && <span className={`tag ${ep.tone ?? ""}`} style={{ position: "absolute", left: 10, top: 10 }}>{ep.label || (ep.state==="delivered"?"已交付":"制作中")}</span>}
         <div className="t">{p.name}</div>
       </div>
-      <div className="muted small">{p.episodes} 集 · 设定 {p.settingsCount} 条 · {ep ? `${ep.display_code} ${ep.state==="delivered"?"已交付":"制作中"}` : "尚未开工"}</div>
+      <div className="muted small">{p.episodes} 集 · 设定 {p.settingsCount} 条 · {ep ? `${ep.display_code} · ${ep.label || (ep.state==="delivered"?"已交付":"制作中")}` : "尚未开工"}</div>
     </a>
     <button className="btn card-actions" aria-label={`管理项目 ${p.name}`} aria-expanded={menu}
       onClick={()=>setMenu(!menu)}>⋯</button>

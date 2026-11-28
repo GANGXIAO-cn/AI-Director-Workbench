@@ -99,6 +99,9 @@ def _archive_failed_music(queue, delivery, task, error):
 
 
 def _auto_retry_cloud_failure(queue, db, delivery, task, error):
+    from .expertrules import media_hold
+    if media_hold(queue.data,delivery):
+        return False
     if "400 字符" in (error or "") or "description length must be <= 400" in (error or ""):
         return False
     for attempt in range(1, CLOUD_RETRY_LIMIT + 1):
@@ -247,6 +250,9 @@ def generate(queue, job, account):
                 raise ValueError("配乐返回了未知音频格式")
             path = folder / ("soundtrack." + ext)
             temp.replace(path)
+            from .expertrules import register_media
+            from .storage import file_sha256
+            register_media(queue.data, delivery, 'package', 'music', file_sha256(path), '12 配乐')
             with queue.db() as db:
                 if queue._ended_in(db, delivery):
                     db.execute(
@@ -300,7 +306,10 @@ def advance(queue, db):
         "SELECT * FROM soundtrack s WHERE state='云端失败' AND audio IS NULL AND NOT EXISTS "
         "(SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1))"
     ).fetchall()
+    from .expertrules import media_hold
     for row in failed_rows:
+        if media_hold(queue.data, row['delivery']):
+            continue
         _auto_retry_cloud_failure(queue, db, row["delivery"], row["task"], row["error"] or "云端确认本次配乐生成失败")
     rows = db.execute(
         "SELECT * FROM soundtrack s WHERE state IN ('已就绪','精剪交接待恢复') AND handoff IS NULL AND NOT EXISTS "
@@ -308,6 +317,8 @@ def advance(queue, db):
         "(SELECT 1 FROM media_retry r WHERE r.delivery=s.delivery AND r.segment='' AND r.until>?)", (time.time(),)
     ).fetchall()
     for row in rows:
+        if media_hold(queue.data, row['delivery']):
+            continue
         try:
             prepare_handoff(queue, db, row)
         except (OSError, ValueError, KeyError) as exc:

@@ -68,6 +68,20 @@ class ContinuousDelivery:
         if problem.get('kind') in deliverybindings.KINDS:
             deliverybindings.repair(self, cid, eid, problem)
             return True
+        if stage in ('publish','plan','prompts') or (stage=='recheck' and problem.get('segment')):
+            responsible = 'prompts' if stage == 'recheck' else stage
+            art = self._continuous_art(eid, responsible)
+            if art and art.get('adopted_version_id') and problem.get('kind') != 'required_reference':
+                from .continuous_judgments import fingerprint
+                material = dict(responsibleStage=responsible, finding=problem, version=art['adopted_version_id'])
+                def validate(answer):
+                    if not isinstance(answer, dict) or answer.get('stage') != responsible or not str(answer.get('instruction') or '').strip():
+                        return ['请按核验指出的负责阶段和范围，给出可执行的修改意见']
+                    return []
+                order, _ = self._continuous_bounded_json(cid, '交付局部返修', fingerprint(material),
+                    '交付核验需要修改正文。核对这项缺失和采用稿，仅对指定范围给出具体修法。'
+                    'reply {"stage":"负责阶段","instruction":"局部处理意见"}。', material, validate, stage=responsible)
+                reason = order['instruction']
         if stage=='publish':
             art=self._continuous_art(eid,'publish')
             if art and art['adopted_version_id']:

@@ -31,6 +31,17 @@ def fallback_shots(candidates, shots):
     return [dict(key=key,shots=matched[key]) for key in by_key if key in matched]
 
 
+def exact_selection(segments):
+    """Return only unambiguous identifier matches that all fit in their segment."""
+    result = {}
+    for seg in segments:
+        picks = fallback_shots(seg['candidates'], seg['shots'])
+        if not picks or len(picks) > seg['limit']:
+            return {}
+        result[seg['segment']] = picks
+    return dict(segments=result)
+
+
 def owned(rule):
     return (rule.get('selectedBy') == 'agent'
             and set(rule.get('autoBindings', {})) == {'worksheet'}
@@ -238,14 +249,6 @@ def select(wb, cid, eid, plan_id, plan, matrix):
     def validate(answer):
         return selection_problems(segments, answer)
 
-    def fallback():
-        # Exact prop identifiers remain usable even if the semantic selection fails.
-        result = {}
-        for seg in segments:
-            picks = fallback_shots(seg['candidates'], seg['shots'])
-            result[seg['segment']] = picks[:seg['limit']]
-        return dict(segments=result)
-
     flex = defaultdict(list)
     need_keys = {}
     grid = defaultdict(list)
@@ -264,7 +267,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
             basis = fingerprint([plan_id, source_run, material])
         else:
             answer, basis = wb._continuous_bounded_json(cid, '采用素材逐段选图', plan_id, instruction,
-                                                         material, validate, fallback=fallback)
+                                                         material, validate, fallback=lambda:exact_selection(segments))
         for seg in segments:
             for pick in answer['segments'][seg['segment']]:
                 key = pick['key']

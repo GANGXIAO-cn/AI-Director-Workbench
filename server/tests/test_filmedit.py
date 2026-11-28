@@ -365,9 +365,13 @@ def test_failed_feedback_review_retries_and_preserves_published_movie(tmp_path, 
         assert feedback==changes[0]["text"]
         raise cut.FeedbackMismatch("新版门仍然打开")
     monkeypatch.setattr(cut,"verify_feedback",reject)
-    with pytest.raises(cut.FeedbackMismatch,match="门仍然打开"):
+    with pytest.raises(cut.FinecutRevisionPending,match="门仍然打开"):
         cut.render(tmp_path,"delivery",dict(clips=[],bgm="bgm.wav",bgmSha256="test"), changes, tmp_path/"rendering.mp4")
     assert calls[0] is None and len(calls)==2 and "新版门仍然打开" in calls[1]["验收意见"]
+    # A fresh scheduler pass starts with the exact retained correction.
+    with pytest.raises(cut.FinecutRevisionPending,match="门仍然打开"):
+        cut.render(tmp_path,"delivery",dict(clips=[],bgm="bgm.wav",bgmSha256="test"),changes,tmp_path/"rendering.mp4")
+    assert calls[2]==calls[1] and len(calls)==4
     assert (tmp_path/"final.mp4").read_bytes()==b"old" and not (tmp_path/"rendering.mp4").exists()
 
 

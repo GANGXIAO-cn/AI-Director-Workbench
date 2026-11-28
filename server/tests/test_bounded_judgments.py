@@ -29,7 +29,10 @@ def test_bounded_prompt_protocol_cache_and_no_version(tmp_path,provider):
     req=executor.calls[-1];manifest=wb.run_manifest(req.run_id)['manifest']
     body_chars=sum(len(wb.store.read_blob(i['sha256']).decode()) for i in manifest['inputs'])
     print(f'BOUNDED_METRIC {provider} body_chars={body_chars} prompt_chars={len(req.prompt)}')
-    assert {i['role'] for i in manifest['inputs']}=={'judgment_materials','judgment_instruction'}
+    assert {i['role'] for i in manifest['inputs']}=={'judgment_materials','judgment_instruction','expert_rules'}
+    from workbench import expertrules
+    assert json.loads(wb.store.read_blob(next(i['sha256'] for i in manifest['inputs'] if i['role']=='expert_rules')))['rule']==expertrules.rule_text()
+    assert expertrules.SECTION in req.prompt
     assert req.prompt.count('ONLY_ONCE')==1 and 'kind=draft' not in req.prompt and '可写字段' not in req.prompt
     if provider=='codex':
         assert req.schema['properties']['kind']['enum']==['discussion']

@@ -31,9 +31,9 @@ def repair_plan_order(wb, episode_id, version_id, command_id):
         result=restore_plan_order(original,wb._adopted_content(db,episode_id,'script'))
     if result==original:
         return dict(versionId=version_id,changed=False)
-    saved=wb.save_manual(version['artifact_id'],version_id,
+    saved=wb._save_manual(version['artifact_id'],version_id,
         dict(segments=result['segments'],shots=result['shots']),command_id,
-        origin='combined',note='工作台纠正系统段序与镜序；所有镜头正文、时长、图号及已完成分批原样保留')
+        origin='combined',same_edition=True,note='工作台纠正系统段序与镜序；所有镜头正文、时长、图号及已完成分批原样保留')
     return dict(saved,changed=True)
 
 

@@ -34,7 +34,7 @@ type Profile = {name:string;site:string;instance:string;capacity:number;pool:str
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null};
 type CutInputs = {clips:{segment:string;review:{usableStart:number;usableEnd:number;cutAdvice?:string}}[]};
 export type FilmMessage = {id:string;at:number;role:string;title:string;text:string;provider?:string;requestedModel?:string};
-type Status = {messages?:FilmMessage[];cut?:Timing & {action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review:{reason:string};decision:{reason:string};audio:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
+type Status = {editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review:{reason:string};decision:{reason:string};audio:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
 
 const emptyStatus:Status={jobs:[],accounts:[],paused:false,ended:false};
 function useFilmStatus(delivery:string|null,conversation?:string) {
@@ -63,6 +63,7 @@ function useFilmStatus(delivery:string|null,conversation?:string) {
   return {delivery,status:snapshot?.path===path?snapshot?.data:undefined,setStatus,error};
 }
 const FilmContext=createContext<ReturnType<typeof useFilmStatus>|null>(null);
+export function useFilmSession(){return useContext(FilmContext);}
 export function useFilmMessages(){return useContext(FilmContext)?.status?.messages;}
 export function FilmStatusScope({delivery,conversation,children}:{delivery:string|null;conversation?:string;children:ReactNode}) {
   const session=useFilmStatus(delivery,conversation);
@@ -76,16 +77,17 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
   const ended=Boolean(status.ended || status.start?.state==="已结束");
   const working=jobs.filter(j=>!["已采用","已出片待选剪","已结束"].includes(j.state) && (j.state!=="排队中" || j.deps.length>0 || j.error));
   const active=working.find(j=>["生成中","审片中"].includes(j.state)) ?? working[0];
-  if(!jobs.length && !music && !status.start && !cut?.state && !ended)return null;
+  if(!jobs.length && !music && !status.start && !cut?.state && !ended && !status.expertRuleHold)return null;
   const cutAction=cut?.action || (cut?.state==="渲染中"?"工作台正在处理精剪":cut?.state);
   return <section className="continuous-status film-progress" aria-label="本集交付进度">
     <p><strong>{ended?"已结束本集制作，已有稿件与素材保留":status.paused?"已暂停新派发":cutAction || (music?.handoff?"精剪已收到素材":status.start?.state==="待开工"?"正在安排视频与配乐":"本集制作进度")}</strong></p>
+    {status.expertRuleHold && <p>{status.expertRuleHold.message}</p>}
     {!ended && !music && status.start && status.start.state!=="待开工" && <p>{status.start.state} {status.start.error}</p>}
     {jobs.length>0 && <p className="small">已出片 {produced} / {jobs.length} 段 · 已采用 {adopted} 段{music && " · 配乐："+(music.action || music.state)}</p>}
     {!ended && !status.paused && !cutAction && active && <p>{active.segment} · {active.action || active.state}{active.error && active.error!==active.action && " · "+active.error}</p>}
     {!ended && cut?.error && <p>{cut.error}</p>}
     <div className="row continuous-actions">
-      {!ended && cut?.state!=="已出片" && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused)}>{status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
+      {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
       {!ended && !status.paused && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
       {!ended && !status.paused && working.filter(j=>["待核对","需处理"].includes(j.state)).map(j=><button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{j.canRetryExpert?`重试 ${j.segment} 专家确认`:`恢复 ${j.segment} 原任务`}</button>)}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
@@ -186,6 +188,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   if(finecut) return <section className="card">
     {status.cut?.published && <video key={status.cut.published} controls playsInline preload="metadata"
       aria-label="本集精剪成片" style={{maxWidth:"100%",maxHeight:"65vh"}} src={`/api/video/${base}/final?v=${status.cut.published}`}/>}
+    {(status.editions?.plan || status.editions?.movie) && <p className="small">{[status.editions.plan && "最近剪辑稿 "+status.editions.plan,status.editions.movie && "最近候选成片 "+status.editions.movie].filter(Boolean).join(" · ")}</p>}
     <TaskElapsed task={status.cut} local/>
     {status.cut?.finalReview && <details><summary>成片复核与交片决定</summary><p>独立评审 · {status.cut.finalReview.review.reason}</p><p>专家 · {status.cut.finalReview.decision.reason}</p><p>{status.cut.finalReview.audio}</p></details>}
     {status.cut?.feedbackReview && <p>修改验收 · {status.cut.feedbackReview}</p>}
@@ -214,7 +217,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
       {status.music && <div className="vp-bgm">
         <div className="vp-bgm-info">
           <div className="vp-bgm-title">
-            <strong>本集 BGM</strong>
+            <strong>本集 BGM {status.editions?.music}</strong>
             <span className={`tag ${stateTone(status.music.state)}`}>{status.music.action || status.music.state}</span>
             {status.music.audio && !(status.music.action||"").includes("未试听") && <span className="tag">AI 未试听</span>}
           </div>
@@ -239,6 +242,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
     <div className="vp-list">
       {segments.map(s=>{
         const j=job(s);
+        const promptEdition=j && status.editions?.[delivery+":"+s+":round-"+j.round+":prompt"];
         const editable=!automatic && !full && !status.ended && (!j||j.state==="排队中");
         const activeSeg=j?.state==="生成中" || j?.state==="审片中";
         const plannedDeps=deps(s).filter(d=>!j?.skipped?.some(b=>b.slot===d.slot) && !j?.bindings?.some(b=>(b.plannedSlot??b.slot)===d.slot));
@@ -253,6 +257,8 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
                 <span className="mono">{s}</span>
               </label>
               <span className={`tag ${stateTone(j?.state)}`}>{j?.state || "待派发"}</span>
+              {status.editions?.["video:"+s] && <span className="small">最近出片 {status.editions["video:"+s]}</span>}
+              {promptEdition && <span className="small">本轮返工词稿 {promptEdition}</span>}
               {j?.action && j.action!==j.state && <span className="vp-seg-action">{j.action}</span>}
               {j?.cloud?.startedAt && j.account && <span className="tag">{j.account}</span>}
               {j && j.round>0 && <span className="tag amber">返工 {j.round}/3</span>}

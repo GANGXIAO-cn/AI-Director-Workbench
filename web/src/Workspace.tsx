@@ -1957,7 +1957,7 @@ function DeliveryRecord({d,eid,projectId}:{d:any;eid:string;projectId:string}) {
   const act = useAction();
   return (
     <div className="card line" style={{ marginBottom: 10 }}>
-      <div className="spread"><span><Tag tone={d.scope === "full" ? "green" : "blue"}>{d.scope === "full" ? (d.versions?.publish ? "整集" : "交接 · 待发布文案") : "试验"}</Tag> {d.state==="needs_recheck" && <Tag tone="amber">待复核</Tag>} 交付号 <span className="mono">{d.id.slice(0, 8)}</span> · {d.segments.join("、")} · {Object.keys(d.files).length} 个文件</span>
+      <div className="spread"><span><Tag tone={d.scope === "full" ? "green" : "blue"}>{d.scope === "full" ? (d.versions?.publish ? "整集" : "交接 · 待发布文案") : "试验"}</Tag> {d.state==="needs_recheck" && <Tag tone="amber">待复核</Tag>} R{String(d.revision).padStart(2,"0")} · 交付号 <span className="mono">{d.id.slice(0, 8)}</span> · {d.segments.join("、")} · {Object.keys(d.files).length} 个文件</span>
         <div className="row">{d.cleanedAt ? <span className="muted">中间交付文件已清理，制作记录保留</span> : <><a className="btn" target="_blank" href={deliveryFile(d.id, "00_图文对照.html")}>打开图文页</a>
           <button className="btn" onClick={() => navigator.clipboard.writeText(d.html)}>复制 HTML 绝对路径</button>
           <button className="btn" onClick={() => act.run(async () => setVerify(await q("verify_delivery", { delivery_id: d.id })))}>离线验包</button>
@@ -2151,7 +2151,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
       <div className="spread"><h1>12 影音制作</h1></div>
       {ctx.view.filmStart?.state==="开工受阻" && <p className="error">自动开工受阻 · {ctx.view.filmStart.error}</p>}
       {!d ? <div className="muted">{requestedDelivery ? "未找到指定交付，请从本集交付记录重新选择。" : "先完成图文交付。"}</div> : d.cleanedAt ? <div className="muted">这份中间交付文件已清理，请返回交付记录选择最终版本。</div> : <>
-        <div className="row"><select aria-label="选择交付版本" value={did} onChange={e=>go(`#/e/${ctx.eid}/package?delivery=${encodeURIComponent(e.target.value)}`)}>{deliveries.map((x) => <option key={x.id} value={x.id}>{x.scope === "full" ? "整集" : "试验"} {x.id.slice(0, 8)}</option>)}</select>
+        <div className="row"><select aria-label="选择交付版本" value={did} onChange={e=>go(`#/e/${ctx.eid}/package?delivery=${encodeURIComponent(e.target.value)}`)}>{deliveries.map((x) => <option key={x.id} value={x.id}>{x.scope === "full" ? (x.versions?.publish ? "正式图文包" : "材料交接包") : "试验 "+x.segments.join("、")} R{String(x.revision).padStart(2,"0")} · {x.id.slice(0, 8)}</option>)}</select>
           <button className="btn" onClick={()=>act.run(()=>navigator.clipboard.writeText(d.html))}>复制图文页路径</button>
           <details className="small"><summary>图文页位置</summary><code>{d.html}</code></details></div>
         <p>{d.state==="needs_recheck"?"待复核":d.scope==="full"?(d.versions?.publish ? "整集图文已交付" : "H3 交接已就绪 · 待完成发布文案"):"试验图文已交付"} · {d.segments.length} 段</p>

@@ -1,11 +1,11 @@
 import {useDisplay} from "./DisplayPreferences";
-import {SharedFilmProgress,useFilmMessages} from "./VideoProduction";
+import {SharedFilmProgress,useFilmMessages,useFilmSession} from "./VideoProduction";
 import {useEffect,useRef,useState} from "react";
 import {EpisodeMessages,StageExecutor} from "./Assistant";
-import {cmd} from "./api";
+import {cmd,videoApi} from "./api";
 import {ChatMarkdown} from "./ChatMarkdown";
 import {ModelReply} from "./ModelReply";
-import {STAGES,PROVIDER_LABEL,ErrorLine, useAction, usePoll, useQuery} from "./ui";
+import {STAGES,PROVIDER_LABEL,ChatTime,ErrorLine, useAction, usePoll, useQuery} from "./ui";
 
 import {directorText} from "./topics";
 
@@ -14,6 +14,7 @@ export function ProductionChat({project,episode,stage,delivery,view,reload}:{
   project:string;episode:string;stage:string;delivery:string|null;view:any;reload:()=>void;
 }) {
   const {focusChat,setFocusChat}=useDisplay();
+  const film=useFilmSession();
   const messages=useFilmMessages() ?? [];
   const models=useQuery("film_executors",{episode_id:episode,stage});
   const expert=models.data?.expert;
@@ -46,6 +47,11 @@ export function ProductionChat({project,episode,stage,delivery,view,reload}:{
   const submit=(message:string, intent?:"revise")=>act.run(async()=>{
     if(!expert || !chat.data || act.busy || waiting || !message.trim())return;
     following.current=true;
+    const hold=film?.status?.expertRuleHold;
+    if(hold && delivery && (await cmd("expert_release_instruction",{episode_id:episode,expected_hold:hold.id,text:message})).release){
+      film.setStatus(await videoApi("POST",encodeURIComponent(delivery)+"/pause/false?expected_hold="+hold.id,{release_text:message}));
+      setText("");reload();return;
+    }
     await cmd("send_free_chat",{...scope,text:message,...(intent?{finecut_mode:intent}:{}),provider:expert.provider,previous:last?.id,thread_id:chat.data?.threads[0]?.id,delivery_id:delivery});
     if(message===text)setText("");await chat.reload();
   });
@@ -69,13 +75,13 @@ export function ProductionChat({project,episode,stage,delivery,view,reload}:{
       {context?.其他阶段讨论.map((t,i)=><details key={i}><summary>{STAGES.find(([id])=>id===t.stage)?.[1]??t.stage} · {t.text.slice(0,50)}</summary><ChatMarkdown text={t.reply}/></details>)}
       {[
         ...messages.map(m=>({id:"film/"+m.id,at:m.at,node:
-          <ModelReply provider={m.provider} requestedModel={m.requestedModel} roleLabel={m.role}>
+          <ModelReply provider={m.provider} requestedModel={m.requestedModel} roleLabel={m.role} at={m.at}>
             <strong>{m.title}</strong>{m.text && <ChatMarkdown text={m.text}/>}
           </ModelReply>})),
         ...turns.flatMap(t=>[
-          {id:t.id+"/request",at:t.createdAt??0,node:<div className="msg user">{t.text}</div>},
+          {id:t.id+"/request",at:t.createdAt??0,node:<div className="msg user"><div>{t.text}</div><div className="msg-user-time"><ChatTime at={t.createdAt}/></div></div>},
           {id:t.id+"/reply",at:t.endedAt??t.createdAt??0,node:<>
-            <ModelReply provider={t.provider} model={t.model} effort={t.effort}>
+            <ModelReply provider={t.provider} model={t.model} effort={t.effort} at={t.endedAt??t.createdAt}>
               {t.reply?<ChatMarkdown text={t.reply}/>:<p>{t.reason || (["queued","running"].includes(t.status)?"正在回复…":t.status)}</p>}
             </ModelReply>
             {stage==="finecut" && t===last && t.status==="succeeded" && (!t.editQueued || (t.replanned && (view.productionStatus?.finecut || context?.精剪成片?.state==="修改受阻"))) && t.basis?.deliveryId===(delivery || context?.交付版本) &&

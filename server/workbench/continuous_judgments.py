@@ -26,12 +26,21 @@ class ContinuousJudgments:
     def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate, stage='plan', fallback=None, legacy=None):
         value = self._continuous_checkpoint(cid)
         eid = value['episode_id']
-        basis = fingerprint(dict(protocol=1, kind=kind, instruction=instruction, materials=materials, stage=stage))
+        facts = None
+        if kind not in ('返修独审复看','06复述勘误','06诊断勘误') and (legacy is None or stage=='stress'):
+            from . import expertrules
+            with connect(self.db_path) as db:
+                if expertrules.delegated(db,eid):
+                    ref = materials.get('version') if isinstance(materials,dict) else None
+                    facts = expertrules.context(db,eid,stage,ref=ref if isinstance(ref,str) else None)
+        basis = fingerprint(dict(protocol=1, expertRules=facts, kind=kind, instruction=instruction, materials=materials, stage=stage))
         key = kind + ':' + object_id
         receipts = value['cursor'].get('judgmentReceipts', {})
         receipt = receipts.get(key, {})
         if receipt.get('basisHash') != basis:
             receipt = dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0))
+        if receipt.get('decisionSource')=='local_fallback' and (fallback is None or fallback()!=receipt.get('result')):
+            receipt=dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0)+1)
         if 'result' in receipt:
             try:cached_problems=validate(receipt['result'])
             except (ValueError,TypeError,KeyError,AttributeError) as exc:cached_problems=['缓存业务对象无效：'+str(exc)]
@@ -174,7 +183,7 @@ class ContinuousJudgments:
                     if not vid or not isinstance(p.get('reason'),str) or not p['reason'].strip():
                         return ['每个待选图段须选择一张候选场景图并说明用途']
                 return []
-            answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in chunk),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选短代号如I1","reason":"用途"}]}。',dict(segments=tagged_chunk, codeMap=cmap),valid,fallback=lambda chunk=chunk:dict(selections=[dict(segment=p['segment'],versionId=p['candidates'][0]['versionId'],reason='采用本场已选用的环境参考图') for p in chunk]))
+            answer,basis=self._continuous_bounded_json(cid,'空镜场景选图',','.join(p['segment'] for p in chunk),'为没有角色身份图或镜头绑定图的生成段，从已采用场景图候选中选一张最适合作为环境参考的图。只选图，不审核或重做图片。reply {"selections":[{"segment":"段号","versionId":"候选短代号如I1","reason":"用途"}]}。',dict(segments=tagged_chunk, codeMap=cmap),valid)
             for pick in answer['selections']:
                 allowed = {c['versionId'] for row in chunk if row['segment']==pick.get('segment') for c in row['candidates']}
                 resolved_vid = resolve_id(pick.get('versionId') or pick.get('code'), cmap, allowed) or pick['versionId']

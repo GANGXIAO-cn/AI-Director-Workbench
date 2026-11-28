@@ -128,7 +128,10 @@ def test_legacy_delivery_overrun_writes_and_merges_only_second_segment(tmp_path,
         revised = [dict(s, duration_ms=d, visibleRoles=[], propStates={})
                    for s,d in zip(case['plan']['shots'][2:], [3000, 2000, 2000])]
         return draft(req, segments=json.dumps([case['plan']['segments'][1]]), shots=json.dumps(revised))
-    env.role_executor(eid, 'create', 'plan').script = [writer]
+    from workbench.executors.fake import directed
+    expert = wb.executors[wb.episode_expert(eid)['provider']]
+    expert.script.append(lambda req: directed(req, expert.name))
+    env.role_executor(eid, 'create', 'plan').script.append(writer)
     def stop_after_writing(*args):
         raise Halt()
     monkeypatch.setattr(wb, '_continuous_adopt', stop_after_writing)

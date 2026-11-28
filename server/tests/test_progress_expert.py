@@ -67,16 +67,16 @@ def test_three_repairs_then_scoped_provisional_and_user_acceptance(tmp_path,monk
     assert env.wb.material_issues(eid)[0]['state']=='superseded'
 
 
-def test_expert_invalid_twice_is_cached_and_does_not_accept(tmp_path,monkeypatch):
+def test_expert_invalid_twice_is_retried_and_does_not_accept(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path);cid=material_run(env,eid,monkeypatch)
     env.wb.save_episode_expert(eid,'antigravity',command_id='expert')
-    env.ag.script=[lambda req:dict(action='not-allowed')]*2
+    env.ag.script=[lambda req:dict(action='not-allowed')]*4
     need=env.wb._need(eid,'bell')
     assert env.wb._material_judgment(cid,need,[],'无可用候选',['wait']) is None
     assert env.wb._material_judgment(cid,need,[],'无可用候选',['wait']) is None
-    assert len([r for r in env.ag.calls if r.purpose=='progress_expert'])==2
+    assert len([r for r in env.ag.calls if r.purpose=='progress_expert'])==4
     decisions=env.wb.continuous_view(eid)['decisions']
-    assert len([d for d in decisions if d['kind']=='expert_judgment'])==2
+    assert len([d for d in decisions if d['kind']=='expert_judgment'])==4
     assert env.wb._continuous_record(cid)['cursor']['expertUnavailable']
 
 

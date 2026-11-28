@@ -64,7 +64,8 @@ def test_K_T2_question_does_not_change_versions_or_register_decision(tmp_path,mo
         assert db.execute('SELECT count(*) FROM delivery WHERE episode_id=?',(eid,)).fetchone()[0]==case['initialDeliveries']
 
 
-def test_K_T1_K_T3_prompt_change_preserves_other_segments_scoped_decision_and_old_delivery(tmp_path):
+@pytest.mark.parametrize('hold',[False,True])
+def test_K_T1_K_T3_prompt_change_preserves_other_segments_scoped_decision_and_old_delivery(tmp_path,hold):
     env,case=fixture(tmp_path);wb=env.wb;eid=case['eid'];original=wb._continuous_version(case['prompts'])
     previous=wb.prompt_review_status(case['prompts']);oldbytes=Path(case['delivery']['html']).read_bytes()
     text='结尾让阿福更冷淡'
@@ -83,7 +84,21 @@ def test_K_T1_K_T3_prompt_change_preserves_other_segments_scoped_decision_and_ol
         return draft(req,segments=json.dumps({'G07':dict(txt='Shot 1: '+quote)}),
                      decisionNotes=json.dumps([dict(decision=code,status='applied',where='G07',quote=quote)]))
     env.codex.script=[reply(dict(kind='change',earliestStage='prompts',instruction=text,segments=['G07'],reason='结尾反应')),reply([task]),rewrite,correct,reply(dict(needsRevision=False,reason='本次只改反应，发布与配乐仍适用',quote='First Night Shift'))]
+    if hold:
+        from workbench.db import transaction
+        with transaction(wb.db_path) as db:
+            db.execute('UPDATE expert_rule_item SET number=8 WHERE ref=?',(case['prompts'],))
+        def decide(req):
+            facts=json.loads(req.prompt.split('\n',1)[1])['current']
+            pause=facts['stage']=='prompts' and facts['version']=='R09'
+            return dict(action='pause' if pause else 'continue',reason='核对指定末段的新版')
+        env.codex.rule_verdict=decide
     result=wb.fix_after_delivery(eid,text,'change')
+    if hold:
+        assert result['state']=='paused' and 'R09' in result['reason']
+        assert env.art(eid,'prompts')['adopted_version_id']==case['prompts']
+        result=wb.resume_continuous(result['id'],'release-specific-prompt',expected_hold=result['cursor']['expertRuleHold'])
+        assert max(v['display_no'] for v in env.art(eid,'prompts')['versions'])==9
     assert result['state']=='done',result['reason']
     assert result['mode']=='fix' and result['choice'] is None
     final=env.art(eid,'prompts')['adopted_version_id'];content=wb._continuous_version(final)
@@ -116,7 +131,7 @@ def test_K_T7_other_adjusts_named_plan_segment_and_its_prompts(tmp_path):
     env,case=fixture(tmp_path);wb=env.wb;eid=case['eid'];old=wb._continuous_version(case['prompts']);oldplan=case['plan']
     task=dict(type='other',segments=['G05'],needKeys=[],scenes=[],stages=['plan'],targets=['G05'],instruction='第五段动作更紧凑',reason='调整该段表演节奏')
     def execute(req):
-        if req.kind=='review' or '退回写稿人' in req.prompt:return directed(req,'codex')
+        if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         manifest=wb.run_manifest(req.run_id)['manifest'];stage=manifest['stage']
         if req.purpose=='image_assess':
             ids=[re.search(r'候选-([a-f0-9-]+)',p.name)[1] for p in req.images if '候选-' in p.name]
@@ -149,7 +164,7 @@ def test_K_T6_story_fixes_one_scene_and_only_mapped_segments(tmp_path):
     original_script=wb._continuous_version(env.art(eid,'script')['adopted_version_id'])
     task=dict(type='story',segments=[],needKeys=[],scenes=['场01'],instruction='第一场先确认钥匙再锁门',reason='修正第一场钥匙因果')
     def execute(req):
-        if req.kind=='review' or '退回写稿人' in req.prompt:return directed(req,'codex')
+        if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         stage=wb.run_manifest(req.run_id)['manifest']['stage']
         if req.purpose=='image_assess':
             ids=[re.search(r'候选-([a-f0-9-]+)',p.name)[1] for p in req.images if '候选-' in p.name]
@@ -188,7 +203,7 @@ def test_K_T5_continuity_uses_common_scene_preserves_script_and_other_segments(t
     env,case=fixture(tmp_path,scene=True);wb=env.wb;eid=case['eid'];old=wb._continuous_version(case['prompts'])
     script=env.art(eid,'script')['adopted_version_id'];task=dict(type='continuity',segments=['G06','G07'],needKeys=[],scenes=[],instruction='第六段和第七段桌子位置对不上',reason='统一窗边桌子和相邻段接点')
     def execute(req):
-        if req.kind=='review' or '退回写稿人' in req.prompt:return directed(req,'codex')
+        if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         if req.purpose=='image_assess':
             ids=[re.search(r'候选-([a-f0-9-]+)',p.name)[1] for p in req.images if '候选-' in p.name]
             return reply([assessment(i,props={},observation='实际原图可见便利店，角色图为柴犬阿福') for i in ids])(req)
@@ -246,7 +261,7 @@ def test_K_T4_packaged_prompt_and_image_edits_preserve_old_outputs(tmp_path):
     text='第三段提示词不合格，末两段的场景图也不合格'
     tasks=[dict(type='prompt',segments=['G03'],needKeys=[],scenes=[],instruction='修改第三段提示词',reason='第三段动作更明确'),dict(type='image',segments=[],needKeys=[case['needKey']],scenes=[],instruction='末两段换新场景图',reason='换符合用途的场景图')]
     def execute(req):
-        if req.kind=='review' or '退回写稿人' in req.prompt:return directed(req,'codex')
+        if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         manifest=wb.run_manifest(req.run_id)['manifest']
         stage=manifest['stage']
         if manifest.get('judgmentKind')=='选图决定':return directed(req,'codex')

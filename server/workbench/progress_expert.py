@@ -140,9 +140,12 @@ class ProgressExpert:
         slot=self.episode_expert(need['episode_id'])
         evidence=dict(target=need['need_key'],revision=need['revision'],title=need['title'],description=need['description'],
                       candidates=assessments,reason=reason,actions=actions,attempts=self._image_state(cid,need['need_key'])['attempts'],waitFor=list(wait_for))
+        from . import expertrules
+        with connect(self.db_path) as db:
+            evidence['expertRules'] = expertrules.context(db, need['episode_id'], 'assets')
         key=sha256_bytes(canonical([evidence,slot]))
         state=self._image_state(cid,need['need_key'])
-        if state.get('judgmentKey')==key:return state.get('judgment')
+        if state.get('judgmentKey')==key and state.get('judgment'):return state['judgment']
         props={k:{'type':'string'} for k in ('action','target','versionId','instruction','reason','summary')}
         props['action']['enum']=actions
         props['issueKeys']={'type':'array','items':{'type':'string'}}
@@ -203,7 +206,7 @@ class ProgressExpert:
         return answer
 
     def _library_pick(self, cid, need, entries):
-        """按文字挑出可能适用于本条目的库图，最多两张；判断不了就不用库图，直接出图。"""
+        """按文字挑出可能适用于本条目的库图，最多两张；未取得有效判断时从原挑选任务恢复。"""
         if not entries:return []
         slot=self.episode_expert(need['episode_id'])
         from .shortcodes import build_map, resolve_id
@@ -213,23 +216,57 @@ class ProgressExpert:
         need_info=dict(target=need['need_key'],title=need['title'],description=need['description'],scenes=need.get('scene_ids'))
         schema=dict(type='object',additionalProperties=False,required=['ids','reason'],
                     properties=dict(ids=dict(type='array',items=dict(type='string')),reason=dict(type='string')))
-        prompt=('从项目图库中挑出能直接充当本素材条目的图（同一地点、同一物件或同一角色），最多两张；'
-                '只是同类或沾边的不选，没有合适的返回空数组。只依据名称与用途说明判断。reply JSON {"ids":[库图短代号如 L1],"reason":"一句话理由"}。\n'
-                +dumps(dict(need=need_info,library=listing)))
-        rid=new_id(); picked=[]; error=''; actual=None; connection=slot
+        from . import expertrules
+        with connect(self.db_path) as db:
+            rules = expertrules.context(db, need['episode_id'], 'assets')
+        from .mediarequests import run_call, request_lock
+        from .storage import write_atomic
+        from .videoreview import MediaCallError, MediaSubmissionUnknown
+        material=dict(need=need_info,library=listing,expertRules=rules)
+        rid=sha256_bytes(canonical([cid,material,slot]))[:32]
+        folder=self.store.run_dir(rid)
+        work=folder/'work'
+        work.mkdir(parents=True,exist_ok=True)
+        issued=folder/'library-input.json'
+        response=folder/'library-result.json'
+        problem=folder/'library-correction.json'
+        picked=[]; error=''; actual=None; connection=slot; out=None
         try:
-            connection=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
-            work=self.store.run_dir(rid)/'work';work.mkdir(parents=True)
-            result=self.executors[slot['provider']].start(ExecRequest(rid,'progress_expert','assets',prompt,schema,'ephemeral',work,connection['model'],connection['effort'],connection=connection))
-            if not result.ok:raise Rejected(result.diagnostic or '专家不可用')
-            actual=result.reported_model
-            out=result.structured; known=set(lib_ids)
-            if not isinstance(out,dict) or not isinstance(out.get('ids'),list):raise ValueError('回包格式不合格')
-            resolved_ids = [resolve_id(i, lib_code_to_id, known) for i in out['ids']]
-            picked=[i for i in dict.fromkeys(resolved_ids) if i in known][:2]
-            reason=str(out.get('reason') or '')
-        except (Rejected,ValueError,TypeError,KeyError,OSError) as exc:
-            error=redact(str(exc),500); reason='库图挑选未完成，本条目直接出图'
+            with request_lock(work,'library-pick',wait=True):
+                if response.is_file():
+                    answer=json.loads(response.read_bytes())
+                    return [e for e in entries if e['id'] in answer['picked']]
+                connection=self.run_connection(slot['provider'],slot.get('model'),slot.get('effort'))
+                if problem.is_file():
+                    material['previousIssue']=json.loads(problem.read_bytes())
+                prompt=('从项目图库中挑出能直接充当本素材条目的图（同一地点、同一物件或同一角色），最多两张；'
+                        '只是同类或沾边的不选，没有合适的返回空数组。只依据名称与用途说明判断。reply JSON {"ids":[库图短代号如 L1],"reason":"一句话理由"}。\n'+dumps(material))
+                write_atomic(issued,canonical(material))
+                req=ExecRequest(rid,'progress_expert','assets',prompt,schema,'ephemeral',work,
+                                connection['model'],connection['effort'],connection=connection)
+                result,_=run_call(self.executors[slot['provider']],req)
+                actual=result.reported_model
+                out=result.structured; known=set(lib_ids)
+                if not isinstance(out,dict) or not isinstance(out.get('ids'),list):
+                    raise ValueError('回包格式不合格')
+                resolved_ids = [resolve_id(i, lib_code_to_id, known) for i in out['ids']]
+                if len(resolved_ids)>2 or any(i not in known for i in resolved_ids) or not isinstance(out.get('reason'),str) or not out['reason'].strip():
+                    raise ValueError('图库判断未给出可识别的选择和理由')
+                picked=list(dict.fromkeys(resolved_ids))
+                reason=out['reason']
+                write_atomic(response,canonical(dict(picked=picked,reply=out)))
+        except MediaSubmissionUnknown as exc:
+            from .continuous import Halt
+            self._continuous_cursor(cid,unknownExpertRequest=dict(path=str(work.relative_to(self.store.root)),purpose='progress_expert'))
+            self._continuous_update(cid,state='failed',reason=str(exc))
+            raise Halt() from exc
+        except (Rejected,ValueError,TypeError,KeyError,OSError,MediaCallError) as exc:
+            error=redact(str(exc),500); reason='库图挑选未完成，等待恢复本次挑选'
+            if isinstance(exc,(ValueError,TypeError,KeyError)):
+                write_atomic(problem,canonical(dict(problem=error,reply=out)))
         self._continuous_log(cid,'assets','expert_judgment',need['need_key'],reason or ('选用库图' if picked else '图库没有适用图'),
                              dict(purpose='library_pick',provider=slot['provider'],requestedModel=connection.get('model'),model=actual,picked=picked,offered=len(entries),error=error))
+        if error:
+            from .continuous_images import MaterialWait
+            raise MaterialWait(reason,kind='transient',role='expert',provider=slot['provider'])
         return [e for e in entries if e['id'] in picked]

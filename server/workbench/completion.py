@@ -30,18 +30,18 @@ def current_deliveries(db, eid, versions):
 
 PROGRESS_STEPS = (
     ("story", "01 故事方向"),
-    ("characters", "02 角色"),
+    ("characters", "02 角色设定"),
     ("world", "03 世界规则"),
-    ("treatment", "04 分场"),
-    ("script", "05 剧本"),
+    ("treatment", "04 场次划分"),
+    ("script", "05 剧本编写"),
     ("stress", "06 故事审查"),
-    ("asset_design", "07 素材"),
-    ("plan", "08 分镜"),
-    ("prompts", "09 提示词"),
-    ("publish", "发布文案"),
-    ("delivery", "交付核验"),
-    ("package", "生成视频 + BGM"),
-    ("finecut", "精剪"),
+    ("asset_design", "07 素材生成"),
+    ("plan", "08 分镜制作"),
+    ("prompts", "09 分段提示"),
+    ("publish", "10 发布文案"),
+    ("delivery", "11 交付核验"),
+    ("package", "12 影音制作"),
+    ("finecut", "13 导演精剪"),
 )
 STAGE_LABELS = {
     **dict(PROGRESS_STEPS),
@@ -219,6 +219,61 @@ def episode_progress(wb, db, eid):
         currentStageLabel="已成片" if (kickoff and all_completed) else (STAGE_LABELS.get(current_route, current_route) if kickoff else "尚未开工"),
         allCompleted=kickoff and all_completed,
     )
+
+
+def episode_status_badge(db, episode_id, kickoff_id, prog, deliveries=None, closure=None):
+    """Single source of truth for episode status label and badge tone across home and project views."""
+    if deliveries is None:
+        deliveries = [dict(r) for r in db.execute(
+            "SELECT id, scope, state, created_at FROM delivery WHERE episode_id=? ORDER BY created_at",
+            (episode_id,),
+        )]
+    if closure is None:
+        row = db.execute("SELECT id, state FROM closure WHERE episode_id=?", (episode_id,)).fetchone()
+        closure = dict(row) if row else None
+    adopted = prog["adopted"]
+    full = [d for d in deliveries if d["scope"] == "full"]
+    current_delivered = bool(prog["currentDeliveries"])
+    _, film_ready, _ = prog["film"]
+    run_state = prog["runState"]
+    if (full or deliveries) and (full or deliveries)[-1]["state"] == "needs_recheck":
+        return "交付待复核", "amber"
+    if prog["allCompleted"]:
+        if closure and closure["state"] in ("open", "staged"):
+            return "已成片 · 待收尾", "blue"
+        return "已成片", "green"
+    if current_delivered:
+        if film_ready:
+            return ("已暂停 · 精剪中", "amber") if run_state == "paused" else ("精剪中", "blue")
+        if prog["videoStarted"]:
+            return ("已暂停 · 视频制作中", "amber") if run_state == "paused" else ("视频制作中", "blue")
+        if closure and closure["state"] in ("open", "staged"):
+            return "图文已交付 · 待收尾", "blue"
+        return "图文已交付 · 待生成视频", "green"
+    if run_state == "paused" and kickoff_id:
+        return "已暂停", "amber"
+    if run_state in ("waiting_external", "blocked") and kickoff_id:
+        return ("等候外部服务" if run_state == "waiting_external" else "制作受阻"), "amber"
+    if any(adopted.get(s) for s in ("characters", "treatment", "script", "asset_design", "plan", "prompts", "publish")):
+        return "制作中", "green"
+    if adopted.get("story"):
+        return "故事已成稿", "green"
+    reviewed = db.execute(
+        "SELECT count(*) FROM review r JOIN version v ON v.id=r.version_id JOIN artifact a ON a.id=v.artifact_id "
+        "WHERE a.episode_id=? AND a.stage='story'",
+        (episode_id,),
+    ).fetchone()[0]
+    if reviewed:
+        return "故事稿待审", "amber"
+    has_story_draft = db.execute(
+        "SELECT 1 FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? AND a.stage='story' LIMIT 1",
+        (episode_id,),
+    ).fetchone()
+    if has_story_draft:
+        return "开发中", "blue"
+    if kickoff_id:
+        return "已开工", "blue"
+    return "待开工", ""
 
 
 def current(wb, db, eid, film=None):

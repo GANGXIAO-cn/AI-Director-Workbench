@@ -480,7 +480,25 @@ class DeliveryMixin:
 
     # ============================================================ deliver
     def deliver(self, episode_id, scope, command_id, segments=None, pre_publication=False):
-        return self._deliver(episode_id, scope, command_id, segments, pre_publication)
+        result = self._deliver(episode_id, scope, command_id, segments, pre_publication)
+        with connect(self.db_path) as db:
+            expert = self._cooperation_mode(db,episode_id) == 'expert'
+            active = db.execute("SELECT id FROM continuous_run WHERE episode_id=? AND state IN "
+                                "('running','waiting_external','paused')",(episode_id,)).fetchone()
+        if expert or active:
+            from . import expertrules
+            from .cloudtask import PollInterrupted
+            pack = self.delivery_view(result['deliveryId'])
+            scope_key = dumps(pack['revisionScope'])
+            label = '11 '+' '.join(pack['revisionScope'])
+            if active:
+                self._expert_rule_result(active[0],'delivery',scope_key,pack['id'],label,number=pack['revision'])
+            else:
+                try:
+                    expertrules.media_item(self.store.root,pack['id'],'delivery',scope_key,pack['id'],label,number=pack['revision'])
+                except PollInterrupted:
+                    result=dict(result,expertRuleHold=expertrules.media_hold(self.store.root,pack['id']))
+        return result
 
     def _local_output(self, db, prior):
         if "packageId" in prior:
@@ -776,7 +794,16 @@ class DeliveryMixin:
             from .storage_maintenance import removed
             d['cleanedAt'] = db.execute("SELECT max(removed_at) FROM storage_removed WHERE kind='delivery' AND owner=?", (delivery_id,)).fetchone()[0]
             d["packages"]=[dict(id=r["id"],filename=Path(r["relpath"]).name,cleanedAt=removed(db,r['relpath'])) for r in db.execute("SELECT id,relpath FROM package WHERE delivery_id=? ORDER BY created_at DESC,rowid DESC",(delivery_id,))]
-            d["revision"] = db.execute("SELECT count(*) FROM delivery WHERE episode_id=? AND scope=? AND rowid<=(SELECT rowid FROM delivery WHERE id=?)",(d["episode_id"],d["scope"],delivery_id)).fetchone()[0]
+            def scope_key(segments, versions):
+                if d["scope"] == "trial":
+                    return ("trial", *sorted(set(segments)))
+                return ("full", "正式图文包" if versions.get("publish") else "材料交接包")
+            group = scope_key(d["segments"], d["versions"])
+            history = db.execute("SELECT segments,versions FROM delivery WHERE episode_id=? AND scope=? "
+                                 "AND rowid<=(SELECT rowid FROM delivery WHERE id=?)",
+                                 (d["episode_id"], d["scope"], delivery_id))
+            d["revision"] = sum(scope_key(json.loads(r[0]), json.loads(r[1])) == group for r in history)
+            d["revisionScope"] = list(group)
         root = self.store.root / d["relpath"]
         manifest = json.loads((root / "manifest.json").read_text())
         d["files"] = manifest["files"]

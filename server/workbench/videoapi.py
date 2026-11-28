@@ -1,5 +1,5 @@
 """Director-facing video controls on the existing authenticated local API."""
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, Body, File, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Literal
@@ -36,7 +36,7 @@ class Account(BaseModel):
     pool_capacity: int | None = None
 
 
-def router(queue, external, wb=None):
+def router(queue, external, wb=None, worker=None):
     api = APIRouter(prefix="/api/video")
 
     def call(fn, *args, **kwargs):
@@ -212,9 +212,20 @@ def router(queue, external, wb=None):
         return status(did)
 
     @api.post("/{delivery}/pause/{value}")
-    def pause(delivery: str, value: bool):
+    def pause(delivery: str, value: bool, expected_hold: str | None = None, release_text: str | None = Body(default=None,embed=True)):
         did = call(safe_id, delivery)
-        call(queue.pause, did, value)
+        if expected_hold and not value and wb and worker:
+            from .db import transaction
+            with transaction(wb.db_path) as db:
+                owner=db.execute("SELECT c.id FROM continuous_run c JOIN delivery d ON d.episode_id=c.episode_id "
+                                 "WHERE d.id=? AND c.state='paused' AND json_extract(c.cursor,'$.expertRuleHold')=?",
+                                 (did,expected_hold)).fetchone()
+                if owner:
+                    wb._claim_resume(db,owner[0],expected_hold=expected_hold,release_text=release_text)
+            if owner:
+                worker.run_continuous(wb._advance_continuous,owner[0])
+                return status(did)
+        call(queue.pause, did, value, expected_hold, release_text)
         if not value and wb is not None:
             from . import filmauto, mediarequests
             if mediarequests.pending_media(queue.root / did / "planning"):

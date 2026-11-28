@@ -335,17 +335,34 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
         work.update(previousCandidate=last["candidate"], expertFeedback=last["reason"])
     work["attempt"] = attempt
     candidate = compile_revision(data, delivery, source, instructions, bindings, out.parent, assignment=work, frame_paths=frame_paths)
+    from . import expertrules
+    item = expertrules.register_media(data, delivery, 'package', f'{delivery}:{segment}:round-{number}:prompt',
+                                     sha256_bytes(canonical([basis, attempt, candidate])), f'12 {segment} 第{number}轮返工词稿',
+                                     minimum=attempt)
+    choices = ["确认提交","退回补修"]
+    version_note = ""
+    if item:
+        expertrules.check_media_hold(data, delivery)
+        version_note = f"当前成果为{item['label']} R{item['number']:02d}。"
+        if item['released']:
+            version_note += "导演已明确放行当前这版，请继续确认词稿。"
+        else:
+            choices.append("按版号暂停")
+            version_note += "先按随附规则判断是否需要暂停。需要时选按版号暂停，并说明对象、依据和恢复条件。"
     prompt = ("你是本集专家。提交 H3 前，对照上一版实际提交稿、本轮点名窗口和你的返工决定，"
-              "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。仅决定确认提交或退回写稿人；"
+              "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。按本次提供的选项裁决；"
               "退回时给出本轮范围内具体补修意见。\n" +
               json.dumps(dict(segment=segment, round=number, board=windows, instruction=instructions[0],
                               expertReason=decision.get("reason",""), lastFeedback=work.get("expertFeedback"),
                               source=source, candidate=candidate), ensure_ascii=False))
+    prompt = version_note + prompt
     try:
         verdict = media_verdict(data, delivery, "expert", "prompt_confirmation", out/"prompt-checks"/str(attempt),
-                                prompt, decision_schema(["确认提交","退回补修"]))["result"]
+                                prompt, decision_schema(choices))["result"]
     except ValueError as exc:
         raise MediaCallError("专家确认回包无效，将自动重试：" + str(exc)) from exc
+    if item:
+        expertrules.record_media_decision(data, delivery, item, verdict, prompt)
     if verdict["action"] == "退回补修":
         write_atomic(feedback_path, canonical(dict(basis=basis, attempt=attempt, reason=verdict["reason"], candidate=candidate)))
         raise WriterRevisionError("专家退回本轮提示词，写稿 AI 将自动补修：" + verdict["reason"])

@@ -125,6 +125,8 @@ def import_clip(queue, delivery, segment, stream, filename):
         db.execute('UPDATE video_source_change SET resolved=1 WHERE delivery=? AND segment=?', (delivery, segment))
         db.execute('INSERT INTO episode_control(delivery,paused,ended) VALUES(?,1,0) '
                    'ON CONFLICT(delivery) DO UPDATE SET paused=1', (delivery,))
+    from .expertrules import register_media
+    register_media(queue.data, delivery, 'package', 'video:'+segment, digest.hexdigest(), '12 分段视频 '+segment)
     queue.wake.set()
     return dict(id=ident, affectedSegments=affected, alreadyAdopted=False)
 

@@ -213,6 +213,12 @@ def plan(data: Path, delivery, folder):
             # legacy plans, even when the algorithm or selected model has changed.
             return validate_plan(slots, saved["dependencies"])
         context, stamp = plan_context(slots, read, None)
+        from .expertrules import media_context, check_media_hold
+        check_media_hold(data, delivery)
+        rules = media_context(data, delivery, 'package')
+        if rules:
+            context = dict(context, expertRules=rules)
+            stamp = sha256_bytes(canonical([stamp, rules]))
         schema = decision_schema()
         if not legacy_index and not index_marker.exists():
             write_atomic(index_marker, b"episode.json\n")

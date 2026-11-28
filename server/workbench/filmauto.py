@@ -4,7 +4,7 @@ import sqlite3
 import time
 
 from .cloudtask import PollInterrupted
-from .db import connect, transaction
+from .db import connect, transaction, dumps as json_scope
 from . import videoplan
 
 
@@ -90,6 +90,7 @@ _CANDIDATES = """
            OR (f.state IN ('开工受阻','等待自动重试') AND current_delivery IS NOT NULL AND current_delivery IS NOT r.delivery)
            OR (c.mode='expert' AND f.state IN ('开工受阻','等待自动重试')
                AND (r.attempts IS NULL OR r.retry_at<=?)))
+      AND NOT EXISTS (SELECT 1 FROM expert_rule_item i WHERE i.episode_id=f.episode_id AND i.action='pause' AND i.released=0)
       AND NOT EXISTS (SELECT 1 FROM continuous_run run WHERE run.episode_id=f.episode_id
                       AND run.state IN ('running','waiting_external','paused'))
       AND (c.mode IS NOT 'expert' OR COALESCE((SELECT state FROM continuous_run run WHERE run.episode_id=f.episode_id
@@ -108,6 +109,11 @@ def advance(wb, queue):
         try:
             if delivery is None:
                 delivery = wb.deliver(eid, "full", "publish-final:" + publish)["deliveryId"]
+            from . import expertrules
+            if item["mode"] == "expert":
+                pack = wb.delivery_view(delivery)
+                expertrules.media_item(queue.data,delivery,'delivery',json_scope(pack['revisionScope']), delivery,
+                                       '11 '+' '.join(pack['revisionScope']),number=pack['revision'])
             with queue.db() as qdb:
                 ctrl = qdb.execute("SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
             if ctrl and ctrl["ended"]:

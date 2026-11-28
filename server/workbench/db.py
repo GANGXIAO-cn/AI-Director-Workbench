@@ -24,6 +24,19 @@ CREATE TABLE IF NOT EXISTS continuous_run(
 CREATE UNIQUE INDEX IF NOT EXISTS continuous_one_active_v2
   ON continuous_run(episode_id) WHERE state IN ('running','paused','waiting_external');
 
+CREATE TABLE IF NOT EXISTS expert_rule_item(
+  id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episode(id), stage TEXT NOT NULL,
+  subject TEXT NOT NULL, ref TEXT NOT NULL, label TEXT NOT NULL, number INTEGER NOT NULL,
+  cid TEXT, inherited TEXT, basis TEXT, action TEXT, reason TEXT, released INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(episode_id,stage,subject,ref));
+CREATE TABLE IF NOT EXISTS expert_rule_media(
+  delivery TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES expert_rule_item(id),
+  PRIMARY KEY(delivery,item_id));
+CREATE TABLE IF NOT EXISTS expert_rule_release(
+  item_id TEXT PRIMARY KEY REFERENCES expert_rule_item(id), instruction TEXT NOT NULL, released_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS expert_rule_reference ON expert_rule_item(ref,subject);
+CREATE INDEX IF NOT EXISTS expert_rule_pending ON expert_rule_item(cid,action);
+CREATE INDEX IF NOT EXISTS expert_rule_hold ON expert_rule_item(episode_id,action,released);
 CREATE TABLE IF NOT EXISTS continuous_issue(
   id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, continuous_id TEXT NOT NULL REFERENCES continuous_run(id),
   target TEXT NOT NULL, version_id TEXT, issue_refs TEXT NOT NULL, state TEXT NOT NULL,

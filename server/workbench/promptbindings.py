@@ -160,7 +160,7 @@ def sync_shot_scopes(wb, cid, eid, vid, gaps):
                 or cursor.get('promptCandidate')!=vid or referenceops.binding_basis(db,eid,live,gaps)!=basis):
             raise Conflict('提示词底稿或绑定已变化，按当前版本同步')
         aid=db.execute("SELECT artifact_id FROM version WHERE id=?",(vid,)).fetchone()[0]
-        new=wb._new_version(db,aid,vid,'manual',content,note='同步专家已确认的镜头引用范围',baseline_from=vid)
+        new=wb._new_version(db,aid,vid,'manual',content,note='同步专家已确认的镜头引用范围',baseline_from=vid,same_edition=True)
         # Binding maintenance alone does not certify prose against a changed storyboard.
         promptbasis.record(db,new,vid,content,live,restored_from=vid)
         cursor['ownedVersions']=list(dict.fromkeys([*cursor.get('ownedVersions',[]),new]))

@@ -111,7 +111,7 @@ class ContinuousRecovery:
                     '已停止由旧版回包格式错误触发的返修，从已采用的提示词继续核验交付。',
                     dumps(dict(promptVersion=current['prompts'],sourceRun=attempt['runId'])),self.clock()))
 
-    def _claim_resume(self, db, cid, auto=None, now=None):
+    def _claim_resume(self, db, cid, auto=None, now=None, expected_hold=None, release_text=None):
         value = row(db, 'SELECT * FROM continuous_run WHERE id=?', cid)
         allowed = (auto is None and value['state'] in ('paused','failed')) or (auto is not None and value['state'] in ('running','waiting_external'))
         if not allowed or (auto is not None and value['pause_requested']):
@@ -119,6 +119,14 @@ class ContinuousRecovery:
                 return None
             raise Conflict('当前状态不能继续')
         cursor = json.loads(value['cursor'])
+        if cursor.get('expertRuleHold') or expected_hold:
+            if auto is not None:
+                return None
+            if expected_hold != cursor.get('expertRuleHold'):
+                raise Conflict('停点已变化，请刷新并核对当前版号')
+        if auto is None and value['state']=='paused' and cursor.get('expertRuleHold'):
+            from .expertrules import release
+            release(db,value['episode_id'],cursor.pop('expertRuleHold'),release_text)
         if hold := cursor.get('productHold'):
             eid = value['episode_id']
             stamp = productfacts.evidence_stamp(db, eid)
@@ -135,6 +143,12 @@ class ContinuousRecovery:
                                (value['episode_id'],cid,value['created_at'])).fetchone()
             if newer:
                 raise Conflict('本集已有更新的连续制作，请从最新进度继续')
+            if auto is None and cursor.get('unknownExpertRequest'):
+                from .mediarequests import pending_request, authorize_retry
+                request = cursor.pop('unknownExpertRequest')
+                work = self.store.root/request['path']
+                if pending_request(work,request['purpose']):
+                    authorize_retry(work,request['purpose'])
             if cursor.get('stage')=='prompts':
                 from .promptrepairs import retained_writer_notes
                 corrected=retained_writer_notes(db,cursor)
@@ -272,6 +286,9 @@ class ContinuousRecovery:
                 current = row(db, 'SELECT * FROM continuous_run WHERE id=?', snapshot['id'])
                 if current['state'] not in ('running', 'waiting_external') or current['pause_requested']:
                     continue
+                from .expertrules import active_hold
+                if active_hold(db,current['episode_id']):
+                    continue
                 cursor = json.loads(current['cursor'])
                 bids = {bid for b in cursor.get('blocks', []) if b['kind'] == 'image_wait' for bid in b.get('batchIds', [])}
                 bids.update(i['pendingBatch'] for i in cursor.get('images', {}).values() if i.get('pendingBatch'))
@@ -328,7 +345,9 @@ class ContinuousRecovery:
         for snapshot in snapshots:
             with connect(self.db_path) as db:
                 current = row(db, 'SELECT * FROM continuous_run WHERE id=?', snapshot['id'])
-                if current['state'] not in ('running', 'waiting_external') or current['pause_requested']:
+                from .expertrules import active_hold
+                if (current['state'] not in ('running', 'waiting_external') or current['pause_requested']
+                        or active_hold(db,current['episode_id'])):
                     continue
                 cursor = json.loads(current['cursor'])
                 bids = {bid for b in cursor.get('blocks', []) if b['kind'] == 'image_wait' for bid in b.get('batchIds', [])}

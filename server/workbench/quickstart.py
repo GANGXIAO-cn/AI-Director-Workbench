@@ -310,7 +310,10 @@ class QuickStartMixin:
                 from .continuous import Halt
                 self._continuous_update(cid,state='failed',reason=UNKNOWN_REPLY)
                 raise Halt()
-            prompt='只改写与必守设定冲突的部分，保留原事件、时长和交付要求。返回 JSON 的 idea 字段。\n'+dumps(dict(idea=old,conflicts=conflicts))
+            from . import expertrules
+            with connect(self.db_path) as db:
+                rules = expertrules.context(db, args['episode_id'], 'story')
+            prompt='只改写与必守设定冲突的部分，保留原事件、时长和交付要求。返回 JSON 的 idea 字段。\n'+dumps(dict(idea=old,conflicts=conflicts,expertRules=rules))
             schema=dict(type='object',additionalProperties=False,required=['idea'],properties=dict(idea=dict(type='string')))
             (work.parent / 'dispatch.json').write_text(dumps(dict(purpose='kickoff_adjust', **slot)))
             outcome=self.executors[slot['provider']].start(ExecRequest(rid,'kickoff_adjust','kickoff_adjust',prompt,schema,'ephemeral',work,connection['model'],connection['effort'],connection=connection))
@@ -326,10 +329,7 @@ class QuickStartMixin:
             elif isinstance(outcome.structured,dict):
                 new=outcome.structured.get('idea')
         if not isinstance(new,str) or not new.strip() or new==old:
-            new=old
-            for item in conflicts:
-                new=new.replace(item['requestQuote'],'',1)
-            new=new.strip()+'\n遵守项目设定：'+'；'.join(check['settings'][item['key']] for item in conflicts)
+            self._continuous_problem(cid,'专家尚未返回有效的定向改写，保留导演原话',allow_content_repair=False)
         cursor.setdefault('originalRequest',old)
         cursor['kickoffAdjustment']=dict(before=old,after=new)
         count=cursor.setdefault('attempts',{}).get('kickoffAdjustment',0)+1

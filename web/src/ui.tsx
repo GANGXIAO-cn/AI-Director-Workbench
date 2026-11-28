@@ -96,6 +96,19 @@ export const STAGES: [string,string][] = [...FILM_STAGES,...MATERIAL_TABS.slice(
 export const fmtMs = (ms: number) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 export const rno = (n?: number) => `R${String(n ?? 0).padStart(2, "0")}`;
 
+export function ChatTime({ at }: { at?: number | null }) {
+  if (!at || !Number.isFinite(at) || at <= 0) return null;
+  const ms = at > 1e12 ? at : at * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const label = sameDay ? hms : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hms}`;
+  return <time className="chat-time" dateTime={d.toISOString()} title={d.toLocaleString()}>{label}</time>;
+}
+
 export type ProgressStep = { key: string; label: string; state: "done" | "skipped" | "now" | "pending" };
 
 export function SegBar({ total, done, now, steps }: { total: number; done: number; now?: boolean; steps?: ProgressStep[] }) {

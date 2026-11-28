@@ -368,6 +368,13 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
     from .storage import sha256_bytes
     stage = "finecut" if purpose.startswith("finecut_") else "package"
     executor, slot, connection, _ = episode_expert(data, delivery, role, stage)
+    facts = None
+    if role == 'expert':
+        from .expertrules import media_context, check_media_hold
+        check_media_hold(data,delivery)
+        facts = media_context(data, delivery, stage)
+        if facts:
+            prompt = json.dumps(facts, ensure_ascii=False) + '\n' + prompt
     basis = sha256_bytes(canonical([slot, prompt, schema, [file_sha256(p) for p in images]]))
     path = folder / (purpose + ".json")
     if path.is_file():
@@ -375,6 +382,8 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
         if saved.get("basis") == basis:
             return saved
     folder.mkdir(parents=True, exist_ok=True)
+    if facts:
+        write_atomic(folder/(purpose+'-rule-input.json'),canonical(dict(basis=basis,prompt=prompt)))
     if images and not supports_images(executor, slot.get("model")):
         raise ValueError("本集独立评审无法读取成片画面")
     labels = {"prompt_confirmation":"专家正在确认本轮返工提示词", "prompt_scope":"专家正在定位本轮返工镜头",
@@ -434,6 +443,8 @@ def decision_schema(options):
 def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
+    from .expertrules import media_item
+    edition = media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
     evidence = folder / "frames.json"
     frames = json.loads(evidence.read_bytes()) if evidence.exists() else {}
     if frames.get("video") != digest or not all((folder / name).is_file() for name in frames.get("images", [])):
@@ -441,6 +452,8 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
         frames = dict(video=digest, media=media, times=times, images=[p.name for p in paths])
         write_atomic(evidence, canonical(frames))
     material = dict(video=digest, duration=frames["media"]["format"]["duration"], context=context, audio="未试听音频")
+    if edition:
+        material["currentResult"] = edition
     protected = context.get("protectedDialogue") or context.get("dialogue") or []
     dialogue_note = (
         f"注意：以下分段含剧本对白且无实测台词起止，必须保留整段原速原声，不得要求按视觉剪点裁切或截短：{'、'.join(protected)}。"
@@ -455,31 +468,18 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     from .videosegment import episode_expert
     expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
     expert_images = [folder/p for p in frames["images"]] if supports_images(expert_exec, expert_slot.get("model")) else []
-    final_note = (
-        "当前已是本轮自动精剪的最后一次复核（已无额外自动重剪轮次）。如成片已可观看、核心剧情成立，请选 adopt 交片并把余留可优化点写入 reason 供导演参考。"
-        if final_round
-        else ""
-    )
     decision = media_verdict(data, delivery, "expert", "finecut_decision", folder,
         "你是本集精剪交片的最终拍板专家。请结合剧本、独立评审意见"
         + ("与附带的成片采样画面" if expert_images else "")
         + "，独立评定采用交片（adopt）或返修剪辑（revise）。独立评审仅作参考，不得盲目全盘接受："
         "你有权直接否定独立评审的返修建议，只要核心剧情因果、动作次序、对白完整度和整体节奏成立，独审挑出的属于次要瑕疵、受对白保护无法裁切的段落或剪辑层面难以进一步改善的细节，应拒绝返修选 adopt 并说明理由；"
         "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见。"
-        + dialogue_note + final_note
+        + dialogue_note
         + json.dumps([material,reviewer["result"]],ensure_ascii=False),
         decision_schema(["adopt","revise"]), expert_images)
     if decision["result"]["action"] == "revise":
-        if not final_round:
-            from .bundledfinecut import FeedbackMismatch
-            raise FeedbackMismatch(decision["result"]["reason"]+"；独审："+reviewer["result"]["reason"])
-        delivered = dict(
-            decision["result"],
-            action="adopt",
-            limitAdopted=True,
-            reason="已达自动精剪返修上限，交付当前成片供导演审看与按需微调。" + decision["result"]["reason"],
-        )
-        return dict(video=digest, review=reviewer["result"], decision=delivered, audio="未试听音频")
+        from .bundledfinecut import FeedbackMismatch
+        raise FeedbackMismatch(decision["result"]["reason"]+"；独审："+reviewer["result"]["reason"])
     return dict(video=digest,review=reviewer["result"],decision=decision["result"],audio="未试听音频")
 
 

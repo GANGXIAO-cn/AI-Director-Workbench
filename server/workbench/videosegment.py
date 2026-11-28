@@ -143,6 +143,8 @@ def review(
         out / "result.mp4"
     ) != state.get("sha256"):
         raise ValueError("当前试片尚无已核对的视频文件")
+    from .expertrules import media_item
+    edition = media_item(data, delivery, 'package', 'video:'+segment, state['sha256'], '12 分段视频 '+segment)
     executor, slot, connection, root = episode_expert(data, delivery, "review")
     manifest = json.loads((root / "manifest.json").read_bytes())
 
@@ -227,6 +229,8 @@ def review(
         shots=brief["shots"],
         review=opinion,
     )
+    if edition:
+        decision_payload["currentResult"] = edition
     if brief.get("purpose"):
         decision_payload["purpose"] = brief["purpose"]
     if brief.get("omit"):
@@ -488,63 +492,79 @@ def generate(
                 raise ValueError(f"云端未返回任务号，{state.get('code')} {state.get('message')}")
             state["status"] = "submitted"
             save()
-        if (
-            state["status"] == "downloaded"
-            and file_sha256(out / "result.mp4") == state["sha256"]
-        ):
-            return
-        print("云端任务", state["task"], flush=True)
-        pending = out / "result.partial"
-        submitted_at = receipt.stat().st_mtime if state.get("status") == "submitted" else None
-        result = fetch_output(hub, state["task"], pending, "214", file_type="mp4", submitted_at=submitted_at, stop=stop)
-        code = str(result.get("code"))
-        if code != "0":
-            state.update(
-                status="cloud_failed" if code == "805" else "query_error", code=code
-            )
-            reason = result.get("data") or {}
-            if isinstance(reason, dict):
-                detail = reason.get("failedReason", {})
-                if isinstance(detail, str):
-                    try:
-                        detail = json.loads(detail)
-                    except ValueError:
-                        detail = {"exception_message": detail}
-                if isinstance(detail, dict):
-                    state["error"] = {
-                        k: str(detail[k]).replace(key, "[hidden]")[:500]
-                        for k in (
-                            "node_id",
-                            "node_name",
-                            "exception_type",
-                            "exception_message",
-                        )
-                        if k in detail
-                    }
-            save()
-            raise ValueError(f"查询返回 {code} {state.get('error','')}")
-        info = json.loads(
-            subprocess.check_output(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration:stream=codec_type,width,height",
-                    "-of",
-                    "json",
-                    str(pending),
-                ]
-            )
-        )
-        if float(info["format"].get("duration") or 0) <= 0 or not any(s["codec_type"] == "video" for s in info["streams"]):
-            raise ValueError("缺少视频轨")
-        dest = out / "result.mp4"
-        pending.replace(dest)
-        state.update(status="downloaded", media=info, sha256=file_sha256(dest))
-        save()
-        print("已取回", dest, info, flush=True)
+        return _receive_submitted(hub, key, out, state, stop)
+
+
+def receive_existing(delivery, segment, out, account, stop):
+    """Receive the frozen remote task without preparing or submitting any work."""
+    state = json.loads((out/'trial.json').read_bytes())
+    binding = state['binding']
+    if not state.get('task') or (binding['delivery'], binding['segment'], binding['site'], binding['keyFingerprint']) != (
+            delivery, segment, account['site'], sha256_bytes(account['key'].encode())[:16]):
+        raise ValueError('已提交任务与当前交付、分段或账号不符')
+    with httpx.Client(timeout=120) as client:
+        return _receive_submitted(RunningHub(client,account['site'],account['key']),account['key'],out,state,stop)
+
+
+def _receive_submitted(hub,key,out,state,stop):
+    receipt = out/'trial.json'
+    if (
+        state["status"] == "downloaded"
+        and file_sha256(out / "result.mp4") == state["sha256"]
+    ):
         return
+    print("云端任务", state["task"], flush=True)
+    pending = out / "result.partial"
+    submitted_at = receipt.stat().st_mtime if state.get("status") == "submitted" else None
+    result = fetch_output(hub, state["task"], pending, "214", file_type="mp4", submitted_at=submitted_at, stop=stop)
+    code = str(result.get("code"))
+    if code != "0":
+        state.update(
+            status="cloud_failed" if code == "805" else "query_error", code=code
+        )
+        reason = result.get("data") or {}
+        if isinstance(reason, dict):
+            detail = reason.get("failedReason", {})
+            if isinstance(detail, str):
+                try:
+                    detail = json.loads(detail)
+                except ValueError:
+                    detail = {"exception_message": detail}
+            if isinstance(detail, dict):
+                state["error"] = {
+                    k: str(detail[k]).replace(key, "[hidden]")[:500]
+                    for k in (
+                        "node_id",
+                        "node_name",
+                        "exception_type",
+                        "exception_message",
+                    )
+                    if k in detail
+                }
+        write_atomic(receipt, canonical(state))
+        raise ValueError(f"查询返回 {code} {state.get('error','')}")
+    info = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,width,height",
+                "-of",
+                "json",
+                str(pending),
+            ]
+        )
+    )
+    if float(info["format"].get("duration") or 0) <= 0 or not any(s["codec_type"] == "video" for s in info["streams"]):
+        raise ValueError("缺少视频轨")
+    dest = out / "result.mp4"
+    pending.replace(dest)
+    state.update(status="downloaded", media=info, sha256=file_sha256(dest))
+    write_atomic(receipt, canonical(state))
+    print("已取回", dest, info, flush=True)
+    return
 
 
 def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):

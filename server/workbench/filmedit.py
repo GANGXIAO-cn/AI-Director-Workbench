@@ -252,7 +252,10 @@ def advance(wb, queue):
                     media.finish_publication(folder)
                     media.finish_cleanup(folder)
                     media.close_comparison(folder)
+    from .expertrules import media_hold
     for delivery, handoff in ready:
+        if media_hold(queue.data, delivery):
+            continue
         source = queue.data/handoff
         folder = source.parent
         if not folder.is_dir():
@@ -276,7 +279,7 @@ def advance(wb, queue):
 
 def _advance_delivery(wb, queue, delivery, source):
     from .videoreview import verify_movie, media_verdict, MediaCallError, MediaSubmissionUnknown
-    from .bundledfinecut import FeedbackMismatch, MusicMixError, is_music_mix_failure
+    from .bundledfinecut import FeedbackMismatch, FinecutRevisionPending, MusicMixError, is_music_mix_failure
     from . import finecutmedia as media
     folder = source.parent
     media.finish_publication(folder)
@@ -326,6 +329,10 @@ def _advance_delivery(wb, queue, delivery, source):
                 script, dialogue = script_material(queue.data/project[1]) if project else ({}, set())
                 context=dict(script=script, clips=inputs["clips"], directorChanges=changes, dialogue=sorted(dialogue))
                 ids=[c["segment"] for c in inputs["clips"]]
+                feedback_path = folder / '专家续修.json'
+                pending = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
+                if pending.get('revision') == revision:
+                    context.update(pending['feedback'])
                 for attempt in range(2):
                     answer=media_verdict(queue.data,delivery,"create","finecut_plan",folder/"剪辑表",
                         "为本集拟剪辑表。以逐段采用区间为基础，只给必要的段内剪点和速度，沿用原剪点时 edits 为空。"
@@ -335,6 +342,8 @@ def _advance_delivery(wb, queue, delivery, source):
                         check_dialogue_changes([dict(edits=edits)],dialogue)
                         candidate = folder/"rendering.mp4"
                         stamp = sha256_bytes(canonical([revision, edits, sorted(dialogue)]))
+                        from .expertrules import media_item
+                        media_item(queue.data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')
                         receipt = folder/"encoded.json"
                         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
                         if not (candidate.is_file() and encoded.get("plan")==stamp and
@@ -350,17 +359,18 @@ def _advance_delivery(wb, queue, delivery, source):
                                 context,
                                 editingPlan=answer,
                                 protectedDialogue=sorted(dialogue),
-                                reviewRound=attempt + 1,
-                                maxRounds=2,
                             ),
-                            final_round=(attempt == 1 and not changes),
                         )
                         break
                     except (FeedbackMismatch, ValueError) as exc:
-                        if attempt:
+                        feedback = {"上版具体修改意见": str(exc), "上版剪辑表": answer}
+                        if isinstance(exc, FeedbackMismatch):
+                            write_atomic(feedback_path, canonical(dict(revision=revision, feedback=feedback)))
+                            if attempt:
+                                raise FinecutRevisionPending(str(exc)) from exc
+                        elif attempt:
                             raise
-                        context["上版具体修改意见"]=str(exc)
-                        context["上版剪辑表"]=answer
+                        context.update(feedback)
             queue.check_dispatch(delivery)
             review = {"finalReview":finding} if isinstance(finding,dict) else {"feedbackReview":finding} if finding else {}
             work = folder/media.WORK
@@ -373,6 +383,8 @@ def _advance_delivery(wb, queue, delivery, source):
             else:
                 (folder/"rendering.mp4").replace(folder/"final.mp4")
                 record("已出片", published=revision, **review)
+    except FinecutRevisionPending as exc:
+        record("按专家意见继续返修", published=last, action=str(exc))
     except PollInterrupted:
         if queue.is_ended(delivery):
             record("已结束", published=last, action="已结束制作")

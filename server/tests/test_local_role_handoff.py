@@ -33,7 +33,8 @@ def test_expert_runs_from_story_to_registered_film_without_opening_pages(tmp_pat
     assert any(r.model == "writer" and r.purpose=="create" for r in env.codex.calls)
     verdicts = [r for r in env.codex.calls if "退回写稿人" in r.prompt]
     assert verdicts and all(r.model == "director" for r in verdicts)
-    assert any(r.model=="director" and "独立评审。reply 按每个 versionId" in r.prompt for r in env.codex.calls)
+    from workbench.expertrules import SECTION
+    assert any(r.model=="director" and r.purpose=="expert_rule" and SECTION in r.prompt for r in env.codex.calls)
     before=len(env.codex.calls)
     first=wb.delivery_checklist(eid)
     assert first == wb.delivery_checklist(eid) and not first["problems"]

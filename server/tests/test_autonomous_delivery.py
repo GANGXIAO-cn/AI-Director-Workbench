@@ -287,7 +287,18 @@ def test_repair_source_before_grid_with_generate_only_and_resume(tmp_path,monkey
     with env.db() as db:
         wb._continuous_cursor(cid,base=adopted(db,eid),userStamp=wb._continuous_user_stamp(db,eid,[]),pendingUserChange=False)
     original_judgment=wb._continuous_bounded_json
-    monkeypatch.setattr(wb,'_continuous_bounded_json',lambda *args,**kwargs:(kwargs['fallback'](),'local') if kwargs.get('fallback') else original_judgment(*args,**kwargs))
+    def exact_or_expert(*args,**kwargs):
+        if kwargs.get('fallback'):
+            fallback=kwargs['fallback']()
+            if not args[5](fallback):
+                return fallback,'local'
+            # The isolated expert explicitly chooses no extra artwork for unmatched segments.
+            from workbench.worksheetrefs import fallback_shots
+            answer=dict(segments={seg['segment']:fallback_shots(seg['candidates'],seg['shots']) for seg in args[4]['segments']})
+            assert not args[5](answer)
+            return answer,'expert'
+        return original_judgment(*args,**kwargs)
+    monkeypatch.setattr(wb,'_continuous_bounded_json',exact_or_expert)
     assert wb._image_need_round(cid,wb._need(eid,'prop_umbrella')) is None
     source=wb._need(eid,'prop_umbrella')['adopted_version_id']
     grids=wb._grid_artwork(cid,eid,plan_id)

@@ -19,9 +19,8 @@ class ContinuousSupplements:
             allowed=('existing',) if result['conflict'] else ('both',)
             if result.get('keep') not in allowed:return ['keep 与 conflict 不匹配']
             return []
-        fallback=lambda:dict(conflict=True,keep='existing',reason='未取得有效变更依据，沿用已登记的事实')
         obj_id=str(existing.get('id') or existing.get('subject') or 'supplement')+':'+str(new.get('subject') or '')
-        decision,_=self._continuous_bounded_json(cid,'制作补充冲突判断',obj_id,instruction,context,validate,stage=stage,fallback=fallback)
+        decision,_=self._continuous_bounded_json(cid,'制作补充冲突判断',obj_id,instruction,context,validate,stage=stage)
         return decision
 
     def _continuous_prepare_supplements(self,cid,stage,vid):

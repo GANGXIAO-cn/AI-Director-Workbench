@@ -1022,54 +1022,21 @@ class ProjectOpsMixin(HistoryMixin):
         p = self.project_view(project_id)
         out = []
         with connect(self.db_path) as db:
+            from .completion import episode_progress, episode_status_badge
             for ep in p["episodes"]:
                 prog = episode_progress(self, db, ep["id"])
                 adopted = prog["adopted"]
-                drafts = {r["stage"]: r["n"] for r in db.execute(
-                    "SELECT a.stage, count(v.id) AS n FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? "
-                    "GROUP BY a.stage", (ep["id"],))}
-                reviewed = db.execute("SELECT count(*) FROM review r JOIN version v ON v.id=r.version_id JOIN artifact a ON "
-                                      "a.id=v.artifact_id WHERE a.episode_id=? AND a.stage='story'", (ep["id"],)).fetchone()[0]
                 deliveries = [dict(r) for r in db.execute("SELECT id, scope, state, created_at FROM delivery WHERE episode_id=? "
                                                           "ORDER BY created_at", (ep["id"],))]
                 closure = db.execute("SELECT id, state FROM closure WHERE episode_id=?", (ep["id"],)).fetchone()
                 plan = self._adopted_content(db, ep["id"], "plan")
                 lay = timeline.layout(plan) if plan else None
-                full = [d for d in deliveries if d["scope"] == "full"]
                 current_delivered = bool(prog["currentDeliveries"])
-                _, film_ready, film_finished = prog["film"]
                 run_state = prog["runState"]
-                if (full or deliveries) and (full or deliveries)[-1]["state"] == "needs_recheck":
-                    label, tone = "交付待复核", "amber"
-                elif prog["allCompleted"]:
-                    label = "已成片" + (" · 待收尾" if closure and closure["state"] in ("open", "staged") else "")
-                    tone = "blue" if closure and closure["state"] in ("open", "staged") else "green"
-                elif current_delivered:
-                    if film_ready:
-                        label = "已暂停 · 精剪中" if run_state == "paused" else "精剪中"
-                        tone = "amber" if run_state == "paused" else "blue"
-                    elif prog["videoStarted"]:
-                        label = "已暂停 · 视频制作中" if run_state == "paused" else "视频制作中"
-                        tone = "amber" if run_state == "paused" else "blue"
-                    else:
-                        label = "图文已交付 · 待收尾" if closure and closure["state"] in ("open", "staged") else "图文已交付 · 待生成视频"
-                        tone = "blue" if closure and closure["state"] in ("open", "staged") else "green"
-                elif run_state == "paused" and ep.get("kickoff_id"):
-                    label, tone = "已暂停", "amber"
-                elif run_state in ("waiting_external", "blocked") and ep.get("kickoff_id"):
-                    label, tone = ("等候外部服务" if run_state == "waiting_external" else "制作受阻"), "amber"
-                elif any(adopted.get(s) for s in ("characters", "treatment", "script", "asset_design", "plan", "prompts", "publish")):
-                    label, tone = "制作中", "green"
-                elif adopted.get("story"):
-                    label, tone = "故事已成稿", "green"
-                elif reviewed:
-                    label, tone = "故事稿待审", "amber"
-                elif drafts.get("story"):
-                    label, tone = "开发中", "blue"
-                elif ep.get("kickoff_id"):
-                    label, tone = "已开工", "blue"
-                else:
-                    label, tone = "待开工", ""
+                label, tone = episode_status_badge(
+                    db, ep["id"], ep.get("kickoff_id"), prog,
+                    deliveries=deliveries, closure=dict(closure) if closure else None,
+                )
                 # 实测 124：集卡封面取本集已采用的主场景图（其次其他已采用素材，固定角色原图除外），没有图时前端显示一句话故事。
                 cover = db.execute("""SELECT v.sha256 FROM asset_need n JOIN asset_version v ON v.id=n.adopted_version_id
                     WHERE n.episode_id=? AND n.removed=0 AND v.grid=0

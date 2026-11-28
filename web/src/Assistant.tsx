@@ -16,7 +16,7 @@ import { useEffect, useLayoutEffect, useImperativeHandle, useRef, useState } fro
 import type { Ref } from "react";
 import { addDirectorFiles, clipboardFiles, DirectorFiles, useDirectorCommand } from "./DirectorFiles";
 import { cmd, q } from "./api";
-import { ErrorLine, PRODUCTION_STEPS, PROVIDER_LABEL, STAGES, Tag, executorStatusText, rno, useAction, usePoll, useQuery } from "./ui";
+import { ChatTime, ErrorLine, PRODUCTION_STEPS, PROVIDER_LABEL, STAGES, Tag, executorStatusText, rno, useAction, usePoll, useQuery } from "./ui";
 
 export type Selection = { label: string; data: Record<string, any> } | null;
 
@@ -106,6 +106,11 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
   }, [focusV?.id, art?.adopted_version_id]);
   const send = () => act.run(async () => {
     if (!text.trim()) { if (files.length) throw new Error("请写明希望助手怎样使用附件"); return; }
+    const paused=continuous.data?.run;
+    if(!files.length && paused?.cursor?.expertRuleHold && (await cmd("expert_release_instruction",{episode_id:view.episode.id,expected_hold:paused.cursor.expertRuleHold,text})).release){
+      await cmd("resume_continuous",{continuous_id:paused.id,expected_hold:paused.cursor.expertRuleHold,release_text:text});
+      setText("");await continuous.reload();await reload();return;
+    }
     if(["delivery","package"].includes(stage)) {
       await submit("fix_after_delivery",{episode_id:view.episode.id,text},files);setText("");setFiles([]);await continuous.reload();await reload();return;
     }
@@ -392,8 +397,8 @@ function Message({ view, scenes, m, task, reload, art, closeHistory, revise }: {
   const payload = m.payload ? JSON.parse(m.payload) : null;
   const run = m.run_id && task?.runs?.find((r:any)=>r.id===m.run_id);
   const author = {provider:run?.provider || payload?.provider,model:run?.reported_model,requestedModel:run?.requested_model,
-    effort:run?.reported_effort || run?.requested_effort};
-  if (m.role === "user") return <div className="msg user">{m.text}{payload?.attachments?.map((f:any,i:number)=><div className="tiny" key={i}>附件 · {f.name}</div>)}{m.selection && <div className="muted tiny">选区 {JSON.parse(m.selection).anchor || JSON.parse(m.selection).text || "已选内容"}</div>}{m.kind==="text" && FILM_STAGES.some(([stage])=>stage===art.stage) && <RecordMessageDecision message={m} eid={task.episode_id} reload={reload}/>}</div>;
+    effort:run?.reported_effort || run?.requested_effort,at:m.created_at};
+  if (m.role === "user") return <div className="msg user"><div>{m.text}</div>{payload?.attachments?.map((f:any,i:number)=><div className="tiny" key={i}>附件 · {f.name}</div>)}{m.selection && <div className="muted tiny">选区 {JSON.parse(m.selection).anchor || JSON.parse(m.selection).text || "已选内容"}</div>}<div className="spread msg-user-foot">{m.kind==="text" && FILM_STAGES.some(([stage])=>stage===art.stage) ? <RecordMessageDecision message={m} eid={task.episode_id} reload={reload}/> : <span/>}<ChatTime at={m.created_at}/></div></div>;
   const needsAnswer=m.kind==="clarify" && !closeHistory && task.state==="clarifying" && (task.latestClarifyId ?? task.messages.filter((x:any)=>x.kind==="clarify").at(-1)?.id)===m.id;
   if (m.kind === "clarify") return (
     <div className="mcard" data-chat-kind={needsAnswer?"choice":"status"}>
@@ -422,7 +427,7 @@ function Message({ view, scenes, m, task, reload, art, closeHistory, revise }: {
     if(review && art?.stage==="story"){
       const v=art.versions.find((v:any)=>v.reviews.some((r:any)=>r.id===review.id));
       const pending=review.issues.filter((i:any)=>!i.waiver_reason);
-      return <section className="mcard" data-chat-kind={pending.length && !closeHistory?"action":"status"}><b>独立审查 · {rno(v.display_no)} · 第 {review.pass_no} 遍</b><p>{review.original_decision==="pass"?"通过":review.original_decision==="uncertain"?"待确认":"退回"} · {review.issues.length} 条意见</p>
+      return <section className="mcard" data-chat-kind={pending.length && !closeHistory?"action":"status"}><div className="spread"><b>独立审查 · {rno(v.display_no)} · 第 {review.pass_no} 遍</b><ChatTime at={m.created_at}/></div><p>{review.original_decision==="pass"?"通过":review.original_decision==="uncertain"?"待确认":"退回"} · {review.issues.length} 条意见</p>
         {revise && !closeHistory && pending.length>1 && <button className="btn review-revise-all" onClick={()=>revise(v,pending)}>修订全部待处理意见（{pending.length}）</button>}
         {review.issues.map((i:any)=><ChatReviewIssue key={i.id} issue={i} version={v}>
           {i.waiver_reason ? <p className="ok">已放行（仅本版）：{i.waiver_reason}</p> : !closeHistory && <>
@@ -433,7 +438,7 @@ function Message({ view, scenes, m, task, reload, art, closeHistory, revise }: {
             {!i.blocking && <div className="row wrap"><input aria-label="放行备注（选填）" placeholder="备注（选填）" value={reasons[i.id]??""} onChange={e=>setReasons({...reasons,[i.id]:e.target.value})}/><button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{await cmd("waive",{issue_id:i.id,version_id:v.id,reason:reasons[i.id]??""});await reload();})}>按本版放行</button></div>}</>}
         </ChatReviewIssue>)}<details><summary>冷读与对照依据</summary>{review.observations.map((o:any,index:number)=><p key={index}>{o.evidence}</p>)}</details><ErrorLine error={act.error}/></section>;
     }
-    return <div className="mcard small">{review ? <>独立审查 · 另开会话 <Tag tone={review.original_decision === "pass" ? "green" : "red"}>{review.original_decision === "pass" ? "通过" : review.original_decision === "uncertain" ? "待确认" : "退回"}</Tag> · {review.issues.length} 条意见</> : m.text}</div>;
+    return <div className="mcard small"><div className="spread"><span>{review ? <>独立审查 · 另开会话 <Tag tone={review.original_decision === "pass" ? "green" : "red"}>{review.original_decision === "pass" ? "通过" : review.original_decision === "uncertain" ? "待确认" : "退回"}</Tag> · {review.issues.length} 条意见</> : m.text}</span><ChatTime at={m.created_at}/></div></div>;
   }
   if (payload?.internalJudgment) {
     let summary = "已收到判断回复，正在核对与接续";

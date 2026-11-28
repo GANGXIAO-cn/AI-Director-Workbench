@@ -265,7 +265,16 @@ class ContinuousImages(ProgressExpert):
 
     def _image_library_candidates(self,cid,need):
         eid=need['episode_id'];key=need['need_key'];state=self._image_state(cid,key)
-        if state.get('libraryChecked'):return
+        if state.get('libraryChecked'):
+            if state.get('libraryVerified') or state.get('fixPrepared') or state.get('libraryEntries'):
+                return
+            with connect(self.db_path) as db:
+                last = db.execute("SELECT json_extract(detail,'$.error') FROM ai_decision WHERE continuous_id=? "
+                                  "AND ref=? AND kind='expert_judgment' AND json_extract(detail,'$.purpose')='library_pick' "
+                                  "ORDER BY rowid DESC LIMIT 1",(cid,key)).fetchone()
+            if not last or not last[0]:
+                return
+            self._image_state(cid,key,libraryChecked=False)
         with connect(self.db_path) as db:pid=self._episode_in(db,eid)['project_id']
         category=CATEGORIES.get(need['kind'],need['kind'])
         candidates=[r for r in self.library(pid) if r['status'] in ('approved','limited') and r['category']==category and (category!='identity' or need['role_id'] in r.get('roles',[]))]
@@ -277,7 +286,7 @@ class ContinuousImages(ProgressExpert):
             for item in candidates:
                 copied=self._copy_library_image(db,item['id'],eid)['versionId']
                 db.execute('INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)',(need['id'],copied));mapping[copied]=item['id']
-        self._image_state(cid,key,libraryChecked=True,libraryEntries=mapping)
+        self._image_state(cid,key,libraryChecked=True,libraryVerified=True,libraryEntries=mapping)
 
     def _reviewed_image_prompt(self,cid,eid,key,source,feedback,method):
         """Ask the writer to implement the existing image repair decision."""
@@ -564,6 +573,8 @@ class ContinuousImages(ProgressExpert):
                 raise MaterialWait('出图未取得文件，可重试',kind='transient',role='image')
             vid=available[-1]
             entry=state.get('libraryEntries',{}).get(vid)
+            if not entry:
+                self._expert_rule_result(cid, 'assets', key, vid, '07 素材图 ' + need['title'])
             revision=need['revision']
             if entry:self.set_asset_need(eid,key,revision,'reuse',f'{cid}:ready-library:{key}:{vid}:{revision}',entry_id=entry,reason='按条目用途复用已选库图')
             else:self.adopt_asset_needs(eid,{key:dict(versionId=vid,revision=revision)},f'{cid}:ready:{key}:{vid}:{revision}',continuous_id=cid)
@@ -719,6 +730,7 @@ class ContinuousImages(ProgressExpert):
                         item=batch['spec']['items'][r['sourceOrdinal']-1];sid=item['segments'][0]
                         if keys.get(sid)!=item['basis'] or receipts.get(item['basis'])!=bid:continue
                         if r['state']=='succeeded':
+                            self._expert_rule_result(cid, 'plan', 'grid:'+sid, r['asset_version_id'], '08 九宫格 '+sid)
                             owned[sid]=dict(roleInputs={role:source for role,source in owned.get(sid,{}).get('roleInputs',{}).items() if source in item['inputs']},versionId=r['asset_version_id'],basis=item['basis'],inputs=item['inputs'],prompt=item['prompt'],title='本段九宫格：'+'；'.join(str(s.get('action','')) for s in plan['shots'] if s['segment']==sid)[:120])
                         elif r['state'] in ('failed','confirmed_not_executed'):
                             replacement = self._replacement_image_batch(cid,eid,batch,r)
@@ -1109,6 +1121,8 @@ class ContinuousImages(ProgressExpert):
                 return key,error
         else:
             return key,'；'.join(errors) or '通道没有可用的修图方式'
+        self._expert_rule_result(cid, 'plan' if grid else 'assets', 'grid:'+sid if grid else key, fixed,
+                                 '08 九宫格 '+sid if grid else '07 素材图 '+key)
         if not grid:
             self._continuous_checkpoint(cid)
             need=self._need(eid,key)
@@ -1417,8 +1431,10 @@ class ContinuousImages(ProgressExpert):
             instruction='核对独审意见是否与清单中的某一图片问题为同一个问题。仅同一问题可以放行。用户已接受返回 acceptedIssue，AI 暂用返回 provisionalIssue，不得混淆。reply JSON {"acceptedIssue":null或{"assetVersionId":"图片版本","issueKey":"问题键"},"provisionalIssue":null或同样对象,"reason":"依据"}。\n'+dumps(dict(issue=issue,accepted=accepted,provisional=provisional,usage=usage,promptText=entry.get('txt','')))
             instruction+=' 如仅重复 usage 中已核对通过的同一限定用途问题，且正文已落实限制，可返回 usageIssue={assetVersionId,assessmentId,observationId,sourceIssue,quote}，前四项原样引用清单，quote 必须是正文落实限制的准确原句。新矛盾、超出用途或未落实限制不得返回 usageIssue；无对应则全部 null。'
             try:answer=json.loads(self._continuous_discuss(cid,'prompts',instruction,base=version_id))
-            except (ValueError,TypeError):continue
-            if not isinstance(answer,dict):continue
+            except (ValueError,TypeError):
+                answer = None
+            if not isinstance(answer,dict) or not any(k in answer for k in ('acceptedIssue','provisionalIssue','usageIssue')):
+                self._continuous_problem(cid,'已知图片问题核对回复无效，保留原问题重新核对',allow_content_repair=False)
             use=answer.get('usageIssue')
             if isinstance(use,dict):
                 try:

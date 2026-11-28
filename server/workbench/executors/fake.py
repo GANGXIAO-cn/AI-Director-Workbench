@@ -80,6 +80,9 @@ class FakeExecutor(Executor):
 
     def start(self, req: ExecRequest) -> ExecOutcome:
         self.calls.append(req)
+        if req.purpose == 'expert_rule':
+            verdict = getattr(self, 'rule_verdict', None)
+            return ExecOutcome(ok=True, structured=verdict(req) if verdict else dict(action='continue',reason='隔离用例专家放行'))
         if req.purpose == "stress_cold_read" and not getattr(self, "cold_read_script", None):
             result = directed(req, self.name)
             return ExecOutcome(ok=True, structured=result, session_id=f"fake-session-{len(self.calls)}",
@@ -187,6 +190,14 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     p = req.prompt
     sec = sections(p)
     request = sec.get("request", "")
+    if '按定稿分镜选本段实际需要的参考图' in sec.get('judgment_instruction',''):
+        material = _json.loads(sec['judgment_materials'])
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(
+            dict(segments={s['segment']:[] for s in material['segments']})))
+    if '交付核验需要修改正文' in sec.get('judgment_instruction',''):
+        material = _json.loads(sec['judgment_materials'])
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(
+            dict(stage=material['responsibleStage'],instruction=material['finding']['problem'])))
     if '仅含 prompt 字符串' in sec.get('judgment_instruction',''):
         material=_json.loads(sec['judgment_materials'])
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(prompt=material['source']+'，主体清楚完整。')))

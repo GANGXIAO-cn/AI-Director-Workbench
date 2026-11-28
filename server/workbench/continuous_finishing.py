@@ -74,7 +74,9 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             reference_decisions,stale_references=referenceops.decisions(db,eid,plan)
             product_ids=dict(db.execute('SELECT code,version_id FROM episode_product WHERE episode_id=?',(eid,)))
         pending=cursor.get('pendingProductBindings') or {}
-        if pending.get('planId')!=plan_id:pending={}
+        if pending.get('planId')!=plan_id or any(r.get('basisHash')==pending.get('basis') and
+                r.get('decisionSource')=='local_fallback' for r in cursor.get('judgmentReceipts',{}).values()):
+            pending={}
         grid_ids={s['id'] for s in plan['segments'] if s['strategy']=='grid'}
         outdated=any(r.get('drawingReference') and (r['code'] not in drawing_allowed or r['segment'] not in grid_ids)
                      for r in placement_state['records'])
@@ -111,19 +113,10 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                 return ['此镜用途已由专家解除，请选择符合现有决定的落点']
             if not pinned<=actual:return ['保留分镜指定的商品镜头']
             return [] if len(actual)>=materials['minimum'] else ['须覆盖规定数量的商品落点']
-        def use_existing_shots():
-            picks=[]
-            for code,product in bycode.items():
-                for shot in shots:
-                    if product['name'] in dumps(shot) or any(r['code']==code and r['shot_id']==shot['id'] for r in placement_state['records']):
-                        picks.append((code,shot['id']))
-            pairs=list(dict.fromkeys(picks+[(code,shot['id']) for shot in shots for code in bycode]))
-            pairs=[(code,sid) for code,sid in pairs if referenceops.permitted(reference_decisions,product_ids.get(code),[sid])]
-            return dict(placements=[dict(code=code,shotId=sid,intent='此镜按独立商品图呈现'+bycode[code]['name']) for code,sid in pairs[:max(len(picks),materials['minimum'])]])
         if pending:
             answer,basis=pending['answer'],pending['basis']
         else:answer,basis=self._continuous_bounded_json(cid,'商品镜头安排',plan_id,
-            '若分镜已有商品镜头，沿用其位置；否则选自然落点。商品主图独立随段输入，空景无需显示商品。reply {"placements":[{"code":"目录编号","shotId":"已有镜号","intent":"摆放或使用安排"}]}。',materials,valid,fallback=use_existing_shots)
+            '若分镜已有商品镜头，沿用其位置；否则选自然落点。商品主图独立随段输入，空景无需显示商品。reply {"placements":[{"code":"目录编号","shotId":"已有镜号","intent":"摆放或使用安排"}]}。',materials,valid)
         byshot={s['id']:s for s in shots}
         segments={byshot[v['shotId']]['segment'] for v in answer['placements'] if v['code'] not in drawing_allowed}
         grid_ids={s['id'] for s in plan['segments'] if s['strategy']=='grid'}-segments
@@ -194,7 +187,7 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         if resegmented or preserved!=content:
             content=preserved
             with transaction(self.db_path) as db:
-                result=self._new_version(db,new['artifact_id'] if 'artifact_id' in new else self._continuous_art(eid,'prompts')['id'],new['id'],'manual',content,baseline_from=new['id'])
+                result=self._new_version(db,new['artifact_id'] if 'artifact_id' in new else self._continuous_art(eid,'prompts')['id'],new['id'],'manual',content,baseline_from=new['id'],same_edition=True)
             result=self._continuous_internal_version(cid,result)
         else:result=new['id']
         from . import promptbasis
