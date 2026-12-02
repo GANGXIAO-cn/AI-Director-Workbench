@@ -21,10 +21,15 @@ def issue_stage(value):
     if not isinstance(value, str):
         return None
     value = ''.join(value.split())
-    for stage in EARLY:
+    if not value:
+        return None
+    for stage in (*EARLY, "stress"):
         label = ''.join(workflow.LABELS[stage].split())
-        aliases = {'story': ('梗概', '故事梗概', '01梗概', '01故事梗概'),
-                   'world': ('世界观', '03世界观')}.get(stage, ())
+        aliases = {
+            'story': ('梗概', '故事梗概', '01梗概', '01故事梗概'),
+            'world': ('世界观', '03世界观'),
+            'stress': ('06', '故事审查', '06故事审查', '剧本审查', '06剧本审查', '审查'),
+        }.get(stage, ())
         if value in (stage, label, label[:2], label[2:], *aliases):
             return stage
     return None
@@ -46,17 +51,16 @@ class StressRepairMixin:
         blockers=[]
         report=adopted(db,eid).get("stress")
         if report:
-            basis=upstream_basis(db,eid)
             saved=db.execute("SELECT value FROM app_setting WHERE key=?",("stress-disposition:"+report,)).fetchone()
             grades=json.loads(saved[0]) if saved else {}
-            resolved={r["issue_id"] for r in db.execute("SELECT * FROM stress_resolution WHERE report_version_id=?",(report,))
-                      if r["disposition"]=="carry" or json.loads(r["basis"])==basis}
+            # The original issue is closed by its own verification. A later adoption
+            # never reopens it. A genuinely new finding belongs to the current stage.
+            resolved={r[0] for r in db.execute("SELECT issue_id FROM stress_resolution WHERE report_version_id=? AND disposition IN ('carry','verified','expert_accepted')",(report,))}
             for issue in issues_of(db,report):
                 key=issue.get("id")
                 if (issue.get("severity") or grades.get(key,{}).get("severity"))!="normal" and key not in resolved:
                     blockers.append(dict(type="issue",id=key,stage="stress",text=f"{key}：{issue.get('problem','审查问题待处理')}"))
-        return blockers+[dict(type="impact",id=r["id"],stage=r["stage"],text=f"{workflow.LABELS[r['stage']]}：{r['reason']}")
-                         for r in pending_changes(db,eid)]
+        return blockers
 
     def _require_stress_clearance(self,db,eid):
         blockers=self._stress_blockers(db,eid)
@@ -122,6 +126,16 @@ class StressRepairMixin:
             def apply():
                 versions=adopted(db,episode_id)
                 selected=[]
+                if mode=='early' and versions.get('script'):
+                    raise Rejected('已进入剧本制作，不能重新派发分场体检', system=True)
+                if mode in ('report','verify') and db.execute(
+                    "SELECT 1 FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? "
+                    "AND a.stage IN ('asset_design','acting','plan','prompts','publish') LIMIT 1",(episode_id,)).fetchone():
+                    raise Rejected('已进入后续制作，请在当前阶段处理该问题', system=True)
+                if mode in ('report','verify') and isinstance(choices,dict):
+                    settled={r[0] for r in db.execute("SELECT issue_id FROM stress_resolution WHERE report_version_id=? AND disposition IN ('carry','verified','expert_accepted')",(report_version_id,))}
+                    if settled.intersection(choices):
+                        raise Rejected('点名问题已结算，不能重新派发', system=True)
                 if mode=="report":
                     if not report_version_id or versions.get("stress")!=report_version_id:
                         raise Conflict("请先采用当前报告，再选择返修问题")
@@ -133,66 +147,38 @@ class StressRepairMixin:
                         options=[o for o in report["options"] if o["issueId"]==key]
                         if not issue or not (type(index) is int and 0<=index<len(options) or isinstance(index,dict) and isinstance(index.get("proposal"),str) and index["proposal"].strip()):
                             raise Rejected(f"{key} 的问题或方案不存在")
-                        stage=issue_stage(issue.get("stage"))
-                        if stage is None:
-                            raise Rejected(f"{key} 的返修阶段无法识别：{issue.get('stage')}")
-                        if stage not in versions:
-                            raise Rejected(f"{key} 的目标阶段没有可返修的采用稿")
-                        additional = index.get('alsoStages', []) if isinstance(index,dict) else []
-                        if not isinstance(additional,list) or any(issue_stage(s) not in versions for s in additional):
-                            raise Rejected(f"{key} 的同步阶段缺少采用稿")
+                        source_stage = issue_stage(issue.get("stage"))
+                        raw_stage = issue.get("stage") if isinstance(issue.get("stage"), str) else ""
                         option = options[index] if type(index) is int else dict(issueId=key,proposal=index["proposal"],
                             changesCore=False,repairScope=index.get("repairScope","连续制作本轮返修"))
-                        item = dict(id=key,stage=stage,issue=issue,option=option)
-                        if additional:
-                            item['alsoStages'] = list(dict.fromkeys(issue_stage(s) for s in additional))
-                        selected.append(item)
+                        selected.append(dict(id=key,stage="script",sourceStage=source_stage or raw_stage.strip() or "script",issue=issue,option=option))
                     prior=[json.loads(r[0]) for r in db.execute("SELECT steps FROM repair_plan WHERE episode_id=? AND report_version_id=?",(episode_id,report_version_id))]
                     for key in choices:
                         rounds=sum(any(x.get("status")=="仍存在" and x["id"]==key for step in steps
                                        for x in step.get("findings",[])) for steps in prior)
                         if rounds>=max_rounds and not confirm_new_round:
                             raise Rejected(f"{key} 连续三轮仍存在。请核对各轮差异，再由导演明确决定是否继续。")
-                    first=min(EARLY.index(s) for i in selected for s in [i["stage"], *i.get("alsoStages",[])])
-                    steps=[dict(stage=s,action="revise" if n==first else "check") for n,s in enumerate(EARLY) if n>=first and s in versions]
-                    steps.append(dict(stage="stress",action="verify"))
+                    if not versions.get('script'):
+                        raise Rejected("请先采用本次审查的剧本")
+                    steps=[dict(stage="script",action="revise"),dict(stage="stress",action="verify")]
                 elif mode=="verify":
                     if not report_version_id or versions.get("stress")!=report_version_id:
                         raise Conflict("当前采用的审查报告已变化")
-                    selected=[dict(id=i['id'],stage=issue_stage(i.get('stage')),issue=i) for i in issues_of(db,report_version_id) if i['id'] in (choices or {})]
+                    selected=[dict(id=i['id'],stage="script",sourceStage=issue_stage(i.get('stage')) or (i.get('stage') if isinstance(i.get('stage'),str) else '') or "script",issue=i) for i in issues_of(db,report_version_id) if i['id'] in (choices or {})]
                     if not selected or len(selected)!=len(choices):
                         raise Rejected("请选择原报告中的问题")
                     steps=[dict(stage="stress",action="verify")]
                 elif mode=="upstream":
-                    impacted={r["stage"] for r in pending_changes(db,episode_id)}
-                    if choices:
-                        if versions.get("stress") != report_version_id or not report_version_id:
-                            raise Conflict("当前采用的审查报告已变化")
-                        report=json.loads(row(db,"SELECT content FROM version WHERE id=?",report_version_id)["content"])
-                        for issue in report["issues"]:
-                            if issue["id"] in choices:
-                                stage=issue_stage(issue["stage"])
-                                selected.append(dict(id=issue["id"],stage=stage,issue=issue,
-                                                     options=[o for o in report["options"] if o["issueId"]==issue["id"]]))
-                                impacted.add(stage)
-                                also=choices[issue['id']]
-                                if isinstance(also,list):
-                                    if any(s not in EARLY or s not in versions for s in also):
-                                        raise Rejected("同步阶段缺少采用稿")
-                                    selected[-1]['alsoStages']=also
-                                    impacted.update(also)
-                        if len(selected)!=len(choices) or any(i["stage"] not in versions for i in selected):
-                            raise Rejected("待核对问题缺少有效阶段或采用稿")
-                    steps=[dict(stage=s,action="check",**({"scopeIssues":True} if selected else {}))
-                           for s in EARLY if s in impacted and s in versions]
-                    if not steps:
-                        raise Rejected("没有待核对的上游变更")
+                    raise Rejected("已采用的上游只作标准，请在当前阶段处理具体问题", system=True)
                 elif mode=="early":
                     if not versions.get("treatment"):
-                        raise Rejected("04 分场采用后可做结构体检")
+                        raise Rejected("04 分场采用后可做结构体检", system=True)
+                    prior=db.execute("SELECT id,state FROM repair_plan WHERE episode_id=? AND report_version_id IS NULL "
+                                     "AND json_extract(steps,'$[0].action')='early' AND state IN ('open','done') ORDER BY rowid DESC LIMIT 1",(episode_id,)).fetchone()
+                    if prior:return self._advance_repair(db,prior['id']) if prior['state']=='open' else dict(planId=prior['id'],runId=None)
                     steps=[dict(stage="stress",action="early")]
                 else:
-                    raise Rejected("返修类型无效")
+                    raise Rejected("返修类型无效", system=True)
                 if db.execute("SELECT 1 FROM repair_plan WHERE episode_id=? AND state='open'",(episode_id,)).fetchone():
                     raise Conflict("本集已有进行中的返修或核对，请从进度条继续")
                 for step in steps:
@@ -206,9 +192,47 @@ class StressRepairMixin:
         with transaction(self.db_path) as db:
             return self._command(db,command_id,"advance_repair_plan",plan_id,lambda:self._advance_repair(db,plan_id))
 
+    def _migrate_repair(self,db,pid):
+        plan=row(db,"SELECT * FROM repair_plan WHERE id=?",pid)
+        steps=json.loads(plan['steps'])
+        if plan['state']!='open':
+            return
+        later=db.execute("SELECT 1 FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? "
+                         "AND a.stage IN ('asset_design','acting','plan','prompts','publish') LIMIT 1",(plan['episode_id'],)).fetchone()
+        if later:
+            db.execute("UPDATE repair_plan SET state='superseded' WHERE id=?",(pid,))
+            db.execute("UPDATE run SET status='stopped',reason='本集已进入后续制作，旧单停止派发' "
+                       "WHERE status='queued' AND id IN (SELECT run_id FROM repair_run WHERE plan_id=?)",(pid,))
+            return
+        if not any(s['action']=='check' or s['stage'] in EARLY[:-1] for s in steps):
+            return
+        issues=json.loads(plan['issues'])
+        for step in steps:
+            if step.get('runId'):
+                db.execute("UPDATE run SET status='stopped',reason='旧返修单已改为当前审查项局部处理' WHERE id=? AND status='queued'",(step['runId'],))
+        if not plan['report_version_id'] or not issues or any('issue' not in i for i in issues):
+            db.execute("UPDATE repair_plan SET state='superseded' WHERE id=?",(pid,))
+            return
+        new=[]
+        script_step=next((s for s in steps if s['stage']=='script' and s['action']=='revise'),None)
+        if script_step and script_step['state'] in ('adopt','done'):
+            new.append(dict(script_step))
+        else:
+            new.append(dict(stage='script',action='revise',state='pending',versionId=None,note=''))
+        verified=next((s for s in steps if s['stage']=='stress' and s['action']=='verify' and s['state']=='done'),None)
+        if verified:
+            db.execute("UPDATE repair_plan SET state=? WHERE id=?",('unresolved' if any(
+                f['status']=='仍存在' for f in verified.get('findings',[])) else 'done',pid))
+            return
+        new.append(dict(stage='stress',action='verify',state='pending',versionId=None,note=''))
+        new[0]['previousSteps']=steps
+        db.execute("UPDATE repair_plan SET steps=? WHERE id=?",(dumps(new),pid))
+
     def _advance_repair(self,db,pid):
         from .methodpack import method_entries
+        self._migrate_repair(db,pid)
         plan=row(db,"SELECT * FROM repair_plan WHERE id=?",pid)
+        if plan["state"]=="superseded":return dict(planId=pid,runId=None)
         if plan["state"]!="open":
             raise Conflict("本单已结束")
         steps=json.loads(plan["steps"])
@@ -223,7 +247,7 @@ class StressRepairMixin:
         versions=adopted(db,eid)
         if plan["report_version_id"] and versions.get("stress")!=plan["report_version_id"]:
             raise Conflict("报告采用版已变化")
-        scope=EARLY[:4] if action=="early" else EARLY if action=="verify" else EARLY[:EARLY.index(stage)+1]
+        scope=EARLY[:4] if action=="early" else EARLY if action in ("verify","locate") else EARLY[:EARLY.index(stage)+1]
         basis=upstream_basis(db,eid,scope)
         base=versions.get(stage) if action in ("check","revise") else None
         ep=self._episode_in(db,eid)
@@ -233,32 +257,66 @@ class StressRepairMixin:
             executor = {**executor, "create": executor["review"], "creationRole": "review"}
         issues=json.loads(plan["issues"])
         impacts=[r for r in pending_changes(db,eid) if r["stage"]==stage]
-        if action=="revise" or step.get("scopeIssues"):
+        if step.get("scopeIssues"):
             issues=[i for i in issues if i["stage"]==stage or stage in i.get("alsoStages",[])]
         keys=[i["id"] for i in issues] or [r["id"] for r in impacts]
+        if stage in EARLY[:-1] or action == 'check':
+            raise Rejected("旧返修单不能重开已完成步骤", system=True)
+        script = self._adopted_content(db,eid,'script') or {}
+        scenes = {str(scene['id']):scene for scene in script.get('scenes', [])}
+        scene_ids = set()
+        if action in ('revise','verify'):
+            for item in issues:
+                locations = step.get('locations',{}).get(item['id']) or item.get('locations') or item['issue'].get('sceneIds') or []
+                matches = {str(i) for i in locations} & scenes.keys()
+                if not matches:
+                    scope_text = item.get('option',{}).get('repairScope','')
+                    matches = {i for i in scenes if i and i == scope_text.strip()}
+                if not matches and len(scenes)==1:
+                    matches=set(scenes)
+                if not matches:
+                    if not scenes:
+                        raise Rejected('当前在审剧本没有可定位的场次')
+                    steps.insert(steps.index(step),dict(stage='stress',action='locate',state='pending',note='',versionId=None))
+                    db.execute("UPDATE repair_plan SET steps=? WHERE id=?",(dumps(steps),pid))
+                    return self._advance_repair(db,pid)
+                scene_ids.update(matches)
         if action=="revise":
-            goal="按选定问题、原文依据和方案，基于当前采用稿返修，提交本阶段完整新稿。"
-        elif action=="check":
-            goal="逐项核对返修事项与上游采用稿。如须修改，提交本阶段完整新稿。无需修改时用 discussion，reply 填 JSON 数组，每项 id、note（核对内容）、quote（本阶段采用稿逐字引文）。"
+            goal="留在当前剧本审查项，用指定场次的动作解决原问题。只提交点名场次或对应拍摄段的局部修改，保留各项编号与其他内容。上游材料只作标准。"
+
+        elif action=="locate":
+            goal='仅在当前审查项定位有问题的场次。逐条提交 [{id,sceneIds:[实际场号]}]，不改稿。'
         elif action=="verify":
             goal="只复核本单的问题编号，逐条给出结论。用 discussion，reply 填 JSON 数组，每项 id、status（已解决或仍存在）、note（依据和本轮变化）。"
         else:
             goal="用故事审查方法做结构体检，只读 01–04。用 discussion，reply 填 JSON 对象，字段与 06 审查报告一致，scope 标明未含剧本。"
         extra=[dict(role="repair_scope",name="本轮核对事项",text=dumps(dict(issues=issues,impacts=impacts)))]
         meta=dict(planId=pid,action=action,keys=keys,basis=basis,stage=stage)
+        if action=='locate':
+            meta['sceneIds']=list(scenes)
+            executor={**executor,'create':executor['review'],'creationRole':'review'}
         header={"repairStep":meta}
         if action!="revise":
             header["stageDialogue"]=dict(request=goal,revision=row(db,"SELECT revision FROM artifact WHERE id=?",aid)["revision"],
                                          readOnly=action!="check",repair=meta)
         entries=None
-        if action in ("verify","early"):
+        if action=='locate':
+            entries=[dict(role='request',name='问题定位',text=goal),dict(role='scene_index',name='当前场次',
+                     text=dumps([dict(id=k,heading=v.get('heading'),action=str(v.get('action',''))[:160]) for k,v in scenes.items()]))]
+        if action=="early":
             pack,profile=self._episode_method(db,eid)
             entries=method_entries(pack,"stress",profile)
             entries.extend(dict(role="adopted_"+s,name=s+":"+vid,text=self._adopted_stage_text(db,eid,s)) for s,vid in basis.items())
             entries.append(dict(role="stage_contract",name="审查范围",text=workflow.CONTRACTS["stress"]+"\n"+goal))
+        if action in ('revise','verify'):
+            scoped = dict(scenes=[scenes[k] for k in scenes if k in scene_ids],
+                          shootingSegments=[v for v in script.get('shootingSegments',[]) if str(v.get('sceneId')) in scene_ids])
+            entries=[dict(role='request',name='本次剧本审查项',text=goal),
+                     dict(role='adopted_script',name='script:'+versions['script'],text=dumps(scoped))]
+            header['repairSceneIds']=sorted(scene_ids)
         tid,_=self._draft_thread(db,ep["project_id"],eid,aid,stage,goal,executor)
         rid=self._queue_run(db,tid,"revise" if base else "create",base,goal,entries=entries,
-                            extra_header=header,message_entries=extra,discussion_only=action in ("early","verify"))
+                            extra_header=header,message_entries=extra,discussion_only=action in ("early","verify","locate"))
         db.execute("INSERT INTO repair_run VALUES(?,?,?)",(rid,pid,dumps(basis)))
         step.update(state="running",basis=basis,impactIds=[r["id"] for r in impacts],runId=rid,note="")
         db.execute("UPDATE repair_plan SET steps=? WHERE id=?",(dumps(steps),pid))
@@ -279,6 +337,9 @@ class StressRepairMixin:
             return ["核对结果须按本单编号逐条给出"]
         if sorted(i["id"] for i in answer)!=sorted(meta["keys"]):
             return ["核对编号与本单不符"]
+        if meta['action']=='locate':
+            return [] if all(isinstance(i.get('sceneIds'),list) and i['sceneIds'] and all(
+                isinstance(k,str) and k in meta['sceneIds'] for k in i['sceneIds']) for i in answer) else ['须列出实际受影响的场号']
         def strings(value):
             if isinstance(value,str): yield value
             if isinstance(value,(list,dict)):
@@ -310,7 +371,7 @@ class StressRepairMixin:
         if not step or plan["state"]!="open":
             return []
         eid=plan["episode_id"]
-        current=upstream_basis(db,eid,EARLY[:4] if meta["action"]=="early" else EARLY if meta["action"]=="verify" else EARLY[:EARLY.index(meta["stage"])+1])
+        current=upstream_basis(db,eid,EARLY[:4] if meta["action"]=="early" else EARLY if meta["action"] in ("verify","locate") else EARLY[:EARLY.index(meta["stage"])+1])
         if meta["basis"]!=current or (plan["report_version_id"] and adopted(db,eid).get("stress")!=plan["report_version_id"]):
             step.update(state="pending",note="采用稿已变化，请以最新版本重新核对")
         elif kind=="draft":
@@ -318,7 +379,11 @@ class StressRepairMixin:
         else:
             answer=json.loads(result["reply"])
             step.update(state="done",note="已核对",result=answer)
-            if meta["action"]=="check":
+            if meta['action']=='locate':
+                locations={i['id']:i['sceneIds'] for i in answer}
+                for future in steps[steps.index(step)+1:]:
+                    future['locations']=locations
+            elif meta["action"]=="check":
                 db.executemany("UPDATE impact SET state='resolved' WHERE id=? AND state='pending'",[(i,) for i in step["impactIds"]])
             elif meta["action"]=="verify":
                 step["findings"]=answer

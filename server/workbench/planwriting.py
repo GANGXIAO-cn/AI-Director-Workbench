@@ -1,18 +1,84 @@
-"""Write 08 plan segments in scene-aligned batches with system-owned IDs, ordering and checkpoints."""
+"""Write 08 plan one shooting segment at a time with system-owned IDs, ordering and checkpoints."""
 import json
 import re
 
 from . import acting, contracts, decisions, formatrepair, prompts, shooting, shotrefs, timeline
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
-from .replyformat import bind_writing_reply, document_to_internal
+from .replyformat import bind_writing_reply, document_to_internal, scoped_changes
 from .stages import WRITABLE, normalize
 from .storage import canonical, sha256_bytes
 
-MAX_BATCH_SEGMENTS = 4
-SPLIT_CHUNK_SIZE = 3
 VALID_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 PROP_KEY_RE = re.compile(r"[a-z][a-z0-9_-]*")
+SHOT_TEXT_FIELDS = frozenset({
+    "action", "attention", "camera", "continuation", "continuity", "cut", "dialogue", "direction",
+    "gaze", "holdReason", "performance", "reaction", "sound", "text", "txtAnchor",
+})
+SHOT_EDIT_FIELDS = SHOT_TEXT_FIELDS | {"dialogueCues", "duration_ms", "propStates", "visibleRoles"}
+
+
+def shot_scope_errors(plan, segments, scope, *, anchors=()):
+    """Validate the expert's exact write targets against the candidate."""
+    shots = {row["id"]: row["segment"] for row in plan.get("shots", [])}
+    named = {anchor for anchor in anchors if isinstance(anchor, str) and anchor in shots}
+    if scope is None:
+        return ["请为点名修改的镜头填写 shotFields，并列出可改字段"] if named else []
+    if not isinstance(scope, dict) or not scope:
+        return ["shotFields 须为镜号到可改字段数组的对象"]
+    if any(sid not in shots or shots[sid] not in segments for sid in scope):
+        return ["shotFields 只能点名本轮拍摄段里的实际镜头"]
+    if any(not isinstance(fields, list) or not fields or any(
+        not isinstance(field, str) or field not in SHOT_EDIT_FIELDS for field in fields
+    ) for fields in scope.values()):
+        return ["shotFields 须列出每个镜头的可改内容字段"]
+    if named - scope.keys():
+        return ["请为每个点名修改的镜头列出可改字段"]
+    return []
+
+
+def ruling_scope_errors(plan, answer):
+    segments = answer.get("segments") or []
+    anchors = answer.get("anchors")
+    scope = answer.get("shotFields")
+    errors = shot_scope_errors(plan, segments, scope, anchors=anchors if isinstance(anchors, list) else ())
+    if errors:
+        return errors
+    shot_segments = {shot["segment"] for shot in plan["shots"] if shot["id"] in (scope or {})}
+    whole = answer.get("wholeSegments", [])
+    if (not isinstance(whole, list) or any(not isinstance(sid, str) for sid in whole)
+            or set(whole) & shot_segments or set(whole) | shot_segments != set(segments)):
+        return ["每个返修段须明确选择 shotFields 点名镜头和字段，或在确需整段重排时列入 wholeSegments"]
+    return []
+
+
+def patch_shot_fields(shot_rows, edited_rows, scope):
+    """Apply named properties in place, preserving neighbours and model-echoed fields."""
+    if not isinstance(edited_rows, list):
+        raise ValueError("须提交点名镜头的 shots 数组")
+    current = {shot["id"]: shot for shot in shot_rows}
+    patches = {}
+    for row in edited_rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise ValueError("镜头补丁须填写原镜号 id")
+        sid = row["id"]
+        if sid not in scope:
+            continue
+        if sid in patches:
+            raise ValueError("点名镜头重复：" + sid)
+        patch = {k: row[k] for k in scope[sid] if k in row and row[k] != current[sid].get(k)}
+        for field, value in patch.items():
+            expected = str if field in SHOT_TEXT_FIELDS else {
+                "duration_ms": int, "propStates": dict, "visibleRoles": list, "dialogueCues": list,
+            }[field]
+            if (not isinstance(value, expected) or (field in ("action", "camera") and not value.strip())
+                    or (field == "duration_ms" and value not in (1000, 2000, 3000))):
+                raise ValueError(f"{sid} 的 {field} 格式无效")
+        patches[sid] = patch
+    for sid in scope:
+        if not patches.get(sid):
+            raise ValueError("未收到点名镜头的实际修改：" + sid)
+    return [dict(shot, **patches[shot["id"]]) if shot["id"] in patches else shot for shot in shot_rows]
 
 
 def shooting_segments(script: dict | None) -> list[dict]:
@@ -30,52 +96,16 @@ def shooting_segments(script: dict | None) -> list[dict]:
         return []
     out = []
     for index, seg in enumerate(ordered, 1):
-        dur = seg.get("duration_ms")
+        dur = shooting.segment_duration_ms(seg)
         if type(dur) is not int or dur % timeline.SEGMENT_STEP_MS or not timeline.MIN_SEGMENT_MS <= dur <= timeline.MAX_SEGMENT_MS:
             return []
-        out.append(dict(seg, id=seg["id"].strip(), order=index))
+        out.append(dict(seg, id=seg["id"].strip(), order=index, duration_ms=dur))
     return out
 
 
-def group_batches(segments: list[dict], max_per_batch: int = MAX_BATCH_SEGMENTS) -> list[list[dict]]:
-    """Group shooting segments by sceneId when present, capping each batch size."""
-    if not segments:
-        return []
-    groups: list[list[dict]] = []
-    current_scene = None
-    bucket: list[dict] = []
-    for seg in segments:
-        scene = seg.get("sceneId") if isinstance(seg.get("sceneId"), str) and seg.get("sceneId").strip() else None
-        if bucket and (scene is None or scene != current_scene):
-            groups.append(bucket)
-            bucket = []
-        bucket.append(seg)
-        current_scene = scene
-    if bucket:
-        groups.append(bucket)
-
-    batches: list[list[dict]] = []
-    # Merge consecutive scene-less singletons into chunks of SPLIT_CHUNK_SIZE.
-    pending_unscoped: list[dict] = []
-    def flush_unscoped():
-        nonlocal pending_unscoped
-        for i in range(0, len(pending_unscoped), SPLIT_CHUNK_SIZE):
-            batches.append(pending_unscoped[i:i + SPLIT_CHUNK_SIZE])
-        pending_unscoped = []
-
-    for group in groups:
-        has_scene = bool(group[0].get("sceneId") if isinstance(group[0].get("sceneId"), str) else False)
-        if not has_scene:
-            pending_unscoped.extend(group)
-            continue
-        flush_unscoped()
-        if len(group) <= max_per_batch:
-            batches.append(group)
-        else:
-            for i in range(0, len(group), SPLIT_CHUNK_SIZE):
-                batches.append(group[i:i + SPLIT_CHUNK_SIZE])
-    flush_unscoped()
-    return batches
+def group_batches(segments: list[dict]) -> list[list[dict]]:
+    """One persisted production unit and one model request per shooting segment."""
+    return [[segment] for segment in segments]
 
 
 def canonical_shot_id(seg_id: str, seg_order: int, local_index: int) -> str:
@@ -104,12 +134,19 @@ def mentioned_plan_segments(plan: dict | None, text: str) -> list[str]:
     return [sid for sid in seg_ids if sid in found]
 
 
+def _source_document(entry):
+    text=entry['text']
+    if text.startswith('工作台采用版本：'):
+        text=text.partition('\n\n')[2]
+    return json.loads(text)
+
+
 def _extract_role_ids(entries: list[dict]) -> list[str]:
     roles: list[str] = []
     for e in entries:
         if e.get("role") == "adopted_characters":
             try:
-                data = json.loads(e["text"])
+                data = _source_document(e)
                 for item in data.get("characters", []):
                     rid = item.get("id")
                     if isinstance(rid, str) and rid.strip() and rid not in roles:
@@ -118,7 +155,7 @@ def _extract_role_ids(entries: list[dict]) -> list[str]:
                 pass
         elif e.get("role") == "role_states":
             try:
-                data = json.loads(e["text"])
+                data = _source_document(e)
                 if isinstance(data, dict):
                     for key in data.keys():
                         if isinstance(key, str) and key.strip() and key not in roles:
@@ -138,7 +175,7 @@ def _extract_prop_ids(entries: list[dict]) -> list[str]:
     for e in entries:
         if e.get("role") == "adopted_asset_design":
             try:
-                data = json.loads(e["text"])
+                data = _source_document(e)
                 for asset in data.get("assets", []):
                     if not isinstance(asset, dict):
                         continue
@@ -205,7 +242,7 @@ def _scoped_entries(
             dict(id=s.get("id"), heading=s.get("heading", ""), action=(s.get("action") or "")[:300])
             for s in scenes if isinstance(s, dict) and s.get("id") in neighbor_scenes
         ],
-        scenes=[s for s in scenes if isinstance(s, dict) and (not batch_scene_set or s.get("id") in batch_scene_set)],
+        scenes=[s for s in scenes if isinstance(s, dict) and s.get("id") in batch_scene_set],
         shootingSegments=batch,
     )
 
@@ -217,7 +254,7 @@ def _scoped_entries(
             continue
         if role == "adopted_asset_design":
             try:
-                design = json.loads(e["text"])
+                design = _source_document(e)
                 assets = design.get("assets", [])
                 relevant, others = [], []
                 for asset in assets:
@@ -233,6 +270,27 @@ def _scoped_entries(
                 continue
             except Exception:
                 pass
+        if role in ('adopted_characters','adopted_world'):
+            field='characters' if role=='adopted_characters' else 'rules'
+            try:
+                doc=_source_document(e)
+            except (ValueError,TypeError):
+                # Older snapshots can store prose instead of a structured register.
+                result.append(dict(e,text=e['text'][:1500]))
+                continue
+            ids={r for sc in script_slice['scenes'] for r in sc.get('characters',[]) if isinstance(r,str)}
+            keep=[]
+            for r in doc.get(field,[]):
+                scenes=r.get('sceneIds') or []
+                if scenes and batch_scene_set.isdisjoint(scenes):
+                    continue
+                if field=='characters' and ids and r.get('id') not in ids and r.get('name') not in ids:
+                    continue
+                if field=='rules' and not scenes:
+                    r={k:r[k] for k in ('id','rule','choiceImpact') if k in r}
+                keep.append(r)
+            result.append(dict(e,text=dumps({field:keep})))
+            continue
         if role == "base_version" and base_plan:
             base_segs = [s for s in base_plan.get("segments", []) if s.get("id") in batch_id_set]
             base_shots = [s for s in base_plan.get("shots", []) if s.get("segment") in batch_id_set]
@@ -717,7 +775,7 @@ def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], 
 
 
 def write_plan_segments(wb, run, task, manifest, entries):
-    """Write 08 plan in scene-aligned batches with system-assigned IDs and per-segment checkpoints."""
+    """Write 08 plan one shooting segment at a time with system-assigned IDs and per-segment checkpoints."""
     rid, tid = run["id"], task["id"]
     basis = sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
     with connect(wb.db_path) as db:
@@ -726,6 +784,10 @@ def write_plan_segments(wb, run, task, manifest, entries):
         production = json.loads(db.execute("SELECT production FROM project WHERE id=?", (ep["project_id"],)).fetchone()[0])
         base_plan = json.loads(db.execute("SELECT content FROM version WHERE id=?", (run["base_version_id"],)).fetchone()[0]) if run["base_version_id"] else None
         scope = manifest.get("planSegments")
+        if base_plan and base_plan.get("shots") and not scope:
+            scope=mentioned_plan_segments(base_plan, task['goal'])
+            if not scope:
+                raise ValueError("已有分镜须先定位本次修改的拍摄段")
         all_segments = shooting_segments(script)
         legacy_max_ms = None
         if scope and not all_segments:
@@ -749,6 +811,17 @@ def write_plan_segments(wb, run, task, manifest, entries):
         target_segments = [s for s in all_segments if s["id"] in set(scope)]
     else:
         target_segments = list(all_segments)
+
+    shot_fields = manifest.get("planShotFields")
+    shot_scopes = {}
+    if shot_fields is not None:
+        errors = shot_scope_errors(base_plan or {}, scope or [], shot_fields)
+        if errors:
+            return wb._finish(rid, "failed", reason="分镜返修范围无效", diagnostic="；".join(errors))
+        for shot in base_plan["shots"]:
+            if shot["id"] in shot_fields:
+                shot_scopes.setdefault(shot["segment"], {})[shot["id"]] = shot_fields[shot["id"]]
+        basis = sha256_bytes(canonical([basis, shot_fields]))
 
     batches = group_batches(target_segments)
     silent_roles_list = list(production.get("silentRoles") or [])
@@ -794,6 +867,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
 
         # Only ask the LLM for unsaved segments in this batch (supports partial reuse).
         unsaved_batch = [s for s in batch if s["id"] not in prior_rows]
+        editable_shots = shot_scopes.get(batch_ids[0])
         for sid in batch_ids:
             if sid in prior_rows:
                 saved_by_seg[sid] = prior_rows[sid]
@@ -821,8 +895,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     applied_notes.append(pn["id"])
 
         is_last_batch = batch_num == len(batches)
-        remaining_decisions = [c for c in decisions_required if c not in applied_decisions] if is_last_batch and decisions_required else None
-        remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required else None
+        remaining_decisions = [c for c in decisions_required if c not in applied_decisions] if is_last_batch and decisions_required and not scope else None
+        remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required and not scope else None
 
         repair_error = None
         repair_format_only = False
@@ -839,22 +913,30 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 _compact_handoff(prev_part), silent_roles_list, base_plan,
                 applied_decisions, applied_notes, remaining_decisions, remaining_notes,
             )
-            trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes")
+            trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes",
+                                            writable_fields=["shots"] if editable_shots else None)
             seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
             budget_rule = "各段内窗口合计必须精确等于该段预算。"
             if legacy_max_ms is not None:
                 budget_rule = f"所列毫秒数是旧版分镜实长。按返修要求安排本段，合计须在 {timeline.MIN_SEGMENT_MS} 至 {legacy_max_ms} 毫秒内。"
-            trailer += (
-                f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
-                "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
-                "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
-                f"每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数。{budget_rule}"
-                "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
-                "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
-                "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
-                "\n不要重复输出其他批次的段或镜头。"
-            )
-            if scope:
+            if editable_shots:
+                trailer += (
+                    "\n本段只写入以下镜号及字段：" + dumps(editable_shots)
+                    + "。shots 只交点名镜头的补丁，每项写原 id 和要改的字段。"
+                    "本段其他镜头和字段只供理解衔接，由系统继承。"
+                )
+            else:
+                trailer += (
+                    f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
+                    "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
+                    "\n【系统统一编号规则】段号 segment 严格使用上述段号；你不需要编排全局镜号 id 或全局 order（可省略 id 与 order，由系统代码自动生成全局唯一镜号与顺序）。"
+                    f"每个镜头窗口 duration_ms 只能为 1000、2000 或 3000 整数。{budget_rule}"
+                    "若 dialogueCues 跨本段多个镜头，用 throughShotIndex（从 1 开始的本段第几个窗口整数）标明结束窗口；"
+                    "若该段 strategy 为 grid，在对应 segment 写 gridPrompt 和 9 项 cells，每项用 shotIndex（从 1 开始的本段第几个窗口整数）与 visual。"
+                    "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
+                    "\n不要重复输出其他批次的段或镜头。"
+                )
+            if scope and not editable_shots:
                 trailer += (
                     "\n局部返修的 productionNoteResponses 按提醒 id、decisionNotes 按 decision 编号替换旧记录。"
                     "只提交本轮需要修正的编号；每个编号提交完整的新记录，保留仍正确的落点，移除错误落点并更新理由或引文。"
@@ -882,10 +964,11 @@ def write_plan_segments(wb, run, task, manifest, entries):
             if repair.get("segment") == batch_label:
                 if attempt == 1 and cross_run_format_only:
                     prompt = formatrepair.build_format_only_prompt(
-                        trailer, repair.get("previousResponse"), [repair["error"]]
+                        trailer, repair.get("previousResponse"), [repair["error"]], patch_only=bool(editable_shots)
                     )
                 elif not cross_run_format_only:
-                    prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]])
+                    prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]],
+                                                      patch_only=bool(editable_shots))
 
             work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
             work.mkdir(parents=True, exist_ok=True)
@@ -896,9 +979,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
             )
             if repair_error is not None:
                 if repair_format_only:
-                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error])
+                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error], patch_only=bool(editable_shots))
                 else:
-                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
+                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error], patch_only=bool(editable_shots))
             request.attempt = attempt
             from .usageaccounting import record_dispatch_breakdown
             record_dispatch_breakdown(
@@ -924,16 +1007,28 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 if result.get("kind") != "draft" or result.get("baseVersionId") != run["base_version_id"]:
                     raise ValueError("须提交对应基版的本批分镜")
                 fields = {}
-                for c in result["changes"]:
+                changes = scoped_changes(result["changes"], {"shots"}) if editable_shots else result["changes"]
+                for c in changes:
                     key = c["field"]
                     if key not in WRITABLE["plan"] or key in fields or c["targetId"] != task["artifact_id"]:
                         raise ValueError("稿件字段或目标不符")
                     fields[key] = normalize("plan", key, c["value"])
                 failure_stage = "content"
-                per_seg_result, batch_meta = normalize_and_validate_batch(
-                    fields, unsaved_batch, silent_roles, report_version_id=report_version_id, legacy_max_ms=legacy_max_ms,
-                    legacy_base=base_plan if legacy_max_ms is not None else None,
-                )
+                if editable_shots:
+                    sid = batch_ids[0]
+                    segment = next(s for s in base_plan["segments"] if s["id"] == sid)
+                    originals = [s for s in base_plan["shots"] if s["segment"] == sid]
+                    shots = patch_shot_fields(originals, fields.get("shots"), editable_shots)
+                    if any(s["duration_ms"] != old["duration_ms"] for s, old in zip(shots, originals)):
+                        durations = [s["duration_ms"] for s in shots]
+                        if sum(durations) != unsaved_batch[0]["duration_ms"]:
+                            raise ValueError("修改镜头时长须符合本段时长预算")
+                    per_seg_result, batch_meta = {sid: dict(segment=segment, shots=shots)}, {}
+                else:
+                    per_seg_result, batch_meta = normalize_and_validate_batch(
+                        fields, unsaved_batch, silent_roles, report_version_id=report_version_id, legacy_max_ms=legacy_max_ms,
+                        legacy_base=base_plan if legacy_max_ms is not None else None,
+                    )
                 if not scope and decision_specs and (batch_meta.get("decisionNotes") or is_last_batch):
                     # Catch a bad quote while the writer can still correct this batch.
                     # A scoped revision may legitimately cite the unchanged base.
@@ -993,7 +1088,11 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     (tid, basis, sid, dumps(record)),
                 )
 
-    assembled = assemble_full_plan(all_segments, saved_by_seg, base_plan=base_plan if scope else None)
+    if shot_fields and set(shot_scopes) == set(scope):
+        assembled = {"shots": [shot for part in saved_by_seg.values() for shot in part["shots"]
+                                if shot["id"] in shot_fields]}
+    else:
+        assembled = assemble_full_plan(all_segments, saved_by_seg, base_plan=base_plan if scope else None)
     changes = [
         dict(targetId=task["artifact_id"], field=k, value=v if isinstance(v, str) else dumps(v))
         for k, v in assembled.items()

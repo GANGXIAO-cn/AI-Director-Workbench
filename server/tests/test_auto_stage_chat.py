@@ -36,6 +36,7 @@ def test_missing_scene_requires_explicit_removal(tmp_path):
     vid,_=env.save_adopt(eid,"script",dict(scenes=scenes))
     art=env.art(eid,"script")
     goal="只保留第一场"
+    env.codex.scope_verdict=lambda _:dict(scope=json.dumps({'scenes':['场02']}))
     opts=dict(auto_dialogue=True,workspace_revision=art["revision"],base_version_id=vid)
     def response(removed):
         return lambda r:dict(draft(r,scenes=json.dumps(scenes[:1])),directorRequest=goal,reply="",removedIds=removed)

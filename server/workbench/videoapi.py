@@ -70,6 +70,10 @@ def router(queue, external, wb=None, worker=None):
         call(queue.account, **body.model_dump())
         return {"ok": True, "savedKeyToConfig": bool(body.key)}
 
+    @api.put("/accounts/{name}/default")
+    def set_default_account(name: str):
+        return call(queue.set_default_account, name)
+
     @api.get("/{delivery}")
     def status(delivery: str, conversation: Literal["package", "finecut"] | None = None):
         from .db import connect

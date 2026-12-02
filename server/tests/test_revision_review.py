@@ -149,7 +149,8 @@ def test_plan_repair_consult_uses_separate_reviewer_and_survives_handoff(tmp_pat
         if kind:
             seen[kind] = (manifest, req)
         if kind == "采用决定":
-            return discussion(req, action="revise", segments=["G01"], reason="第一段推开门才看得到钥匙，补推门动作即可。")
+            return discussion(req, action="revise", segments=["G01"], wholeSegments=["G01"],
+                              reason="第一段推开门才看得到钥匙，补推门动作即可。")
         if kind == "返修验收":
             return discussion(req, action="consult", segments=["G02" if handoff_only else "G01"], reason="请核对开门与参考图的关系。")
         if kind == "返修独审复看":

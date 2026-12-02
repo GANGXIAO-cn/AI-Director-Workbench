@@ -8,16 +8,17 @@ import { Kickoff } from "./Project";
 import { addDirectorFiles, clipboardFiles, DirectorFiles, useDirectorCommand, isPicture } from "./DirectorFiles";
 import { TopicRuntimeTag, runtimeLabel, useManualRuntime, type TopicRuntime } from "./TopicRuntime";
 import { isKickoffTopic } from "./topics";
-import { FileInput, PencilLine, Plus, PackageOpen, Film, Palette, NotebookPen, Ratio, ChevronDown, ArrowUp, type LucideIcon } from "lucide-react";
+import { FileInput, PencilLine, Plus, PackageOpen, Film, Palette, NotebookPen, Ratio, ChevronDown, ArrowUp, Sparkles, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AttentionTag, useAttention } from "./Attention";
-import { blob, q, cmd, upload, importManuscript, ApiError, commandId } from "./api";
+import { blob, q, cmd, upload, importManuscript, remakeApi, ApiError, commandId } from "./api";
 import {OpenProjectFolder, SaveProjectFolder} from "./ProjectFolders";
 import { resourceOwner, type useProjectList } from "./projectNavigation";
 import { ErrorLine, Modal, PROVIDER_LABEL, go, useAction, useQuery } from "./ui";
 
 const TABS: [string, string, LucideIcon][] = [["import", "导入故事稿 / 剧本", FileInput], ["idea", "从一个想法开始", PencilLine],
-  ["episode", "给项目开一集", Plus], ["delivery", "图文交付", PackageOpen], ["reference", "从参考片写剧本", Film]];
+  ["episode", "给项目开一集", Plus], ["delivery", "图文交付", PackageOpen], ["reference", "从参考片写剧本", Film],
+  ["remake", "拉片对标改造", Sparkles]];
 const CHIPS = ["/ 从候选选题开一集", "/ 选题研究", "/ 承接上一集开新一集", "/ 审一份已有故事稿", "/ 修改进行中的一段"];
 async function ensureProject(pid: string, name: string, id?:string) {
   if (!pid) throw new Error("请选择项目");
@@ -40,6 +41,29 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
   const [imageKickoff,setImageKickoff] = useState<any>(null);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [referenceFile, setReferenceFile] = useState<File | null>(null);
+  const [referencePreviewUrl, setReferencePreviewUrl] = useState<string>("");
+  const [draggingVideo, setDraggingVideo] = useState(false);
+  useEffect(() => {
+    if (!referenceFile) { setReferencePreviewUrl(""); return; }
+    const url = URL.createObjectURL(referenceFile);
+    setReferencePreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [referenceFile]);
+  const modelCatalog = useQuery<any>("model_catalog");
+  const imageProviders = useQuery<any>("image_providers");
+  const defaultImageChannel = useQuery<any>("system_image_channel");
+  const [remakeModelKey, setRemakeModelKey] = useState("");
+  const [remakeImageProvider, setRemakeImageProvider] = useState("");
+  const [remakeAspect, setRemakeAspect] = useState("");
+  const [remakeSessions, setRemakeSessions] = useState<any[]>([]);
+  useEffect(() => {
+    remakeApi<{ sessions?: any[] }>("GET", "sessions").then(d => { if (d?.sessions) setRemakeSessions(d.sessions); }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!remakeImageProvider && defaultImageChannel.data?.provider) {
+      setRemakeImageProvider(defaultImageChannel.data.provider);
+    }
+  }, [defaultImageChannel.data, remakeImageProvider]);
   const [paletteCards,setPaletteCards]=useState<PaletteChoice[]>([]);
   const [choosingResearchOwner,setChoosingResearchOwner]=useState(false);
   const [original,setOriginal]=useState<Excerpt|null>(null);
@@ -186,6 +210,28 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
       if (src.state !== "readable") throw new Error("原片不可读：" + JSON.stringify(src.probe));
       const pack = await cmd("create_pack", { source_id: src.sourceId, request: text });
       go(`#/p/${pid}/ref/${pack.packId}`);
+    } else if (mode === "remake") {
+      const file = referenceFile;
+      if (!file) throw new Error("拉片模式仅支持上传影片，请先选择本地参考片");
+      const pid = await ensureProject(projectId, text.slice(0, 12) || "拉片对标项目");
+      setProjectId(pid);
+      const projObj = list.find((p: any) => p.id === pid);
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("projectId", pid);
+      fd.append("projectName", projObj?.name || "PUGGY ROOM");
+      fd.append("initialInstructions", text);
+      const selectedModel = remakeModelKey || JSON.stringify([executorPlan.create.provider, executorPlan.create.model ?? null]);
+      fd.append("modelsJson", JSON.stringify({
+        visionModel: selectedModel,
+        promptModel: selectedModel,
+        imageProvider: remakeImageProvider || defaultImageChannel.data?.provider || "",
+        targetAspect: remakeAspect || "",
+        imageAspect: remakeAspect || "",
+      }));
+      const created = await remakeApi<{ id: string }>("POST", "sessions", undefined, fd);
+      rememberProject(pid);
+      go(`#/remake/${created.id}`);
     } else if (mode === "delivery") {
       if (!destination) throw new Error("请先选择有已开工剧集的项目");
       go(`#/e/${destination.id}/delivery`);
@@ -210,31 +256,62 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
               const files = clipboardFiles(e.clipboardData);
               if (files.length) {e.preventDefault();attachPictures(files);}
             }}
-            onDragOver={e=>{if(e.dataTransfer.types.includes("Files")) e.preventDefault();}}
+            onDragEnter={e=>{if(Array.from(e.dataTransfer.types || []).includes("Files")) { e.preventDefault(); setDraggingVideo(true); }}}
+            onDragOver={e=>{if(Array.from(e.dataTransfer.types || []).includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setDraggingVideo(true); }}}
+            onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node)) setDraggingVideo(false);}}
             onDrop={e=>{
+              setDraggingVideo(false);
               if(!e.dataTransfer.files.length) return;
               e.preventDefault();
+              e.stopPropagation();
               const files = Array.from(e.dataTransfer.files);
               if (files.every(isPicture)) {attachPictures(files);return;}
               if(files.length !== 1) { act.run(async()=>{throw new Error("每次请选择一份稿件或参考片");}); return; }
               const file = files[0];
-              if(mode==="reference" && file.type.startsWith("video/")) { setReferenceFile(file); return; }
-              if(!/\.(md|txt|docx|pdf)$/i.test(file.name)) { act.run(async()=>{throw new Error("稿件支持 MD、TXT、DOCX 或 PDF");}); return; }
+              const isVideoFile = file.type.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm|avi)$/i.test(file.name);
+              if (isVideoFile) {
+                if (mode !== "reference" && mode !== "remake") selectMode("remake");
+                setReferenceFile(file);
+                return;
+              }
+              if(!/\.(md|txt|docx|pdf)$/i.test(file.name)) { act.run(async()=>{throw new Error("支持拖入视频（MP4/MOV）或稿件（MD/TXT/DOCX/PDF）");}); return; }
               selectMode("import"); setImportFile(file);
             }}>
             <div className="tabs5">{TABS.map(([k, label, Icon]) => (
               <button key={k} className={mode === k ? "on" : ""} onClick={() => selectMode(k)}><Icon size={14} aria-hidden="true"/>{label}</button>))}</div>
             <div className="row" style={{ padding: 14, alignItems: "flex-start", flexWrap: "nowrap" }}>
-              {(mode === "import" || mode === "reference") && (
-                <label key={mode} className="drop" style={{ cursor: "pointer" }}>
-                  <input type="file" style={{ display: "none" }} accept={mode === "reference" ? "video/*" : ".md,.txt,.docx,.pdf"} onChange={(e) => (mode === "reference" ? setReferenceFile : setImportFile)(e.target.files?.[0] ?? null)} />
-                  <div>＋<br />{mode === "reference" ? referenceFile?.name ?? "选择本地参考片" : importFile?.name ?? "选择故事稿 / 剧本"}<br /><span className="tiny">{mode === "reference" ? "默认研究全片" : "可拖入 MD、TXT、DOCX 或 PDF"}</span></div>
+              {(mode === "import" || mode === "reference" || mode === "remake") && (
+                <label key={mode} className="drop" title={mode === "import" ? importFile?.name : referenceFile?.name} style={{ cursor: "pointer", overflow: "hidden", position: "relative", padding: mode !== "import" && referencePreviewUrl ? 0 : undefined, borderColor: draggingVideo ? "#4c7dfc" : undefined, background: draggingVideo ? "rgba(76,125,252,0.12)" : undefined }}>
+                  <input type="file" style={{ display: "none" }} accept={mode === "import" ? ".md,.txt,.docx,.pdf" : "video/*,.mp4,.mov,.m4v,.mkv,.webm"} onChange={(e) => (mode === "import" ? setImportFile : setReferenceFile)(e.target.files?.[0] ?? null)} />
+                  {mode !== "import" && referencePreviewUrl ? (
+                    <div style={{ position: "relative", width: "100%", height: "100%", minHeight: 120, background: "#000", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                      <video
+                        src={referencePreviewUrl + "#t=0.1"}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        style={{ width: "100%", height: "100%", maxHeight: 132, objectFit: "cover", display: "block" }}
+                      />
+                      <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "4px 8px", background: "linear-gradient(transparent, rgba(0,0,0,0.82))", color: "#fff", fontSize: 11, textAlign: "left" }}>
+                        <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{referenceFile?.name}</div>
+                        <div style={{ fontSize: 10, color: "#93c5fd" }}>点击或拖入更换影片</div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ width: "100%", overflow: "hidden", padding: "0 8px", boxSizing: "border-box" }}>
+                      <div>＋</div>
+                      <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginTop: 4 }}>
+                        {mode === "import" ? importFile?.name ?? "选择故事稿 / 剧本" : "点击或拖入本地影片"}
+                      </div>
+                      <div className="tiny" style={{ marginTop: 4 }}>{mode === "remake" ? "支持拖入 MP4 / MOV（独立 5 步）" : mode === "reference" ? "支持拖入 MP4 / MOV，默认研究全片" : "可拖入 MD、TXT、DOCX 或 PDF"}</div>
+                    </div>
+                  )}
                 </label>
               )}
               {mode === "delivery" ? <label>选择交付的集　<select value={destination?.id ?? ""} onChange={e => setTargetEpisode(e.target.value)}>
                 {!opened.length && <option value="">本项目尚无已开工集</option>}{opened.map((e: any) => <option key={e.id} value={e.id}>{e.display_code} · {e.title || e.label}</option>)}</select></label> :
               <textarea style={{ border: 0, background: "transparent", minHeight: 120 }} value={text} onChange={(e) => setText(e.target.value)}
-                placeholder={mode === "import" || ((original || topic) && ["idea","episode"].includes(mode)) ? "补充本集要求（选填）" : mode === "reference" ? "希望借鉴什么？例：借检票亭里认人的节奏，把故事放到末班渡轮上" :
+                placeholder={mode === "remake" ? "输入初步改造要求（选填）：例：把白猫换 LEO、橘猫换 MILO；第 3、5 段加上女主人坐旁边笑着围观；原片蓝色猫碗换成黄色陶瓷碗" : mode === "import" || ((original || topic) && ["idea","episode"].includes(mode)) ? "补充本集要求（选填）" : mode === "reference" ? "希望借鉴什么？例：借检票亭里认人的节奏，把故事放到末班渡轮上" :
                   `${nextCode()}：谁想做什么，遇到了什么意外？`} />}
             </div>
             {kickoffMode && <span className="muted tiny" style={{marginLeft:14}}>可粘贴或拖入故事参考图（PNG、JPEG）</span>}
@@ -254,6 +331,58 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
             )}
             <div className="row home-controls">
               <button className="btn ghost" onClick={() => setPop(pop === "project" ? "" : "project")}>{projectLabel}<ChevronDown size={14} aria-hidden="true"/></button>
+              {mode === "remake" && <>
+                <select
+                  className="chip"
+                  value={remakeModelKey || JSON.stringify([executorPlan.create.provider, executorPlan.create.model ?? null])}
+                  onChange={e => setRemakeModelKey(e.target.value)}
+                  title="采用「我的模型服务」中已启用的模型"
+                >
+                  {Object.entries(modelCatalog.data?.text ?? {}).map(([provider, source]: any) => {
+                    const pname = source.label ?? PROVIDER_LABEL[provider] ?? provider;
+                    return (
+                      <optgroup key={provider} label={pname}>
+                        {(source.models || []).filter((m: any) => m.enabled !== false).map((m: any) => (
+                          <option key={JSON.stringify([provider, m.id])} value={JSON.stringify([provider, m.id])}>
+                            模型：{pname} · {m.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                  {!Object.keys(modelCatalog.data?.text ?? {}).length && (
+                    <option value="">正在读取已配置的模型…</option>
+                  )}
+                </select>
+                <select
+                  className="chip"
+                  value={remakeImageProvider || defaultImageChannel.data?.provider || ""}
+                  onChange={e => setRemakeImageProvider(e.target.value)}
+                  title="采用「图像通道」中已配置的生图通道"
+                >
+                  {Object.entries(imageProviders.data ?? {}).map(([key, item]: any) => (
+                    <option key={key} value={key}>
+                      生图：{item?.capabilities?.label || key}
+                    </option>
+                  ))}
+                  {!Object.keys(imageProviders.data ?? {}).length && (
+                    <option value="">正在读取生图通道…</option>
+                  )}
+                </select>
+                <select
+                  className="chip"
+                  value={remakeAspect}
+                  onChange={e => setRemakeAspect(e.target.value)}
+                  title="可把任意比例原片转为目标成片画幅（如 9:16 转 16:9）"
+                >
+                  <option value="">画幅：跟随原片</option>
+                  <option value="9:16">画幅：9:16（竖屏）</option>
+                  <option value="16:9">画幅：16:9（横屏）</option>
+                  <option value="3:4">画幅：3:4（竖版）</option>
+                  <option value="4:3">画幅：4:3（横版）</option>
+                  <option value="1:1">画幅：1:1（方形）</option>
+                </select>
+              </>}
               {kickoffMode && <button className="btn ghost" onClick={() => setPop(pop === "style" ? "" : "style")}><Palette size={14} aria-hidden="true"/>风格{paletteCards.length ? " · "+paletteCards.map(c=>c.name).join("、") : styleNote && " · " + styleNote.slice(0,12)}</button>}
               {["idea","episode"].includes(mode) && <button className="btn ghost" onClick={() => setPop(pop === "topic" ? "" : "topic")}><NotebookPen size={14} aria-hidden="true"/>选题{topic && " · " + topic.code}</button>}
               {kickoffMode && <><button className="chip" onClick={() => setPop("settings")}><Ratio size={14} aria-hidden="true"/>{ratio || project.data?.project?.spec_preset?.aspectRatio || "9:16"}</button>
@@ -309,7 +438,14 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
         <div className="home-project-grid">
           {list.filter(p => p.recentVisible).sort((a,b)=>b.recentAt-a.recentAt).map((p) => <ProjectCard key={p.id} p={p} />)}
         </div>
-        {recent.length > 0 && <section aria-label="最近剧集"><h2>最近剧集</h2><div className="home-project-grid">{recent.map(({episode, project}) =>
+        {(recent.length > 0 || remakeSessions.length > 0) && <section aria-label="最近剧集"><h2>最近剧集</h2><div className="home-project-grid">
+          {remakeSessions.slice(0, 4).map(rm => (
+            <a key={rm.id} className="epcard col" href={`#/remake/${rm.id}`} style={{ borderColor: "rgba(76,125,252,0.55)" }}>
+              <strong><span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: "#4c7dfc", color: "#fff", marginRight: 6 }}>拉片模式</span>{rm.title}</strong>
+              <span className="muted small">{rm.projectName} · 第 {rm.step} / 5 步 · {rm.segmentCount} 段</span>
+            </a>
+          ))}
+          {recent.map(({episode, project}) =>
           <a key={episode.id} className="epcard col" href={`#/e/${episode.id}/${episode.currentStage || (episode.state === "delivered" ? "delivery" : "story")}`}>
             <strong>{episode.display_code}{episode.title && " · " + episode.title} <AttentionTag item={attention.find(a=>a.episodeId===episode.id)}/></strong><span className="muted small">{project.name} · {episode.currentStageLabel || (episode.state === "delivered" ? "查看交付" : "打开故事稿")}</span>
           </a>)}</div></section>}

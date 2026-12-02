@@ -455,6 +455,7 @@ def build_format_only_prompt(
     problems: list[str],
     *,
     extra_note: str = "",
+    patch_only: bool = False,
 ) -> str:
     """Build a standalone format-repair prompt without upstream manuscript or images."""
     head = (
@@ -462,16 +463,20 @@ def build_format_only_prompt(
         "逐项保留所有创作事实、判断结论与观察证据，严禁改写事实或凭空补写未在原回包中出现的观察或内容；"
         "保留未修改字段，不要只返回修改说明或局部补丁。"
     )
+    if patch_only:
+        head = (
+            "按本次可改清单 editScope 补正原局部任务，只返回允许且实际改动的 shots 或 segments 行。"
+            "上一轮回包仅供补正参考。去掉校验指出的越界行或无关字段，保留范围内可用的改动，"
+            "无需回交只读段、未修改的行或整段原稿。"
+        )
     sections = [head]
     if contract_trailer.strip():
         sections.append("===== 本次输出契约 =====\n" + contract_trailer.strip())
     if extra_note.strip():
         sections.append(extra_note.strip())
-    reply_payload = (
-        previous_reply
-        if isinstance(previous_reply, str)
-        else json.dumps(previous_reply, ensure_ascii=False)
-    )
+    reply_payload = previous_reply
+    if not isinstance(previous_reply, str) and (previous_reply is not None or not patch_only):
+        reply_payload = json.dumps(previous_reply, ensure_ascii=False)
     sections.append(
         json.dumps(dict(previousResponse=reply_payload, errors=list(problems)), ensure_ascii=False)
     )

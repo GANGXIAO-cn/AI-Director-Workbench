@@ -10,7 +10,7 @@ from workbench.executors.fake import draft, sections
 from workbench.planwriting import group_batches
 
 
-def make_shooting_episode(tmp_path, seg_specs, *, silent_roles=(), strict_schema=True):
+def make_shooting_episode(tmp_path, seg_specs, *, silent_roles=(), strict_schema=True, initial_assets=True):
     env = Env(tmp_path)
     pid, eid = env.new_episode()
     env.adopt_story(eid)
@@ -31,17 +31,18 @@ def make_shooting_episode(tmp_path, seg_specs, *, silent_roles=(), strict_schema
     ]), "chars")
     env.save_adopt(eid, "treatment", dict(scenes=[dict(id=sc, heading=f"场景 {sc}", event="推进", result="结果") for sc in (scenes_seen or ["S01"])], durationBudget="分段预算"), "treat")
     env.save_adopt(eid, "script", dict(scenes=scenes, shootingSegments=seg_specs), "script-with-segs")
-    env.prepare_stage(eid, "plan")
-    env.save_adopt(eid, "asset_design", dict(strategy="lightweight", assets=[
-        dict(id="lobster_platter", kind="prop", title="龙虾餐盘", description="金属盘上的大龙虾", imagePrompt="龙虾盘", sceneIds=scenes_seen[:1]),
-        dict(id="tour_bus", kind="scene", title="双层观光大巴", description="红色敞篷双层大巴", imagePrompt="大巴", sceneIds=scenes_seen[1:]),
-    ]), "assets")
+    if initial_assets:
+        env.prepare_stage(eid, "plan")
+        env.save_adopt(eid, "asset_design", dict(strategy="lightweight", assets=[
+            dict(id="lobster_platter", kind="prop", title="龙虾餐盘", description="金属盘上的大龙虾", imagePrompt="龙虾盘", sceneIds=scenes_seen[:1]),
+            dict(id="tour_bus", kind="scene", title="双层观光大巴", description="红色敞篷双层大巴", imagePrompt="大巴", sceneIds=scenes_seen[1:]),
+        ]), "assets")
     env.codex.calls.clear()
     env.codex.strict_schema = strict_schema
     return env, pid, eid
 
 
-def test_group_batches_by_scene_and_cap():
+def test_each_shooting_segment_is_one_dispatch():
     # Replicate E25's 9-scene / 28-segment layout.
     counts = [("S01", 2), ("S02", 2), ("S03", 3), ("S04", 4), ("S05", 4), ("S06", 2), ("S07", 4), ("S08", 4), ("S09", 3)]
     segs = []
@@ -51,16 +52,16 @@ def test_group_batches_by_scene_and_cap():
             n += 1
             segs.append(dict(id=f"SEG{n:02d}", order=n, sceneId=sc, duration_ms=9000))
     batches = group_batches(segs)
-    assert [len(b) for b in batches] == [2, 2, 3, 4, 4, 2, 4, 4, 3]
+    assert [len(b) for b in batches] == [1] * 28
     assert sum(len(b) for b in batches) == 28
 
-    # A 7-segment scene splits into 3 + 3 + 1.
+    # Several segments in one scene still have independent checkpoints.
     big_scene = [dict(id=f"SEG{i:02d}", order=i, sceneId="S01", duration_ms=8000) for i in range(1, 8)]
-    assert [len(b) for b in group_batches(big_scene)] == [3, 3, 1]
+    assert [len(b) for b in group_batches(big_scene)] == [1] * 7
 
-    # Scene-less segments chunk by 3.
+    # Legacy segments without scene IDs keep the same dispatch boundary.
     no_scene = [dict(id=f"SEG{i:02d}", order=i, duration_ms=8000) for i in range(1, 8)]
-    assert [len(b) for b in group_batches(no_scene)] == [3, 3, 1]
+    assert [len(b) for b in group_batches(no_scene)] == [1] * 7
 
 
 def test_system_assigns_unique_ids_orders_and_rewrites_index_refs(tmp_path):
@@ -111,11 +112,11 @@ def test_system_assigns_unique_ids_orders_and_rewrites_index_refs(tmp_path):
                 ])
         return draft(req, segments=json.dumps(segs_out, ensure_ascii=False), shots=json.dumps(shots_out, ensure_ascii=False))
 
-    env.codex.script = [responder, responder]
+    env.codex.script = [responder] * 3
     job = wb.create_task(eid, "plan", "设计分镜", command_id="plan-create")
     wb.execute_run(job["runId"])
 
-    assert len(env.codex.calls) == 2
+    assert len(env.codex.calls) == 3
     art = env.art(eid, "plan")
     assert art["versions"], "should save assembled plan version"
     plan = art["versions"][-1]["content"]
@@ -258,7 +259,7 @@ def test_document_mode_and_batch_validation_repair(tmp_path):
     job = wb.create_task(eid, "plan", "文档模式分段分镜", command_id="plan-doc")
     wb.execute_run(job["runId"])
 
-    assert len(env.codex.calls) == 3
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
     assert "无对白角色" in env.codex.calls[2].prompt
     plan = env.art(eid, "plan")["versions"][-1]["content"]
     assert [s["id"] for s in plan["shots"]] == ["SEG01_S01", "SEG01_S02", "SEG02_S01", "SEG02_S02"]
@@ -338,14 +339,14 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypa
     assert stopped["state"] == "failed" and not stopped["cursor"]["blocks"]
     assert "分镜已保存" in stopped["reason"]
     assert "引文不在本稿中" in env.codex.calls[-1].prompt
-    assert len(env.codex.calls) == 3
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
     # Reopen the same frozen checkpoints, including the location form saved by old builds.
     with transaction(wb.db_path) as db:
         db.execute("""UPDATE prompt_segment_result SET fields=json_set(fields, '$.meta.decisionNotes[0].where',
                    json_array('SEG01_S01')) WHERE segment='SEG01'""")
         wb._claim_resume(db, cid)
     wb._continuous_execute(cid)
-    assert len(env.codex.calls) == 3
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
     assert not wb._continuous_record(cid)["cursor"]["queue"]
 
     assert seen_remaining["SEG01"] == (None, None)
@@ -421,22 +422,22 @@ def test_batched_plan_review_scopes_images_checkpoints_and_aggregates(tmp_path, 
             issues=issues,
         )
 
-    # Batch 1 passes, Batch 2 times out; retry skips Batch 1 and finishes Batches 2 & 3!
+    # Resume at the first unfinished scene after a timeout.
     env.codex.script = [batch_reviewer, lambda req: ExecOutcome(False, error_class="timeout", diagnostic="timeout")]
     rev_job = wb.submit_review(plan_vid, "plan-rev-1")
     # Simulate a pre-fix request, then resume with the new compression policy.
-    # Saved batches must retain the same basis and must not be reviewed again.
+    # Saved scenes must retain the same basis and must not be reviewed again.
     with monkeypatch.context() as before_fix:
         before_fix.setattr(imageassess, 'assess_attachment', lambda name, data, **kw: imageassess.image_attachment(name, data))
         wb.execute_run(rev_job["runId"])
     assert seen_batches == [["SEG01", "SEG02"]]
 
-    env.codex.script = [batch_reviewer, batch_reviewer]
+    env.codex.script = [batch_reviewer] * 2
     retry = wb.retry_run(rev_job["runId"], command_id="plan-rev-retry")
     wb.execute_run(retry["runId"])
 
     assert seen_batches == [["SEG01", "SEG02"], ["SEG03", "SEG04"], ["SEG05", "SEG06"]]
-    # Scoped images: Batch 1 gets only img_s01, Batch 2 gets 0, Batch 3 gets only img_s03!
+    # Only the images actually bound to each scene are attached.
     assert any(img_s01 in n for n in seen_images["SEG01"]) and not any(img_s03 in n for n in seen_images["SEG01"])
     assert seen_images["SEG03"] == []
     assert any(img_s03 in n for n in seen_images["SEG05"]) and not any(img_s01 in n for n in seen_images["SEG05"])
@@ -469,7 +470,7 @@ def test_resume_old_review_with_selected_model_and_saved_batch(tmp_path, monkeyp
         return ExecOutcome(False, error_class='schema', diagnostic='回复不是可解析的 JSON')
     def batch_ok(req):
         return dict(decision='pass', observations=[dict(evidence='已核对此批分镜')], issues=[])
-    env.ag.script = [batch_ok, old_failure, old_failure]
+    env.ag.script = [batch_ok] + [old_failure, old_failure]
     rid = wb.submit_review(vid, 'review-old', provider='antigravity')['runId']
     wb.execute_run(rid)
     assert len(env.ag.calls) == 3
@@ -526,7 +527,7 @@ def test_plan_stage_ruling_uses_compact_summary_and_issue_details(tmp_path, acti
             issues=issues,
         )
 
-    env.codex.script = [one_issue_review] * 3
+    env.codex.script = [one_issue_review] * 6
     rev_job = wb.submit_review(plan_vid, "plan-rev-ruling")
     wb.execute_run(rev_job["runId"])
     gate = wb.adoption_gate(plan_vid)
@@ -535,10 +536,13 @@ def test_plan_stage_ruling_uses_compact_summary_and_issue_details(tmp_path, acti
     assert gate["blocking"]
     history = {"plan:采用决定": [dict(method=m, reason="之前的局部修法") for m in ("patch","simplify","rebuild")]}
     wb._continuous_cursor(cid, repairHistory=history)
-    reason = "当前版本已经交代清楚" if action == "adopt" else "SEG05 只调整收盘时的落脚动作"
+    reason = "当前版本已经交代清楚" if action == "adopt" else "SEG04 首镜只调整收盘时的落脚动作"
     def expert(req):
+        answer = dict(action=action, reason=reason)
+        if action == "revise":
+            answer.update(segments=["SEG04"], anchors=["SEG04_S01"], shotFields={"SEG04_S01": ["action"]})
         return dict(draft(req), kind="discussion", changes=[], directorRequest="",
-                    reply=json.dumps(dict(action=action, reason=reason, segments=["SEG05"])))
+                    reply=json.dumps(answer))
     env.codex.script = [expert]
     if action == "revise":
         from workbench.continuous import UserChange
@@ -549,31 +553,43 @@ def test_plan_stage_ruling_uses_compact_summary_and_issue_details(tmp_path, acti
     ruling_req = env.codex.calls[-1]
     mat = json.loads(sections(ruling_req.prompt)["judgment_materials"])
     assert mat["revisionHistory"]["completedRounds"] == 3
-    assert "planSummary" in mat and "content" not in mat
-    assert len(mat["planSummary"]) == 6
-    assert [s["id"] for s in mat["issueDetails"]["segments"]] == ["SEG04"]
-    assert all(s["segment"] == "SEG04" for s in mat["issueDetails"]["shots"])
+    assert mat["reviewScene"] == "S02" and "content" not in mat
+    assert [s["id"] for s in mat["segments"]] == ["SEG04"]
+    assert all(s["segment"] == "SEG04" for s in mat["shots"])
     if action == "adopt":
         assert wb.adoption_gate(plan_vid)["adoptable"]
         wb._adopt(env.art(eid,"plan")["id"], plan_vid, None, "expert-adopt", False, actor="ai", continuous_id=cid)
         assert env.art(eid,"plan")["adopted_version_id"] == plan_vid
-        # A later review is a new pass, and retains its own outstanding opinion.
-        env.codex.script = [one_issue_review] * 3
+        # The same completed manuscript keeps its original review and ruling.
+        env.codex.script = [one_issue_review] * 6
         wb.execute_run(wb.submit_review(plan_vid, "new-pass", task_id=job["taskId"])["runId"])
-        assert wb.adoption_gate(plan_vid)["blocking"]
+        assert wb.submit_review(plan_vid,"same-review")["runId"]==rev_job["runId"]
+        assert wb.adoption_gate(plan_vid)["adoptable"]
     else:
         rec=wb._continuous_record(cid)
         assert rec["state"] == "running"
         repair=rec["cursor"]["nextRepair"]
-        assert (repair["reason"], repair["segments"], repair["baseVersionId"]) == (reason, ["SEG05"], plan_vid)
+        assert (repair["reason"], repair["segments"], repair["baseVersionId"]) == (reason, ["SEG04"], plan_vid)
         # Exercise the actual scoped writer, stopping the fixture before the next judgment.
         monkeypatch.setattr(wb, "_continuous_adopt", lambda *args: None)
+        env.codex.script = [lambda req: draft(req, shots=json.dumps([dict(id="SEG04_S01", action="阿福落脚站稳。")]))]
         wb._expert_repair_step(cid)
         new=env.art(eid,"plan")["versions"][-1]
         assert new["base_id"] == plan_vid
-        writer=[r for r in env.codex.calls if r.kind=="draft"][-1]
-        assert json.loads(sections(writer.prompt)["plan_batch"])["segmentIds"] == ["SEG05"]
+        writer=[r for r in env.codex.calls if r.kind=="draft" and "plan_batch" in sections(r.prompt)][-1]
+        assert json.loads(sections(writer.prompt)["plan_batch"])["segmentIds"] == ["SEG04"]
         assert "SEG04_S01 细节可优化" not in sections(writer.prompt).get("request","")
+
+
+def test_plan_ruling_requires_an_explicit_scope_for_each_repair_segment():
+    from workbench.planwriting import ruling_scope_errors
+
+    plan = {"shots": [{"id": "S01", "segment": "A"}, {"id": "S02", "segment": "B"}]}
+    assert ruling_scope_errors(plan, dict(segments=["A"], anchors=["S01"]))
+    assert ruling_scope_errors(plan, dict(segments=["A", "B"], shotFields={"S01": ["continuity"]}))
+    assert ruling_scope_errors(plan, dict(segments=["A"], shotFields={"S01": ["order"]}))
+    assert ruling_scope_errors(plan, dict(segments=["A"], shotFields={"S02": ["continuity"]}))
+    assert not ruling_scope_errors(plan, dict(segments=["A", "B"], shotFields={"S01": ["continuity"]}, wholeSegments=["B"]))
 
 
 def test_required_bindings_runs_in_batches_of_six(tmp_path):
@@ -619,3 +635,30 @@ def test_required_bindings_runs_in_batches_of_six(tmp_path):
     wb._continuous_required_bindings(cid)
     assert batch_sizes == [6, 2]
     assert len(wb._continuous_record(cid)["cursor"]["materialJudgments"]) == 8
+
+
+def test_manual_revision_reviews_each_changed_segment_and_inherits_rest(tmp_path):
+    specs = [dict(id=f"SEG0{i}",order=i,sceneId="S01",duration_ms=5000,action=f"动作{i}") for i in range(1,4)]
+    env, _, eid = make_shooting_episode(tmp_path,specs)
+    wb = env.wb
+    env.drain(wb.create_task(eid,"plan","起草")["runId"])
+    art = env.art(eid,"plan")
+    base = art["versions"][-1]
+    env.drain(wb.submit_review(base["id"],"initial")["runId"])
+    first = wb.adoption_gate(base["id"])["review"]["id"]
+    shots = [dict(s,action=s["action"]+"，落脚后看门。") if s["segment"] != "SEG02" else s
+             for s in base["content"]["shots"]]
+    vid = wb.save_manual(art["id"],base["id"],dict(shots=shots),"local-manual")["versionId"]
+    seen = []
+    def reviewer(req):
+        packet=json.loads(sections(req.prompt)["reviewed_version"])
+        segs=packet["reviewedSegments"]
+        assert set(packet["before"])==set(packet["after"])==set(segs)
+        seen.append(segs)
+        return dict(decision="pass",observations=[dict(objectId=segs[0],evidence="本场通过")],issues=[])
+    env.codex.script = [reviewer]
+    job=wb.submit_review(vid,"recheck")
+    env.drain(job["runId"])
+    assert seen==[["SEG01","SEG03"]]
+    assert wb.run_manifest(job["runId"])["manifest"]["firstReviewId"]==first
+    assert wb.adoption_gate(vid)["review"]["decision"]=="pass"

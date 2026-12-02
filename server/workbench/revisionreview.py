@@ -238,19 +238,26 @@ def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis):
         for s in order
         if s in requested or before.get(s) != after.get(s) or basis.get(s) != previous_basis.get(s)
     ]
+    from . import planscenes
+    resolved_after = planscenes.resolve_plan_scenes(new, script)
+    resolved_before = planscenes.resolve_plan_scenes(old, script)
+    seg_to_scene = {**resolved_before["segToScene"], **resolved_after["segToScene"]}
     edges = {}
     for side, unit_map in (("before", before), ("after", after)):
         seq = list(unit_map)
         for i, sid in enumerate(seq):
             if sid not in checked:
                 continue
+            sid_scene = seg_to_scene.get(sid)
             for edge, step in ((0, -1), (-1, 1)):
                 other = (after if unit_map is before else before).get(sid, {}).get("shots", [])
                 own = unit_map[sid]["shots"]
                 if other and own and own[edge] == other[edge]:
                     continue
                 j = i + step
-                if 0 <= j < len(seq) and seq[j] not in checked:
+                # Strictly prohibit cross-scene boundary shots: only include
+                # adjacent segment handoffs within the same adopted scene.
+                if 0 <= j < len(seq) and seq[j] not in checked and seg_to_scene.get(seq[j]) == sid_scene:
                     neighbor = unit_map[seq[j]]["shots"]
                     if neighbor:
                         shot = neighbor[-1 if step == -1 else 0]
@@ -418,17 +425,50 @@ def prepare(wb, cid, stage, vid):
 
 
 def consult_material(material, answer):
+    from . import planscenes
+
     ids = set(answer["segments"])
     parts = {k: {sid: v for sid, v in material[k].items() if sid in ids} for k in ("before", "after")}
-    edges = [e for e in material["handoffs"] if e["shot"]["segment"] in ids or ids.intersection(e["related"])]
-    # A request may name only the neighbouring segment. Include just the facing
-    # shot on the revised side, from each version, so the join can be compared.
+    # Determine the single scene boundary for this consult/acceptance request.
+    explicit_scene = answer.get("sceneId")
+    seg_scene_map = {}
+    for sg in material.get("scriptSegments") or []:
+        if isinstance(sg, dict) and sg.get("id") and sg.get("sceneId"):
+            seg_scene_map[sg["id"]] = sg["sceneId"]
+    for side in ("before", "after"):
+        for sid, group in (material.get(side) or {}).items():
+            if sid not in seg_scene_map and isinstance(group, dict):
+                sc = (group.get("segment") or {}).get("sceneId")
+                if not sc:
+                    for sh in group.get("shots") or []:
+                        sc = (sh.get("origin") or {}).get("scene") if isinstance(sh.get("origin"), dict) else None
+                        if sc:
+                            break
+                if sc:
+                    seg_scene_map[sid] = sc
+    for edge in material.get("handoffs") or []:
+        shot = edge.get("shot") if isinstance(edge, dict) else None
+        if isinstance(shot, dict) and shot.get("segment") and shot["segment"] not in seg_scene_map:
+            sc = (shot.get("origin") or {}).get("scene") if isinstance(shot.get("origin"), dict) else None
+            if isinstance(sc, str) and sc.strip():
+                seg_scene_map[shot["segment"]] = sc.strip()
+    active_scenes = {explicit_scene} if explicit_scene else {seg_scene_map[s] for s in ids if s in seg_scene_map}
+    edges = [
+        e for e in material["handoffs"]
+        if (e["shot"]["segment"] in ids or ids.intersection(e["related"]))
+        and (
+            not active_scenes
+            or seg_scene_map.get(e["shot"]["segment"]) in active_scenes
+            or (seg_scene_map.get(e["shot"]["segment"]) is None and all(seg_scene_map.get(r) in active_scenes for r in e["related"] if r in seg_scene_map))
+        )
+    ]
+    # A request may name only the neighbouring segment within the same scene.
     for side, selected in parts.items():
         boundary_ids = {}
         for edge in edges:
             if edge["shot"]["segment"] in ids:
                 for sid, shot_id in edge["counterparts"].get(side, {}).items():
-                    if sid not in ids:
+                    if sid not in ids and (not active_scenes or seg_scene_map.get(sid) in active_scenes):
                         boundary_ids.setdefault(sid, set()).add(shot_id)
         for sid, shot_ids in boundary_ids.items():
             selected[sid] = dict(segment={"id": sid}, shots=[
@@ -438,18 +478,8 @@ def consult_material(material, answer):
         e["shot"] for e in edges
     ]
     shot_ids = {s["id"] for s in shots}
-    scene_ids = {s.get("origin", {}).get("scene") for s in shots}
-    references = []
-    for ref in material["references"]:
-        relevant = [s for s in ref["reference"]["shots"] if s in shot_ids]
-        if relevant:
-            references.append(
-                dict(
-                    ref,
-                    reference=dict(ref["reference"], shots=relevant),
-                    binding=dict(ref["binding"], shots=relevant),
-                )
-            )
+    scene_ids = active_scenes or {s.get("origin", {}).get("scene") for s in shots if isinstance(s.get("origin"), dict)}
+    references = planscenes.dedupe_scene_references(material["references"], shot_ids)
     return dict(
         **parts,
         question=answer["reason"],
@@ -459,7 +489,10 @@ def consult_material(material, answer):
         scriptSegments=[s for s in material["scriptSegments"] if s["id"] in ids],
         scriptScenes=[s for s in material["scriptScenes"] if s["id"] in scene_ids],
         requirements=material["requirements"],
-        directorDecisions=material["directorDecisions"],
+        directorDecisions=[
+            d for d in (material.get("directorDecisions") or [])
+            if not d.get("scenes") or scene_ids.intersection(d["scenes"])
+        ],
         references=references,
         imageIds=[r["assetVersionId"] for r in references],
     )

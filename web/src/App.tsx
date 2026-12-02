@@ -9,12 +9,14 @@ import { cmd } from "./api";
 import { useQuery } from "./ui";
 import Project from "./Project";
 import Workspace from "./Workspace";
+import RemakeWorkspace from "./RemakeWorkspace";
 import { ProjectPage, SystemPage } from "./ProjectPages";
 
 type Route =
   | { page: "home"; tab?: string }
   | { page: "project"; id: string; sub?: string; arg?: string }
   | { page: "episode"; id: string; stage: string }
+  | { page: "remake"; id: string }
   | { page: "sys"; sub: string };
 
 function parse(hash: string): Route {
@@ -22,6 +24,7 @@ function parse(hash: string): Route {
   const parts = path.split("/").filter(Boolean);
   if (parts[0] === "p" && parts[1]) return { page: "project", id: parts[1], sub: parts[2], arg: parts[3] };
   if (parts[0] === "e" && parts[1]) return { page: "episode", id: parts[1], stage: parts[2] ?? "story" };
+  if (parts[0] === "remake" && parts[1]) return { page: "remake", id: parts[1] };
   if (parts[0] === "sys") return { page: "sys", sub: parts[1] === "settings" ? (parts[2] ?? "executors") : (parts[1] ?? "executors") };
   return { page: "home", tab: parts[0] };
 }
@@ -111,7 +114,7 @@ export default function App() {
     }
   }
   const projectPage = route.page === "project" || route.page === "episode";
-  const navActive = route.page === "episode" ? "episode" : route.page === "sys" ? (route.sub === "tasks" ? "tasks" : "settings")
+  const navActive = route.page === "episode" ? "episode" : route.page === "remake" ? "remake" : route.page === "sys" ? (route.sub === "tasks" ? "tasks" : "settings")
     : route.page === "project" ? (["library","topics"].includes(route.sub || "") ? route.sub! : route.id)
     : route.tab || "idea";
   return <div className="project-desktop">
@@ -128,7 +131,8 @@ export default function App() {
     {tabs.filter(t => t.mounted).map(t => <div className="desktop-page" key={t.id} hidden={active !== t.id}>
       <ProjectRoute.Provider value={{ hash: t.hash, active: active === t.id, go: next => navigateFrom(t, next) }}><ProjectPanel hash={t.hash} pickTopic={topic=>{setHomeTopic(topic);setExcerpt(null);rememberProject(topic.project_id);navigateFrom(t,"#/episode");}} /></ProjectRoute.Provider>
     </div>)}
-    {!projectPage && <div className="desktop-page">{route.page === "sys" ? <Shell><SystemPage sub={route.sub} /></Shell>
+    {!projectPage && <div className="desktop-page">{route.page === "remake" ? <RemakeWorkspace key={route.id} id={route.id} />
+      : route.page === "sys" ? <Shell><SystemPage sub={route.sub} /></Shell>
       : route.tab === "knowledge" || route.tab === "palette" ? <Shell><ResourceBrowser storyPicker key={route.tab} kind={route.tab} onChoose={route.tab==="knowledge"?part=>{setExcerpt(part);location.hash="#/idea";}:undefined}/></Shell>
       : <Home initialTopic={homeTopic} consumeTopic={()=>setHomeTopic(null)} referenceDraft={{value:excerpt,change:setExcerpt}} tab={route.tab} projects={projects} rememberProject={rememberProject} />}</div>}
     {projectPage && !active && <div className="page">{owner.error || "读取项目中…"} {owner.error && <a href="#/projects">返回项目</a>}</div>}

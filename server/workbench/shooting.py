@@ -2,6 +2,21 @@
 from . import timeline
 
 
+def segment_duration_ms(seg):
+    """Read segment budget in milliseconds, normalizing common camelCase / seconds aliases."""
+    if not isinstance(seg, dict):
+        return None
+    for key in ('duration_ms', 'durationMs'):
+        val = seg.get(key)
+        if type(val) is int:
+            return val
+    for key in ('durationSec', 'duration_sec'):
+        val = seg.get(key)
+        if type(val) is int:
+            return val * 1000
+    return None
+
+
 def restore_plan_order(content, script):
     """Correct system-owned ordering only; never invent or rewrite a shot."""
     import copy
@@ -52,14 +67,14 @@ def writing_problems(stage, content, script=None):
     if any(not isinstance(s, str) or not s for s in ids) or len(set(ids)) != len(ids):
         return ['拍摄段落须使用唯一段号']
     for s in segments:
-        d = s.get('duration_ms')
+        d = segment_duration_ms(s)
         if type(d) is not int or d % timeline.SEGMENT_STEP_MS or not timeline.MIN_SEGMENT_MS <= d <= timeline.MAX_SEGMENT_MS:
             problems.append(f"{s['id']} 拍摄预算须为当前入口5–15秒整秒，调整自然段界，不填无效等待")
     if stage == 'plan':
         lay = timeline.layout(content)
         if [s['id'] for s in lay['segments']] != ids:
             problems.append('分镜须沿用剧本拍摄段号及顺序，不另按场次重新分段')
-        expected = {s['id']: s.get('duration_ms') for s in segments}
+        expected = {s['id']: segment_duration_ms(s) for s in segments}
         for s in lay['segments']:
             if s['duration_ms'] != expected.get(s['id']):
                 problems.append(f"{s['id']} 段内窗口合计须对应剧本拍摄预算")

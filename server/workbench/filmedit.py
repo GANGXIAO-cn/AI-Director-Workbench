@@ -21,8 +21,25 @@ SCHEMA = {"type":"object","properties":{"reply":{"type":"string"},
 GUIDANCE = ("精剪咨询、询问进度、讨论可能性时 edits 返回空数组。导演要求改片时把本条消息转为 edits，"
             "不要重放历史意见。trim_head/trim_tail 是从当前段首/尾再缩短的秒数；set_start/set_end 是原片的绝对秒数；"
             "speed 是播放倍速(0.5到2)，source_db 是该段原声增益，bgm_db 是整集配乐增益，单位为分贝。"
-            "bgm_db 和 replan 的 segment 为空。其余操作填真实段号。结合已采用剪点和此前意见理解节奏要求。"
-            "导演指出成片缺陷就是修改意见。对白被截断时用 restore_dialogue，段号取自本集，value=0；保护整段连续原声，无需猜台词秒数。支持专家重排时，导演要求保留对白并切换已有镜头，或反馈涉及剧情、画面穿帮、物件状态、局部构图和镜头连续性，都用 replan，由成片画面复核导演原话；其他段内剪点问题也用 replan，segment 为空、value=0，系统会将原反馈和采用剧本交给精剪师。仅执行当前能力支持的改动，超出能力要明确说明。回复描述拟调整内容，执行状态由工作台显示。")
+            "bgm_db 的 segment 为空。局部 replan 必须按本集真实段号逐项列出。结合已采用剪点和此前意见理解节奏要求。"
+            "导演指出成片缺陷就是修改意见。对白被截断时用 restore_dialogue，段号取自本集，value=0；保护整段连续原声，无需猜台词秒数。支持专家重排时，导演要求保留对白并切换已有镜头，或反馈涉及剧情、画面穿帮、物件状态、局部构图和镜头连续性，都用 replan，由成片画面复核导演原话；其他段内剪点问题也用 replan，segment 填问题所在段、value=0，系统会将原反馈和采用剧本交给精剪师。仅执行当前能力支持的改动，超出能力要明确说明。回复描述拟调整内容，执行状态由工作台显示。")
+
+
+def replan_targets(data,delivery,folder,text,segments):
+    import re
+    ids=list(segments)
+    explicit={sid for sid in ids if re.search(r'(?<![A-Za-z0-9_-])'+re.escape(sid)+r'(?![A-Za-z0-9_-])',text)}
+    for word in re.findall(r'第([0-9]+|[一二三四五六七八九十])段',text):
+        n=int(word) if word.isdecimal() else '一二三四五六七八九十'.index(word)+1
+        if 1<=n<=len(ids):explicit.add(ids[n-1])
+    if explicit:return [sid for sid in ids if sid in explicit]
+    from .videoreview import media_verdict
+    schema=dict(type='object',properties=dict(segments=dict(type='array',items=dict(type='string',enum=ids))),
+                required=['segments'],additionalProperties=False)
+    result=media_verdict(data,delivery,'expert','finecut_scope',folder,'只定位本次意见对应的已有片段，不编剪辑表。'
+                         +json.dumps(dict(feedback=text,segments=segments),ensure_ascii=False),schema)['result']['segments']
+    if not result or set(result)-set(ids):raise ValueError('精剪反馈缺少可定位的段号')
+    return list(dict.fromkeys(result))
 
 
 def operations(raw, segments):
@@ -30,7 +47,7 @@ def operations(raw, segments):
     validate(raw, SCHEMA["properties"]["edits"])
     for op in raw:
         action, value = op["action"], op["value"]
-        if (op["segment"] != "" if action in ("bgm_db","replan") else op["segment"] not in segments):
+        if (op["segment"] != "" if action == "bgm_db" else op["segment"] not in segments and not (action=="replan" and not op["segment"])):
             raise ValueError("修改意见没有对应本集素材")
         lo, hi = (0.5, 2) if action == "speed" else (-96, 12) if action.endswith("_db") else (0, math.inf)
         if action in ("replan","restore_dialogue") and value != 0:
@@ -116,7 +133,7 @@ def probe(path):
     return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(path)],timeout=30))
 
 
-def render(data, inputs, changes, output, dialogue=()):
+def render(data, inputs, changes, output, dialogue=(), *, copy_picture=None):
     clips, gain = timeline(inputs, changes)
     check_dialogue_changes(changes, set(dialogue) | {c["segment"] for c in clips if c.get("restore_dialogue")})
     args, filters, labels = [], [], []
@@ -136,21 +153,29 @@ def render(data, inputs, changes, output, dialogue=()):
         if length < .08 or end > float(vid.get("duration") or info["format"]["duration"])+.05:
             raise ValueError(c["segment"]+" 的剪点超出片长或可用区间太短")
         args.extend(["-ss",str(start),"-t",str(end-start),"-i",str(path)])
-        filters.append(f"[{i}:v]setpts=(PTS-STARTPTS)/{speed},fps=30,scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                       f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]")
+        if copy_picture is None:
+            filters.append(f"[{i}:v]setpts=(PTS-STARTPTS)/{speed},fps=30,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]")
         source = f"[{i}:a]aresample=48000,asetpts=PTS-STARTPTS,atempo={speed},volume={c['source_db']}dB,apad" if any(
             s["codec_type"]=="audio" for s in info["streams"]) else "anullsrc=r=48000:cl=stereo"
         filters.append(f"{source},aformat=channel_layouts=stereo,atrim=duration={length}[a{i}]")
-        labels.append(f"[v{i}][a{i}]")
+        labels.append(f"[v{i}][a{i}]" if copy_picture is None else f"[a{i}]")
         duration += length
     n=len(clips)
     args.extend(["-stream_loop","-1","-i",str(data/inputs["bgm"])])
-    filters.extend(["".join(labels)+f"concat=n={n}:v=1:a=1[v][original]",
+    if copy_picture is None:
+        concat=f"concat=n={n}:v=1:a=1[v][original]"
+        video_args=["-map","[v]","-c:v","libx264","-preset","veryfast","-crf","18"]
+    else:
+        args.extend(["-i",str(copy_picture)])
+        concat=f"concat=n={n}:v=0:a=1[original]"
+        video_args=["-map",f"{n+1}:v:0","-c:v","copy"]
+    filters.extend(["".join(labels)+concat,
                     f"[{n}:a]volume={gain}dB,atrim=duration={duration}[music]",
                     "[original][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[a]"])
     production_steps.step("工作台正在编码成片")
     result = subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y",*args,"-filter_complex",";".join(filters),
-                 "-map","[v]","-map","[a]","-c:v","libx264","-preset","veryfast","-crf","18","-c:a","aac",
+                 *video_args,"-map","[a]","-c:a","aac",
                  "-b:a","192k","-movflags","+faststart",str(output)],capture_output=True,timeout=1800)
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace")[-450:])
@@ -333,12 +358,48 @@ def _advance_delivery(wb, queue, delivery, source):
                 pending = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
                 if pending.get('revision') == revision:
                     context.update(pending['feedback'])
+                prior_file=folder/"已采用剪辑表.json"
+                prior=json.loads(prior_file.read_bytes()) if prior_file.is_file() else {}
+                inherited=prior.get('plan') if last and prior.get('published')==last else None
+                if last and not inherited:
+                    old=folder/"剪辑表"/"finecut_plan.json"
+                    encoded=folder/"encoded.json"
+                    if old.is_file() and encoded.is_file():
+                        plan=json.loads(old.read_bytes())['result']
+                        stamp=sha256_bytes(canonical([last,plan['edits'],sorted(dialogue)]))
+                        if json.loads(encoded.read_bytes()).get('plan')==stamp:inherited=plan
+                pending_changes=changes
+                for n in range(len(changes),-1,-1):
+                    if revision_for(source,changes[:n])==last:
+                        pending_changes=changes[n:]
+                        break
+                audio_only=bool(last and pending_changes and all(op['action'] in ('source_db','bgm_db') for change in pending_changes for op in change['edits']))
+                if audio_only and not inherited:
+                    raise ValueError('缺少已交片的剪点记录，无法按原剪点重建原声')
+                repair_ids={op['segment'] for change in pending_changes for op in change['edits'] if op['action']=='replan' and op['segment']}
+                if inherited:
+                    for change in pending_changes:
+                        if any(op['action']=='replan' and not op['segment'] for op in change['edits']):
+                            repair_ids.update(replan_targets(queue.data,delivery,folder,change['text'],ids))
                 for attempt in range(2):
-                    answer=media_verdict(queue.data,delivery,"create","finecut_plan",folder/"剪辑表",
+                    retry=context.get('上版具体修改意见')
+                    if retry:
+                        inherited=context['上版剪辑表']
+                        repair_ids.update(replan_targets(queue.data,delivery,folder,retry,ids))
+                    if inherited and repair_ids:
+                        context.update(clips=[c for c in inputs['clips'] if c['segment'] in repair_ids],
+                                       script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in repair_ids]},
+                                       directorChanges=pending_changes,allowedSegments=sorted(repair_ids),
+                                       previousEdits=[op for op in inherited['edits'] if op['segment'] in repair_ids])
+                        context.pop('上版剪辑表',None)
+                    answer=(inherited if inherited and not repair_ids else None) or media_verdict(queue.data,delivery,"create","finecut_plan",folder/"剪辑表",
                         "为本集拟剪辑表。以逐段采用区间为基础，只给必要的段内剪点和速度，沿用原剪点时 edits 为空。"
                         "导演已有操作在你的剪辑表之后另行执行，不要重复。对白段完整保留。"+json.dumps(context,ensure_ascii=False),SCHEMA)["result"]
                     try:
                         edits=operations(answer["edits"],ids)
+                        if inherited and repair_ids:
+                            edits=[op for op in inherited['edits'] if op['segment'] not in repair_ids]+[op for op in edits if op['segment'] in repair_ids]
+                            answer=dict(answer,edits=edits)
                         check_dialogue_changes([dict(edits=edits)],dialogue)
                         candidate = folder/"rendering.mp4"
                         stamp = sha256_bytes(canonical([revision, edits, sorted(dialogue)]))
@@ -348,8 +409,27 @@ def _advance_delivery(wb, queue, delivery, source):
                         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
                         if not (candidate.is_file() and encoded.get("plan")==stamp and
                                 encoded.get("sha256")==file_sha256(candidate)):
-                            render(queue.data,inputs,[dict(text=answer["reply"],edits=edits),*changes],candidate,dialogue)
+                            render(queue.data,inputs,[dict(text=answer["reply"],edits=edits),*changes],candidate,dialogue,
+                                   **({'copy_picture':folder/'final.mp4'} if audio_only else {}))
                             write_atomic(receipt, canonical(dict(plan=stamp, sha256=file_sha256(candidate))))
+                        if audio_only:
+                            finding=dict(inheritedFrom=last,videoStream='copy',audio='已核验音轨及片长，未试听')
+                            write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
+                            break
+                        if inherited:
+                            spans={}
+                            elapsed=0
+                            clips,_=timeline(inputs,[dict(text=answer["reply"],edits=edits),*changes])
+                            for clip in clips:
+                                if clip['segment'] in dialogue or clip.get('restore_dialogue'):
+                                    duration=float(probe(queue.data/clip['video'])['format']['duration'])
+                                else:duration=(clip['end']-clip['start'])/clip['speed']
+                                spans[clip['segment']]=dict(start=elapsed,end=elapsed+duration)
+                                elapsed+=duration
+                            affected=repair_ids|{op['segment'] for change in pending_changes for op in change['edits'] if op['segment']}
+                            context.update(inheritedFrom=last,reviewWindows=[spans[s] for s in spans if s in affected],
+                                           directorChanges=pending_changes,clips=[c for c in inputs['clips'] if c['segment'] in affected],
+                                           script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in affected]})
                         finding = verify_movie(
                             queue.data,
                             delivery,
@@ -361,6 +441,7 @@ def _advance_delivery(wb, queue, delivery, source):
                                 protectedDialogue=sorted(dialogue),
                             ),
                         )
+                        write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                         break
                     except (FeedbackMismatch, ValueError) as exc:
                         feedback = {"上版具体修改意见": str(exc), "上版剪辑表": answer}

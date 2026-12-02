@@ -428,6 +428,17 @@ CREATE TABLE IF NOT EXISTS delivery(
   id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episode(id), scope TEXT NOT NULL,
   segments TEXT NOT NULL, manifest_hash TEXT NOT NULL, relpath TEXT NOT NULL, state TEXT NOT NULL,
   versions TEXT NOT NULL, command_id TEXT UNIQUE, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS delivery_segment_patch(
+  episode_id TEXT NOT NULL REFERENCES episode(id),basis TEXT NOT NULL,segment TEXT NOT NULL,content TEXT NOT NULL,
+  PRIMARY KEY(episode_id,basis,segment));
+CREATE TABLE IF NOT EXISTS prompt_reference_strategy(
+  episode_id TEXT NOT NULL REFERENCES episode(id), plan_version TEXT NOT NULL, segment TEXT NOT NULL,
+  asset_version TEXT NOT NULL, strategy TEXT NOT NULL CHECK(strategy IN ('grid','flex')),
+  PRIMARY KEY(episode_id,plan_version,segment));
+CREATE TABLE IF NOT EXISTS delivery_reference(
+  episode_id TEXT NOT NULL REFERENCES episode(id), plan_version TEXT NOT NULL, prompt_version TEXT NOT NULL,
+  segment TEXT NOT NULL, asset_version TEXT NOT NULL, requirement TEXT NOT NULL,
+  PRIMARY KEY(episode_id,plan_version,prompt_version,segment,asset_version));
 CREATE TABLE IF NOT EXISTS package(
   id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES delivery(id), segments TEXT NOT NULL,
   relpath TEXT NOT NULL, sha256 TEXT NOT NULL, project_json TEXT NOT NULL, created_at REAL NOT NULL);

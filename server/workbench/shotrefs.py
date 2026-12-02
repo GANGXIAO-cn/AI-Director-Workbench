@@ -16,6 +16,38 @@ ROLES = '实际可见角色ID'
 PROPS = '关键道具状态'
 
 
+def visible_roles(shots):
+    if shots and all(isinstance(shot.get("visibleRoles"), list) for shot in shots):
+        return {role for shot in shots for role in shot["visibleRoles"]}
+    return None
+
+
+def synchronized_cast(cells, roster, visible):
+    """Project presence from the board and keep valid identity references."""
+    if visible is None:
+        return cells
+    result = dict(cells)
+    for role, info in roster.items():
+        current = cells.get(role, {})
+        baseline = info.get("assetVersionId")
+        required = info.get("identityRequired", True)
+        if role not in visible:
+            if current.get("status") == "absent" or not (current or baseline or not required):
+                continue
+            status, asset = "absent", None
+        elif current.get("status") == "ok" and (current.get("assetVersionId") or not required):
+            continue
+        elif required and current.get("status") == "unclear":
+            continue
+        elif required and not baseline:
+            # Let normal identity selection handle a visible role with no reference.
+            status, asset = "unclear", None
+        else:
+            status, asset = "ok", baseline
+        result[role] = dict(status=status, assetVersionId=asset, cells=[], note="", automatic=True)
+    return result
+
+
 def enabled(data):
     if MARKER in data:
         return True
@@ -265,7 +297,8 @@ def segment_packet(wb, db, eid, plan, matrix, sid, entry, *, draft=False):
         raise ValueError("逐镜引用缺少本段联合表：" + sid)
     mapping = dict(zip(segment["shots"], (r["镜头S"] for r in rows), strict=True))
     cells = next(r["cells"] for r in matrix["rows"] if r["segment"] == sid)
-    mentioned = {r for row in rows for r in re.split(r"[、,，\s]+",row[ROLES])}
+    mentioned = {role for row in rows for role in roles_cell(row[ROLES])}
+    cells = synchronized_cast(cells, matrix["roster"], mentioned)
     ref_ids = {ref["assetVersionId"] for ref in entry["refs"]}
     roster = {name:dict(identity_required=bool(info.get("assetVersionId")),identity_asset_id=info.get("assetVersionId"))
               for name,info in matrix["roster"].items() if name in mentioned or cells.get(name,{}).get("status")=="ok"
@@ -305,7 +338,7 @@ def segment_packet(wb, db, eid, plan, matrix, sid, entry, *, draft=False):
             binding["visual_review"] = dict(review, evidence_path=name)
         refs.append(binding)
     seg = dict(id=sid, references=refs, identity_bindings={r:c["assetVersionId"] for r,c in cells.items()
-               if c["status"]=="ok" and c.get("assetVersionId")}, on_screen_roles=[r for r,c in cells.items() if c["status"]=="ok"])
+               if r in mentioned and c["status"]=="ok" and c.get("assetVersionId")}, on_screen_roles=sorted(mentioned))
     data = dict(shot_reference_version=1,character_contract_version=1,shot_rhythm=dict(version=2,plan="联合表.md"),
                 cast=roster,segments=[seg],assets=assets)
     return dict(manifest=data, files=files, windowShots=mapping)

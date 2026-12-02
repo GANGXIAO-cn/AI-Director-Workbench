@@ -125,12 +125,17 @@ def scripted_fields(req,content):
     return draft(req,**{k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in content.items() if v!=''})
 
 
-def test_K_T7_other_adjusts_named_plan_segment_and_its_prompts(tmp_path):
+def test_K_T7_other_adjusts_only_the_named_plan_segment(tmp_path):
     import re
     from test_image_assess import assessment
     env,case=fixture(tmp_path);wb=env.wb;eid=case['eid'];old=wb._continuous_version(case['prompts']);oldplan=case['plan']
     task=dict(type='other',segments=['G05'],needKeys=[],scenes=[],stages=['plan'],targets=['G05'],instruction='第五段动作更紧凑',reason='调整该段表演节奏')
     def execute(req):
+        if req.purpose=='delivery_check':
+            from workbench.decisions import _text_fields
+            material=json.loads(req.prompt.split('\n')[-1])
+            quote=next(t for t in _text_fields(material['current']) if t.strip())
+            return dict(action='keep',segment='',quote=quote,reason='本次只修改导演点名的稿件，交付结构与段号完整')
         if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         manifest=wb.run_manifest(req.run_id)['manifest'];stage=manifest['stage']
         if req.purpose=='image_assess':
@@ -153,17 +158,22 @@ def test_K_T7_other_adjusts_named_plan_segment_and_its_prompts(tmp_path):
     plan=wb._continuous_version(env.art(eid,'plan')['adopted_version_id'])
     assert all(s in plan['shots'] for s in oldplan['shots'] if s['segment']!='G05')
     content=wb._continuous_version(env.art(eid,'prompts')['adopted_version_id'])
-    assert content['segments']['G05']!=old['segments']['G05']
+    assert content==old and env.art(eid,'prompts')['adopted_version_id']==case['prompts']
     assert all(content['segments'][sid]==entry for sid,entry in old['segments'].items() if sid!='G05')
 
 
-def test_K_T6_story_fixes_one_scene_and_only_mapped_segments(tmp_path):
+def test_K_T6_story_fixes_one_scene_and_keeps_adopted_prompts(tmp_path):
     import re
     from test_image_assess import assessment
     env,case=fixture(tmp_path,last_scene=True);wb=env.wb;eid=case['eid'];old=wb._continuous_version(case['prompts'])
     original_script=wb._continuous_version(env.art(eid,'script')['adopted_version_id'])
     task=dict(type='story',segments=[],needKeys=[],scenes=['场01'],instruction='第一场先确认钥匙再锁门',reason='修正第一场钥匙因果')
     def execute(req):
+        if req.purpose=='delivery_check':
+            from workbench.decisions import _text_fields
+            material=json.loads(req.prompt.split('\n')[-1])
+            quote=next(t for t in _text_fields(material['current']) if t.strip())
+            return dict(action='keep',segment='',quote=quote,reason='本次只修改导演点名的稿件，交付结构与段号完整')
         if req.kind=='review' or '退回写稿人' in req.prompt or '交付核验需要修改正文' in req.prompt:return directed(req,'codex')
         stage=wb.run_manifest(req.run_id)['manifest']['stage']
         if req.purpose=='image_assess':
@@ -193,7 +203,8 @@ def test_K_T6_story_fixes_one_scene_and_only_mapped_segments(tmp_path):
     assert script['scenes'][1]==original_script['scenes'][1]
     content=wb._continuous_version(env.art(eid,'prompts')['adopted_version_id'])
     assert all(content['segments'][sid]==entry for sid,entry in old['segments'].items() if sid!='G07')
-    assert content['segments']['G07']!=old['segments']['G07']
+    assert content==old and env.art(eid,'prompts')['adopted_version_id']==case['prompts']
+    assert script['scenes'][0]['action']=='阿福先确认钥匙再锁门。'
 
 
 @pytest.mark.parametrize("new_scene,pause",[(False,False),(True,False),(True,True)])

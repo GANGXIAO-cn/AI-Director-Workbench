@@ -78,6 +78,68 @@ def music_break_window(gap, clip, cut, offset):
     return output_time(gap["start"]), output_time(gap["end"])
 
 
+def _burn_classic_captions(work, captions, src="cut_raw.mov", dst="cut_sub.mov"):
+    """Burn classic bold yellow-with-black-stroke captions via render.caption_png."""
+    import subprocess
+    from common import frame, run as run_cmd
+    from render import ENC, caption_png
+    cap_dir = work / "_classic_caps"
+    cap_dir.mkdir(exist_ok=True)
+    inputs = ["-i", str(work / src)]
+    filters = []
+    prev = "[0:v]"
+    for idx, c in enumerate(captions):
+        png_path = str(cap_dir / f"c{idx:03d}.png")
+        _, h = caption_png(str(c["text"]).upper(), png_path)
+        inputs += ["-i", png_path]
+        y = int(c.get("y", int(frame()[1] * 0.74))) - h // 2
+        nxt = f"[v{idx}]"
+        filters.append(f"{prev}[{idx + 1}:v]overlay=0:{y}:enable='between(t,{c['t0']:.3f},{c['t1']:.3f})'{nxt}")
+        prev = nxt
+    run_cmd(["ffmpeg", "-v", "error", "-y", *inputs,
+             "-filter_complex", ";".join(filters),
+             "-map", prev, "-map", "0:a", *ENC[:10], "-c:a", "copy", str(work / dst)])
+    return dst
+
+
+def _burn_optional_captions(work, request, plan, tl):
+    """Burn brand large-font captions onto cut_raw.mov when captions are provided and not disabled."""
+    style = str(plan.get("captionStyle") or request.get("captionStyle") or "brand").strip().lower()
+    raw_caps = plan.get("captions") if plan.get("captions") is not None else request.get("captions")
+    if style in ("off", "none", "disabled") or not raw_caps:
+        return "cut_raw.mov"
+    from common import frame
+    w, h = frame()
+    default_y = int(h * (0.24 if style == "ticket" else 0.74))
+    normalized = []
+    for item in raw_caps:
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            continue
+        t0 = max(0.0, float(item.get("t0", 0.0)))
+        t1 = min(float(tl.total), float(item.get("t1", t0 + 1.5)))
+        if t1 <= t0 + 0.05:
+            continue
+        entry = dict(t0=t0, t1=t1, text=str(item["text"]).strip(), y=int(item.get("y") or default_y))
+        if item.get("x") is not None:
+            entry["x"] = int(item["x"])
+        if item.get("fx"):
+            entry["fx"] = str(item["fx"])
+        if item.get("kicker"):
+            entry["kicker"] = str(item["kicker"])
+        normalized.append(entry)
+    if not normalized:
+        return "cut_raw.mov"
+    if style == "ticket":
+        from ticket_captions import burn_ticket_captions
+        burn_ticket_captions(str(work), normalized, src="cut_raw.mov", dst="cut_sub.mov")
+    elif style == "classic":
+        _burn_classic_captions(work, normalized, src="cut_raw.mov", dst="cut_sub.mov")
+    else:
+        from brand_captions import burn_brand_captions
+        burn_brand_captions(str(work), normalized, src="cut_raw.mov", dst="cut_sub.mov")
+    return "cut_sub.mov"
+
+
 def finish(work, request, plan):
     rough = str(work / "source.mp4")
     segments = read(work / "segments.json")["segments"]
@@ -171,14 +233,17 @@ def finish(work, request, plan):
         from rebuild import pcm_hash, sample_count, video_seek_points
         write(work/"原声校验.json", dict(pcm=pcm_hash(work/"cut_raw.mov"), seek=video_seek_points(rough),
               samples=[sample_count(work/"clips"/f"{i:02d}.mov") for i in range(len(tl.clips))]))
+    video_for_mux = _burn_optional_captions(work, request, plan, tl)
     mix(tl, str(work), bgm=request["bgm"], music=music, bgm_gain_db=plan["gain"])
     outro = outro_clip(plan.get("product")) if request.get("includeBrandOutro", True) else None
     output_dir = work/"待核验"
     output_dir.mkdir(exist_ok=True)
-    outputs = mux(str(work), str(output_dir), "本集", outro=outro)
+    outputs = mux(str(work), str(output_dir), "本集", video=video_for_mux, outro=outro)
     save_timeline(tl, str(work), rough, bgm=request["bgm"], music=music, events=events,
                   beats=grid if grid["beats"] else None, bgm_gain_db=plan["gain"], outro=outro,
-                  extra=dict(name="本集", outputs=outputs))
+                  extra=dict(name="本集", outputs=outputs,
+                             captionStyle=plan.get("captionStyle") or request.get("captionStyle") or "brand",
+                             captions=plan.get("captions") or request.get("captions") or []))
     report = qa(str(work))
     actual = probe(outputs[0])
     outro_path = read(work/"timeline.json").get("outro")

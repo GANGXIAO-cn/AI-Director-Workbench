@@ -59,6 +59,12 @@ def detail_image(store, entry, stem):
                    sha256=version['sha256'])
 
 
+def compact_image(store, entry, stem):
+    version = assessment_version(store, entry["sha256"], detail=False)
+    return replace(RequestImage.original(entry, stem), name=Path(stem).name + version['suffix'],
+                   sha256=version['sha256'])
+
+
 def assessment_entry(store, asset, stem, role='image'):
     version = assessment_version(store, asset['sha256'], detail=False)
     return dict(role=role, name=stem+version['suffix'], data=store.read_blob(version['sha256']),

@@ -17,8 +17,9 @@ def pending_completion_impacts(wb, db, eid):
     plan = wb._adopted_plan(db,eid) or {}
     segments = [s['id'] for s in layout(plan)['segments']]
     targets = {'prompts:'+sid for sid in segments} | {'joint:'+a+'-'+b for a,b in zip(segments,segments[1:])}
-    return any(r['kind'] in ('workflow_change','decision_change','supplement_change','palette_change') or r['target_ref'] in targets
-               for r in db.execute("SELECT kind,target_ref FROM impact WHERE episode_id=? AND state='pending'",(eid,)))
+    from .delivery import version_notice
+    return any(not version_notice(r) and r['kind'] in ('workflow_change','decision_change','supplement_change','palette_change') or r['target_ref'] in targets
+               for r in db.execute("SELECT kind,target_ref,source_ref FROM impact WHERE episode_id=? AND state='pending'",(eid,)))
 
 
 def current_deliveries(db, eid, versions):

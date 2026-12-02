@@ -13,6 +13,15 @@ export const FIRST_DRAFT: Record<string,{label:string;goal?:string}> = {
   publish: {label:"根据已采用稿起草发布文案", goal:"按已采用的制作内容和项目发布设置起草发布文案，填写项目要求的标题、正文、标签及适用字段。"},
 };
 
+export function promptDraftRun(art:any) {
+  const runs=(art?.tasks.flatMap((task:any)=>task.runs)??[])
+    .filter((run:any)=>run.purpose==="create")
+    .sort((first:any,second:any)=>first.created_at-second.created_at);
+  const latest=runs.at(-1);
+  if (!latest || !["stopped","failed"].includes(latest.status)) return latest;
+  return runs.filter((run:any)=>run.canResubmitUnknown).at(-1)??latest;
+}
+
 export function FirstDraft({stage,view,art,reload}:{stage:string;view:any;art:any;reload:()=>void | Promise<void>}) {
   const act=useAction();
   const goals=useQuery<Record<string,string>>("standard_goals");
@@ -26,7 +35,7 @@ export function FirstDraft({stage,view,art,reload}:{stage:string;view:any;art:an
   if (!art && !(stage==="publish" && view.artifacts.some((a:any)=>a.stage==="prompts" && a.adopted_version_id))) return null;
   const goal=config.goal ?? goals.data?.[stage];
   const pending=art?.tasks.some((t:any)=>t.state==="clarifying" || t.runs.some((r:any)=>["queued","running","waiting_quota"].includes(r.status)));
-  if (pending) return null;
+  if (pending || (stage==="prompts" && promptDraftRun(art)?.canResubmitUnknown)) return null;
   return <section className="mcard first-draft" data-chat-kind="action">
     <b>{stage==="asset_design"?"列出本集需要的素材清单":"标准起草提示词"}</b>
     {stage==="asset_design" && <p>这一步只写文字，不出图，不消耗出图额度。</p>}

@@ -214,8 +214,8 @@ def test_09_fix_mode_keeps_segment_and_seg2_note_targets_seg2(tmp_path):
             reply=json.dumps({"needsRevision": True, "reason": "修正 G02 备注", "quote": "G02专属备注标记-XYZ", "segments": []}, ensure_ascii=False),
         )
     ]
-    wb._continuous_late_recheck(cid)
-    assert dispatched == [(["G02"], True)]
+    wb._continuous_prepare_handoff(cid)
+    assert dispatched == []
 
     # Case 2: mode='fix' with empty scope segments -> must preserve G02 in task['segments']
     with transaction(wb.db_path) as db:
@@ -237,8 +237,8 @@ def test_09_fix_mode_keeps_segment_and_seg2_note_targets_seg2(tmp_path):
             reply=json.dumps({"needsRevision": True, "reason": "仅影响 G02", "quote": "G02专属备注标记-XYZ", "segments": ["G02"]}, ensure_ascii=False),
         )
     ]
-    wb._continuous_late_recheck(cid)
-    assert fix_tasks == [("prompts", ["G02"])]
+    wb._continuous_prepare_handoff(cid)
+    assert fix_tasks == []
 
 
 def test_06_cold_read_strips_author_notes_and_watch_purpose(tmp_path):

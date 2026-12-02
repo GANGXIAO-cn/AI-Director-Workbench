@@ -48,6 +48,13 @@ def normalize(stage, field, value):
                 literal = item[key].strip().lower()
                 if literal in ('true','false'):
                     item[key] = literal == 'true'
+    if (stage, field) == ('script', 'shootingSegments') and isinstance(value, list):
+        from . import shooting
+        for item in value:
+            if isinstance(item, dict) and 'duration_ms' not in item:
+                dur = shooting.segment_duration_ms(item)
+                if type(dur) is int:
+                    item['duration_ms'] = dur
     return value
 
 

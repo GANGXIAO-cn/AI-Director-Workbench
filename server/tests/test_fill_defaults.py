@@ -92,13 +92,13 @@ def conflict_fixture(tmp_path):
     old=env.wb.production_supplements(eid)[0];env.wb.decide_supplement(old['id'],'confirm',command_id='confirm')
     new=dict(items[0],statement='手机在手袋中')
     env.codex.script=[lambda req:draft(req,supplements=json.dumps([new]))]
-    env.wb._continuous_create(cid,'script',base=vid)
+    env.wb._continuous_create(cid,'script',base=vid,manuscript_scope={'supplements':['1']})
     return env,eid,cid,old,new
 
 
 def test_W_B2_conflict_keeps_existing_rejects_new(tmp_path):
     env,eid,cid,old,new=conflict_fixture(tmp_path)
-    env.codex.script=[lambda req:dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(conflict=True,keep='existing',reason='已采用剧本写口袋')))]
+    env.codex.script=[lambda req:dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(conflict=True,keep='existing',reason='已采用剧本写口袋'))), lambda req:draft(req,supplements='[]')]
     candidate=env.art(eid,'script')['versions'][-1]['id']
     env.wb._continuous_adopt(cid,'script',candidate)
     records=env.wb.production_supplements(eid)
@@ -114,7 +114,10 @@ def test_W_B3_invalid_judgment_blocks_with_both_statements(tmp_path):
     candidate=env.art(eid,'script')['versions'][-1]['id']
     with pytest.raises(Halt):env.wb._continuous_adopt(cid,'script',candidate)
     run=env.wb._continuous_record(cid)
-    assert run['state']=='blocked' and old['statement'] in run['reason'] and new['statement'] in run['reason']
+    assert run['state']=='waiting_external'
+    assert env.art(eid,'script')['adopted_version_id']!=candidate
+    evidence=env.codex.calls[-2].prompt
+    assert old['statement'] in evidence and new['statement'] in evidence
     assert len(env.codex.calls)-before==2
 
 
@@ -128,17 +131,21 @@ def test_W_B1_continuous_adoption_automatically_confirms(tmp_path):
     assert not any('未经导演确认' in r['problem'] for r in env.wb.delivery_problems(eid)[0])
 
 
-def test_W_B2_new_statement_replaces_existing_before_adoption(tmp_path):
+def test_W_B2_conflicting_new_statement_cannot_replace_confirmed_fact(tmp_path):
     env,eid,cid,old,new=conflict_fixture(tmp_path)
-    env.codex.script=[lambda req:dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(conflict=True,keep='new',reason='新稿明确改为手袋')))]
     candidate=env.art(eid,'script')['versions'][-1]['id']
     assert any('说法不同' in error for error in env.wb.adoption_gate(candidate)['formatErrors'])
+    def decision(req,keep):
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',
+                    reply=json.dumps(dict(conflict=True,keep=keep,reason='采用稿已经写明口袋')))
+    env.codex.script=[lambda req:decision(req,'new'),lambda req:decision(req,'existing'),
+                      lambda req:draft(req,supplements='[]')]
     env.wb._continuous_adopt(cid,'script',candidate)
     records=env.wb.production_supplements(eid)
-    assert next(r for r in records if r['id']==old['id'])['state']=='superseded'
-    assert next(r for r in records if r['statement']==new['statement'])['state']=='confirmed'
-    assert env.art(eid,'script')['adopted_version_id']==candidate
-    assert not env.wb.adoption_gate(candidate)['formatErrors']
+    assert next(r for r in records if r['id']==old['id'])['state']=='confirmed'
+    assert next(r for r in records if r['statement']==new['statement'])['state']=='rejected'
+    final=env.wb._continuous_version(env.art(eid,'script')['adopted_version_id'])
+    assert [r['subject'] for r in final['supplements']]==['门.颜色']
 
 
 def test_W_B2_different_scene_is_not_assumed_conflicting(tmp_path):

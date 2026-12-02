@@ -447,9 +447,18 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     edition = media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
     evidence = folder / "frames.json"
     frames = json.loads(evidence.read_bytes()) if evidence.exists() else {}
-    if frames.get("video") != digest or not all((folder / name).is_file() for name in frames.get("images", [])):
-        media, times, paths = frame_sheets(movie, folder, whole_movie=True)
-        frames = dict(video=digest, media=media, times=times, images=[p.name for p in paths])
+    windows=context.get('reviewWindows') or []
+    if frames.get("video") != digest or frames.get('windows',[])!=windows or not all((folder / name).is_file() for name in frames.get("images", [])):
+        if windows:
+            from .filmedit import probe
+            from .bundledfinecut import feedback_sheet
+            media=probe(movie)
+            paths=[folder/f'local-{i+1}.jpg' for i in range(len(windows))]
+            for window,path in zip(windows,paths):feedback_sheet(movie,window,path)
+            times=windows
+        else:
+            media, times, paths = frame_sheets(movie, folder, whole_movie=True)
+        frames = dict(video=digest, media=media, times=times, windows=windows,images=[p.name for p in paths])
         write_atomic(evidence, canonical(frames))
     material = dict(video=digest, duration=frames["media"]["format"]["duration"], context=context, audio="未试听音频")
     if edition:

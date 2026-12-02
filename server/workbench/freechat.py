@@ -486,7 +486,11 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                         if not basis.get("支持专家重排"):
                             raise ValueError("没有生成可执行的修改，请指明希望调整的分段或声音")
                         edits = [dict(action="replan", segment="", value=0)]
-                        body = dict(reply="将按这条反馈和采用剧本重新编排剪点。")
+                        body = dict(reply="将按这条反馈修改对应段的剪点。")
+                    if any(op['action']=='replan' and not op['segment'] for op in edits) and basis.get('支持专家重排'):
+                        targets=filmedit.replan_targets(self.store.root,edit_delivery,work,t['text'],{r['段']:r for r in basis['分段']})
+                        edits=[op for op in edits if op['action']!='replan' or op['segment']]
+                        edits.extend(dict(action='replan',segment=sid,value=0) for sid in targets)
                     if any(op["action"] == "replan" for op in edits) and not basis.get("支持专家重排"):
                         raise ValueError("本项目可修复指定分段的对白、剪点、速度和音量，请指明修改位置")
                 reply,status = body["reply"],"succeeded"

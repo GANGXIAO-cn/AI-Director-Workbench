@@ -106,6 +106,9 @@ class VideoQueue:
             cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
             if "ended" not in cols:
                 db.execute("ALTER TABLE episode_control ADD COLUMN ended INTEGER NOT NULL DEFAULT 0")
+            acc_cols = {r[1] for r in db.execute("PRAGMA table_info(account)")}
+            if "is_default" not in acc_cols:
+                db.execute("ALTER TABLE account ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
             db.execute("BEGIN IMMEDIATE")
             onlineworkflows.initialize(db)
             yield db
@@ -214,7 +217,20 @@ class VideoQueue:
         with self.db() as db:
             return self.account_profiles(db)
 
+    def set_default_account(self, name):
+        name = (name or "").strip()
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM account WHERE name=?", (name,)).fetchone():
+                raise ValueError(f"未找到 RunningHub 账户：{name}")
+            db.execute("UPDATE account SET is_default=0")
+            db.execute("UPDATE account SET is_default=1 WHERE name=?", (name,))
+            profiles = self.account_profiles(db)
+        self.wake.set()
+        return profiles
+
     def account_profiles(self, db):
+        rows = db.execute("SELECT * FROM account ORDER BY is_default DESC, name").fetchall()
+        has_default = any(a["is_default"] for a in rows)
         return [
             dict(
                 name=a["name"],
@@ -224,8 +240,9 @@ class VideoQueue:
                 pool=a["pool"],
                 poolCapacity=a["pool_capacity"],
                 connected=bool(self.key(a)),
+                isDefault=bool(a["is_default"]) if has_default else idx == 0,
             )
-            for a in db.execute("SELECT * FROM account")
+            for idx, a in enumerate(rows)
         ]
 
     def view(self, delivery):
@@ -767,7 +784,7 @@ class VideoQueue:
             accounts = [
                 dict(a)
                 for a in db.execute(
-                    "SELECT name,site,instance,capacity,pool,pool_capacity,fingerprint FROM account ORDER BY name"
+                    "SELECT name,site,instance,capacity,pool,pool_capacity,fingerprint,is_default FROM account ORDER BY is_default DESC, name"
                 )
             ]
             self.running = {k: v for k, v in self.running.items() if v.is_alive()}

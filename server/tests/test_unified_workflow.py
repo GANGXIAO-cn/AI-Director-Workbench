@@ -110,7 +110,7 @@ def test_draft_preserves_adopted_outputs_but_adoption_marks_real_dependencies(tm
     wb.adopt(art["id"], vid, art["adopted_version_id"], "adopt-character-revision")
     with connect(wb.db_path) as db:
         targets = {r[0] for r in db.execute("SELECT target_ref FROM impact WHERE kind='workflow_change' AND state='pending'")}
-    assert targets == {"workflow:treatment", "workflow:script", "workflow:asset_design"}
+    assert targets == set()
     assert env.art(eid, "script")["adopted_version_id"] == before["script"]
 
 

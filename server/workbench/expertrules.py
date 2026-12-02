@@ -12,7 +12,7 @@ from .mediarequests import request_lock, run_call
 from .videoreview import MediaCallError
 
 RULES = Path(__file__).resolve().parents[2] / "系统基本规则.md"
-SECTION = "## 所有项目共用的专家模式版号暂停规则"
+SECTION = "### 1.2 专家模式不停顿与独立评定权（仅专家模式）"
 SCHEMA = dict(
     type="object",
     properties=dict(action=dict(type="string", enum=["continue", "pause"]), reason=dict(type="string")),
@@ -28,8 +28,9 @@ INSTRUCTION = (
 
 def rule_text():
     text = RULES.read_text(encoding="utf-8")
-    start = text.index(SECTION + "\n")
-    return text[start:].split("\n## ", 1)[0].strip()
+    # P1 contains both the permitted local operation and the expert's version limit.
+    start = text.index("### 1.1 ")
+    return text[start:].split("\n### 1.3 ", 1)[0].strip()
 
 
 def register(db, eid, stage, subject, ref, label, *, number=None, cid=None, inherited=None):

@@ -36,7 +36,7 @@ def test_format_retry_keeps_selected_writer_and_settings(tmp_path):
     env.codex.script=[lambda req:ExecOutcome(False,error_class='schema',diagnostic='bad JSON')]*2
     wb._continuous_execute(cid)
     records=decisions(env,cid)
-    assert len(env.codex.calls)==3 and len(records)==1 and not env.ag.calls
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule'])==3 and len(records)==1 and not env.ag.calls
     assert json.loads(records[0]['detail'])['to']=='codex'
     assert not wb._continuous_record(cid)['cursor']['queue']
     with env.db() as db:
@@ -77,7 +77,9 @@ def test_resume_uses_director_branch_before_old_order(tmp_path):
     art=env.art(eid,'story')
     base=art['versions'][-1]
     selected=wb.save_manual(art['id'],None,dict(base['content'],title='导演版本'),'edit')['versionId']
-    stale=wb.create_task(eid,'story','继续旧稿',base_version_id=base['id'])
+    stale=wb.create_task(eid,'story','只修改标题',base_version_id=base['id'])
+    from workbench.executors.fake import draft
+    env.codex.script=[lambda req:draft(req,title='旧稿分支标题')]
     wb.execute_run(stale['runId'])
     sibling=env.art(eid,'story')['versions'][-1]['id']
     job=wb.create_task(eid,'story','旧稿返修',base_version_id=sibling)
@@ -122,7 +124,7 @@ def test_manual_inflight_waits_and_wakes(tmp_path,status):
         assert wb.changed_continuous_runs()==[cid]
     wb._continuous_execute(cid)
     assert not wb._continuous_record(cid)['cursor'].get('waitingRun')
-    assert len(env.ag.calls)==1 and not env.codex.calls
+    assert len(env.ag.calls)==1 and not [r for r in env.codex.calls if r.purpose!='expert_rule']
 
 
 def test_manual_failed_retry_keeps_directors_latest_selection(tmp_path):
@@ -206,7 +208,7 @@ def test_direct_run_claims_manual_child_without_switch(tmp_path):
 def test_review_override_does_not_replace_writer_on_retry(tmp_path):
     env,eid,cid,rid=make_run(tmp_path);wb=env.wb;fail(wb,rid)
     wb.save_stage_executor(env.art(eid,'story')['id'],'review','antigravity','test-model',None,'stage-review')
-    wb._continuous_cursor(cid,stage='prompts')
+    wb._continuous_cursor(cid,stage='story')
     wb._continuous_execute(cid)
     with env.db() as db:
         retried=db.execute('SELECT * FROM run WHERE id=?',(decisions(env,cid)[0]['ref'],)).fetchone()
@@ -258,7 +260,7 @@ def test_repeated_invalid_json_resumes_original_task_with_previous_reply(tmp_pat
     def invalid(req):
         (req.workdir.parent / f'raw-response-{req.attempt}.txt').write_text(bad)
         return ExecOutcome(False,error_class='schema',diagnostic='Expecting value')
-    for attempt in range(4):
+    for attempt in range(3):
         env.codex.script=[invalid,invalid]
         with pytest.raises(Halt):wb._continuous_execute(cid)
         state=wb._continuous_record(cid)
@@ -267,7 +269,7 @@ def test_repeated_invalid_json_resumes_original_task_with_previous_reply(tmp_pat
         assert wb.changed_continuous_runs(now=wb.clock()+61*(attempt+1))==[cid]
     env.codex.script=[lambda req:draft(req,notes='补正后的备注')]
     wb._continuous_execute(cid)
-    assert json.dumps(bad,ensure_ascii=False) in env.codex.calls[-1].prompt
+    assert json.dumps(bad,ensure_ascii=False) in [r for r in env.codex.calls if r.purpose!='expert_rule'][-1].prompt
     cursor=wb._continuous_record(cid)['cursor']
     with env.db() as db:
         attempts=db.execute('SELECT id,task_id,base_version_id FROM run WHERE task_id=?',(job['taskId'],)).fetchall()

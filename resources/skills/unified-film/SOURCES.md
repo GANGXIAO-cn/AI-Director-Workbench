@@ -448,19 +448,19 @@ A2 无声可读归第四批项目 script.md，第六节机制判断归项目 sto
 
 ## 实际加载文件大小
 
-- SKILL.md 文件为 5759 字节。
+- SKILL.md 文件为 5656 字节。
 - acting.md 文件为 3832 字节。
 - asset_design.md 文件为 11833 字节。
 - characters.md 文件为 1504 字节。
 - cold_read.md 文件为 1083 字节。
-- comparison.md 文件为 1770 字节。
+- comparison.md 文件为 1761 字节。
 - group.md 文件为 2843 字节。
 - plan.md 文件为 8436 字节。
 - prompts.md 文件为 10167 字节。
-- script.md 文件为 2833 字节。
+- script.md 文件为 3279 字节。
 - story.md 文件为 5529 字节。
 - story_review.md 文件为 4847 字节。
-- stress.md 文件为 5836 字节。
+- stress.md 文件为 5851 字节。
 - topic.md 文件为 3079 字节。
 - treatment.md 文件为 3414 字节。
 - world.md 文件为 1455 字节。
@@ -536,3 +536,5 @@ A–F 检查项与“只依据当前稿件”未改。
 ## 2026-11-14：08分镜合并表演，09本步检查
 
 按用户批准的流程重设计，plan.md合入原本地acting.md的动作、表情、视线、对白和声音方法，同表完成，不再另起表演稿。09检查依据原短片技能prompt-format.md以及review-delivery.md的“提示词通读记录”，按用户要求在写作内完成，不增加独立整体审核。素材小差异处理继承image-selection.md的“限定用途的边界”和“采用图片时：区分画面价值与用途缺陷”。实际生图按用户本次要求使用已配置API。
+
+2026-11-29 按导演确认的完全禁止回退规则，订正上述四份在用方法中的返修方向。

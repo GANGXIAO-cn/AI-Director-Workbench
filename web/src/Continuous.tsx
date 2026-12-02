@@ -14,6 +14,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
   if(!data) return error?<ErrorLine error={{message:error}}/>:null;
   const run=data.run;
   const resubmitUnknown=run?.state==="failed" && data.execution?.canResubmitUnknown;
+  const unknownReason=data.execution?.reason==="用户停止"?"任务已停止，未取得完整回包。":"连接中断，未取得完整回包。";
   const resubmit=()=>act.run(async()=>{
     await cmd("retry_run",{run_id:data.execution.id,resubmit_unknown:true,command_id:`resubmit-unknown:${data.execution.id}`});
     await cmd("resume_continuous",{continuous_id:run.id});
@@ -29,8 +30,9 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
   const switched=run?.cursor?.queue?.includes(run?.cursor?.runId)?run?.cursor?.formatSwitches?.[run?.cursor?.runId]:null;
   const segProg=data.execution?.segmentProgress;
   const segReview=data.execution?.purpose==="review";
+  const isSceneUnit=segProg?.unit==="scene";
   const segAction=segProg && run?.state==="running" && ["draft","repair","review","plan_review"].includes(run?.cursor?.phase)
-    ? `${segReview?"分段独审":"分段进度"} ${segProg.done}/${segProg.total} 段 · ${segProg.done>=segProg.total?"正在汇总":(segReview?"正在审 ":"正在写 ")+segProg.current}`
+    ? `${isSceneUnit?"分场独审":segReview?"分段独审":"分段进度"} ${segProg.done}/${segProg.total} ${isSceneUnit?"场":"段"} · ${segProg.done>=segProg.total?"正在汇总":(segReview?"正在审 ":"正在写 ")+segProg.current}`
     : null;
   const action=segAction || (run?.cursor?.phase==="verify"?"核对并写入正式图文包":run?.cursor?.phase==="plan_review"?"分镜定稿独审":run?.cursor?.phase==="image_review"?"整集图片统一审核":run?.cursor?.phase==="image_fix"?"按整集审核意见修图":switched?(switched.from===switched.to?"原模型正在修正回包":`换 ${PROVIDER_LABEL[switched.to]??switched.to} 重试 · 正在生成`):run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind || "正在判断"):run?.cursor?.waitingRun?"正在生成，完成后自动继续":run?.cursor?.phase==="images"?`素材已采用 ${data.imageProgress?.adopted??progress?.current??0}/${data.imageProgress?.total??progress?.total??0} 项`:run?.cursor?.phase==="review"?`${stage}独立评审`:run?.cursor?.phase==="repair"?"返修":run?.cursor?.phase==="judgment"?(run.cursor.judgmentKind==="素材用途匹配"?"正在匹配素材用途":run.cursor.judgmentKind || "正在判断"):"起草与检查");
   // 实测 124：显示本步已用时间（阶段开始或最近一次恢复运行起算），不是从创建起的总时长。
@@ -64,7 +66,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
       <p>专家自动推进 · {stage} · {action} · 本步已用 {clock}</p>
       <div className="row continuous-actions"><button className="btn" disabled={act.busy || !!run.pause_requested} onClick={()=>execute("pause_continuous")}>{run.pause_requested?"本次调用结束后暂停":"暂停"}</button>{endButton}</div>
     </>:<>
-      <p>{resubmitUnknown?"连接中断，未取得完整回包。当前接口无法查询原请求；已保存的分段会继续沿用。补发会创建新请求，原请求是否计费仍未知。":run.reason}</p><ContinuousRecoveryNote run={run} all/>{run.cursor?.productHold && <details><summary>查看专家暂停依据</summary>
+      <p>{resubmitUnknown?unknownReason+"当前接口无法查询原请求。会沿用已保存的分段，补发会创建新请求，原请求是否计费仍未知。":run.reason}</p><ContinuousRecoveryNote run={run} all/>{run.cursor?.productHold && <details><summary>查看专家暂停依据</summary>
         <p>受影响的画面 · {run.cursor.productHold.decision.sceneQuote}</p>
         <p>已核对 · {run.cursor.productHold.decision.checkedInputs}</p>
         <p>替代拍法 · {run.cursor.productHold.decision.alternatives}</p>

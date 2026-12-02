@@ -6,7 +6,7 @@ import { RepairProgress } from "./RepairProgress";
 import { AssetWorksheet } from "./AssetWorksheet";
 import { stressGrade } from "./StressReviewChat";
 import { ChatMarkdown } from "./ChatMarkdown";
-import { FIRST_DRAFT } from "./FirstDraft";
+import { FIRST_DRAFT, promptDraftRun } from "./FirstDraft";
 import { LocateStory, MarkPassage, ReviewEvidence, type StoryLocation } from "./ReviewEvidence";
 import { Decisions, DecisionAdoption, DecisionMessageSummary, episodeScenes } from "./Decisions";
 import { StageInputs, InputGroups } from "./StageInputs";
@@ -1680,7 +1680,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
   const [sound, setSound] = useState<any>(null);
   const act = useAction();
   const [includeImages, setIncludeImages] = useState(true);
-  const latest = art?.tasks.flatMap((t:any)=>t.runs).filter((r:any)=>r.purpose==="create").at(-1);
+  const latest = promptDraftRun(art);
   const progress = latest?.segmentProgress;
   const writing = !!progress && ["running","queued"].includes(latest.status);
   const savedCount = Object.keys(progress?.saved ?? {}).length;
@@ -1761,7 +1761,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         params.set("segment",s.id);
         go(hash.split("?")[0]+"?"+params.toString());
       }}>{s.id} · {s.duration / 1000}s{progress?.saved[s.id] ? " · 已完成" : writing && progress.current===s.id ? " · 正在写" : ""}</button>)}</div>
-      {progress && !current && <p role="status">已完成 {savedCount}/{progress.total} 段 · {writing ? (savedCount===progress.total ? "正在汇总" : "正在写 "+progress.current) : latest.status==="stopped" ? "已停止" : "停在 "+progress.current}</p>}
+      {progress && !current && <p role="status">已完成 {savedCount}/{progress.total} 段 · {writing ? (savedCount===progress.total ? "正在汇总" : "正在写 "+progress.current) : latest.status==="stopped" && !latest.canResubmitUnknown ? "已停止" : "停在 "+progress.current}</p>}
         {(trial?.segments?.[seg] || trialRequested) && <section aria-label="官方 H3 技能对照稿">
           <h2>MiniMax 官方 H3 提示词 · {seg}</h2>
           {trial?.segments?.[seg] ? <textarea className="prompt-main-text" readOnly
@@ -1846,6 +1846,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
           <div className="row" style={{ marginTop: 6 }}><button className="btn danger" disabled={act.busy || ctx.locked} onClick={() => applySound({silent:true,retained_notes:sound.retainedNotes??undefined},true)}>仍然全静音</button><button className="btn" onClick={() => setSound(null)}>保留</button></div></div>}
       </> : progress?.saved[seg] ? <section><h2>{seg} 提示词</h2><textarea className="prompt-main-text" readOnly value={progress.saved[seg]} /></section>
       : writing ? <p className="muted">{progress.current===seg ? "本段正在起草，完成后将在这里显示。" : "本段等待起草。"}</p>
+      : latest?.canResubmitUnknown ? <p className="muted">可从右侧补发未完成的段。</p>
       : <div style={{ marginTop: 14 }}><p className="muted">该段还没有提示词。创作执行器为 {PROVIDER_LABEL[create.provider] ?? create.provider} · {create.model ?? "默认型号"}。</p>
         <div className="row"><button className="btn primary" disabled={act.busy || ctx.locked} onClick={modelDraft}>{FIRST_DRAFT.prompts.label}</button>
           <label><input type="checkbox" checked={includeImages} onChange={e => setIncludeImages(e.target.checked)}/>同时发送已绑定参考原图</label></div></div>}
@@ -1884,13 +1885,48 @@ function ReviewView({ ctx }: { ctx: Ctx }) {
   const act = useAction();
   if (!art || !current) return <div className="empty">先完成08分镜；表演与摄影在同一张表中设计。</div>;
   const latest=current.reviews?.[current.reviews.length-1];
+  const sr = current.sceneReview;
+  const statusLabel: Record<string, string> = { passed: "已通过", needs_revision: "待返修", reviewing: "审核中", pending: "待审" };
+  const statusTone: Record<string, string> = { passed: "green", needs_revision: "red", reviewing: "amber", pending: "" };
   return <div>
-    <div className="stagehead"><div><h1>08 分镜审核</h1><div className="muted small">检查本版分镜和实际参考用途，沿用已接受素材差异。09仍检查自己的提示词结果，不再整体独审。</div></div>
+    <div className="stagehead"><div><h1>08 分镜审核</h1><div className="muted small">按分场独立审核本场分镜与实际用图，严禁跨分场对照。09 仍检查自己的提示词结果，不再整体独审。</div></div>
       <div className="row"><button className="btn" disabled={act.busy || ctx.locked} onClick={()=>act.run(async()=>{
         await cmd("submit_review",{version_id:current.id}); await ctx.reload();
       })}>审核当前分镜</button><button className="btn primary" onClick={()=>go(`#/e/${ctx.eid}/prompts`)}>进入 09 分段提示</button></div>
     </div>
     <VersionTabs ctx={ctx} art={art} current={current}/>
+    {sr && <div className="card" style={{ marginBottom: 12 }}>
+      <div className="spread">
+        <b>按分场审核进度（共 {sr.counts.total} 场）</b>
+        <span className="muted small">
+          已通过 {sr.counts.passed} 场 · 待返修 {sr.counts.needsRevision} 场 · 待审 {sr.counts.pending} 场
+        </span>
+      </div>
+      <div className="muted small" style={{ marginTop: 6 }}>
+        模型请求：首次独审 {sr.accounting.firstReviewCalls} 次 · 专家裁决 {sr.accounting.expertCalls} 次 · 技术重试 {sr.accounting.retryCalls} 次 · 复用 {sr.accounting.reusedScenes} 场
+        {sr.accounting.tokens?.total > 0 && ` · 实耗 Token ${sr.accounting.tokens.total.toLocaleString()}`}
+      </div>
+      <div className="col" style={{ gap: 6, marginTop: 10 }}>
+        {sr.scenes.map((sc: any) => (
+          <details key={sc.sceneId} className="small">
+            <summary className="row" style={{ cursor: "pointer", gap: 8 }}>
+              <b>{sc.sceneId}</b>
+              <Tag tone={statusTone[sc.status] || ""}>{statusLabel[sc.status] || sc.status}</Tag>
+              <span className="muted">{sc.segments.length} 个拍摄段 · {sc.shots.length} 镜{sc.issues.length ? ` · ${sc.issues.length} 条意见` : ""}</span>
+            </summary>
+            <div style={{ paddingLeft: 16, marginTop: 6 }}>
+              <div className="muted">拍摄段：{sc.segments.join("、") || "无"}</div>
+              <div className="muted">镜号：{sc.shots.join("、") || "无"}</div>
+              {sc.issues.length > 0 && <ul style={{ margin: "6px 0 0 16px" }}>
+                {sc.issues.map((iss: any) => (
+                  <li key={iss.id}><b>{iss.anchor}</b>：{iss.reason} {iss.waived ? "（已放行）" : iss.blocking ? "（必改）" : "（建议）"}</li>
+                ))}
+              </ul>}
+            </div>
+          </details>
+        ))}
+      </div>
+    </div>}
     {latest || current.gate.revisionAcceptance || current.gate.revisionAssessment ? <StoryReview ctx={ctx} version={current} review={latest}/> : <p className="muted">本版未执行独立审核，不标记为已审通过。</p>}
     <ErrorLine error={act.error}/>
   </div>;

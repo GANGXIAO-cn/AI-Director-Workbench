@@ -22,7 +22,7 @@ async function send<T = any>(method: string, path: string, body?: unknown, form?
     if (token === headers["x-adw-token"]) token = null;
     return send<T>(method, path, body, form, false);
   }
-  if (!res.ok) throw new ApiError(res.status, data.error ?? res.statusText, data.detail, data.current);
+  if (!res.ok) throw new ApiError(res.status, data.error ?? (typeof data.detail === "string" ? data.detail : res.statusText), data.detail, data.current);
   return data as T;
 }
 
@@ -58,6 +58,8 @@ export const setProviderKey = (id: string, revision: number, key: string) =>
 export const openProjectFolder = (folder:string,expected?:string) => send<{url:string;projectId:string}>("POST","/project-folder/open",{folder,expected});
 export const projectFolders = () => send<{external:boolean;opened:{path:string;url:string;projectId:string}[];recent:{name:string;path:string;available:boolean;fingerprint:string}[]}>("GET","/project-folder");
 export const closeProjectFolder = (folder:string) => send("POST","/project-folder/close",{folder});
+export const remakeApi = <T = any,>(method: string, path: string, body?: unknown, form?: FormData) =>
+  send<T>(method, `/remake/${path.replace(/^\/+/, "")}`, body, form);
 
 export function commandWithFiles(name:string, args:Record<string,any>, files:File[]) {
   if (!files.length) return cmd(name,args);

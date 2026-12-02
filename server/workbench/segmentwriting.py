@@ -2,15 +2,18 @@
 import json
 from pathlib import Path
 
-from . import contracts, formatrepair, prompts
+from . import contracts, formatrepair, prompts, shotrefs
 from .decisions import check_decision_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .officialh3 import has_unquoted_chinese
 from .promptassembly import assemble
-from .replyformat import bind_writing_reply, document_to_internal
+from .replyformat import bind_writing_reply, document_to_internal, scoped_changes
 from .stages import WRITABLE, check_segment_prompt, normalize, render
 from .storage import canonical, sha256_bytes
+
+PROMPT_INPUT_ERROR = "分段提示词输入校验失败"
+PROMPT_REPEAT_ERROR = "09 同一段校验问题在补正后仍存在，已保留已完成段"
 
 
 def scope_outline(plan):
@@ -26,6 +29,8 @@ def scope_outline(plan):
 def revision_index(entries, base, notes_only, dialogue):
     keep = {"request", "format_repair_source", "director_decisions", "citation", "stage_status",
             "conversation", "production_note_assignments", "repair_scope", "trial_reference"}
+    if dialogue:
+        keep.update(('method','step_requirements','cooperation'))
     result = [e for e in entries if e["role"] in keep or (e.get("binary") and e["name"].startswith("附件"))]
     fields = {"notes": base.get("notes", "")} if notes_only else {k:v for k,v in base.items() if k != "segments"}
     result.append(dict(role="base_version", name="原稿备注与记录", text=dumps(fields)))
@@ -52,13 +57,14 @@ def requested_scope(reply, entries, manifest):
     changes = reply.get("changes")
     if not isinstance(changes, list) or any(not isinstance(c, dict) for c in changes):
         raise ValueError("请按本次契约提交修订字段")
-    fields = [c.get("field") for c in changes]
-    if manifest.get("promptNotesOnly") and fields != ["notes"]:
-        raise ValueError("本次只修改顶层 notes，段正文由程序继承")
-    if "segments" not in fields:
+    if manifest.get("promptNotesOnly"):
         return None
-    if fields != ["segments"] or not isinstance(changes[0].get("value"), str):
+    if not any(c.get("field") == "segments" for c in changes):
+        return None
+    changes = scoped_changes(changes, {"segments"})
+    if len(changes) != 1 or not isinstance(changes[0].get("value"), str):
         raise ValueError("按索引只提交 segments 段号数组")
+    reply = dict(reply, changes=changes)
     dialogue = manifest.get("stageDialogue")
     if dialogue:
         schema = contracts.stage_dialogue_schema(dialogue.get("auto"))
@@ -73,7 +79,7 @@ def requested_scope(reply, entries, manifest):
     return sorted(set(scope))
 
 
-def scoped_entries(entries, sid, segment, layout):
+def scoped_entries(entries, sid, segment, layout, *, shots=()):
     refs = [ref["assetVersionId"] for ref in segment["refs"]]
     images = {}
     result = []
@@ -96,6 +102,9 @@ def scoped_entries(entries, sid, segment, layout):
                 data = dict(segments={sid:scenes}, scenes={s["sceneId"]:data["scenes"].get(s["sceneId"]) for s in scenes})
             elif role == "cast_bindings":
                 data["rows"] = [r for r in data["rows"] if r["segment"] == sid]
+                visible = shotrefs.visible_roles(shots)
+                for row in data["rows"]:
+                    row["cells"] = shotrefs.synchronized_cast(row["cells"], data.get("roster", {}), visible)
             elif role == "episode_assets":
                 data = [a for a in data if a["assetVersionId"] in refs]
             elif role == "shot_rhythm":
@@ -203,7 +212,15 @@ def write_segments(wb, run, task, manifest, entries):
             if notes_only or not segment_decision_errors(saved, sid, scaffold[sid], decisions, plan):
                 parts.append(saved)
                 continue
-        scoped = scoped_entries(entries, sid, scaffold[sid], layout)
+        if not notes_only:
+            with connect(wb.db_path) as db:
+                problems = wb._prompt_reference_errors(db, task["episode_id"], {sid: scaffold[sid]}, require_observations=False)
+            if problems:
+                return wb._finish(rid, "failed", reason=PROMPT_INPUT_ERROR, diagnostic="；".join(problems))
+        # Presence is derived from the already-frozen board. Keep the original
+        # checkpoint basis so completed segments survive a stale cast projection.
+        shots = [shot for shot in plan.get("shots", []) if shot["segment"] == sid]
+        scoped = scoped_entries(entries, sid, scaffold[sid], layout, shots=shots)
         if scope:
             scoped = [e for e in scoped if e["role"]!="base_version"]
             legacy_notes = notes_only and sid not in note_blocks and bool(base.get("notes"))
@@ -301,7 +318,8 @@ def write_segments(wb, run, task, manifest, entries):
                 if result.get("kind") != "draft" or result.get("baseVersionId") != base_id:
                     raise ValueError("须提交对应基版的本段提示词")
                 fields = {}
-                for c in result["changes"]:
+                changes = scoped_changes(result["changes"], {"notes"}) if notes_only else result["changes"]
+                for c in changes:
                     key = c["field"]
                     if key not in WRITABLE["prompts"] or key in fields or c["targetId"] != task["artifact_id"]:
                         raise ValueError("稿件字段或目标不符")
@@ -313,6 +331,7 @@ def write_segments(wb, run, task, manifest, entries):
                 if notes_only:
                     if set(fields)!={"notes"} or not isinstance(fields["notes"],str) or not fields["notes"].strip():
                         raise ValueError("只提交本段的 notes 备注")
+                    original_note = note_blocks.get(sid)
                     if legacy_notes:
                         patch = json.loads(fields["notes"])
                         before, after = patch["before"], patch["after"]
@@ -325,6 +344,9 @@ def write_segments(wb, run, task, manifest, entries):
                             if other!=sid and start<at+len(block) and at<start+len(before):
                                 raise ValueError("备注修改超出本段")
                         fields.update(notes=after,previousNoteText=before)
+                        original_note = before
+                    if fields["notes"] == original_note:
+                        raise ValueError("须提交本段备注的实际修改")
                     break
                 fields["segments"] = segment_map(fields.get("segments"), sid)
                 entry = assemble(fields["segments"][sid], scaffold[sid])

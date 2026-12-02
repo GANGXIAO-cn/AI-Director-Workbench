@@ -6,12 +6,35 @@ from .db import connect, dumps, transaction
 from .errors import Conflict, PromptBindingRequired
 
 
-def check_current(wb, cid, eid):
-    try:
-        scaffold = promptdraft.draft(wb,eid,bindings_only=True)
-    except PromptBindingRequired as exc:
-        return repair_scaffold(wb,cid,eid,exc)
+def prompt_plan(db,eid,plan):
+    """Apply a director-required reference strategy to 09's view of this board."""
+    if not plan or workflow.binding_candidate.get():return plan
+    rows=db.execute("SELECT p.segment,p.asset_version,p.strategy FROM prompt_reference_strategy p JOIN artifact a "
+                    "ON a.episode_id=p.episode_id AND a.adopted_version_id=p.plan_version WHERE p.episode_id=?",(eid,)).fetchall()
+    if not rows:return plan
+    rules={r['versionId']:r for r in imagechoices.raw_requirements(db,eid)}
+    selected={sid:strategy for sid,vid,strategy in rows if rules.get(vid,{}).get('selectedBy')=='user'
+              and sid in rules[vid]['targetSegments']}
+    return dict(plan,segments=[dict(s,strategy=selected[s['id']]) if s['id'] in selected else s for s in plan['segments']])
+
+
+def check_current(wb, cid, eid, *, segments=None):
+    from . import gridcontinuity
     plan_id = wb._continuous_art(eid,'plan')['adopted_version_id']
+    boards = gridcontinuity.restore(wb,cid,eid)
+    if segments:
+        boards = {sid:board for sid,board in boards.items() if sid in segments}
+    if boards:
+        gridcontinuity.reconcile(wb,cid,eid,plan_id,boards,segments=boards.keys())
+    try:
+        scaffold = promptdraft.draft(wb,eid,bindings_only=True,segments=segments)
+    except PromptBindingRequired as exc:
+        order=wb._continuous_record(cid)['cursor'].get('nextRepair')
+        if order and order['stage']=='prompts':
+            wb._continuous_cursor(cid,promptBindingRecovery=dict(plan=plan_id,order=order))
+        scaffold=repair_scaffold(wb,cid,eid,exc,segments=segments)
+        if order and order['stage']=='prompts':wb._continuous_cursor(cid,promptBindingRecovery=None)
+        return scaffold
     deliverybindings.repair(wb,cid,eid,dict(kind='binding_acceptance',planVersionId=plan_id))
     return scaffold
 
@@ -30,6 +53,8 @@ def repair_known_targets(wb, cid, eid, vid):
     strategies = {s['id']:s['strategy']=='grid' for s in plan['segments']}
     while True:
         with connect(wb.db_path) as db:
+            plan=prompt_plan(db,eid,plan)
+            strategies={s['id']:s['strategy']=='grid' for s in plan['segments']}
             rules = imagechoices.requirements(db,eid,plan)
             if not rules:break
             grids = dict(db.execute('SELECT id,grid FROM asset_version WHERE id IN (SELECT value FROM json_each(?))',
@@ -58,6 +83,17 @@ def _repair_issue(wb,cid,eid,vid,plan,issue,seen):
     with connect(wb.db_path) as db:
         rule = next((r for r in imagechoices.requirements(db,eid,plan) if r['versionId']==issue['versionId']), None)
     if not rule:return
+    if (issue['kind']=='binding_strategy' and rule.get('selectedBy')=='user' and not workflow.binding_candidate.get()):
+        targets=set(issue['affectedSegments']) & set(rule['targetSegments'])
+        if targets:
+            strategy='grid' if wb.asset_version(rule['versionId'])['grid'] else 'flex'
+            with transaction(wb.db_path) as db:
+                if db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'",(eid,)).fetchone()[0]!=vid:
+                    raise Conflict('当前分镜依据已变化')
+                db.executemany('INSERT OR REPLACE INTO prompt_reference_strategy VALUES(?,?,?,?,?)',
+                               [(eid,vid,s,rule['versionId'],strategy) for s in targets])
+            wb._continuous_log(cid,'prompts','choose_image',rule['versionId'],'在点名提示词段采用导演指定的参考图',dict(segments=sorted(targets),strategy=strategy))
+            return
     if issue['kind'] == 'binding_drift':
         shots = [s for s in plan['shots'] if s['segment'] in issue['affectedSegments']]
         deliverybindings.repair_required_image(wb,cid,eid,vid,plan,shots,issue,judgment='提示词必用图绑定核对')
@@ -65,7 +101,7 @@ def _repair_issue(wb,cid,eid,vid,plan,issue,seen):
         _resolve_target(wb,cid,eid,vid,plan,issue,rule)
 
 
-def repair_scaffold(wb, cid, eid, error):
+def repair_scaffold(wb, cid, eid, error, *, segments=None):
     """Run outside the transaction that attempted to freeze a prompt request."""
     seen = set()
     while True:
@@ -76,7 +112,7 @@ def repair_scaffold(wb, cid, eid, error):
         if not workflow.binding_candidate.get():
             deliverybindings.repair(wb,cid,eid,dict(kind='binding_acceptance',planVersionId=vid))
         try:
-            return promptdraft.draft(wb, eid, bindings_only=True)
+            return promptdraft.draft(wb, eid, bindings_only=True, segments=segments)
         except PromptBindingRequired as remaining:
             error = remaining
 
@@ -124,9 +160,9 @@ def sync_shot_scopes(wb, cid, eid, vid, gaps):
         if not ops:return vid,set(gaps)
         basis = referenceops.binding_basis(db,eid,plan,gaps)
     try:
-        scaffold = promptdraft.draft(wb,eid,bindings_only=True)
+        scaffold = promptdraft.draft(wb,eid,bindings_only=True,segments=list(gaps))
     except PromptBindingRequired as exc:
-        repair_scaffold(wb,cid,eid,exc)
+        repair_scaffold(wb,cid,eid,exc,segments=list(gaps))
         fresh = wb._continuous_reference_gaps(eid,wb._continuous_version(vid))
         return sync_shot_scopes(wb,cid,eid,vid,{s:fresh[s] for s in gaps if s in fresh})
     content = wb._continuous_version(vid)

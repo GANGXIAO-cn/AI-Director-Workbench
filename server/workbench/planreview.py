@@ -1,17 +1,11 @@
-"""Review 08 plan in scene-aligned batches with scoped images, system-owned IDs, and checkpoints."""
+"""Review 08 plan one adopted scene (分场) at a time with strict scene isolation, deduped images, and checkpoints."""
 import json
 from pathlib import Path
 
-from . import contracts, formatrepair, prompts
+from . import contracts, formatrepair, planscenes, prompts
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
-from .planwriting import group_batches
 from .storage import canonical, sha256_bytes
-
-MAX_SINGLE_PASS_SEGMENTS = 4
-MAX_SINGLE_PASS_IMAGES = 8
-MAX_REVIEW_BATCH_SEGMENTS = 4
-
 
 def prepare_review_images(wb, entries):
     """Resolve shared review versions after checkpoint matching."""
@@ -66,11 +60,12 @@ def should_batch_plan_review(entries: list[dict]) -> bool:
         plan = json.loads(reviewed["text"])
     except (ValueError, TypeError):
         return False
-    segments = plan.get("segments")
-    if not isinstance(segments, list) or len(segments) <= 1:
+    if not isinstance(plan, dict):
         return False
-    image_count = sum(1 for e in entries if e.get("binary"))
-    return len(segments) > MAX_SINGLE_PASS_SEGMENTS or image_count > MAX_SINGLE_PASS_IMAGES
+    if isinstance(plan.get("before"), dict) and isinstance(plan.get("after"), dict):
+        return bool(plan["before"].keys() | plan["after"].keys())
+    segments = plan.get("segments")
+    return isinstance(segments, list) and len(segments) >= 1
 
 
 def _image_asset_id(entry: dict, known_ids: set[str]) -> str | None:
@@ -94,54 +89,80 @@ def _compact_shot_edge(shot: dict | None) -> dict | None:
 def _scoped_review_entries(
     entries: list[dict],
     plan: dict,
-    all_segments: list[dict],
-    batch: list[dict],
+    all_scene_ids: list[str],
+    scene_unit: dict,
     batch_num: int,
     total_batches: int,
     script: dict | None,
 ) -> list[dict]:
-    batch_ids = [s["id"] for s in batch]
+    scene_id = scene_unit["sceneId"]
+    batch = scene_unit["segments"]
+    batch_ids = list(scene_unit["segmentIds"])
     batch_id_set = set(batch_ids)
-    all_shots = sorted(plan.get("shots") or [], key=lambda s: s.get("order", 0))
-    batch_shots = [s for s in all_shots if s.get("segment") in batch_id_set]
-    batch_shot_ids = {s["id"] for s in batch_shots if isinstance(s.get("id"), str)}
-    batch_scenes = list(dict.fromkeys(
-        sc for sc in (
-            *(s.get("sceneId") for s in batch),
-            *((sh.get("origin") or {}).get("scene") for sh in batch_shots if isinstance(sh.get("origin"), dict)),
-        )
-        if isinstance(sc, str) and sc.strip()
-    ))
-    batch_scene_set = set(batch_scenes)
+    batch_shots = list(scene_unit["shots"])
+    batch_shot_ids = set(scene_unit["shotIds"])
 
-    seg_order = [s["id"] for s in all_segments]
-    first_pos = seg_order.index(batch_ids[0])
-    last_pos = seg_order.index(batch_ids[-1])
-    prev_seg_id = seg_order[first_pos - 1] if first_pos > 0 else None
-    next_seg_id = seg_order[last_pos + 1] if last_pos + 1 < len(seg_order) else None
-    prev_last = next((s for s in reversed(all_shots) if s.get("segment") == prev_seg_id), None) if prev_seg_id else None
-    next_first = next((s for s in all_shots if s.get("segment") == next_seg_id), None) if next_seg_id else None
-
+    # Strictly single-scene slice: never attach cross-scene boundary shots,
+    # neighbor scenes, or other scenes' outlines/text/opinions.
     plan_slice = dict(
+        reviewScene=scene_id,
         reviewBatch=f"{batch_num}/{total_batches}",
         reviewedSegments=batch_ids,
-        episodeOutline=[
-            {k: s[k] for k in ("id", "order", "sceneId", "strategy", "purpose") if k in s}
-            for s in all_segments
-        ],
-        previousHandoff=_compact_shot_edge(prev_last),
-        nextPreview=_compact_shot_edge(next_first),
-        segments=[s for s in (plan.get("segments") or []) if isinstance(s, dict) and s.get("id") in batch_id_set],
+        segments=batch,
         shots=batch_shots,
     )
-    if plan.get("notes"):
-        plan_slice["notes"] = plan["notes"]
-    if plan.get("decisionNotes"):
-        plan_slice["decisionNotes"] = plan["decisionNotes"]
-    if plan.get("productionNoteResponses"):
-        plan_slice["productionNoteResponses"] = plan["productionNoteResponses"]
+    scoped_notes = planscenes.filter_scene_notes(plan.get("notes"), scene_id, all_scene_ids)
+    if scoped_notes:
+        plan_slice["notes"] = scoped_notes
+    location_ids = batch_shot_ids | batch_id_set | {scene_id}
+    for field in ("decisionNotes", "productionNoteResponses"):
+        records = []
+        for record in plan.get(field, []):
+            if not isinstance(record, dict):
+                continue
+            if field == "productionNoteResponses":
+                raw_locs = record.get("whereIds") or record.get("where") or []
+                if isinstance(raw_locs, str):
+                    raw_locs = [raw_locs]
+                kept_locs = [i for i in raw_locs if isinstance(i, str) and i in location_ids]
+                raw_ev = record.get("evidence")
+                kept_ev = [
+                    ev for ev in (raw_ev if isinstance(raw_ev, list) else [])
+                    if isinstance(ev, dict) and isinstance(ev.get("whereId"), str) and ev["whereId"] in location_ids
+                ]
+                if not kept_locs and not kept_ev:
+                    continue
+                trimmed = dict(record)
+                if "whereIds" in trimmed:
+                    trimmed["whereIds"] = kept_locs
+                elif "where" in trimmed:
+                    trimmed["where"] = kept_locs
+                if isinstance(raw_ev, list):
+                    trimmed["evidence"] = kept_ev
+                records.append(trimmed)
+            else:
+                # decisionNotes: keep only entries targeting this scene and trim cross-scene additionalEvidence
+                where_val = record.get("where")
+                raw_locs = record.get("whereIds") or ([where_val] if isinstance(where_val, str) and where_val else [])
+                if isinstance(raw_locs, str):
+                    raw_locs = [raw_locs]
+                kept_locs = [i for i in raw_locs if isinstance(i, str) and (i in location_ids or any(loc in i for loc in location_ids))]
+                raw_add = record.get("additionalEvidence")
+                kept_add = [
+                    ev for ev in (raw_add if isinstance(raw_add, list) else [])
+                    if isinstance(ev, dict) and isinstance(ev.get("where"), str) and any(loc in ev["where"] for loc in location_ids)
+                ]
+                if not kept_locs and not kept_add:
+                    continue
+                trimmed = dict(record)
+                if isinstance(raw_add, list):
+                    trimmed["additionalEvidence"] = kept_add
+                records.append(trimmed)
+        if records:
+            plan_slice[field] = records
 
-    # Determine which bound images are actually used in this batch.
+    # Determine which bound images are actually used in this scene; attach each
+    # shared image at most once while preserving all matching shot IDs.
     conclusions_entry = next((e for e in entries if e.get("role") == "material_use_conclusions" and e.get("text")), None)
     conclusions = []
     if conclusions_entry:
@@ -153,45 +174,29 @@ def _scoped_review_entries(
             conclusions = []
 
     known_asset_ids = {c["assetVersionId"] for c in conclusions if isinstance(c, dict) and isinstance(c.get("assetVersionId"), str)}
-    batch_asset_ids: set[str] = set()
-    scoped_conclusions = []
-    for item in conclusions:
-        if not isinstance(item, dict) or not isinstance(item.get("assetVersionId"), str):
-            continue
-        ref = item.get("reference") if isinstance(item.get("reference"), dict) else {}
-        ref_shots = [sh for sh in (ref.get("shots") or []) if sh in batch_shot_ids]
-        if ref_shots:
-            vid = item["assetVersionId"]
-            batch_asset_ids.add(vid)
-            slim_item = dict(item, reference=dict(ref, shots=ref_shots))
-            scoped_conclusions.append(slim_item)
+    scoped_conclusions = planscenes.dedupe_scene_references(conclusions, batch_shot_ids)
+    batch_asset_ids = {c["assetVersionId"] for c in scoped_conclusions}
 
     script_slice = None
     if isinstance(script, dict):
         scenes = script.get("scenes") or []
-        scene_ids = [s.get("id") for s in scenes if isinstance(s, dict) and s.get("id")]
-        neighbors = set()
-        for idx, sc_id in enumerate(scene_ids):
-            if sc_id in batch_scene_set:
-                if idx > 0:
-                    neighbors.add(scene_ids[idx - 1])
-                if idx + 1 < len(scene_ids):
-                    neighbors.add(scene_ids[idx + 1])
-        neighbors -= batch_scene_set
         script_slice = dict(
-            episodeOutline=[dict(id=s.get("id"), heading=s.get("heading", "")) for s in scenes if isinstance(s, dict)],
-            neighborScenes=[
-                dict(id=s.get("id"), heading=s.get("heading", ""), action=(s.get("action") or "")[:300])
-                for s in scenes if isinstance(s, dict) and s.get("id") in neighbors
-            ],
-            scenes=[s for s in scenes if isinstance(s, dict) and (not batch_scene_set or s.get("id") in batch_scene_set)],
+            scenes=[s for s in scenes if isinstance(s, dict) and s.get("id") == scene_id],
             shootingSegments=[
                 sg for sg in (script.get("shootingSegments") or [])
                 if isinstance(sg, dict) and sg.get("id") in batch_id_set
             ],
         )
 
+    # Pre-dispatch guardrail: verify no cross-scene content leaked into the packet.
+    planscenes.assert_single_scene_scope(
+        scene_id,
+        dict(plan_slice, scriptScenes=(script_slice or {}).get("scenes", [])),
+        all_scene_ids,
+    )
+
     result = []
+    seen_binary_vids: set[str] = set()
     for e in entries:
         role = e.get("role")
         if e.get("binary"):
@@ -199,11 +204,12 @@ def _scoped_review_entries(
                 result.append(e)
             else:
                 vid = _image_asset_id(e, known_asset_ids)
-                if vid and vid in batch_asset_ids:
+                if vid and vid in batch_asset_ids and vid not in seen_binary_vids:
+                    seen_binary_vids.add(vid)
                     result.append(e)
             continue
         if role == "reviewed_version":
-            result.append(dict(e, name=f"分镜-第{batch_num}批.json", text=dumps(plan_slice)))
+            result.append(dict(e, name=f"分镜-{scene_id}.json", text=dumps(plan_slice)))
             continue
         if role == "adopted_script" and script_slice is not None:
             result.append(dict(e, text=dumps(script_slice)))
@@ -217,6 +223,25 @@ def _scoped_review_entries(
             if not known_asset_ids or any(name.startswith(vid + "-") for vid in batch_asset_ids):
                 result.append(e)
             continue
+        if role in ("director_decisions", "director_decision") and e.get("text"):
+            try:
+                dec = json.loads(e["text"])
+                if isinstance(dec, list):
+                    kept_dec = [
+                        item for item in dec
+                        if isinstance(item, dict)
+                        and (item.get("scope") == "episode" or not item.get("scenes") or scene_id in item.get("scenes"))
+                    ]
+                    if not kept_dec:
+                        continue
+                    result.append(dict(e, text=dumps(kept_dec)))
+                    continue
+                if isinstance(dec, dict):
+                    dec_scenes = dec.get("scenes")
+                    if dec.get("scope") != "episode" and isinstance(dec_scenes, list) and dec_scenes and scene_id not in dec_scenes:
+                        continue
+            except (ValueError, TypeError):
+                pass
         result.append(e)
     return result
 
@@ -324,7 +349,7 @@ def _normalize_batch_review(
 
 
 def review_plan_segments(wb, run, task, manifest, entries):
-    """Execute 08 plan review in scene-aligned batches and aggregate into one review receipt."""
+    """Review each adopted scene (分场) independently and combine saved opinions without calling a summary model."""
     rid, tid = run["id"], task["id"]
     vid = run["target_version_id"]
     basis = sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
@@ -336,10 +361,28 @@ def review_plan_segments(wb, run, task, manifest, entries):
     script_entry = next((e for e in entries if e.get("role") == "adopted_script" and e.get("text")), None)
     script = json.loads(script_entry["text"]) if script_entry else None
 
-    all_segments = _plan_segments_with_scenes(plan, script)
-    if len(all_segments) <= 1:
+    differential = "before" in plan and "after" in plan
+    if differential:
+        units = {**plan["before"], **plan["after"]}
+        synth_plan = dict(
+            segments=[u["segment"] for u in units.values() if isinstance(u, dict) and isinstance(u.get("segment"), dict)],
+            shots=[sh for u in units.values() if isinstance(u, dict) for sh in (u.get("shots") or [])],
+        )
+        diff_script = dict(
+            scenes=plan.get("scriptScenes") or (script or {}).get("scenes") or [],
+            shootingSegments=plan.get("scriptSegments") or (script or {}).get("shootingSegments") or [],
+        )
+        resolved = planscenes.resolve_plan_scenes(synth_plan, diff_script)
+        # Older frozen inputs named the image without its ID. Match those by source bytes.
+        hashes = {v: wb.asset_version(v)['sha256'] for v in plan.get('imageIds', []) or
+                  [r['assetVersionId'] for r in plan['references']]}
+    else:
+        resolved = planscenes.resolve_plan_scenes(plan, script)
+
+    scene_units = resolved["scenes"]
+    if not scene_units:
         return None
-    batches = group_batches(all_segments, max_per_batch=MAX_REVIEW_BATCH_SEGMENTS)
+    all_scene_ids = resolved["sceneOrder"]
 
     snapshot = wb._review_settings(task, manifest)
     valid_setting_keys = {s["key"] for s in snapshot}
@@ -349,17 +392,24 @@ def review_plan_segments(wb, run, task, manifest, entries):
 
     saved_batches: list[dict] = []
     outcome = ExecOutcome(ok=True)
-    executor = wb.executors[run["provider"]]
 
-    for batch_num, batch in enumerate(batches, 1):
-        batch_ids = [s["id"] for s in batch]
-        batch_label = batch_ids[0] if len(batch_ids) == 1 else f"{batch_ids[0]}-{batch_ids[-1]}"
+    def _log_scene_event(event: dict):
+        log_path = wb.store.run_dir(rid) / "scene-review-events.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fp:
+            fp.write(dumps(event) + "\n")
+
+    for batch_num, scene_unit in enumerate(scene_units, 1):
+        scene_id = scene_unit["sceneId"]
+        batch_ids = list(scene_unit["segmentIds"])
+        cache_key = planscenes.scene_cache_key(scene_id)
+        batch_label = scene_id
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []
             db.execute(
                 "INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",
-                (rid, basis, batch_label, len(all_segments)),
+                (rid, basis, cache_key, len(scene_units)),
             )
             prior_rows = {
                 r[0]: json.loads(r[1])
@@ -368,13 +418,41 @@ def review_plan_segments(wb, run, task, manifest, entries):
                     (tid, basis),
                 ).fetchall()
             }
-        if all(sid in prior_rows for sid in batch_ids):
-            for sid in batch_ids:
-                saved_batches.append(prior_rows[sid])
+        # Only reuse scene-level cached results; legacy per-segment records never
+        # mark the whole scene as reviewed.
+        if cache_key in prior_rows:
+            _log_scene_event(dict(kind="cache_reuse", sceneId=scene_id, runId=rid))
+            saved_batches.append(prior_rows[cache_key])
             continue
 
-        scoped = _scoped_review_entries(entries, plan, all_segments, batch, batch_num, len(batches), script)
-        work = wb.store.run_dir(rid) / f"review-batch-{batch_num:02d}" / "work"
+        if differential:
+            from . import revisionreview
+            packet = revisionreview.consult_material(
+                dict(plan, requirements=plan.get('requirements', {}),
+                     directorDecisions=plan.get('directorDecisions', [])),
+                dict(segments=batch_ids, sceneId=scene_id, reason='核对本场实际改动及场内接点'),
+            )
+            packet.update(
+                reviewScene=scene_id,
+                reviewedSegments=batch_ids,
+                otherChanges=plan.get('otherChanges', {}),
+                referenceDrifts=[d for d in plan.get('referenceDrifts', []) if d.get('segment') in batch_ids],
+            )
+            used = {hashes[v] for v in packet['imageIds'] if v in hashes}
+            seen_hashes: set[str] = set()
+            scoped = []
+            for e in entries:
+                if e.get('role') == 'reviewed_version':
+                    scoped.append(dict(e, name=f"分镜-{scene_id}.json", text=dumps(packet)))
+                elif e.get('binary'):
+                    if e['sha256'] in used and e['sha256'] not in seen_hashes:
+                        seen_hashes.add(e['sha256'])
+                        scoped.append(e)
+                else:
+                    scoped.append(e)
+        else:
+            scoped = _scoped_review_entries(entries, plan, all_scene_ids, scene_unit, batch_num, len(scene_units), script)
+        work = wb.store.run_dir(rid) / f"review-scene-{batch_num:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         scoped_with_images, images = None, None
         def ensure_images():
@@ -393,10 +471,11 @@ def review_plan_segments(wb, run, task, manifest, entries):
         )
         trailer = prompts.review_trailer(required_keys, stage="plan")
         trailer += (
-            f"\n本次分批独审 08 分镜（第 {batch_num}/{len(batches)} 批），仅核查以下段号：{'、'.join(batch_ids)}。"
-            "\n只审核本批提供的分镜与对应参考图，并结合 previousHandoff / nextPreview 检查前后接点连续性；"
-            "不要因为其他批次未在本批展开而判“材料截断”或要求补齐其他批次。"
-            "\nobservations 与 issues 的 objectId 填本批实际段号或镜号；版本号等系统字段由工作台统一核验填充。"
+            f"\n本次按分场独立独审 08 分镜（第 {batch_num}/{len(scene_units)} 场：{scene_id}），"
+            f"覆盖本场全部拍摄段：{'、'.join(batch_ids)}。"
+            "\n只审核本场提供的剧本、本场全部拍摄段和镜头及本场实际用图；同场内跨拍摄段动作可连起来判断。"
+            "\n严禁跨分场推测或要求其他场内容，不要因为其他场未在本场展开而判“材料截断”。"
+            "\nobservations 与 issues 的 objectId 填本场实际段号、镜号或场号；版本号等系统字段由工作台统一核验填充。"
             "\n必须直接返回符合 JSON Schema 的单个 JSON 对象，不要输出 Markdown 标题或普通散文报告。"
             f"\n运行号：{rid}\n输入指纹：{run['input_hash']}\n被审版本：{vid}"
         )
@@ -428,6 +507,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
             request.attempt = attempt
+            _log_scene_event(dict(kind="retry" if attempt > 1 else "first_review", sceneId=scene_id, runId=rid, attempt=attempt))
             outcome = wb._send_run_request(run, task, manifest, request)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(
@@ -488,19 +568,19 @@ def review_plan_segments(wb, run, task, manifest, entries):
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []
-            first_sid = batch_ids[0]
-            for sid in batch_ids:
-                record = (
-                    dict(decision=normalized["decision"], observations=normalized["observations"], issues=normalized["issues"])
-                    if sid == first_sid
-                    else dict(decision="pass", observations=[], issues=[])
-                )
-                saved_batches.append(record)
-                db.execute(
-                    "INSERT INTO prompt_segment_result VALUES(?,?,?,?) "
-                    "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
-                    (tid, basis, sid, dumps(record)),
-                )
+            record = dict(
+                sceneId=scene_id,
+                segments=batch_ids,
+                decision=normalized["decision"],
+                observations=normalized["observations"],
+                issues=normalized["issues"],
+            )
+            saved_batches.append(record)
+            db.execute(
+                "INSERT INTO prompt_segment_result VALUES(?,?,?,?) "
+                "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
+                (tid, basis, cache_key, dumps(record)),
+            )
 
     observations = []
     issues = []

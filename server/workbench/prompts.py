@@ -150,8 +150,8 @@ def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False)
     return f"{head}\n\n{body}\n\n===== {heading} =====\n{trailer}\n"
 
 
-def draft_trailer(stage, entries=(), mode="changes", dialogue=False) -> str:
-    writable = WRITABLE[stage]
+def draft_trailer(stage, entries=(), mode="changes", dialogue=False, *, writable_fields=None) -> str:
+    writable = WRITABLE[stage] if writable_fields is None else writable_fields
     if stage == "publish":
         import json
         from .publishing import LEGACY_KEYS, settings, tag_instruction

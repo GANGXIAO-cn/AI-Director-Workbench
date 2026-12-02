@@ -9,6 +9,9 @@ from test_image_assess import assessment,reply
 def finishing_fixture(tmp_path,scoped=False,config="_template",**options):
     env=Env(tmp_path);case=env.full_episode(config=config,segments={'G01':[4000,4000],'G02':[8000]},deliver=False,**options)
     eid=case['eid'];wb=env.wb;face=case['img']['versionId']
+    if options.get('through_plan'):
+        from test_continuous_wake import run_record
+        return env,case,run_record(env,eid,stage='prompts'),None
     if scoped:
         for shot in case['plan']['shots']:shot.update(visibleRoles=['阿福'],propStates={})
         env.save_adopt(eid,'plan',case['plan'],'scoped')
@@ -96,13 +99,10 @@ def test_I_T5_structure_splits_plan_updates_bindings_preserves_other_segment(tmp
     env.codex.script=[scripted]*20
     final=wb._continuous_structure(cid,vid,'G01',[dict(reason='两个动作需要拆为独立段')])
     plan=wb._continuous_version(env.art(eid,'plan')['adopted_version_id'])
-    assert {s['id'] for s in plan['segments']}=={'G01a','G01b','G02'}
-    assert [s for s in plan['shots'] if s['segment']=='G02']==[s for s in old_plan['shots'] if s['segment']=='G02']
+    assert plan==old_plan
     content=wb._continuous_version(final)
+    assert set(content['segments'])=={'G01','G02'}
     assert content['segments']['G02']==old['segments']['G02']
-    for sid in ('G01a','G01b'):
-        assert content['segments'][sid]['refs'][0]['shots']
-        assert next(r for r in wb.cast_matrix(eid)['rows'] if r['segment']==sid)['cells']['阿福']['status']=='ok'
     with env.db() as db:
         assert db.execute('SELECT count(*) FROM version WHERE id=?',(vid,)).fetchone()[0]==1
 

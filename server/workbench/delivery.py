@@ -22,6 +22,32 @@ from .specs import RATIOS, validate_spec, frame_geometry, h3_preset_defaults
 MAX_FILE = 30 * 1024 ** 2
 
 
+def version_notice(item):
+    # Historical adoption propagation only recorded a source version and target stage.
+    stage, sep, version = (item["source_ref"] or "").partition(":")
+    return (item["kind"] == "workflow_change" and item["target_ref"].startswith("workflow:")
+            and stage in stages.WRITABLE and bool(sep and version))
+
+
+def package_references(db, eid, adopted, rules, plan, prompts):
+    by_id = {r['versionId']:r for r in rules}
+    for row in db.execute('SELECT * FROM delivery_reference WHERE episode_id=? AND plan_version=? AND prompt_version=? ORDER BY rowid',
+                          (eid, adopted['plan'], adopted['prompts'])):
+        rule = by_id.get(row['asset_version'])
+        entry = prompts.get('segments', {}).get(row['segment'])
+        if not rule or dumps(rule) != row['requirement'] or not entry:
+            continue
+        refs = entry['refs']
+        if any(r['assetVersionId'] == row['asset_version'] for r in refs):
+            continue
+        ref = dict(kind='image', assetVersionId=rule['versionId'], role=rule.get('reason') or rule['name'])
+        targets = [sh['id'] for sh in plan['shots'] if sh['segment']==row['segment'] and sh['id'] in rule['shotIds']]
+        if targets:
+            ref['shots'] = targets
+        refs.append(ref)
+        ref['label'] = stages.expected_labels(refs)[-1]
+
+
 def package_geometry(root, manifest, files):
     def read_asset(asset):
         name = asset["path"]
@@ -162,7 +188,7 @@ class DeliveryMixin:
                              actions=[dict(shot=s, action=shots[s].get("action","")) for s in seg["shots"]]))
         return dict(versions=versions, synopsis=story.get("synopsis",""), segments=rows)
 
-    def compose_publish(self, episode_id, version_id=None):
+    def compose_publish(self, episode_id, version_id=None, *, package_basis=None):
         with connect(self.db_path) as db:
             ep = row(db, "SELECT * FROM episode WHERE id=?", episode_id)
             art = row(db, "SELECT id,adopted_version_id FROM artifact WHERE episode_id=? AND stage='publish'", episode_id)
@@ -174,6 +200,9 @@ class DeliveryMixin:
             cfg = json.loads(snapshot[0]) if snapshot else self.publish_settings(ep["project_id"])
             frozen = db.execute("SELECT basis FROM version_publish_basis WHERE version_id=?", (vid,)).fetchone()
             basis = json.loads(frozen[0]) if frozen else self._publish_basis(db, episode_id)
+        if package_basis and frozen:
+            content=dict(content,cues=publishing.package_cues(content.get('cues') or [],basis,package_basis))
+            basis=package_basis
         return self._compose_publish_content(content, cfg, basis, bool(frozen))
 
     def _compose_publish_content(self, content, cfg, basis, frozen):
@@ -250,10 +279,32 @@ class DeliveryMixin:
             limit = cfg["max_extra_tags"] if cfg.get("tag_policy") == "tiktok_shop_v1" else None
             publishing.check_tiktok_copy(title, fields["body"], tags, limit)
             platforms = dict(tiktok=dict(title=title, description=platform_description))
+        unified_platforms = publishing.build_unified_platforms(
+            title,
+            fields["body"],
+            tags,
+            extra_fields={
+                "public_topics": fields.get("public_topics", ""),
+                "facebook_topics": fields.get("facebook_topics", ""),
+                "instagram_topics": fields.get("instagram_topics", ""),
+                "tiktok_topics": fields.get("tiktok_topics", ""),
+            },
+            fixed_tags=fixed,
+            cfg=cfg,
+        )
+        # Attach separated description/hashtags/tags directly on each platform entry for new videos
+        for pname, pdata in unified_platforms.items():
+            if pname in platforms:
+                platforms[pname] = {**platforms[pname], "hashtags": pdata["hashtags"], "tagList": pdata["tags"], "pureDescription": pdata["description"]}
+            else:
+                platforms[pname] = pdata
         english_title = title[len(prefix):] if title.startswith(prefix) else title
         if strict and (not re.search("[A-Za-z]", english_title) or re.search("[\u3400-\u9fff]", english_title)):
             raise Rejected("本集须有英文视频标题")
-        return dict(fields=fields, copyText=copy_text, fieldLabels=labels, settings=cfg, platforms=platforms, music="备用" if music == "backup" else "启用",
+        return dict(fields=fields, copyText=copy_text, fieldLabels=labels, settings=cfg, platforms=platforms,
+                    unifiedPlatforms=unified_platforms,
+                    unifiedPlatformsMarkdown=publishing.format_unified_platforms_markdown(unified_platforms),
+                    music="备用" if music == "backup" else "启用",
                     musicState=music, cueBasis=basis, basisFrozen=bool(frozen),
                     cues=cues, englishTitle=english_title, website=cfg.get("website"))
 
@@ -271,6 +322,14 @@ class DeliveryMixin:
         receipts = []
         for rec in rows:
             item = dict(rec)
+            if rec['stage']=='script' and not item.get('ruling'):
+                confirmed=db.execute("""SELECT verify.value FROM repair_plan p,json_each(p.steps) writing,json_each(p.steps) verify
+                    WHERE p.episode_id=? AND p.state='done' AND json_extract(writing.value,'$.versionId')=?
+                    AND json_extract(writing.value,'$.action')='revise' AND json_extract(verify.value,'$.action')='verify'
+                    AND json_extract(verify.value,'$.state')='done' ORDER BY p.created_at DESC LIMIT 1""",(episode_id,rec['version'])).fetchone()
+                if confirmed:
+                    item['reviewedIssues']=json.loads(confirmed[0]).get('findings',[])
+                    if item['reviewedIssues']:item['ruling']='06 已逐项复核本次剧本修改'
             if rec['stage'] in ('story','script','plan'):
                 receipt = acceptance(db, rec['version'])
                 if receipt:
@@ -325,21 +384,26 @@ class DeliveryMixin:
             if not adopted["plan"]:
                 return problems, None
             plan = self._adopted_content(db, episode_id, "plan")
+            from .promptbindings import prompt_plan
+            plan=prompt_plan(db,episode_id,plan)
             if self.adoption_gate(adopted['plan'],db).get('bindingPending'):
                 problems.append(dict(stage='plan',kind='binding_acceptance',planVersionId=adopted['plan'],
                                      segment=None,file=None,problem='当前引用修订尚待专家局部验收'))
             story = self._adopted_content(db, episode_id, "story") or {}
             directions = finecut.directions(db, episode_id) if scope == "full" else None
-            if scope == "full" and adopted["publish"]:
-                frozen = db.execute("SELECT basis FROM version_publish_basis WHERE version_id=?", (adopted["publish"],)).fetchone()
-                if frozen and json.loads(frozen[0])["segments"] != self._publish_basis(db, episode_id)["segments"]:
-                    problems.append(dict(stage="publish",segment=None,file=None,
-                                         problem="分段动作、时窗或声音设计已变更，请核对音乐对位并保存采用新版发布包"))
             script = self._adopted_content(db, episode_id, "script") or {}
             cast = self._cast_matrix(db, episode_id)
             pr = self._adopted_content(db, episode_id, "prompts") or {}
             spec = json.loads(row(db, "SELECT spec FROM kickoff WHERE episode_id=?", episode_id)["spec"])
             required = imagechoices.requirements(db, episode_id)
+            from . import deliveryrepair
+            deliveryrepair.apply_saved(db,episode_id,adopted,spec,plan,pr)
+            package_references(db, episode_id, adopted, required, plan, pr)
+            package_state=deliveryrepair.snapshot(db,episode_id,adopted,spec)
+            cue_basis=self._publish_basis(db,episode_id) if scope=='full' and adopted['publish'] else None
+            if cue_basis:
+                for cue,seg in zip(cue_basis['segments'],timeline.layout(plan)['segments']):
+                    cue['at']=fmt(seg['start_ms'])+'–'+fmt(seg['end_ms'])
             pending = [dict(r) for r in db.execute("SELECT * FROM impact WHERE episode_id=? AND state='pending'", (episode_id,))]
             for item in pending:
                 if item['kind']=='local_revision':
@@ -349,7 +413,7 @@ class DeliveryMixin:
                                              segment=key if kind=='segment' else None,file=None,problem=item['reason']))
             if scope == "full":
                 for item in pending:
-                    if item["kind"] in ("workflow_change","decision_change","supplement_change","palette_change"):
+                    if not version_notice(item) and item["kind"] in ("workflow_change","decision_change","supplement_change","palette_change"):
                         target_stage = item["target_ref"][9:] if str(item.get("target_ref") or "").startswith("workflow:") else None
                         problems.append(dict(stage="recheck", targetStage=target_stage, impactId=item["id"], segment=None, file=None, problem="待复核：" + item["reason"]))
         if _checked is not None:
@@ -367,10 +431,10 @@ class DeliveryMixin:
             problems.append(dict(stage="spec", segment=None, file=None, problem=str(exc)))
             maximum = 15
         if scope == "full" and spec.get("targetDuration") == "over_60" and lay["total_ms"] <= 60000:
-            problems.append(dict(stage="plan", segment=None, file=None, problem="本集目标时长要求严格超过 60 秒"))
+            problems.append(dict(stage="spec", kind="total_duration", segment=None, file=None, problem="本集目标时长要求严格超过 60 秒"))
         for seg in segs:
             if seg["duration_ms"] > maximum * 1000:
-                problems.append(dict(stage="plan", segment=seg["id"], file=None, problem=f"超过本集设定的 {maximum} 秒上限"))
+                problems.append(dict(stage="plan", kind="segment_duration",segment=seg["id"], file=None, problem=f"超过本集设定的 {maximum} 秒上限"))
         for p in timeline.check(plan):
             if p["segment"] is None or any(s["id"] == p["segment"] for s in segs):
                 problems.append(dict(stage="plan", segment=p["segment"], file=None, problem=p["problem"]))
@@ -475,7 +539,7 @@ class DeliveryMixin:
                              requiredImages=[dict(name=r["name"], used=r["usedHere"]) for r in frozen])
         if _checked is not None:
             _checked.add("提示词、参考文件与必用图")
-        return problems, dict(workflowDocuments=workflow_documents, skippedStages=skipped_stages, requiredImages=frozen, allRequirements=required, ep=ep, adopted=adopted, story=story, directions=directions, script=script, plan=plan, prompts=pr, lay=lay, segs=segs, spec=spec, cast=cast,
+        return problems, dict(cueBasis=cue_basis,packageState=package_state,workflowDocuments=workflow_documents, skippedStages=skipped_stages, requiredImages=frozen, allRequirements=required, ep=ep, adopted=adopted, story=story, directions=directions, script=script, plan=plan, prompts=pr, lay=lay, segs=segs, spec=spec, cast=cast,
                               rhythm=rhythm_result,placements=[p for p in placements["records"] if not p["issue"] and p["segment"] in {s["id"] for s in segs}])
 
     # ============================================================ deliver
@@ -544,6 +608,9 @@ class DeliveryMixin:
                 current = {r[0]:r[1] for r in db.execute("SELECT stage,adopted_version_id FROM artifact WHERE episode_id=?", (episode_id,))}
                 if any(current.get(stage) != version for stage,version in ctx["adopted"].items()):
                     raise Rejected("写入交付期间采用版本发生变化，请重新核验")
+                from . import deliveryrepair
+                if deliveryrepair.snapshot(db,episode_id,current,ctx['spec'])!=ctx['packageState']:
+                    raise Rejected('待交付段或引用已更新，请按当前文件重新核验')
                 if self._kickoff(db, episode_id)["spec"] != ctx["spec"]:
                     raise Rejected("写入交付期间本集规格发生变化，请重新核验")
                 if imagechoices.requirements(db, episode_id) != ctx["allRequirements"]:
@@ -577,7 +644,7 @@ class DeliveryMixin:
             files[rel] = sha256_bytes(data)
 
         ep, plan, pr, segs, spec = ctx["ep"], ctx["plan"], ctx["prompts"], ctx["segs"], ctx["spec"]
-        publish = self.compose_publish(ep["id"],ctx["adopted"]["publish"]) if scope == "full" and ctx["adopted"]["publish"] else None
+        publish = self.compose_publish(ep["id"],ctx["adopted"]["publish"],package_basis=ctx["cueBasis"]) if scope == "full" and ctx["adopted"]["publish"] else None
         english = publish["englishTitle"] if publish else (ep["title"] or ep["display_code"]) + (" trial" if scope == "trial" else "")
         assets, seg_entries, used = [], [], set()
         def pack_asset(version, directory):

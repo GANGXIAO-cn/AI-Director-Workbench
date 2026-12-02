@@ -103,10 +103,10 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
                 assert set(by_id)=={'I1'}
             if step['stage'] in ('treatment','script','stress'):
                 assert by_id['I2']['option']['proposal']=='先交接钥匙'
-                assert by_id['I2']['alsoStages']==['treatment']
+                assert 'alsoStages' not in by_id['I2'] and step['stage'] in ('script','stress')
             scopes.append((step['stage'],step['action']))
             if step['action']=='verify':
-                for stage in ('story','treatment','script'):
+                for stage in ('script',):
                     art=env.art(eid,stage)
                     adopted=next(v for v in art['versions'] if v['id']==art['adopted_version_id'])
                     assert '交接钥匙' in json.dumps(adopted['content'],ensure_ascii=False)
@@ -128,11 +128,9 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
         executor.script = [respond]*60
     result=wb.resume_continuous(cid,'resume')
     assert result['state']=='done',result['reason']
-    assert scopes==[('story','revise'),('characters','check'),('treatment','check'),('script','check'),('stress','verify')]
+    assert scopes==[('script','revise'),('stress','verify')]
     assert len(separate)==(0 if decide_now else 1)
-    original,repaired=env.art(eid,'story')['versions']
-    assert len(story_acceptances)==1 and repaired['reviews']==[]
-    assert repaired['gate']['revisionAcceptance']['firstReviewId']==original['gate']['review']['id']
+    assert len(env.art(eid,'story')['versions'])==1 and not story_acceptances
     assert result['cursor']['stressReports']==9  # eight drafts plus the stopped dispatch
     assert len(env.art(eid,'stress')['versions'])==8
     assert len(wb.stress_worklist(eid)['plans'])==1
@@ -172,19 +170,13 @@ def test_report_errors_stay_with_reviewer(tmp_path,returns):
         executor.script = [respond]*50
     result=wb._advance_continuous(cid)
     assert result['state']=='done',result['reason']
-    assert seen==([1,2] if returns==1 else [1,2,3,3])
-    assert result['cursor']['stressReports']==min(returns+1,3)
+    assert seen==[1]*(returns+1)
+    assert result['cursor']['stressReports']==1
     assert not wb.stress_worklist(eid)['plans']
-    if returns==1:
-        old,new=env.art(eid,'stress')['versions']
+    old,*revisions=env.art(eid,'stress')['versions']
+    for new in revisions:
         assert {k:v for k,v in old['content'].items() if k!='diagnosis'}=={k:v for k,v in new['content'].items() if k!='diagnosis'}
-        assert new['content']['diagnosis'].startswith('已订正诊断')
-    else:
-        old,new=env.art(eid,'stress')['versions'][-2:]
-        assert '作品形态未写明' in old['content']['diagnosis']
-        assert '作品形态未写明' not in new['content']['diagnosis']
         assert new['content']['diagnosis'].startswith('本轮专家点名的诊断已订正')
-        assert '待导演确认' in new['content']['diagnosis']
     assert upstream=={a['stage']:a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts'] if a['stage']!='stress'}
 
 

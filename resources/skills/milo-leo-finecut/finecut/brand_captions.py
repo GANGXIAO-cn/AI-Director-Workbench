@@ -18,12 +18,16 @@ MAX_W_LANDSCAPE, SIZE_LANDSCAPE = 1500, 96   # 16:9 成片：128px 一句就超�
 
 
 def _sync_frame(size=None):
-    """按实际画面设成片宽高与折行宽：size=(宽,高) 取自要叠字幕的视频/样帧，缺省用 common.FRAME。"""
+    """按实际画面设成片宽高、字号与折行宽（自适应 720p / 832p / 1080p / 横屏，留足左右安全边距）。"""
     global MAX_W, W, H, SIZE
     from common import frame, set_frame
     W, H = set_frame(*size) if size else frame()
-    MAX_W = MAX_W_LANDSCAPE if W > H else 960
-    SIZE = SIZE_LANDSCAPE if W > H else 128
+    if W > H:
+        MAX_W = int(W * 0.80)
+        SIZE = max(44, int(round(SIZE_LANDSCAPE * (W / 1920.0))))
+    else:
+        MAX_W = int(W * 0.84)
+        SIZE = max(48, int(round(128 * (W / 1080.0))))
 STAGGER, POP, FADE = 0.06, 0.24, 0.08
 
 
@@ -95,7 +99,8 @@ def layout(text, size=None):
                 lines.append(cur); cur, cw, g = [], 0, 0
             cur.append((sp, w, g, off)); cw += g + w
         lines.append(cur)
-        if len(lines) <= 3 or size < 70:
+        max_line_w = max((sum(g + w for _, w, g, _ in ln) for ln in lines), default=0)
+        if (len(lines) <= 3 and max_line_w <= MAX_W) or size <= 38:
             break
         size -= 8
     lh = int(size * 1.22)
@@ -148,6 +153,9 @@ def burn_brand_captions(work, captions, src="cut_raw.mov", dst="cut_sub.mov"):
     from common import probe
     v = probe(os.path.join(work, src))
     _sync_frame((v["width"], v["height"]))
+    src_fps = float(v.get("fps") or FPS)
+    if src_fps <= 1 or src_fps > 120:
+        src_fps = float(FPS)
     for c in captions:
         c["_lay"], c["h"] = layout(c["text"])
     n = int(subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries",
@@ -155,12 +163,12 @@ def burn_brand_captions(work, captions, src="cut_raw.mov", dst="cut_sub.mov"):
                            capture_output=True, text=True).stdout)
     from render import ENC
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-i", os.path.join(work, src),
-                          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-                          "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto[v]", "-map", "[v]", "-map", "0:a",
-                          "-frames:v", str(n), *ENC[:10], "-c:a", "copy", os.path.join(work, dst)], stdin=subprocess.PIPE)
+                          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", f"{src_fps:.6g}", "-i", "-",
+                          "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto:shortest=1[v]", "-map", "[v]", "-map", "0:a",
+                          *ENC[:10], "-c:a", "copy", os.path.join(work, dst)], stdin=subprocess.PIPE)
     blank = Image.new("RGBA", (W, H), (0, 0, 0, 0)).tobytes()
     for k in range(n):
-        t = k / FPS
+        t = k / src_fps
         if any(c["t0"] <= t < c["t1"] for c in captions):
             cv = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             render_frame(captions, t, cv)

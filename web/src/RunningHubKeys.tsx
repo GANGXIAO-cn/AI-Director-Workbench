@@ -2,7 +2,7 @@ import {useEffect,useState} from "react";
 import {videoApi} from "./api";
 import {useAction, ErrorLine} from "./ui";
 
-type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
+type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean;isDefault?:boolean};
 const instanceNames: Record<string, string> = {
   default: "Standard（24 GB）",
   plus: "Plus（48 GB）",
@@ -25,9 +25,21 @@ export function RunningHubKeys(){
   }
   return <section><div className="spread"><h2>RunningHub API Key 管理</h2><button className="btn" onClick={()=>select()}>新增 Key</button></div>
     {error&&<p className="error">{error}</p>}
-    {profiles.map(p=><div className="spread card" key={p.name}><strong>{p.name}</strong>
+    {profiles.map(p=><div className="spread card" key={p.name}>
+      <div style={{display:"flex",alignItems:"center",gap:8}}>
+        <strong>{p.name}</strong>
+        {p.isDefault && <span style={{fontSize:11,padding:"2px 8px",borderRadius:6,background:"#133023",color:"#2ec785",border:"1px solid rgba(46,199,133,0.45)"}}>✓ 默认使用</span>}
+      </div>
       <span>{p.connected?"已连接":"待连接"} · {instanceNames[p.instance] ?? p.instance} · 并发 {p.capacity}{p.pool && ` · ${p.pool} 共用 ${p.poolCapacity}`}</span>
-      <button className="btn" onClick={()=>select(p)}>编辑 {p.name}</button></div>)}
+      <div style={{display:"flex",gap:8}}>
+        {!p.isDefault && <button className="btn primary" disabled={act.busy} onClick={()=>act.run(async()=>{
+          const rows = await videoApi<Profile[]>("PUT", `accounts/${encodeURIComponent(p.name)}/default`);
+          setProfiles(rows);
+          setNotice(`已将「${p.name}」设为默认使用的 Key`);
+        })}>设为默认</button>}
+        <button className="btn" onClick={()=>select(p)}>编辑 {p.name}</button>
+      </div>
+    </div>)}
     <form className="card" onSubmit={e=>{e.preventDefault();act.run(async()=>{
       if(!editing && profiles.some(p=>p.name===account.name.trim())) throw new Error("账户别名已存在，可编辑现有 Key 或使用其他别名");
       const saved=await videoApi<{savedKeyToConfig?:boolean}>("PUT","accounts",account);setAccount({...account,key:""});setEditing(true);

@@ -2,6 +2,15 @@
 import json
 
 
+def scoped_changes(changes, fields):
+    """Keep the authorized fields and leave malformed entries for contract validation."""
+    return [
+        change for change in changes
+        if not isinstance(change, dict) or not isinstance(change.get("field"), str)
+        or change["field"] in fields
+    ]
+
+
 def document_to_internal(run, task, reply, dialogue=None, writable=()):
     """新稿（非对话）也接受“裸稿件”：顶层直接是字段（实测 153：Antigravity 两次 09 回复都是这种写法）。
     不在可写范围的键原样交给 _precheck 报越界。跨阶段核对也可交裸稿，其余对话须明确回复类型。"""

@@ -9,7 +9,7 @@ from .storage import canonical
 STAGES = ("script","asset_design","acting","plan","prompts")
 CONTRACT = ("权威来源是已采用的上游成果和开工资料。supplements 只写本稿新增的可见事实，无新增填空数组。已登记的补充在正文遵守，禁止在输出中重复登记。"
             "subject 用对象.属性，statement 一句话，scenes 写涉及的场号，reason 写原因。如需变更已有说法，在 notes 指出，交导演处理。"
-            "新增关键道具、改触发条件、改变结果或靠新行为修补因果须回上游，由导演决定，不得写入本稿。")
+            "按上游采用稿的目标与结果，在当前稿的具体场、镜或段把动作和因果理顺。")
 
 
 def active(db,eid):
@@ -90,8 +90,9 @@ class SupplementMixin:
                 if action!="confirm":
                     stages=workflow.ORDER[workflow.ORDER.index(r["origin_stage"]):]
                     eid=r["episode_id"]
-                    changes=[dict(target="workflow:"+s,reason="制作补充 "+r["code"]+" 已变更，须核对") for (s,) in db.execute(
-                        "SELECT stage FROM artifact WHERE episode_id=? AND adopted_version_id IS NOT NULL",(eid,)) if s in stages]
+                    versions={v[0] for v in db.execute("SELECT stage FROM artifact WHERE episode_id=? AND adopted_version_id IS NOT NULL",(eid,))}
+                    target=next((s for s in reversed(stages) if s in versions),None)
+                    changes=[dict(target="workflow:"+target,reason="制作补充 "+r["code"]+" 已变更，须核对")] if target else []
                     self._record_impacts(db,dict(episode_id=eid,project_id=self._episode_in(db,eid)["project_id"]),changes,"supplement_change",r["id"])
                 return result
             return self._command(db,command_id,"decide_supplement",[supplement_id,action,statement],run)

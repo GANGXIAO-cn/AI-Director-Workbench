@@ -1,3 +1,4 @@
+import json
 import pytest
 
 from helpers import Env
@@ -155,7 +156,7 @@ def test_adoption_protects_a_and_records_only_real_story_dependents(tmp_path,mod
     wb.adopt(art["id"],b,a,"adopt-b",False)
     assert story()["editState"]==("open" if mode=="expert" else "protected")
     assert env.art(eid,"script")["adopted_version_id"]==script
-    assert {i["target_ref"] for i in wb.impacts(eid)} == {"剧本场次 场01","workflow:characters","workflow:treatment","workflow:script"}
+    assert {i["target_ref"] for i in wb.impacts(eid)} == {"剧本场次 场01"}
     restore=wb.restore_version(a,b,"restore")["versionId"]
     assert not wb.compare(a,restore)["fields"] and story()["adopted_version_id"]==b
 
@@ -168,6 +169,7 @@ def test_late_edit_reply_cannot_reopen_closed_session(tmp_path):
     a=env.adopt_story(eid)
     art=env.art(eid,"story")
     req="给这版结尾加一场雨"
+    env.codex.scope_verdict=lambda _:dict(scope=json.dumps({'notes':None}))
     queued=wb.create_task(eid,"story",req,workspace_revision=art["revision"])
     editing=wb.set_stage_edit(art["id"],True,art["revision"])
     wb.set_stage_edit(art["id"],False,editing["revision"])

@@ -7,7 +7,9 @@ from . import supplements
 
 class ContinuousSupplements:
     def _supplement_judgment(self,cid,stage,existing,new,content):
-        context=dict(existing=existing,new=new,candidate=content)
+        scenes=set(new.get('scenes',[]))
+        context=dict(existing=existing,new=new,candidate=dict(scenes=[
+            s for s in content.get('scenes',[]) if s.get('id') in scenes]))
         instruction=('判断两条制作补充是否真的冲突；若冲突，继承已登记结论，不能用下游新补充替换旧事实。'
                      '结合各自场次和时间；不同场次或时间可以同时成立。reply 只返回 JSON：'
                      '{"conflict":true|false,"keep":"existing|new|both","reason":"一句话"}。'
@@ -33,7 +35,7 @@ class ContinuousSupplements:
                 existing={r['subject']:r for r in records if r['origin_version_id']!=vid}
                 existing.update({r['subject']:r for r in records if r['state']=='confirmed'})
             rewritten=False
-            for item in content.get('supplements',[]):
+            for index,item in enumerate(content.get('supplements',[]),1):
                 old=existing.get(item.get('subject')) if isinstance(item,dict) else None
                 if not old or old['statement']==item.get('statement'):continue
                 decision=self._supplement_judgment(cid,stage,old,item,content)
@@ -46,7 +48,12 @@ class ContinuousSupplements:
                     instruction='保留已登记的制作补充，修订候选正文并移除新补充登记：'+dumps(dict(existing=old,rejected=item))
                 else:
                     instruction='两条补充在各自场次成立；保留正文事实，将新补充 subject 改为更具体的对象.属性（区分场次），避免与旧补充同名：'+dumps(dict(existing=old,new=item))
-                self._continuous_create(cid,stage,instruction,base=vid)
+                scope={'supplements':[str(index)]}
+                if decision['keep']=='existing' and stage=='script':
+                    affected=[s['id'] for s in content.get('scenes',[]) if s['id'] in item['scenes']]
+                    if affected:
+                        scope['scenes']=affected
+                self._continuous_create(cid,stage,instruction,base=vid,manuscript_scope=scope)
                 vid=self._continuous_art(eid,stage)['versions'][-1]['id'];rewritten=True
                 break
             if not rewritten:return vid

@@ -662,14 +662,14 @@ class ContinuousImages(ProgressExpert):
         ordered=sorted(shots,key=lambda s:s.get('order',0))
         return [dict(shotId=s['id'],visual=s.get('action','')) for s in (ordered[round(i*(len(ordered)-1)/8)] for i in range(9))]
 
-    def _grid_artwork(self,cid,eid,plan_id):
+    def _grid_artwork(self,cid,eid,plan_id,segments=None):
         from . import gridcontinuity
         plan=self._continuous_version(plan_id)
         matrix=self.cast_matrix(eid)
         owned=gridcontinuity.restore(self,cid,eid)
         current_grids={s['id'] for s in plan['segments'] if s['strategy']=='grid'}
         for sid,g in list(owned.items()):
-            if sid in current_grids:continue
+            if sid in current_grids or (segments is not None and sid not in segments):continue
             board=g['versionId']
             for r in matrix['rows']:
                 if r['segment']!=sid:continue
@@ -680,10 +680,10 @@ class ContinuousImages(ProgressExpert):
             owned.pop(sid)
             self._continuous_cursor(cid,gridArtwork=owned)
         from . import worksheetrefs
-        selected_art = worksheetrefs.select(self,cid,eid,plan_id,plan,self.cast_matrix(eid))
+        selected_art = worksheetrefs.select(self,cid,eid,plan_id,plan,self.cast_matrix(eid),selected_segments=segments)
         items=[];keys={}
         for seg in plan['segments']:
-            if seg['strategy']!='grid':continue
+            if seg['strategy']!='grid' or (segments is not None and seg['id'] not in segments):continue
             sid=seg['id'];shots=[s for s in plan['shots'] if s['segment']==sid]
             roles={r for s in shots for r in s.get('visibleRoles',[])}
             refs=[d['master'] for d in self._continuous_record(cid)['cursor'].get('productDrawings',{}).get(sid,[])]
@@ -764,9 +764,9 @@ class ContinuousImages(ProgressExpert):
             if failed:
                 # A storyboard is a drawing strategy. Preserve the shots and use
                 # the segment's actual base references when the drawing service fails.
-                segments=[dict(seg,strategy='flex') if seg['id'] in failed else seg for seg in plan['segments']]
+                edited_segments=[dict(seg,strategy='flex') if seg['id'] in failed else seg for seg in plan['segments']]
                 art=self._continuous_art(eid,'plan')
-                update=self.save_manual(art['id'],plan_id,dict(segments=segments),f'{cid}:grid-flex:{plan_id}:'+','.join(sorted(set(failed))),note='九宫格出图失败，本段改用独立参考图')
+                update=self.save_manual(art['id'],plan_id,dict(segments=edited_segments),f'{cid}:grid-flex:{plan_id}:'+','.join(sorted(set(failed))),note='九宫格出图失败，本段改用独立参考图')
                 vid=self._continuous_internal_version(cid,update['versionId'])
                 self._continuous_adopt(cid,'plan',vid)
                 from .continuous import UserChange
@@ -782,7 +782,7 @@ class ContinuousImages(ProgressExpert):
                     "AND json_extract(detail,'$.recordKind')='delivery_grid_binding' "
                     "AND json_extract(detail,'$.planVersionId')=?", (eid,plan_id))}
         for seg in plan['segments']:
-            if seg['strategy']!='grid':continue
+            if seg['strategy']!='grid' or (segments is not None and seg['id'] not in segments):continue
             sid=seg['id'];g=owned[sid];vid=g['versionId'];shots=[s['id'] for s in plan['shots'] if s['segment']==sid]
             self._continuous_bind(cid,vid,shots,plan_id,'grid:'+sid,g['basis'],'本段九宫格',self._continuous_image_rule(eid,vid))
             for d in self._continuous_record(cid)['cursor'].get('productDrawings',{}).get(sid,[]):
@@ -807,8 +807,8 @@ class ContinuousImages(ProgressExpert):
                 # The creation receipt proves the drawing source, not visual fidelity.
                 self._continuous_cursor(cid,gridArtwork=owned)
                 self.set_cast(eid,sid,role,'ok',vid,note='本段九宫格以已绑定的角色参考版本绘制：'+sources[role],opening_confirmed=True,command_id=f'{cid}:board-cast:{sid}:{role}:{vid}')
-        gridcontinuity.reconcile(self,cid,eid,plan_id,owned)
-        return {s['id']:owned[s['id']] for s in plan['segments'] if s['strategy']=='grid'}
+        gridcontinuity.reconcile(self,cid,eid,plan_id,owned,segments=segments)
+        return {s['id']:owned[s['id']] for s in plan['segments'] if s['strategy']=='grid' and (segments is None or s['id'] in segments)}
 
     def _episode_image_review(self,cid,eid,rows,grids=None):
         cursor=self._continuous_record(cid)['cursor']

@@ -30,10 +30,10 @@ def test_readonly_recheck_format_failure_never_dispatches_content_repair(tmp_pat
     bad = lambda req: dict(draft(req), kind="discussion", changes=[], directorRequest="", reply="这不是JSON")
     env.codex.script = [bad, bad]
     with pytest.raises(Halt):
-        wb._continuous_late_recheck(cid)
+        wb._continuous_prepare_handoff(cid)
     rec = wb._continuous_record(cid)
     assert rec["state"] == "waiting_external"
-    assert "不派发内容返修" in (rec["reason"] or "")
+    assert "依据" in rec["reason"] or "证据" in rec["reason"]
     assert rec["cursor"].get("blocks")
     assert not rec["cursor"].get("nextRepair")
     assert len(env.art(eid, "plan")["versions"]) == plan_before
@@ -80,8 +80,8 @@ def test_late_recheck_prompts_revises_only_affected_segment(tmp_path):
     wb._continuous_prompt_checks = lambda c, v: v
     wb._continuous_adopt = lambda c, stage, v: None
     env.codex.script = [recheck_reply]
-    wb._continuous_late_recheck(cid)
-    assert called_prompts == [(["G01"], False)]
+    wb._continuous_prepare_handoff(cid)
+    assert called_prompts == []
     assert wb._continuous_version(old_vid)["segments"]["G02"] == g02_before
 
 
@@ -215,7 +215,7 @@ def test_stress_repair_verify_uses_review_executor(tmp_path):
     wb = env.wb
     _, eid = env.new_episode(plan={"create": {"provider": "codex"}, "review": {"provider": "antigravity"}})
     env.adopt_story(eid)
-    env.script(eid)
+    env.save_adopt(eid,"script",dict(scenes=[dict(id="S01",action="值班员确认门锁。")]),"在审剧本")
     skipped = wb.episode_view(eid)["skippedStages"].get("stress")
     if skipped:
         wb.set_optional_stage(eid, "stress", False, expected_reason=skipped)

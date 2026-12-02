@@ -286,9 +286,10 @@ def test_adopted_dialogue_overrides_visual_trim_and_planner_cache(tmp_path, monk
     assert "Wait for me!" in calls[0].prompt and "压缩停顿" in calls[0].prompt
     assert [(c["segment"],c["start"],c["end"],c["speed"]) for c in plan["cuts"]] == [("s1",0,15,1),("s2",1,47,1)]
     assert cut.editing_plan(tmp_path,"test",tmp_path,inputs)==plan and len(calls)==1
-    feedback = [dict(text="按剧本修改结尾的接点",edits=[dict(action="replan",segment="",value=0)])]
+    feedback = [dict(text="按剧本修改第一段的接点",edits=[dict(action="replan",segment="",value=0)])]
     revised = cut.editing_plan(tmp_path,"test",tmp_path,inputs, feedback)
     assert revised["cutaways"][0]["sourceSegment"] == "s2" and revised["cuts"][0] == plan["cuts"][0]
+    assert revised["cuts"][1]==plan["cuts"][1]
     assert "没有可执行" in calls[2].prompt
     assert len(calls)==3 and feedback[0]["text"] in calls[1].prompt
 
@@ -312,7 +313,7 @@ def test_revision_mode_queues_feedback_even_if_expert_only_explains(tmp_path):
         latest = wb.free_chat(pid,episode_id=eid,stage="finecut")["turns"][-1]
         assert latest["status"] == "succeeded" and latest["editQueued"] == (mode=="revise")
     changes = wb.film_chat_context(eid, "finecut", delivery)["剪辑修改记录"]
-    assert changes == [dict(text="第一段的对白被截断了",edits=[dict(action="replan",segment="",value=0)])]
+    assert changes == [dict(text="第一段的对白被截断了",edits=[dict(action="replan",segment="G01",value=0)])]
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"),reason="requires FFmpeg")

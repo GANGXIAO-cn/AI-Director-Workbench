@@ -24,7 +24,8 @@ def test_A_T1_A_T2_receipt_retries_once(tmp_path, number, missing, error):
         record=dict(db.execute('SELECT * FROM run WHERE id=?',(run,)).fetchone())
     assert record['status']=='failed', record
     assert error in str(record)
-    assert len(env.codex.calls)-count==2
+    writing=[req for req in env.codex.calls[count:] if req.purpose!='manuscript_scope']
+    assert len(writing)==2 and all(req.run_id==run for req in writing)
     assert record['format_attempts']==1  # one retry after the original call
 
 def test_A_T3_production_notes_only_to_production(tmp_path):

@@ -147,6 +147,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
     token = token or secrets.token_urlsafe(24)
     from .videoqueue import VideoQueue
     from .videoapi import router as video_router
+    from .remakeapi import router as remake_router
     videos = VideoQueue(wb.store.root,wb.credentials)
     from .folderserver import FolderServers
     folders = None if external else FolderServers(wb)
@@ -208,6 +209,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
     app = FastAPI(title="AI Director Workbench",lifespan=lifespan)
     app.include_router(video_router(videos, external, wb, worker))
+    app.include_router(remake_router(wb.store.root, wb))
     from starlette.middleware.gzip import GZipMiddleware
     class QueryGZipMiddleware(GZipMiddleware):
         async def __call__(self, scope, receive, send):

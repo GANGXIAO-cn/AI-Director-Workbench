@@ -11,7 +11,7 @@ from workbench.storage import file_sha256
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
-def test_remix_keeps_video_cuts_original_and_outro_and_adds_existing_score(tmp_path):
+def test_remix_keeps_video_cuts_original_and_outro_and_adds_existing_score(tmp_path,monkeypatch):
     import numpy as np
 
     folder = tmp_path/"video-production/d1/finecut"
@@ -59,6 +59,25 @@ def test_remix_keeps_video_cuts_original_and_outro_and_adds_existing_score(tmp_p
     assert np.corrcoef(old_tail, new_tail)[0, 1] > .99
     # Repeating the same repair is idempotent and does not replace its preserved original.
     assert remix_existing_music(queue, "d1")["audioRemix"] == result["audioRemix"]
+
+    # Send a numeric gain edit through the production renderer using the existing tiny media.
+    from workbench import bundledfinecut
+    monkeypatch.setattr(bundledfinecut,'episode_editing_policy',lambda *_:{'includeBrandOutro':False})
+    inputs['clips']=[dict(segment='G01',video=str(movie.relative_to(tmp_path)))]
+    cut=dict(segment='G01',source_db=0)
+    (work/'edit.json').write_text(json.dumps(dict(clips=[cut],gain=-7)))
+    (work/'expert-plan.json').write_text(json.dumps(dict(plan=dict(cuts=[cut]))))
+    original_run=bundledfinecut.run_skill
+    actions=[]
+    def tracked(action,location):
+        actions.append(action)
+        return original_run(action,location)
+    monkeypatch.setattr(bundledfinecut,'run_skill',tracked)
+    change=dict(edits=[dict(action='source_db',segment='G01',value=-3),dict(action='bgm_db',segment='',value=-12)])
+    adjusted=bundledfinecut.render(tmp_path,'d1',inputs,[change],folder/'adjusted.mp4')
+    assert actions==['remix'] and adjusted['videoPacketsUnchanged'] and adjusted['gainDb']==-12
+    current=json.loads((work/'timeline.json').read_bytes())
+    assert current['clips']==clips and current['sourceGainOverrides']=={'G01':-3}
 
 
 def test_ended_production_is_not_remixed(tmp_path):

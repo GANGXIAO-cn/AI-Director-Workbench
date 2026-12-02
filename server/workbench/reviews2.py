@@ -270,6 +270,9 @@ class PromptReviewMixin(ImageAssessmentMixin):
             if provisional:
                 entries.append(dict(role='provisional_image_issue',name='AI暂用的未解决图片问题.json',text=dumps(provisional)))
                 entries.append(dict(role='request',name='暂用问题处理规则',text='仅清单中的同一图片问题已决定暂用，不重复要求修图；在 observations 中保留未解决说明，不称为用户接受或质量通过。其他问题照常审查。'))
+        receipt=self._seg_review_state(db,art['id'],segment,pass_name,scope_hash)
+        if receipt.get('runId'):
+            return dict(runId=receipt['runId'],taskId=tid,scopeHash=scope_hash)
         if not whole_pass and (segment,pass_name,scope_hash) in self._active_prompt_reviews(db,art["id"]):
             raise Rejected(f"{segment} 此遍相同输入已在排队或审读")
         run_id = self._queue_run(db, tid, pass_name, None, "", target_version_id=version_id, provider=prov, model=model, effort=effort,

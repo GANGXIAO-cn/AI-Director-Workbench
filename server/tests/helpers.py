@@ -33,7 +33,7 @@ class Env:
 
     def request(self, run_id):
         calls = [req for executor in self.wb.executors.values()
-                 for req in getattr(executor, "calls", ()) if req.run_id == run_id]
+                 for req in getattr(executor, "calls", ()) if req.run_id == run_id and req.purpose!='manuscript_scope']
         assert calls, f"No request dispatched for {run_id}"
         return calls[-1]
 
@@ -144,7 +144,7 @@ class Env:
             for p in ("cold_read", "comparison"):
                 self.drain(self.wb.start_prompt_review(version_id, seg, p, f"{cid}{version_id}{seg}{p}")["runId"])
 
-    def full_episode(self, config="_template", code="E01", project_id=None, segments=SEGMENTS_86, deliver=True, **kw):
+    def full_episode(self, config="_template", code="E01", project_id=None, segments=SEGMENTS_86, deliver=True, through_plan=False, **kw):
         pid, eid = self.new_episode(config=config, code=code, project_id=project_id, **kw)
         if config == "puggy" and not project_id:
             self.wb.set_publish_settings(pid, PUBLISH)
@@ -153,6 +153,9 @@ class Env:
         plan = self.plan86(segments)
         self.save_adopt(eid, "plan", plan)
         img = self.image(pid, eid)
+        if through_plan:
+            self.wb.open_stage(eid,"prompts")
+            return dict(pid=pid,eid=eid,plan=plan,img=img)
         pv, _ = self.save_adopt(eid, "prompts", self.prompts_for(plan, img["versionId"]))
         self.review_segments(pv, list(segments))
         cues = [dict(at="00:10.000", action="压低")]

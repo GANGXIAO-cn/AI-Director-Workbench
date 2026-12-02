@@ -167,18 +167,21 @@ def burn_ticket_captions(work, captions, src="cut_raw.mov", dst="cut_sub.mov"):
     from common import probe
     v = probe(os.path.join(work, src))
     _sync_frame((v["width"], v["height"]))
+    src_fps = float(v.get("fps") or FPS)
+    if src_fps <= 1 or src_fps > 120:
+        src_fps = float(FPS)
     _prep(captions)
     n = int(subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries",
                             "stream=nb_read_frames", "-of", "csv=p=0", os.path.join(work, src)],
                            capture_output=True, text=True).stdout)
     from render import ENC
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-i", os.path.join(work, src),
-                          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-                          "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto[v]", "-map", "[v]", "-map", "0:a",
-                          "-frames:v", str(n), *ENC[:10], "-c:a", "copy", os.path.join(work, dst)], stdin=subprocess.PIPE)
+                          "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", f"{src_fps:.6g}", "-i", "-",
+                          "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto:shortest=1[v]", "-map", "[v]", "-map", "0:a",
+                          *ENC[:10], "-c:a", "copy", os.path.join(work, dst)], stdin=subprocess.PIPE)
     blank = Image.new("RGBA", (W, H), (0, 0, 0, 0)).tobytes()
     for k in range(n):
-        t = k / FPS
+        t = k / src_fps
         if any(c["t0"] <= t < c["t1"] for c in captions):
             cv = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             render_frame(captions, t, cv)

@@ -234,7 +234,7 @@ class ChatAPIExecutor(Executor):
             write_atomic(marker, canonical(receipt))
             if response.status_code >= 300:
                 code = response.status_code
-                reason = {401:"authentication", 403:"authentication", 429:"quota"}.get(code, "network" if code >= 500 else "unavailable")
+                reason = {401:"authentication", 403:"authentication", 413:"payload_too_large", 429:"quota"}.get(code, "network" if code >= 500 else "unavailable")
                 try:
                     detail = response.json().get("error") or {}
                 except (ValueError, AttributeError):

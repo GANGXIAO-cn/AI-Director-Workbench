@@ -1,5 +1,6 @@
 """09 binding recovery on temporary episodes, with no live service or model."""
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -31,6 +32,9 @@ def episode(tmp_path, *, removed=False, working=False):
     else:
         vid,_=env.save_adopt(eid,'plan',revised,'move-action')
     env.drain(wb.submit_review(vid,'first-review')['runId'])
+    # This episode is actively writing 09. The generic seed also includes a published 10.
+    with env.db() as db:
+        db.execute("UPDATE artifact SET adopted_version_id=NULL WHERE episode_id=? AND stage='publish'",(eid,))
     cid=run_record(env,eid)
     return env,eid,cid,base,vid,pv,image
 
@@ -48,6 +52,9 @@ def expert(calls, image):
             item,=data['images']
             assert set(item['candidateShotIds'])=={'S03','S04'}
             result=dict(resolutions=[dict(versionId=item['code'],action='bind_shots',shots=['S03'],reason='沿用原段开门图')])
+        elif kind=='当前段引用验收':
+            assert data['requested']==['G02'] and kw['stage']=='prompts'
+            result=dict(accepted=True,reason='第二段开门镜头使用指定的图')
         else:
             assert kind=='返修验收' and data['requested']==['G02']
             result=dict(action='adopt',reason='已核对第二段开门镜头的实际引用')
@@ -112,7 +119,63 @@ def test_pending_board_uses_its_own_scope_without_adopting_it(tmp_path,monkeypat
     assert env.art(eid,'plan')['adopted_version_id']==base and len(calls)==1
 
 
-@pytest.mark.parametrize('pause_at',['提示词必用图绑定核对','返修验收'])
+@pytest.mark.parametrize('mode',['fresh','saved','wrong_image','wrong_shot'])
+def test_required_image_check_normalizes_the_experts_reply(tmp_path,monkeypatch,mode):
+    from test_image_assess import reply
+    from workbench import deliverybindings
+    from workbench.continuous import Halt
+
+    env,eid,cid,base,vid,_,image=episode(tmp_path,working=True)
+    wb=env.wb
+    wb.save_episode_expert(eid,'codex')
+    raw=dict(action='add',scope='shots',shots=['S02'],to=image,purpose='开门参考',
+             reason='核对后仍保留原镜引用')
+    count=len(env.codex.calls)
+    token=workflow.binding_candidate.set(dict(episode=eid,base=base,version=vid))
+    try:
+        with pytest.raises(PromptBindingRequired) as err:
+            promptdraft.draft(wb,eid,bindings_only=True,segments=['G02'])
+        assert err.value.detail[0]['shotIds']==['S02']
+        args=(wb,cid,eid,err.value)
+        if mode=='saved':
+            env.codex.script=[reply(raw),reply(raw)]
+            with monkeypatch.context() as old:
+                old.setattr(deliverybindings,'_normalize_reference_reply',lambda answer,_:answer)
+                with pytest.raises(Halt):
+                    promptbindings.repair_scaffold(*args,segments=['G02'])
+            assert len(env.codex.calls)==count+2
+            with env.db() as db:
+                # The prior automatic retries have expired, as on the existing failed task.
+                db.execute("UPDATE continuous_run SET state='failed' WHERE id=?",(cid,))
+                assert wb._claim_resume(db,cid)
+            env.codex.script=[lambda req:pytest.fail('已有可整理的回包却发起了新请求')]
+            expected=count+2
+        elif mode in ('wrong_image','wrong_shot'):
+            invalid=dict(raw,to='unknown-image') if mode=='wrong_image' else dict(raw,shots=['S01'])
+            env.codex.script=[reply(invalid),reply(raw)]
+            expected=count+2
+        else:
+            env.codex.script=[reply(raw)]
+            expected=count+1
+
+        corrected=promptbindings.repair_scaffold(*args,segments=['G02'])
+        assert corrected['segments']['G02']['refs'][0]['shots']==['S02']
+        assert len(env.codex.calls)==expected
+        key=f'提示词必用图绑定核对:{vid}:{image}'
+        receipt=wb._continuous_record(cid)['cursor']['judgmentReceipts'][key]
+        assert json.loads(receipt['attempts'][-1]['reply'])==raw
+        op,=receipt['result']['referenceOps']
+        assert op['to'].startswith('I') and op['shots']==raw['shots'] and op['reason']==raw['reason']
+        if mode=='saved':
+            assert receipt['decisionSource']=='normalized_reply'
+        if mode in ('wrong_image','wrong_shot'):
+            assert receipt['attempts'][0]['problems']
+    finally:
+        workflow.binding_candidate.reset(token)
+    assert env.art(eid,'plan')['adopted_version_id']==base
+
+
+@pytest.mark.parametrize('pause_at',['提示词必用图绑定核对','当前段引用验收'])
 def test_pause_during_binding_recovery_resumes_original_prompt_order(tmp_path,monkeypatch,pause_at):
     from workbench.continuous import Halt, RunWait
     from workbench.db import transaction
@@ -145,7 +208,7 @@ def test_pause_during_binding_recovery_resumes_original_prompt_order(tmp_path,mo
     assert len(sent)==1 and sent[0]['promptSegments']==['G02'] and sent[0]['baseVersionId']==pv
     assert not wb.adoption_gate(vid)['bindingPending']
     assert wb._continuous_record(cid)['cursor']['nextRepair'] is None
-    assert calls==['提示词必用图绑定核对','返修验收']
+    assert calls==['提示词必用图绑定核对','当前段引用验收']
 
 
 def test_finishing_adopts_corrected_binding_without_writer(tmp_path,monkeypatch):
@@ -167,7 +230,6 @@ def test_finishing_adopts_corrected_binding_without_writer(tmp_path,monkeypatch)
 
 
 def test_director_required_grid_conflict_keeps_original_prompt_order(tmp_path,monkeypatch):
-    from workbench.continuous import UserChange
     env=Env(tmp_path)
     case=env.full_episode(segments={'G01':[6000],'G02':[6000]},deliver=False)
     wb,eid=env.wb,case['eid']
@@ -179,21 +241,13 @@ def test_director_required_grid_conflict_keeps_original_prompt_order(tmp_path,mo
     with pytest.raises(PromptBindingRequired) as err:
         wb.draft_prompts(eid)
     assert err.value.detail[0]['kind']=='binding_strategy'
-    def choose(cid,kind,obj,instruction,data,validate,**kw):
-        item,=data['images']
-        assert item['directorRequired'] and not item['candidateShotIds']
-        def response(action,**fields):
-            return dict(resolutions=[dict(versionId=item['code'],action=action,reason='保留导演指定的参考策略',**fields)])
-        assert validate(response('drop_requirement')) and validate(response('revise_plan',segments=['G01']))
-        result=response('revise_plan',segments=['G02'])
-        assert not validate(result)
-        return result,kind
-    monkeypatch.setattr(wb,'_continuous_bounded_json',choose)
-    with pytest.raises(UserChange):
-        wb._expert_repair_step(cid)
-    cursor=wb._continuous_record(cid)['cursor']
-    assert cursor['nextRepair']['stage']=='plan' and cursor['nextRepair']['segments']==['G02']
-    assert cursor['promptBindingRecovery']['order']==order
+    before=env.art(eid,'plan')
+    corrected=promptbindings.check_current(wb,cid,eid,segments=['G02'])
+    assert list(corrected['segments'])==['G02']
+    assert [r['assetVersionId'] for r in corrected['segments']['G02']['refs']]==[grid]
+    assert wb._continuous_record(cid)['cursor']['nextRepair']==order
+    assert env.art(eid,'plan')['versions']==before['versions']
+    assert wb.draft_prompts(eid)['segments']['G02']['txt'].startswith('【分镜参考】')
 
 
 def test_legacy_message_recovers_only_a_current_binding_failure(tmp_path,monkeypatch):

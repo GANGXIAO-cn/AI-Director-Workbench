@@ -9,9 +9,10 @@ class NotFound(Exception):
 class Rejected(Exception):
     status = 422
 
-    def __init__(self, message, detail=None):
+    def __init__(self, message, detail=None, *, system=False):
         super().__init__(message)
         self.detail = detail
+        self.system = system
 
 
 class ExecutorUnavailable(Rejected):
@@ -32,6 +33,10 @@ class Conflict(Exception):
     def __init__(self, message, current=None):
         super().__init__(message)
         self.current = current
+
+
+class ReportLimitReached(Conflict):
+    """The whole-report dispatch limit was reached; route back to expert ruling."""
 
 
 def row(db, sql, *args, missing="对象不存在"):

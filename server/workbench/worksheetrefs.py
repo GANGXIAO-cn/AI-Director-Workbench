@@ -162,7 +162,7 @@ def redundant_interrupted_selection(wb, cid, eid, cursor, run):
     return bool(material and retained_selection(wb, cid, eid, plan_id, material))
 
 
-def select(wb, cid, eid, plan_id, plan, matrix):
+def select(wb, cid, eid, plan_id, plan, matrix, *, selected_segments=None):
     from .continuous_judgments import compact_shots, fingerprint
 
     shots = compact_shots(plan)
@@ -187,6 +187,8 @@ def select(wb, cid, eid, plan_id, plan, matrix):
             if vid not in adopted_vids or (sid in shot_basis and timeline.shot_fingerprint(sh) != shot_basis[sid]):
                 drifted_segments.add(sh['segment'])
     unchanged = unchanged - drifted_segments
+    if selected_segments is not None:
+        unchanged.update(s['id'] for s in plan['segments'] if s['id'] not in selected_segments)
     fixed = [r for r in rules.values() if not owned(r)]
     segments = []
     by_key = {n['need_key']: n for n in needs}
@@ -195,6 +197,7 @@ def select(wb, cid, eid, plan_id, plan, matrix):
     drawings = cursor.get('productDrawings', {})
     for seg in plan['segments']:
         sid = seg['id']
+        if selected_segments is not None and sid not in selected_segments:continue
         group = [s for s in shots if s['segment'] == sid]
         shot_ids = {s['id'] for s in group}
         if sid in unchanged and seg['strategy']!='grid':continue

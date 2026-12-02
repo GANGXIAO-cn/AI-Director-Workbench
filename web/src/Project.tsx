@@ -15,12 +15,18 @@ import { useProjectRoute } from "./projectNavigation";
 import {specLabels,specChoices} from "./specs";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useRef, useState } from "react";
-import { blob, cmd, commandId, importManuscript } from "./api";
+import { blob, cmd, commandId, importManuscript, remakeApi } from "./api";
 import { ErrorLine, Modal, Pills, SegBar, Tag, fmtMs, useAction, useQuery } from "./ui";
 
 export default function Project({ id }: { id: string }) {
   const { hash, active } = useProjectRoute();
   const o = useQuery<any>("project_overview", { project_id: id }, [active]);
+  const [remakeList, setRemakeList] = useState<any[]>([]);
+  useEffect(() => {
+    remakeApi<{ sessions?: any[] }>("GET", `sessions?projectId=${encodeURIComponent(id)}`)
+      .then(d => setRemakeList(d?.sessions || []))
+      .catch(() => {});
+  }, [id, active]);
   const [kick, setKick] = useState<{ episodeId?: string; displayCode?:string; leftoverFacts?:string[]; idea?: string; importId?: string; topicId?: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const act = useAction();
@@ -100,6 +106,29 @@ export default function Project({ id }: { id: string }) {
         </div>}
         <div className="project-episodes">
           {episodes.map((e: any) => <EpisodeCard key={e.id} e={e} projectId={id} onKick={() => setKick({ episodeId: e.id })} reload={o.reload} />)}
+          {[...remakeList].reverse().map((rm: any) => (
+            <div key={rm.id} className="epcard" style={{ borderColor: "rgba(76,125,252,0.55)" }}>
+              <div className="thumb" style={{ position: "relative", overflow: "hidden", background: "#000" }}>
+                <video src={`/api/remake/sessions/${rm.id}/media/source#t=0.1`} muted playsInline preload="metadata" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
+              </div>
+              <div className="epcard-body">
+                <div className="epcard-head">
+                  <div className="row" style={{ gap: 6 }}>
+                    <Tag tone="cyan">拉片模式</Tag>
+                    <Tag tone={rm.step >= 5 ? "green" : "amber"}>第 {rm.step} / 5 步</Tag>
+                  </div>
+                  <div className="epcard-title" title={rm.title}>{rm.title}</div>
+                  <div className="muted small epcard-meta">{rm.segmentCount} 段 · {fmtMs(Math.round((rm.duration || 0) * 1000))} · 独立 5 步对标改造</div>
+                </div>
+                <div className="epcard-foot">
+                  <div className="epcard-progress"><SegBar total={5} done={rm.step} now={rm.step < 5} /></div>
+                  <div className="epcard-actions">
+                    <a className="btn primary" href={`#/remake/${rm.id}`}>继续拉片</a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
         <ErrorLine error={act.error} />
       </div>

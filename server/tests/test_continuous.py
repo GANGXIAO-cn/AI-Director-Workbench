@@ -14,8 +14,16 @@ def test_B_T1_full_run(tmp_path):
 import json
 from pathlib import Path
 import pytest
-from workbench.executors.fake import review, directed, draft
+from workbench.executors.fake import review, directed, draft, sections
 from workbench.errors import Conflict
+
+
+def revise_script_scene(req, round_no):
+    scene = json.loads(sections(req.prompt)['adopted_script'])['scenes'][0]
+    action = ('值班员把钥匙放上柜台，接班人看清钥匙后走近。' if round_no == 0
+              else '值班员把钥匙交到接班人手里，接班人点头后打开柜台。')
+    return draft(req, scenes=json.dumps([dict(scene, action=action)], ensure_ascii=False))
+
 
 @pytest.mark.parametrize('case,normal', [('B-T2',False),('B-T3',True),('B-T4',False)])
 def test_B_T2_B_T3_B_T4_story_review(tmp_path,case,normal):
@@ -59,6 +67,8 @@ def test_B_T7_B_T8_stress_repairs(tmp_path,case,first_status):
         if manifest.get('judgmentKind')=='采用决定':return directed(req,'codex')
         if req.kind=='review': return review(req)
         meta=manifest.get('repairStep')
+        if meta and meta['action']=='revise':
+            return revise_script_scene(req, len(verify))
         if meta and meta['action']=='verify':
             verify.append(req)
             status=first_status if len(verify)==1 else '已解决'
@@ -190,6 +200,8 @@ def repair_fixture(tmp_path, *, core=False, forbidden=False, reject_a=False, rej
         with env.db() as db: goal=db.execute('SELECT goal FROM task WHERE id=?',(manifest['taskId'],)).fetchone()[0]
         bad=reject_a and '落实此新方案' in goal or reject_b and '采用以下方案修改' in goal
         if bad:return draft(req,rules='[]')
+        if meta and meta['action']=='revise':
+            return revise_script_scene(req, counts['verify'])
         return directed(req,'codex')
     for executor in env.wb.executors.values():
         executor.script = [reply] * 100
@@ -211,7 +223,10 @@ def test_B_T9_B_T10_B_T11_B_T28_B_T29_repair_choices(tmp_path,case):
     assert value['state']=='done',value['reason']
     assert not any(p['state']=='waiting_choice' for p in value['cursor'].get('pauseHistory',[]))
     decisions=env.wb.continuous_view(eid)['decisions']
-    assert any(d['kind']=='expert_judgment' and '动作因果' in d['reason'] for d in decisions)
+    with env.db() as db:
+        assert db.execute(
+            "SELECT 1 FROM stress_resolution WHERE issue_id='I01' AND disposition IN ('verified','expert_accepted')").fetchone()
+    assert all(step['stage'] in ('script','stress') for p in env.wb.stress_worklist(eid)['plans'] for step in p['steps'])
 
 
 def test_B_T23_project_methods_not_silently_adopted(tmp_path):
@@ -243,7 +258,7 @@ def test_B_T25_old_script_report_refreshed(tmp_path):
     env.save_adopt(eid,'script',content,'new-script')
     value=env.wb.start_continuous(eid,command_id='new-continuous')
     assert value['state']=='done',value['reason']
-    assert env.art(eid,'stress')['adopted_version_id']!=report
+    assert env.art(eid,'stress')['adopted_version_id']==report
 
 def test_B_T17_discussion_does_not_pause(tmp_path):
     env=Env(tmp_path);_,eid=env.new_episode();once=[]
@@ -292,9 +307,9 @@ def test_B_T26_only_director_change_resets_report_counter(tmp_path,director_edit
         env.save_adopt(eid,'script',content,'director-edit')
     done=env.wb.resume_continuous(value['id'],'resume')
     assert done['state']=='done',done['reason']
-    assert done['cursor']['stressReports']==(1 if director_edit else 3)
+    assert done['cursor']['stressReports']==(0 if director_edit else 3)
     if not director_edit:
-        assert done['cursor']['stressFinalBasis']['report']==env.art(eid,'stress')['adopted_version_id']
+        assert 'stressFinalBasis' not in done['cursor']
     assert done['cursor']['attempts']['I01'][0]['method']=='历史修法'
 
 def test_B_T19_restart_continues_open_repair(tmp_path):
@@ -323,14 +338,16 @@ def test_B_T16_edit_while_waiting_for_choice_continues(tmp_path):
     from test_continuous_wake import run_record
     run_record(env,eid)
     art=env.art(eid,'world');content=dict(art['versions'][-1]['content']);content['notes']='用户新要求'
-    env.wb.save_manual(art['id'],art['adopted_version_id'],content,'user-edit')
+    original=art['adopted_version_id']
+    saved=env.wb.save_manual(art['id'],original,content,'user-edit')['versionId']
     assert env.wb.continuous_view(eid)['run']['state']=='running'
     from workbench.app import Worker
     Worker(env.wb,inline=True).continue_changed()
     current=env.wb.continuous_view(eid)['run']
     assert current['state']!='paused'
     art=env.art(eid,'world')
-    assert next(v for v in art['versions'] if v['id']==art['adopted_version_id'])['content'].get('notes')=='用户新要求'
+    assert art['adopted_version_id']==original
+    assert next(v for v in art['versions'] if v['id']==saved)['content']['notes']=='用户新要求'
 
 def test_B_T7_repair_story_uses_revision_acceptance(tmp_path):
     env,eid,_=repair_fixture(tmp_path)
@@ -340,11 +357,10 @@ def test_B_T7_repair_story_uses_revision_acceptance(tmp_path):
     value=env.wb.start_continuous(eid,command_id='start')
     assert value['state']=='done',value['reason']
     story=env.art(eid,'story')
-    original,adopted=story['versions']
-    assert adopted['id']==story['adopted_version_id']
-    assert adopted['reviews']==[]
-    assert adopted['gate']['revisionAcceptance']['firstReviewId']==original['gate']['review']['id']
-    assert adopted['gate']['adoptable']
+    assert len(story['versions'])==1 and story['adopted_version_id']==story['versions'][0]['id']
+    steps=env.wb.stress_worklist(eid)['plans'][0]['steps']
+    assert [s['stage'] for s in steps]==['script','stress']
+    assert steps[-1]['findings'][0]['status']=='已解决'
 
 
 def test_B47_api_write_wakes_active_run_without_resume(tmp_path):
@@ -361,7 +377,8 @@ def test_B47_api_write_wakes_active_run_without_resume(tmp_path):
         response=client.post('/api/cmd/save_manual',headers={'x-adw-token':'test'},json=dict(
             artifact_id=art['id'],base_version_id=art['adopted_version_id'],content=content,command_id='api-change'))
         assert response.status_code==200,response.text
-    assert env.art(eid,'world')['adopted_version_id']==response.json()['versionId']
+    assert env.art(eid,'world')['adopted_version_id']==art['adopted_version_id']
+    assert env.wb._continuous_version(response.json()['versionId'])['notes']=='新的用户要求'
     assert env.wb.continuous_view(eid)['run']['state']!='paused'
 
 
@@ -472,5 +489,7 @@ def test_mixed_repair_choices_both_receive_all_issues(tmp_path):
     assert value['state']=='done',value
     with env.db() as db:
         goals=[r[0] for r in db.execute("SELECT goal FROM task WHERE episode_id=? AND goal LIKE '%所有待解决问题如下%' AND goal LIKE '%提交完整阶段稿%'",(eid,))]
-    assert len(goals)>=2
-    assert all('I01' in goal and 'I02' in goal and '锁门动作不清' in goal for goal in goals)
+    assert not goals
+    work=wb.stress_worklist(eid)
+    assert not work['blockers']
+    assert all(s['stage'] in ('script','stress') for p in work['plans'] for s in p['steps'])

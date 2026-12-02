@@ -154,8 +154,9 @@ class DecisionMixin:
         stages = workflow.ORDER[workflow.ORDER.index(d["origin_stage"]):]
         ep = self._episode_in(db, d["episode_id"])
         reason = f"导演决定 {d['code']} 已{verb}，须核对"
-        items = [dict(target="workflow:"+r[0], reason=reason) for r in db.execute(
-            "SELECT stage FROM artifact WHERE episode_id=? AND adopted_version_id IS NOT NULL", (ep["id"],)) if r[0] in stages]
+        versions={r[0] for r in db.execute("SELECT stage FROM artifact WHERE episode_id=? AND adopted_version_id IS NOT NULL",(ep["id"],))}
+        current=next((s for s in reversed(stages) if s in versions),None)
+        items=[dict(target="workflow:"+current,reason=reason)] if current else []
         self._mark_deliveries_stale(db, ep["id"], reason)
         self._record_impacts(db, dict(episode_id=ep["id"], project_id=ep["project_id"]), items, "decision_change", d["id"])
 

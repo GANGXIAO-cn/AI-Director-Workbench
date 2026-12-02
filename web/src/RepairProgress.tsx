@@ -4,7 +4,7 @@ import { ErrorLine, PROVIDER_LABEL, rno, useAction, usePoll, useQuery } from "./
 import { FILM_STAGES } from "./workflow";
 
 const names=Object.fromEntries(FILM_STAGES);
-const actions:Record<string,string>={revise:"返修",check:"核对",verify:"复核",early:"结构体检"};
+const actions:Record<string,string>={revise:"返修",check:"核对",verify:"复核原问题",locate:"定位在审场次",early:"结构体检"};
 const states:Record<string,string>={pending:"待处理",running:"执行中",adopt:"待采用",done:"完成"};
 
 function resetTime(run:any) {
@@ -72,7 +72,6 @@ export function RepairProgress({view,stage,reload}:{view:any;stage:string;reload
        step && (step.state==="pending"||["failed","stopped","waiting_quota"].includes(step.runStatus)) && <button className="btn primary" disabled={act.busy} onClick={()=>act.run(()=>next("advance_repair_plan",{plan_id:open.id}))}>继续{actions[step.action]}</button>}
       {step?.versionId && <a className="btn" href={`#/e/${eid}/${step.stage}?v=${step.versionId}`}>查看返修稿</a>}
       {step?.diagnostic && <details><summary>查看技术详情</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{step.diagnostic}</pre></details>}</>}
-    {!open && changes.length>0 && <div className="repair-downstream"><div>{changes.map((b:any)=><p key={b.id}>{b.text}</p>)}</div><button className="btn" disabled={act.busy} onClick={()=>act.run(()=>next("start_repair_plan",{episode_id:eid,mode:"upstream"}))}>逐步核对下游采用稿</button></div>}
     {!open && report && report.content.issues.map((issue:any)=>{
       const options=report.content.options.filter((o:any)=>o.issueId===issue.id);
       const required=unresolved.some((b:any)=>b.id===issue.id);

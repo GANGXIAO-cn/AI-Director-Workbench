@@ -56,7 +56,7 @@ def test_delivery_repairs_bindings_on_existing_images(tmp_path, monkeypatch, rep
         assert not validate(answer)
         return answer, 'binding-test'
     monkeypatch.setattr(wb, '_continuous_bounded_json', expert)
-    for method in ('_continuous_create', '_continuous_images', '_continuous_repair_delivery_assets'):
+    for method in ('_continuous_create', '_continuous_images'):
         monkeypatch.setattr(wb, method, lambda *a, **kw: pytest.fail('单纯换绑不应派写稿或出图'))
     assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
     assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
@@ -91,17 +91,14 @@ def test_delivery_dispatches_only_the_identified_plan_segments(tmp_path, monkeyp
     cid = run_record(env, eid)
     problem = next(p for p in wb.delivery_problems(eid,'full')[0] if '8 秒上限' in p['problem'])
     assert problem['segment'] == 'G02' and 'G02' not in problem['problem']
-    requests = []
-    def capture(cid, stage, instruction, *, base, plan_segments):
-        assert stage == 'plan' and base == env.art(eid, 'plan')['adopted_version_id']
-        requests.append(plan_segments)
-        raise Halt()
-    monkeypatch.setattr(wb, '_continuous_create', capture)
-    for fields in ({}, dict(segment=None, shotIds=['S02']), dict(affectedSegments=['G01']),
-                   dict(segment=None, problem='本集总时长不足')):
-        with pytest.raises(Halt):
-            wb._continuous_delivery_problem(cid, dict(problem, **fields))
-    assert requests == [['G02'], ['G02'], ['G01'], None]
+    from workbench import deliveryrepair
+    requests=[]
+    monkeypatch.setattr(deliveryrepair,'repair',lambda service,run,finding: requests.append(finding['segment']) or True)
+    assert wb._continuous_delivery_problem(cid,problem)
+    assert requests==['G02']
+    with pytest.raises(Halt):
+        wb._continuous_delivery_problem(cid,dict(stage='spec',problem='本集总时长不足'))
+    assert requests==['G02'] and wb._continuous_record(cid)['cursor']['stage']=='delivery'
 
 
 def test_legacy_delivery_overrun_writes_and_merges_only_second_segment(tmp_path, monkeypatch):
@@ -113,35 +110,28 @@ def test_legacy_delivery_overrun_writes_and_merges_only_second_segment(tmp_path,
     env = Env(tmp_path)
     case = env.full_episode(segments={'G01': [3000, 2000], 'G02': [3000, 3000, 3000]}, deliver=False)
     wb, eid = env.wb, case['eid']
-    for shot in case['plan']['shots']:
-        shot.update(visibleRoles=[], propStates={})
-    env.save_adopt(eid, 'plan', case['plan'], 'reviewed-plan')
     with transaction(wb.db_path) as db:
         db.execute("UPDATE kickoff SET spec=json_set(spec,'$.segmentMaxSeconds',8) WHERE episode_id=?", (eid,))
     cid = run_record(env, eid)
     issue = next(p for p in wb.delivery_problems(eid,'full')[0] if '8 秒上限' in p['problem'])
-    calls = []
+    original=env.art(eid,'plan')['adopted_version_id']
+    calls=[]
     def writer(req):
-        batch = json.loads(sections(req.prompt)['plan_batch'])
-        calls.append(batch['segmentIds'])
-        assert batch['segmentIds'] == ['G02']
-        revised = [dict(s, duration_ms=d, visibleRoles=[], propStates={})
-                   for s,d in zip(case['plan']['shots'][2:], [3000, 2000, 2000])]
-        return draft(req, segments=json.dumps([case['plan']['segments'][1]]), shots=json.dumps(revised))
-    from workbench.executors.fake import directed
-    expert = wb.executors[wb.episode_expert(eid)['provider']]
-    expert.script.append(lambda req: directed(req, expert.name))
-    env.role_executor(eid, 'create', 'plan').script.append(writer)
-    def stop_after_writing(*args):
-        raise Halt()
-    monkeypatch.setattr(wb, '_continuous_adopt', stop_after_writing)
-    with pytest.raises(Halt):
-        wb._continuous_delivery_problem(cid, issue)
-    assert calls == [['G02']]
-    revised = env.art(eid, 'plan')['versions'][-1]['content']
-    assert revised['segments'][0] == case['plan']['segments'][0]
-    assert revised['shots'][:2] == case['plan']['shots'][:2]
-    assert sum(s['duration_ms'] for s in revised['shots'] if s['segment'] == 'G02') == 7000
+        assert req.purpose=='delivery_repair'
+        material=json.loads(req.prompt.split('\n')[-1])
+        calls.append(material['segment'])
+        assert {s['segment'] for s in material['shots']}=={'G02'}
+        txt=material['current']['txt']
+        return dict(reason='只收紧本段动作停顿',txt=txt.replace('00:09.000','00:07.000'),
+                    durations=[dict(shot=s['id'],ms=d) for s,d in zip(material['shots'],[3000,2000,2000])])
+    wb.executors[wb.episode_expert(eid)['provider']].script=[writer]
+    assert wb._continuous_delivery_problem(cid,issue)
+    problems,ctx=wb.delivery_problems(eid,'full')
+    assert not problems, problems
+    assert calls==['G02'] and env.art(eid,'plan')['adopted_version_id']==original
+    assert ctx['plan']['shots'][:2]==case['plan']['shots'][:2]
+    assert sum(s['duration_ms'] for s in ctx['plan']['shots'] if s['segment']=='G02')==7000
+    assert wb.verify_delivery(wb.deliver(eid,'full','local-package')['deliveryId'])['ok']
 
 
 def fixture(tmp_path):
@@ -169,11 +159,12 @@ def test_delivery_recovers_missing_expert_decision_for_current_plan(tmp_path):
         adoption=db.execute('SELECT id FROM adoption WHERE version_id=?',(plan,)).fetchone()[0]
     wb._continuous_log(cid,'plan','adopt',adoption,'旧版采用回执',dict(versionId=plan))
     wb._continuous_cursor(cid,roleProtocol=True)
-    assert wb._continuous_delivery(cid)
-    with env.db() as db:
-        rec=next(r for r in wb._role_receipts(db,eid) if r['stage']=='plan')
-    assert rec['version']==plan and rec['ruling'] and rec['review']
-    assert wb._continuous_record(cid)['state']=='done'
+    before=len(env.codex.calls)
+    with pytest.raises(Halt):
+        wb._continuous_delivery(cid)
+    rec=next(r for r in wb.delivery_checklist(eid)['roleReceipts'] if r['stage']=='plan')
+    assert not rec['ruling'] and len(env.codex.calls)==before
+    assert '回执' in wb._continuous_record(cid)['reason']
 
 
 def test_expert_delivery_only_packages_on_download(tmp_path):
@@ -213,7 +204,8 @@ def test_publish_only_revision_goes_directly_to_verified_delivery(tmp_path,monke
     wb._continuous_cursor(cid,finishingReceipt=receipt)
     if source=='expert':
         wb._continuous_cursor(cid,nextRepair=dict(stage='publish',method='expert',baseVersionId=publication,reason='只改发布标题'))
-        env.codex.script=[lambda req:draft(req,title='First Night Shift Revised')]
+        from test_stress_repairs import discussion
+        env.codex.script=[lambda req:discussion(req,{'title':None}),lambda req:draft(req,title='First Night Shift Revised')]
     else:
         art=env.art(eid,'publish')
         wb.save_manual(art['id'],publication,dict(wb._continuous_version(publication),title='First Night Shift Revised'),'edit-publish')
@@ -245,19 +237,16 @@ def test_missing_finishing_receipt_reuses_adopted_prompts(tmp_path,monkeypatch):
 def test_J_T1_delivery_problem_routes_and_spec_stops(tmp_path,monkeypatch,stage):
     env,case,cid=fixture(tmp_path);wb=env.wb;called=[]
     # The routing branch is tested separately from the real command tests in I/H.
-    for method in ('_continuous_confirm_supplements','_image_fill_records','_continuous_cast','_continuous_create','_continuous_adopt','_continuous_cursor','_continuous_repair_delivery_assets','_continuous_images','_continuous_finish_stages'):
-        monkeypatch.setattr(wb,method,lambda *a,_name=method,**k:called.append(_name) or True)
-    monkeypatch.setattr(wb,'_continuous_prompt_checks',lambda c,v:called.append('_continuous_prompt_checks') or v)
-    monkeypatch.setattr(wb,'_continuous_prompt_revision',lambda c,v,*a:called.append('_continuous_prompt_revision') or v)
-    problem=dict(stage=stage,segment='G01' if stage in ('recheck','prompts') else None,file=None,problem='本次核验问题')
-    if stage=='spec':
-        with pytest.raises(Halt):wb._continuous_delivery_problem(cid,problem)
-        assert wb._continuous_record(cid)['state']=='failed' and wb._continuous_record(cid)['choice'] is None
-        assert problem['problem'] in wb._continuous_record(cid)['reason']
+    for method in ('_continuous_confirm_supplements','_image_fill_records','_continuous_cast'):
+        monkeypatch.setattr(wb,method,lambda *args,_name=method,**kw:called.append(_name) or True)
+    monkeypatch.setattr(wb,'_continuous_create',lambda *a,**k:pytest.fail('11 不得回派写稿'))
+    problem=dict(stage=stage,segment='G01' if stage=='cast' else None,file=None,problem='本项核验问题')
+    if stage in ('space','cast'):
+        assert wb._continuous_delivery_problem(cid,problem)
+        assert called
     else:
-        wb._continuous_delivery_problem(cid,problem)
-        expected={'space':'_image_fill_records','cast':'_continuous_cast','review':'_continuous_prompt_checks','recheck':'_continuous_prompt_revision','prompts':'_continuous_prompt_revision','plan':'_continuous_create','assets':'_continuous_repair_delivery_assets'}
-        assert expected[stage] in called
+        with pytest.raises(Halt):wb._continuous_delivery_problem(cid,problem)
+        assert wb._continuous_record(cid)['cursor']['stage']=='delivery'
 
 
 def test_J_T1_same_problem_stops_after_two_repairs(tmp_path,monkeypatch):
@@ -291,7 +280,7 @@ def test_report_text_only_does_not_restart_production(tmp_path):
     notes=[dict(id='P01',sceneIds=[],note='新增制作要求')]
     changed,_=env.save_adopt(eid,'stress',dict(report,productionNotes=notes),'report-production-change')
     with env.db() as db:
-        assert db.execute("SELECT 1 FROM impact WHERE source_ref=? AND state='pending'",('stress:'+changed,)).fetchone()
+        assert not db.execute("SELECT 1 FROM impact WHERE source_ref=? AND kind='workflow_change' AND state='pending'",('stress:'+changed,)).fetchone()
 
 
 def test_checklist_evidence_and_targeted_missing_reference(tmp_path, monkeypatch):
@@ -312,12 +301,12 @@ def test_checklist_evidence_and_targeted_missing_reference(tmp_path, monkeypatch
     assert not trial["problems"] and trial["evidence"]["durationMs"]==8000
     from test_continuous_wake import run_record
     cid=run_record(env,eid)
-    work=[]
-    monkeypatch.setattr(wb,"_continuous_prompt_revision",lambda c,v,segs,note:work.append((segs,note)) or v)
-    monkeypatch.setattr(wb,"_continuous_prompt_checks",lambda c,v:v)
-    monkeypatch.setattr(wb,"_continuous_adopt",lambda *args:None)
+    before=len(env.codex.calls)
     assert wb._continuous_delivery_problem(cid,issue)
-    assert work[0][0]=={"G02"} and reference in work[0][1]
+    remaining,ctx=wb.delivery_problems(eid,'full')
+    assert not remaining and len(env.codex.calls)==before
+    assert reference in [r['assetVersionId'] for r in ctx['prompts']['segments']['G02']['refs']]
+    assert reference not in [r['assetVersionId'] for r in ctx['prompts']['segments']['G01']['refs']]
 
 
 @pytest.mark.parametrize('reason',['schema','network'])
@@ -364,16 +353,10 @@ def test_new_recheck_impact_gets_own_attempts_and_never_routes_to_stale_stage(tm
         art=dict(db.execute("SELECT * FROM artifact WHERE episode_id=? AND stage='prompts'",(eid,)).fetchone())
         wb._record_impacts(db,art,[dict(target='workflow:publish',reason='09 提示词已采用新稿，须核对依赖内容')],'workflow_change','prompts:'+case['prompts'])
     problems,_=wb.delivery_problems(eid,'full')
-    recheck=next(p for p in problems if p['stage']=='recheck' and '09 提示词' in p['problem'])
-    assert recheck.get('impactId') and recheck.get('targetStage')=='publish'
-    calls=[]
-    monkeypatch.setattr(wb,'_continuous_delivery_problem',lambda c,p:calls.append(p) or True)
-    with pytest.raises(Halt):
-        wb._continuous_prepare_handoff(cid)
-    # The new impact must get its own 2 attempts instead of failing immediately, and when exhausted must not hijack asset_design.
-    assert len(calls)==2 and all(p['impactId']==recheck['impactId'] for p in calls)
-    current=wb._continuous_record(cid)
-    assert current['state']=='failed' and not current['cursor'].get('nextRepair')
+    assert not problems
+    monkeypatch.setattr(wb,'_continuous_delivery_problem',lambda *a:pytest.fail('空变更不应派发'))
+    assert wb._continuous_prepare_handoff(cid)
+    assert wb._continuous_record(cid)['cursor']['stage']=='delivery'
 
 
 def test_legacy_pending_recheck_next_repair_is_cleared_instead_of_rewriting_assets(tmp_path,monkeypatch):

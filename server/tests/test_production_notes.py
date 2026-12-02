@@ -51,6 +51,80 @@ def test_PN_T5_old_report_responses_do_not_count_after_new_adoption():
     assert len([e for e in pn.check('prompts',dict(segments={}),b,coverage=True) if '尚未落实' in e])==2
 
 
+def test_07_ruling_keeps_own_notes_and_handoffs_with_validation_errors():
+    b = basis()
+    b['notes'] += [dict(id=key, note=key) for key in ('P03', 'P04', 'P05', 'P06')]
+    records = [
+        response('P01', 'asset_design', where='room'),
+        response('P02', 'plan', 'assigned', reason='分镜负责'),
+        response('P03', 'prompts', 'assigned', reason='提示词负责'),
+        response('P04', 'plan', 'assigned', reason=''),
+        dict(response('P05', 'plan', 'assigned', reason='分镜负责'), reportVersionId='report-old'),
+        response('P06', 'plan', 'assigned', reason='分镜负责'),
+        response('P06', 'plan', 'assigned', reason='重复登记'),
+    ]
+    content = dict(assets=[dict(id='room')], productionNoteResponses=records)
+    material = dict(content=content, productionNotes=b['notes'],
+                    current=dict(notes=b['notes'], responses=records, assignments=records))
+    projected = pn.asset_ruling_material(material, content, b)
+
+    assert [n['id'] for n in projected['productionNotes']] == ['P01', 'P04', 'P05', 'P06']
+    remaining = [records[i] for i in (0, 3, 4, 5, 6)]
+    assert projected['content']['productionNoteResponses'] == remaining
+    assert projected['current']['responses'] == projected['current']['assignments'] == remaining
+    assert projected['productionNoteHandoffs'] == {'plan': 1, 'prompts': 1}
+    assert material['content']['productionNoteResponses'] == records
+    assert len(material['productionNotes']) == 6
+
+
+def test_07_scoped_candidate_is_adopted_and_08_inherits_valid_handoffs(tmp_path):
+    import json
+    from test_continuous_wake import run_record
+    from test_image_assess import fixture
+    from test_revision_review import discussion
+    from workbench.executors.fake import draft, sections
+
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    note = dict(id='P01', note='分镜中让门铃先入画', sceneIds=['场01'])
+    report_id, _ = env.save_adopt(eid, 'stress', dict(retelling='门铃在门厅', scope='本集', diagnosis='故事成立',
+                                                   issues=[], options=[], productionNotes=[note]), 'report')
+    record = dict(response('P01', 'plan', 'assigned', reason='由分镜落实入画顺序'), reportVersionId=report_id)
+    original = wb._continuous_version(env.art(eid, 'asset_design')['adopted_version_id'])
+    base, _ = env.save_adopt(eid, 'asset_design', dict(original, productionNoteResponses=[record]), 'first-checklist')
+    updated_card = dict(original['assets'][0], description='门厅木门上的铜制门铃')
+    job = wb.create_task(eid, 'asset_design', '补门铃素材说明', base_version_id=base,
+                         manuscript_scope={'assets': ['bell']}, command_id='checklist-patch')
+    env.codex.script = [lambda req: draft(req, assets=json.dumps([updated_card]))]
+    env.drain(job['runId'])
+    candidate = env.art(eid, 'asset_design')['versions'][-1]
+    assert candidate['id'] != base
+    assert candidate['content'] == dict(original, assets=[updated_card], productionNoteResponses=[record])
+
+    cid = run_record(env, eid, repairHistory={'asset_design:采用决定': [
+        dict(reason='补门铃素材说明，并要求 P01 填 08 镜头号')
+    ]})
+
+    def judge(req):
+        material = json.loads(sections(req.prompt)['judgment_materials'])
+        assert material['scope'] == {'assets': ['bell']}
+        assert material['after']['assets'] == [updated_card]
+        assert material['productionNoteHandoffs'] == {'plan': 1}
+        assert material['productionNotes'] == []
+        assert material['revisionHistory'] == {'completedRounds': 1}
+        assert 'P01' not in json.dumps(material)
+        return discussion(req, action='adopt', reason='门铃素材说明已补齐，交接记录已核对。')
+
+    env.codex.script = [judge]
+    wb._continuous_adopt(cid, 'asset_design', candidate['id'])
+    assert env.art(eid, 'asset_design')['adopted_version_id'] == candidate['id']
+    with env.db() as db:
+        handoff = pn.model_context(db, eid)
+        assert handoff['notes'] == [note]
+        assert handoff['assignments'] == [dict(record, stage='asset_design')]
+        assert pn.check('plan', {}, pn.context(db, eid)) == ['制作提醒 P01 尚未回应（负责阶段：plan）']
+
+
 def test_PN_T1_continuous_adoption_rejects_missing_note_response(tmp_path):
     from test_image_assess import fixture
     env,eid,_=fixture(tmp_path)
@@ -123,13 +197,14 @@ def test_writer_roundtrip_restores_internal_binding_but_expert_cannot_see_it(tmp
     env,eid,_=fixture(tmp_path);wb=env.wb
     report_id,_=env.save_adopt(eid,'stress',dict(retelling='门铃在门厅',scope='本集',diagnosis='故事成立',
         issues=[],options=[],productionNotes=[dict(id='P01',note='保持门厅位置',sceneIds=['场01'])]),'report')
-    record=dict(id='P01',owner='asset_design',status='applied',whereIds=['bell'],reason='保持门厅位置')
+    record=dict(id='P01',owner='asset_design',status='applied',whereIds=['bell'],reason='保持门厅位置',evidence=[dict(whereId='bell',quote='铜制门铃')])
     def write(req):
-        assignments=json.loads(sections(req.prompt)['production_note_assignments'])
-        assert 'reportVersionId' not in assignments
-        return draft(req,productionNoteResponses=json.dumps([record]),notes='已移除 reportVersionId，其余内容不改。')
+        material=json.loads(sections(req.prompt)['local_material'])
+        assert 'reportVersionId' not in json.dumps(material)
+        return draft(req,productionNoteResponses=json.dumps([record]))
     env.codex.script=[write]
-    job=wb.create_task(eid,'asset_design','修正制作提醒回应',command_id='note-projection-write')
+    job=wb.create_task(eid,'asset_design','修正制作提醒回应',base_version_id=env.art(eid,'asset_design')['adopted_version_id'],
+                       local_edit=dict(field='productionNoteResponses',id='P01',whereIds=['bell']),command_id='note-projection-write')
     env.drain(job['runId'])
     with env.db() as db:
         row_=db.execute('SELECT id,content FROM version WHERE source_run_id=?',(job['runId'],)).fetchone()
@@ -138,12 +213,11 @@ def test_writer_roundtrip_restores_internal_binding_but_expert_cannot_see_it(tmp
         assert content['productionNoteResponses']==[dict(record,reportVersionId=report_id)]
         assert not pn.check('asset_design',content,pn.context(db,eid))
     manifest=wb.run_manifest(job['runId'])['manifest']
-    source=next(e for e in manifest['inputs'] if e['role']=='production_note_assignments')
-    assert json.loads(wb.store.read_blob(source['sha256']))['reportVersionId']==report_id
+    assert manifest['localEdit']['id']=='P01'
     seen=[]
     def judge(req):
         materials=json.loads(sections(req.prompt)['judgment_materials'])
-        assert materials['content']['productionNoteResponses']==[record]
+        assert materials['current']['responses']==[record]
         assert pn.MODEL_BOUNDARY in req.prompt
         seen.append(materials)
         return discussion(req,action='adopt',reason='实际落实内容完整，系统内部关联不属于返修事项。')
@@ -167,7 +241,7 @@ def test_late_recheck_projects_prose_embedded_materials(tmp_path,monkeypatch):
     art=env.art(eid,'asset_design');vid=art['adopted_version_id']
     original=wb._continuous_version(vid)
     content=dict(original,productionNoteResponses=[dict(id='P01',reportVersionId='private-report-binding',
-        owner='asset_design',status='applied',whereIds=['bell'],reason='保持门厅位置')])
+        owner='asset_design',status='applied',whereIds=['bell'],reason='保持门厅位置',evidence=[dict(whereId='bell',quote='铜制门铃')])])
     monkeypatch.setattr(wb,'_continuous_version',lambda _:content)
     monkeypatch.setattr(wb,'_fix_context',lambda _:dict(adopted=dict(asset_design=dict(versionId=vid,content=content))))
     with transaction(wb.db_path) as db:
@@ -182,9 +256,9 @@ def test_late_recheck_projects_prose_embedded_materials(tmp_path,monkeypatch):
         assert validate(answer)==[]
         return answer
     monkeypatch.setattr(wb,'_continuous_json',judge)
-    wb._continuous_late_recheck(cid)
-    assert len(seen)==1
+    findings,_=wb.delivery_problems(eid,'full')
+    assert not any(p.get('impactId')=='note-recheck' for p in findings)
+    assert not seen
     assert content['productionNoteResponses'][0]['reportVersionId']=='private-report-binding'
     with env.db() as db:
         assert json.loads(db.execute('SELECT content FROM version WHERE id=?',(vid,)).fetchone()[0])==original
-        assert db.execute("SELECT state FROM impact WHERE id='note-recheck'").fetchone()[0]!='pending'

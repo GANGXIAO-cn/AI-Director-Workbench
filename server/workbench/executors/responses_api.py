@@ -152,7 +152,7 @@ def start_background(request, config, key, content):
                     save()
                     if response.status_code >= 300:
                         receipt["state"] = "returned"
-                        reason = {401:"authentication", 403:"authentication", 429:"quota"}.get(response.status_code, "unavailable")
+                        reason = {401:"authentication", 403:"authentication", 413:"payload_too_large", 429:"quota"}.get(response.status_code, "unavailable")
                         return ExecOutcome(False, error_class=reason,
                                            diagnostic=f"所选 API 返回 HTTP {response.status_code}，未重新提交")
                     phase = "response_body"

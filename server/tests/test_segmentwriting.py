@@ -1,16 +1,19 @@
 import json
+
+import pytest
+
 from test_continuous_finishing import finishing_fixture
 from workbench.executors.fake import draft, sections
 from workbench.executors.base import ExecOutcome
 
 
 def test_repeated_storyboard_times_reach_writer_without_stopping(tmp_path):
-    env, case, _, _ = finishing_fixture(tmp_path)
+    env, case, _, _ = finishing_fixture(tmp_path,through_plan=True)
     plan = case['plan']
     note = '首帧（第2—3秒）看见金光，首秒（全片第2—3秒）下摇露出水槽'
     plan['shots'][0]['action'] = note
     env.save_adopt(case['eid'],'plan',plan,'annotated-shot')
-    job = env.wb.create_task(case['eid'],'prompts','按段整理',rebuild=True,prompt_images=False,
+    job = env.wb.create_task(case['eid'],'prompts','按段整理',prompt_images=False,
                              executor={'create':{'provider':'codex'}})
     seen = []
     def write(req):
@@ -30,9 +33,9 @@ def test_repeated_storyboard_times_reach_writer_without_stopping(tmp_path):
 
 
 def test_retry_starts_at_unfinished_segment(tmp_path):
-    env, case, _, _ = finishing_fixture(tmp_path)
+    env, case, _, _ = finishing_fixture(tmp_path,through_plan=True)
     wb = env.wb
-    job = wb.create_task(case["eid"], "prompts", "逐段起草", rebuild=True, prompt_images=False,
+    job = wb.create_task(case["eid"], "prompts", "逐段起草",  prompt_images=False,
                          executor={"create":{"provider":"codex"}})
     seen = []
     def write(req):
@@ -54,6 +57,169 @@ def test_retry_starts_at_unfinished_segment(tmp_path):
         run = db.execute("SELECT status,diagnostic FROM run WHERE id=?", (retry["runId"],)).fetchone()
         assert run["status"] == "succeeded", run["diagnostic"]
 
+
+def test_resume_synchronizes_background_cast_without_discarding_the_first_segment(tmp_path, monkeypatch):
+    from workbench.stressrepairs import adopted
+
+    env, case, cid, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    roles = wb._continuous_version(env.art(eid, "characters")["adopted_version_id"])
+    role = dict(id="cafe-patrons", name="咖啡馆路人", identity="只露手臂", goal="按住杯子",
+                behavior="抓住餐巾", identityRequired=False, identityReason="背景手臂")
+    env.save_adopt(eid, "characters", dict(roles, characters=[*roles["characters"], role]), "add-patron")
+    board = case["plan"]
+    for shot in board["shots"]:
+        shot.update(visibleRoles=["cafe-patrons"] if shot["segment"] == "G02" else [], propStates={})
+    env.save_adopt(eid, "plan", board, "patron-board")
+    wb.set_cast(eid, "G02", "cafe-patrons", "absent", note="旧出镜登记")
+
+    def legacy_matrix(_):
+        matrix = current_matrix(eid)
+        row = next(r for r in matrix["rows"] if r["segment"] == "G02")
+        row["cells"]["cafe-patrons"] = dict(status="absent", assetVersionId=None, cells=[], note="旧出镜登记")
+        return matrix
+
+    current_matrix = wb.cast_matrix
+    with monkeypatch.context() as frozen:
+        frozen.setattr(wb, "cast_matrix", legacy_matrix)
+        job = wb.create_task(eid, "prompts", "逐段起草", prompt_images=False)
+
+    written = []
+
+    def write(req):
+        packet = sections(req.prompt)
+        sid, = json.loads(packet["prompt_scaffold"])
+        written.append(sid)
+        if sid == "G02":
+            cell = json.loads(packet["cast_bindings"])["rows"][0]["cells"]["cafe-patrons"]
+            assert cell["status"] == "ok" and cell["assetVersionId"] is None
+        return draft(req, segments=json.dumps({sid: {"txt": "Shot 1: The camera holds on the cup."}}))
+
+    def stop(req):
+        wb.stop_run(req.run_id)
+        return ExecOutcome(False, error_class="cancelled")
+
+    original = job["runId"]
+    env.codex.script = [write, stop]
+    env.drain(original)
+    with env.db() as db:
+        first = db.execute("SELECT fields FROM prompt_segment_result WHERE task_id=? AND segment='G01'",
+                           (job["taskId"],)).fetchone()[0]
+        base = adopted(db, eid)
+        stamp = wb._continuous_user_stamp(db, eid, [original])
+    wb._continuous_cursor(cid, queue=[original], ownedRuns=[original], runId=original, phase="draft",
+                          base=base, userStamp=stamp, pendingUserChange=False)
+    wb._continuous_update(cid, state="paused", pause_requested=1)
+
+    def advance(cid):
+        wb._continuous_execute(cid)
+        return wb._continuous_record(cid)
+
+    monkeypatch.setattr(wb, "_advance_continuous", advance)
+    env.codex.script = [write]
+    wb.resume_continuous(cid, command_id="resume-old-board")
+    assert written == ["G01", "G02"]
+    result = env.art(eid, "prompts")["versions"][-1]["content"]["segments"]
+    assert result["G01"]["txt"] == json.loads(first)["segments"]["G01"]["txt"]
+    with env.db() as db:
+        assert db.execute("SELECT status FROM cast_cell WHERE episode_id=? AND role='cafe-patrons'", (eid,)).fetchone()[0] == "absent"
+    assert wb.cast_matrix(eid)["rows"][1]["cells"]["cafe-patrons"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("fixed_input", [True, False])
+def test_continuous_prompt_validation_does_not_repeat_indefinitely(tmp_path, monkeypatch, fixed_input):
+    from workbench.continuous import Halt
+
+    env, case, cid, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    original_check = wb._prompt_reference_errors
+    sent = []
+
+    def check(db, eid, entries, **kwargs):
+        if fixed_input and "G02" in entries and "txt" not in entries["G02"]:
+            return ["G02 的绑定需要修正"]
+        return original_check(db, eid, entries, **kwargs)
+
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        sent.append(sid)
+        text = "正文含中文描述" if sid == "G02" and not fixed_input else "Shot 1: The dog steps forward."
+        return draft(req, segments=json.dumps({sid: {"txt": text}}))
+
+    monkeypatch.setattr(wb, "_prompt_reference_errors", check)
+    job = wb.create_task(eid, "prompts", "逐段起草", prompt_images=False)
+    env.codex.script = [write] * 5
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid, job["runId"])
+    record = wb._continuous_record(cid)
+    assert record["state"] == "failed"
+    assert sent == (["G01"] if fixed_input else ["G01", "G02", "G02", "G02", "G02"])
+    assert wb.continuous_view(eid)["execution"]["segmentProgress"]["done"] == 1
+    if fixed_input:
+        assert "09 输入校验未通过" in record["reason"]
+        monkeypatch.setattr(wb, "_prompt_reference_errors", original_check)
+        monkeypatch.setattr(wb, "_advance_continuous", wb._continuous_execute)
+        env.codex.script = [write]
+        wb.resume_continuous(cid)
+        assert sent == ["G01", "G02"]
+    else:
+        assert "09 同一段校验问题在补正后仍存在" in record["reason"]
+
+
+def test_stopped_prompt_request_offers_explicit_resume_from_saved_segments(tmp_path, monkeypatch):
+    from workbench.continuous import Halt
+    from workbench.errors import Conflict
+
+    env, case, cid, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    job = wb.create_task(eid, "prompts", "逐段起草", prompt_images=False, executor={"create": {"provider": "codex"}})
+    original = job["runId"]
+    written = []
+
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        written.append(sid)
+        return draft(req, segments=json.dumps({sid: {"txt": "Shot 1: The dog steps forward."}}))
+
+    def stopped(req):
+        assert list(json.loads(sections(req.prompt)["prompt_scaffold"])) == ["G02"]
+        (req.workdir / "api-dispatch-1.json").write_text(json.dumps(
+            dict(state="submitted", provider="api:compatible", clientRequestId="original", status=200)
+        ))
+        wb.stop_run(req.run_id)
+        return ExecOutcome(False, error_class="submission_unknown")
+
+    env.codex.script = [write, stopped]
+    env.drain(original)
+    marker, = wb.store.run_dir(original).rglob("api-dispatch-*.json")
+    receipt = marker.read_bytes()
+    wb._continuous_cursor(cid, phase="draft")
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid, original)
+    assert wb._continuous_record(cid)["state"] == "failed"
+    execution = wb.continuous_view(eid)["execution"]
+    assert execution["canResubmitUnknown"]
+    assert execution["segmentProgress"] == dict(unit="segment", done=1, total=2, current="G02")
+    task, = env.art(eid, "prompts")["tasks"]
+    assert task["runs"][0]["canResubmitUnknown"] and not task["runs"][0]["canRetry"]
+    with pytest.raises(Conflict):
+        wb.retry_run(original)
+
+    retry = wb.retry_run(original, resubmit_unknown=True, command_id="resume-remaining")["runId"]
+    env.codex.script = [write]
+    env.drain(retry)
+    assert written == ["G01", "G02"]
+    assert marker.read_bytes() == receipt
+    manifest = wb.run_manifest(retry)["manifest"]
+    assert manifest["unknownResubmission"]["sourceRunId"] == original
+    assert manifest["unknownResubmission"]["clientRequestIds"] == ["original"]
+    assert list(env.art(eid, "prompts")["versions"][-1]["content"]["segments"]) == ["G01", "G02"]
+    monkeypatch.setattr(wb, "_advance_continuous", wb._continuous_record)
+    resumed = wb.resume_continuous(cid, command_id="continue-episode")
+    assert resumed["cursor"]["runId"] == retry
+    assert retry in resumed["cursor"]["ownedRuns"]
+
+
 def test_merge_same_reminder_across_segments():
     from workbench.segmentwriting import combined_fields
     item = dict(id="P08", reportVersionId="report", owner="prompts", status="applied")
@@ -65,10 +231,10 @@ def test_merge_same_reminder_across_segments():
 
 
 def test_decision_quotes_are_checked_and_repaired_per_segment(tmp_path):
-    env, case, _, _ = finishing_fixture(tmp_path)
+    env, case, _, _ = finishing_fixture(tmp_path,through_plan=True)
     wb, eid = env.wb, case["eid"]
     code = wb.add_decision(eid,"描写狗的动作","prompts","episode",[],"dog-action")["code"]
-    job = wb.create_task(eid,"prompts","逐段落实要求",rebuild=True,prompt_images=False,
+    job = wb.create_task(eid,"prompts","逐段落实要求",prompt_images=False,
                          executor={"create":{"provider":"codex"}})
     seen = []
     lines = {"G01":"The dog steps forward.", "G02":"The dog steps back."}
@@ -111,10 +277,10 @@ def test_local_revision_keeps_other_decision_quotes():
 
 
 def test_writer_repairs_only_failed_segment_with_previous_reply(tmp_path):
-    env, case, cid, _ = finishing_fixture(tmp_path)
+    env, case, cid, _ = finishing_fixture(tmp_path,through_plan=True)
     wb, eid = env.wb, case['eid']
     wb.save_episode_expert(eid,'antigravity','chosen-expert')
-    job = wb.create_task(eid,'prompts','按段写',rebuild=True,prompt_images=False,
+    job = wb.create_task(eid,'prompts','按段写',prompt_images=False,
                          executor={'create':{'provider':'codex'}})
     wb._continuous_cursor(cid,stage='prompts')
     before=(len(env.codex.calls),len(env.ag.calls))
@@ -132,7 +298,7 @@ def test_writer_repairs_only_failed_segment_with_previous_reply(tmp_path):
         return good(req)
     env.codex.script=[good,broken,broken,different_error,different_error,fixed]
     wb._continuous_execute(cid,job['runId'])
-    assert len(env.codex.calls)-before[0]==6 and len(env.ag.calls)==before[1]
+    assert len(env.codex.calls)-before[0]==6 and all(r.purpose=="expert_rule" for r in env.ag.calls[before[1]:])
     assert wb._continuous_record(cid)['state']=='running'
     assert set(env.art(eid,'prompts')['versions'][-1]['content']['segments'])=={'G01','G02'}
 
@@ -140,10 +306,10 @@ def test_writer_repairs_only_failed_segment_with_previous_reply(tmp_path):
 def test_notes_only_revision_preserves_prompt_and_sibling_notes(tmp_path):
     import pytest
     from workbench.errors import Rejected
-    env, case, cid, _ = finishing_fixture(tmp_path)
+    env, case, cid, _ = finishing_fixture(tmp_path,through_plan=True)
     wb, eid = env.wb, case['eid']
     writer = {'create':{'provider':'codex'}}
-    initial = wb.create_task(eid,'prompts','写两段',rebuild=True,prompt_images=False,executor=writer)
+    initial = wb.create_task(eid,'prompts','写两段',prompt_images=False,executor=writer)
     def first(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
         return draft(req,segments=json.dumps({sid:{'txt':'Shot 1: The dog pauses.','sound':{}}}),
@@ -157,7 +323,7 @@ def test_notes_only_revision_preserves_prompt_and_sibling_notes(tmp_path):
         packet=sections(req.prompt)
         assert list(json.loads(packet['prompt_scaffold']))==['G01']
         assert 'G02' not in packet['base_version']
-        return draft(req,notes='G01 服装见图5')
+        return draft(req, notes='G01 服装见图5', segments='不是段正文格式', productionNoteResponses='不是登记格式')
     env.codex.script=[correct]
     env.drain(job['runId'])
     revised=env.art(eid,'prompts')['versions'][-1]
@@ -198,9 +364,9 @@ def test_legacy_unlabelled_notes_use_an_exact_replacement(tmp_path):
 
 
 def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path):
-    env, case, _, _ = finishing_fixture(tmp_path)
+    env, case, _, _ = finishing_fixture(tmp_path,through_plan=True)
     wb, eid = env.wb, case['eid']
-    initial = wb.create_task(eid, 'prompts', '写两段', rebuild=True, prompt_images=False)
+    initial = wb.create_task(eid, 'prompts', '写两段',  prompt_images=False)
     def create(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
         return draft(req, segments=json.dumps({sid: {'txt': 'Shot 1: The dog pauses at '+sid+'.'}}))
@@ -212,7 +378,7 @@ def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path)
         packet = sections(req.prompt)
         assert set(json.loads(packet['segment_index'])) == {'G01', 'G02'}
         assert not req.images and 'The dog pauses' not in req.prompt
-        return draft(req, segments='["G02"]')
+        return draft(req, segments='["G02"]', notes='越界备注', decisionNotes='不是登记格式')
     env.codex.script = [locate, lambda req: ExecOutcome(False, error_class='timeout')]
     env.drain(job['runId'])
     retry = wb.retry_run(job['runId'])
@@ -225,23 +391,37 @@ def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path)
     env.drain(retry['runId'])
     revised = env.art(eid, 'prompts')['versions'][-1]
     assert revised['content']['segments']['G01'] == base['content']['segments']['G01']
+    assert revised['content'].get('notes') == base['content'].get('notes')
     assert 'The dog turns around.' in revised['content']['segments']['G02']['txt']
 
 
-def test_top_level_notes_reject_body_and_keep_legacy_segments(tmp_path):
+@pytest.mark.parametrize('document_mode', [False, True])
+def test_top_level_notes_keeps_edit_and_discards_body(tmp_path, document_mode):
     env, case, _, vid = finishing_fixture(tmp_path)
     wb = env.wb
     original = wb._continuous_version(vid)
+    env.codex.strict_schema = not document_mode
     job = wb.create_task(case['eid'], 'prompts', '修正管理备注', base_version_id=vid, prompt_notes_only=True)
-    def wrong(req):
+    def mixed_reply(req):
         p = sections(req.prompt)
         assert set(json.loads(p['base_version'])) == {'notes'}
         assert not req.images and 'prompt_scaffold' not in p and 'segment_index' not in p
-        return draft(req, segments='{"G02":{"txt":"overwrite"}}', notes='错误回包')
-    env.codex.script = [wrong, lambda req: draft(req, notes='新备注')]
+        if document_mode:
+            return dict(segments={'G02': {'txt': 'overwrite'}}, notes='新备注', productionNoteResponses='')
+        return draft(req, segments='{"G02":{"txt":"overwrite"}}', notes='新备注', productionNoteResponses='')
+    calls = len(env.codex.calls)
+    env.codex.script = [mixed_reply]
     env.drain(job['runId'])
     saved = env.art(case['eid'], 'prompts')['versions'][-1]
     assert saved['content'] == dict(original, notes='新备注')
+    assert len(env.codex.calls) == calls + 1
+
+    unchanged = wb.create_task(case['eid'], 'prompts', '修正管理备注', base_version_id=saved['id'], prompt_notes_only=True)
+    env.codex.script = [mixed_reply, mixed_reply]
+    env.drain(unchanged['runId'])
+    with env.db() as db:
+        assert db.execute('SELECT status FROM run WHERE id=?', (unchanged['runId'],)).fetchone()[0] == 'failed'
+    assert env.art(case['eid'], 'prompts')['versions'][-1]['id'] == saved['id']
 
 
 def test_locator_can_keep_all_segments(tmp_path, monkeypatch):

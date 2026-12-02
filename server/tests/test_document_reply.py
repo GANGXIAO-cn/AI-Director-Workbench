@@ -60,7 +60,7 @@ def test_characters_document_and_frozen_legacy_instruction(tmp_path):
     row = run_row(env, task['runId'])
     assert row['status'] == 'succeeded', row
     prompt = env.ag.calls[-1].prompt
-    assert '必须提交 characters 字段，内容为完整角色数组' in prompt
+    assert '点名条目保留编号，其他条目和字段由工作台继承' in prompt
     assert 'changes' not in prompt and 'value 为' not in prompt
     entry = dict(role='stage_contract', text='必须在 changes 中提交 field=characters，其 value 为完整角色数组的 JSON 文本。')
     assert 'changes' not in prompts.document_entries([entry])[0]['text']

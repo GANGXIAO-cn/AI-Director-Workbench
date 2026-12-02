@@ -5,6 +5,13 @@ from .errors import Rejected
 
 CORE = {"title": "发布标题", "body": "正文", "tags": "话题标签"}
 YOUTUBE_LABEL = "YouTube 后台搜索标签"
+UNIFIED_PLATFORMS = ("tiktok", "facebook", "instagram", "youtube")
+PLATFORM_LABELS = {
+    "tiktok": "TikTok",
+    "facebook": "Facebook",
+    "instagram": "Instagram",
+    "youtube": "YouTube",
+}
 MUSIC_FIELDS = (("suno_style", "Style of Music"), ("suno_exclude", "Exclude Styles"))
 LEGACY_KEYS = dict(MUSIC_FIELDS)
 DEFAULTS = dict(title_prefix="", title_max_chars=100, body_fixed_lines=[], fixed_tags=[],
@@ -275,6 +282,219 @@ def check_copy_pack(markdown, cfg):
     return dict(title=title, tags=tags, instagram_caption="\n\n".join(filter(None, [title, body, ig_topics])))
 
 
+def _clean_description(body: str) -> str:
+    """Keep pure video description without trailing hashtag dump."""
+    lines = [ln.rstrip() for ln in (body or "").splitlines()]
+    while lines and re.fullmatch(r"(?:#\w+\s*)+", lines[-1].strip()):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _format_hashtags(words, limit=None):
+    cleaned = []
+    seen = set()
+    for raw in words:
+        w = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff]+", "", str(raw or "").strip().lstrip("#"))
+        if not w or w.casefold() in seen:
+            continue
+        seen.add(w.casefold())
+        cleaned.append("#" + w)
+        if limit and len(cleaned) >= limit:
+            break
+    return " ".join(cleaned)
+
+
+def _split_candidates(text):
+    if not text:
+        return []
+    if isinstance(text, list):
+        return [str(x).strip() for x in text if str(x).strip()]
+    return [t.strip() for t in re.split(r"[,，\n\s]+", str(text)) if t.strip()]
+
+
+def sanitize_youtube_text(text):
+    """YouTube Data API forbids '<' and '>' in title and description."""
+    return re.sub(r"[<>]", "", str(text or "")).strip()
+
+
+def youtube_tags_official_len(tags_list):
+    """Compute YouTube API official tags character length (tags with spaces count +2 quotes, separated by commas)."""
+    if not tags_list:
+        return 0
+    total = 0
+    for idx, t in enumerate(tags_list):
+        if idx > 0:
+            total += 1  # comma
+        total += len(t) + (2 if " " in t else 0)
+    return total
+
+
+def trim_youtube_tags(raw_tags, limit=500):
+    """Deduplicate and strictly cap YouTube backend Tags to <= 500 chars by official YouTube API formula."""
+    if isinstance(raw_tags, str):
+        items = [x.strip().strip('"').strip("'") for x in re.split(r"[,，\n]+", raw_tags) if x.strip()]
+    else:
+        items = [str(x).strip().strip('"').strip("'") for x in (raw_tags or []) if str(x).strip()]
+    seen = set()
+    kept = []
+    for item in items:
+        clean = sanitize_youtube_text(item).lstrip("#").strip()
+        if not clean:
+            continue
+        k = clean.lower()
+        if k in seen:
+            continue
+        cand = [*kept, clean]
+        if youtube_tags_official_len(cand) > limit:
+            continue
+        seen.add(k)
+        kept.append(clean)
+    return ", ".join(kept)
+
+
+def format_plain_topics(raw_topics, *, max_count=5):
+    """Format bare space-separated topic words WITHOUT '#' (SocialPublisher auto-prepends '#' for Facebook & Instagram)."""
+    if isinstance(raw_topics, str):
+        tokens = [t.strip().lstrip("#") for t in re.split(r"[\s,，;；\n]+", raw_topics) if t.strip().lstrip("#")]
+    else:
+        tokens = [str(t).strip().lstrip("#") for t in (raw_topics or []) if str(t).strip().lstrip("#")]
+    seen = set()
+    out = []
+    for tok in tokens:
+        clean = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "", tok)
+        if not clean or clean.lower() in seen:
+            continue
+        seen.add(clean.lower())
+        out.append(clean)
+        if len(out) >= max_count:
+            break
+    return " ".join(out)
+
+
+def format_chapters_block(chapters):
+    """Format YouTube 16:9 long-video chapter timestamps (e.g. '00:00 Opening')."""
+    lines = []
+    for ch in (chapters or []):
+        ts = str(ch.get("at") or "").strip()
+        lbl = sanitize_youtube_text(ch.get("label") or ch.get("title") or "")
+        if ts and lbl:
+            lines.append(f"{ts} {lbl}")
+    if not lines:
+        return ""
+    return "Chapters:\n" + "\n".join(lines)
+
+
+def build_unified_platforms(
+    title,
+    body,
+    tags,
+    *,
+    extra_fields=None,
+    fixed_tags=(),
+    cfg=None,
+    aspect_ratio="9:16",
+    chapters=None,
+):
+    """Build SocialPublisher-aligned 4-platform copy (YouTube, Facebook, Instagram, TikTok).
+    Shared by both Normal Mode (Stage 10) and Remake Mode (Step 5)."""
+    extra = extra_fields or {}
+    cfg = cfg or {}
+    pure_desc = _clean_description(body)
+    all_tags = unique_tags([*(fixed_tags or ()), *(tags or ())]) if (fixed_tags or tags) else []
+
+    def pick_raw_topics(key, fallback_words):
+        raw_val = extra.get(key)
+        words = _split_candidates(raw_val) if raw_val else []
+        if not words:
+            words = list(fallback_words)
+        return [*words, *(fixed_tags or ())]
+
+    # YouTube: title <= 100 (no <>), description <= 5000 bytes (no <>, includes 16:9 chapters + 3-5 #hashtags at end), backend Tags <= 500 official formula
+    yt_title = sanitize_youtube_text(title)[:100]
+    yt_inline_hashtags = _format_hashtags(pick_raw_topics("public_topics", all_tags), limit=5)
+    yt_parts = [sanitize_youtube_text(pure_desc)]
+    if str(aspect_ratio or "").strip() == "16:9" and chapters:
+        ch_block = format_chapters_block(chapters)
+        if ch_block:
+            yt_parts.append(ch_block)
+    if yt_inline_hashtags:
+        yt_parts.append(yt_inline_hashtags)
+    yt_desc = "\n\n".join(p for p in yt_parts if p)
+    while len(yt_desc.encode("utf-8")) > 5000:
+        yt_desc = yt_desc[:-20].rstrip()
+    yt_tags_str = trim_youtube_tags(all_tags, limit=500)
+
+    # Facebook: title <= 255 (regular video only; Reels ignores), pure description, 3-5 bare space-separated topic tags (NO '#')
+    fb_title = str(title or "").strip()[:255]
+    fb_topics = format_plain_topics(pick_raw_topics("facebook_topics", _split_candidates(extra.get("public_topics")) or all_tags), max_count=5)
+
+    # Instagram: NO independent title, Caption + appended hashtags <= 2200 chars, <= 5 bare space-separated topic tags (NO '#')
+    ig_topics = format_plain_topics(pick_raw_topics("instagram_topics", _split_candidates(extra.get("facebook_topics")) or all_tags), max_count=5)
+    ig_budget = max(200, 2200 - len(ig_topics) - 20)
+    ig_caption = pure_desc[:ig_budget].rstrip()
+
+    # TikTok: manual publishing
+    tt_desc = re.sub(r"https?://\S+|www\.\S+", "", pure_desc).strip() if cfg.get("platform") == "tiktok_shop" else pure_desc
+    tt_hashtags = _format_hashtags(pick_raw_topics("tiktok_topics", all_tags), limit=5)
+
+    return {
+        "youtube": {
+            "platform": "YouTube",
+            "title": yt_title,
+            "description": yt_desc,
+            "hashtags": "",
+            "tags": yt_tags_str,
+        },
+        "facebook": {
+            "platform": "Facebook",
+            "title": fb_title,
+            "description": pure_desc[:63000],
+            "hashtags": fb_topics,
+            "tags": "",
+        },
+        "instagram": {
+            "platform": "Instagram",
+            "title": "",
+            "description": ig_caption,
+            "hashtags": ig_topics,
+            "tags": "",
+        },
+        "tiktok": {
+            "platform": "TikTok",
+            "title": str(title or "").strip()[:100],
+            "description": tt_desc,
+            "hashtags": tt_hashtags,
+            "tags": ", ".join(all_tags[:12]),
+        },
+    }
+
+
+def format_unified_platforms_markdown(platforms):
+    """Render SocialPublisher-aligned 4-platform copy as clearly separated copyable blocks."""
+    order = ("youtube", "facebook", "instagram", "tiktok")
+    blocks = []
+    for key in order:
+        item = platforms.get(key)
+        if not item:
+            continue
+        label = PLATFORM_LABELS.get(key, key)
+        parts = [f"### {label}"]
+        if item.get("title"):
+            t_lbl = "标题（仅普通视频用，Reels 不填）" if key == "facebook" else "标题"
+            parts.append(f"**{t_lbl}**\n```text\n{item['title']}\n```")
+        if item.get("description"):
+            d_lbl = "文案（Caption）" if key == "instagram" else "描述"
+            parts.append(f"**{d_lbl}**\n```text\n{item['description']}\n```")
+        if item.get("hashtags"):
+            h_lbl = "话题标签（不带 #，空格分隔）" if key in ("facebook", "instagram") else "话题（Hashtags）"
+            parts.append(f"**{h_lbl}**\n```text\n{item['hashtags']}\n```")
+        if item.get("tags"):
+            tg_lbl = "后台标签（Tags · ≤500字符）" if key == "youtube" else "关键词（Tags）"
+            parts.append(f"**{tg_lbl}**\n```text\n{item['tags']}\n```")
+        blocks.append("\n\n".join(parts))
+    return "\n\n---\n\n".join(blocks)
+
+
 def pack_markdown(fields, labels, cfg):
     strict = cfg.get("copy_format") == "instrumental_v1"
     headings = {**labels, **COPY_HEADINGS} if strict else labels
@@ -310,6 +530,24 @@ def check_cue_time(cue, segment):
     start, end = [cue_time_ms(v) for v in segment["at"].split("–")]
     if values[0] < start or values[-1] > end or (len(values)==2 and values[0] >= values[1]):
         raise Rejected(f"{segment['segment']} 的对位须落在全片设计时窗 {segment['at']} 内")
+
+
+def package_cues(cues,original,current):
+    """Carry an authored cue's relative position into its segment's delivery window."""
+    prior={s['segment']:s['at'] for s in original['segments']}
+    actual={s['segment']:s['at'] for s in current['segments']}
+    result=[]
+    for cue in cues:
+        sid=cue.get('segment')
+        if sid in prior and sid in actual and prior[sid]!=actual[sid]:
+            check_cue_time(cue,dict(segment=sid,at=prior[sid]))
+            start,end=map(cue_time_ms,prior[sid].split('–'))
+            new_start,new_end=map(cue_time_ms,actual[sid].split('–'))
+            points=[cue_time_ms(s.strip()) for s in re.split(r'[–—~～至到-]',cue['at'])]
+            mapped=[new_start+round((t-start)*(new_end-new_start)/(end-start)) for t in points]
+            cue=dict(cue,at='–'.join(f'{t//60000:02}:{t//1000%60:02}.{t%1000:03}' for t in mapped))
+        result.append(cue)
+    return result
 
 
 def cue_rows(cues, music, segments, strict, frozen=True):

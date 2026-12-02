@@ -202,6 +202,13 @@ class ContinuousRecovery:
         cursor.pop('resumeAfterRestart',None)
         cursor.pop('pendingBlocks',None)
         if auto is None:
+            from .segmentwriting import PROMPT_INPUT_ERROR, PROMPT_REPEAT_ERROR
+
+            if cursor.get('queue') and ((value['reason'] or '').startswith(PROMPT_REPEAT_ERROR) or db.execute(
+                "SELECT 1 FROM run WHERE id=? AND status='failed' AND reason=?",
+                (cursor['queue'][0], PROMPT_INPUT_ERROR),
+            ).fetchone()):
+                cursor['recheckPromptRun'] = cursor['queue'][0]
             if cursor.get('queue') and db.execute(
                 """SELECT 1 FROM run r JOIN task t ON t.id=r.task_id
                    WHERE r.id=? AND t.stage='plan' AND r.status='failed' AND r.reason='整稿校验失败'""",
@@ -523,11 +530,16 @@ class ContinuousRecovery:
                     counts=cursor.get('wakeCounts',{})
                     for block in blocks:
                         kind=block['kind']
-                        if block['scope'].endswith(':format'):
-                            # Keep the same queued task. Repeated bad replies back off without becoming content repairs.
-                            if self._block_ready(block,now,probes,counts):ids.append(block['id'])
-                            continue
                         past_limit=now>=block['at']+deadlines[kind] or counts.get(block['id'],0)>=LIMIT[kind]
+                        if block['scope'].endswith(':format'):
+                            # Same-error format retries stay bounded unless the provider/model changed.
+                            if self._provider_switched(db,r,block):
+                                ids.append(block['id'])
+                            else:
+                                expired=expired or past_limit
+                                if not past_limit and self._block_ready(block,now,probes,counts):
+                                    ids.append(block['id'])
+                            continue
                         expired=expired or past_limit
                         if kind in ('auth','quota','transient') and self._provider_switched(db,r,block):
                             ids.append(block['id'])
@@ -543,7 +555,20 @@ class ContinuousRecovery:
                                    (f'图片结果无法取回，自动补发 {IMAGE_RECOVERY_RETRIES} 次后仍未取得结果；已保留所有请求记录', now, r['id']))
                         continue
                     if expired or not blocks:
-                        db.execute("UPDATE continuous_run SET state='failed',reason=?,updated_at=? WHERE id=? AND state='waiting_external'",('外部服务未能完成请求：'+(r['reason'] or ''),now,r['id']))
+                        reason_text = r['reason'] or ''
+                        is_validation = (
+                            reason_text.startswith('核对或判断未拿到有效格式回复')
+                            or any(b.get('cause') == 'expert_validation' for b in blocks)
+                        )
+                        is_format = any(b.get('scope', '').endswith(':format') or b.get('cause') == 'format_retry' for b in blocks)
+                        final_reason = (
+                            '格式补正多次出现相同校验错误，已停止自动空转并保留原请求与回包：' + reason_text
+                            if is_format
+                            else '局部判断校验多次未通过：' + reason_text
+                            if is_validation
+                            else '外部服务未能完成请求：' + reason_text
+                        )
+                        db.execute("UPDATE continuous_run SET state='failed',reason=?,updated_at=? WHERE id=? AND state='waiting_external'",(final_reason,now,r['id']))
                 elif r['state']=='running' and snapshot['state']=='running':
                     # Polling and restarts do not extend a live request's first deadline.
                     waiting_images=[cursor.get('images',{}).get(k,{}) for k,w in cursor.get('waits',{}).items() if w.get('running')]

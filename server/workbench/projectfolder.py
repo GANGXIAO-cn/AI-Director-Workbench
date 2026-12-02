@@ -16,6 +16,8 @@ from .storage import canonical, file_sha256, sha256_bytes
 MARKER = "导演工作台项目.json"
 # Tables without a direct project_id or episode_id have one owning parent.
 PARENTS = {
+    "expert_rule_media": ("item_id", "expert_rule_item"),
+    "expert_rule_release": ("item_id", "expert_rule_item"),
     "accepted_image_issue": ("asset_version_id", "asset_version"),
     "repair_run": ("plan_id", "repair_plan"),
     "stress_resolution": ("report_version_id", "version"),
@@ -61,7 +63,9 @@ def copy_records(source, dest, pid):
     for table in tables:
         if table in ("app_setting","api_provider","backup","command","storage_backup","storage_removed","storage_baseline"):
             continue
-        if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch") and not source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+        if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch",
+                     "expert_rule_item","expert_rule_media","expert_rule_release","delivery_segment_patch","delivery_reference",
+                     "prompt_reference_strategy") and not source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             continue
         rows = source.execute(f'SELECT * FROM "{table}" WHERE {ownership(table)} ORDER BY rowid',(pid,))
         marks = ",".join("?" for _ in rows.description)
@@ -202,6 +206,9 @@ def copy_materials(source, dest, db):
                 card = json.loads(source.read_blob(item["sha256"]))
                 palette_ids.add(card["id"])
         output = source.run_dir(run["id"])/"result.json"
+        for checkpoint in (output.parent/"scope"/"result.json",output.parent/"cold-read.json"):
+            if checkpoint.is_file():
+                copy(checkpoint.relative_to(source.root).as_posix(),file_sha256(checkpoint))
         if manifest.get('localEdit') and not run['result_hash']:
             checkpoint=output.with_name('local-reply.json')
             if checkpoint.is_file():

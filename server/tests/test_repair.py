@@ -9,8 +9,11 @@ def test_retry_uses_original_scope_images_and_closure(tmp_path):
     from workbench.executors.fake import quota_exhausted
     env = Env(tmp_path)
     wb = env.wb
-    ep = env.full_episode(segments={"G01": [8000]})
+    ep = env.full_episode(segments={"G01": [8000]}, through_plan=True)
+    ep["prompts"],_=env.save_adopt(ep["eid"],"prompts",env.prompts_for(ep["plan"],ep["img"]["versionId"]))
     for purpose in ("cold_read", "comparison", "proposal"):
+        if purpose=="proposal":
+            ep=env.full_episode(code="E02",segments={"G01":[8000]})
         role = "expert" if purpose == "proposal" else "review"
         env.role_executor(ep["eid"], role, "prompts").script = [quota_exhausted]
         if purpose == "proposal":
@@ -71,11 +74,11 @@ def test_script_reads_review_used_for_adoption(tmp_path):
     # A later review of the same text cannot retroactively replace the adoption receipt.
     env.drain(wb.submit_review(version, "review-again")["runId"])
     later_review = wb.adoption_gate(version)["review"]["id"]
-    assert original_review != later_review
+    assert original_review == later_review
     run = wb.create_task(eid, "script", "展开故事")["runId"]
     entries = wb.store.manifest_texts(wb.run_manifest(run)["manifest"])
     upstream = next(e["text"] for e in entries if e["role"] == "adopted_story")
-    assert version in upstream and original_review in upstream and later_review not in upstream
+    assert version in upstream and original_review in upstream
     assert "审查原结论：pass" in upstream
     script = env.script(eid)
     run = wb.create_task(eid, "plan", "逐镜展开")["runId"]

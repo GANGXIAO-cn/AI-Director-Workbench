@@ -23,9 +23,32 @@ def optional_agent_reference(rule):
 
 
 class ContinuousJudgments:
-    def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate, stage='plan', fallback=None, legacy=None):
+    def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate,
+                                 stage='plan', fallback=None, legacy=None, *, normalize=None):
         value = self._continuous_checkpoint(cid)
         eid = value['episode_id']
+
+        def read_answer(raw):
+            try:
+                answer = json.loads(raw)
+                if normalize is not None:
+                    answer = normalize(answer)
+                return answer, validate(answer)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                return None, ['业务 JSON 无效：'+str(exc)]
+
+        from .continuous import PROGRESS, production_position
+        pos=production_position(value['cursor'])
+        if value.get('mode')!='fix' and kind in ('选图决定','旧修图操作补齐','素材商品关联') and pos==PROGRESS.index('plan'):
+            stage='plan'
+        if stage=='delivery':
+            from . import deliveryrepair
+            schema=dict(type='object',properties=dict(reply=dict(type='string')),required=['reply'],additionalProperties=False)
+            def valid(body):
+                return isinstance(body, dict) and not read_answer(body.get('reply'))[1]
+            answer,stamp=deliveryrepair.judgment(self,cid,eid,materials,instruction+' 将上述 JSON 放入 reply 字符串。',schema,valid)
+            parsed = json.loads(answer['reply'])
+            return (normalize(parsed) if normalize is not None else parsed), stamp
         facts = None
         if kind not in ('返修独审复看','06复述勘误','06诊断勘误') and (legacy is None or stage=='stress'):
             from . import expertrules
@@ -48,8 +71,30 @@ class ContinuousJudgments:
             # A result accepted by an older validator is not a current success.
             # Keep attempts/evidence and use the same bounded retry allowance.
             receipt={k:v for k,v in receipt.items() if k!='result'}
+
+        def save_receipt():
+            latest = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
+            latest[key] = receipt
+            self._continuous_cursor(cid, judgmentReceipts=latest)
+
+        if normalize is not None and receipt['attempts']:
+            last = receipt['attempts'][-1]
+            if last.get('problems') and last.get('reply'):
+                answer, problems = read_answer(last['reply'])
+                if not problems:
+                    receipt.update(result=answer, runId=last.get('actualRunId') or last['runId'],
+                                   decisionSource='normalized_reply')
+                    save_receipt()
+                    return answer, basis
+
         current_round=value['cursor'].get('formatRound',0)
-        if 'result' not in receipt and len(receipt['attempts'])==2 and receipt['attempts'][-1].get('problems') and current_round>receipt.get('round',0):
+        repeated_same_error = (
+            len(receipt['attempts']) >= 2
+            and receipt['attempts'][-1].get('problems')
+            and receipt['attempts'][-1].get('problems') == receipt['attempts'][-2].get('problems')
+            and bool(value['cursor'].get('wakeCounts'))
+        )
+        if 'result' not in receipt and len(receipt['attempts'])==2 and receipt['attempts'][-1].get('problems') and current_round>receipt.get('round',0) and not repeated_same_error:
             receipt=dict(basisHash=basis,attempts=[],round=current_round,
                          priorFailure={k:receipt['attempts'][-1].get(k) for k in ('reply','problems')})
         instruction_now = instruction
@@ -58,7 +103,7 @@ class ContinuousJudgments:
             failure=attempts[attempt-1] if attempt and len(attempts)>=attempt else receipt.get('priorFailure',{})
             instruction_now=instruction
             if failure.get('problems'):
-                instruction_now+='\n前次业务回复：\n'+str(failure.get('reply',''))+'\n具体校验问题：'+dumps(failure['problems'])+'\n只修正上述问题，提交完整业务对象。'
+                instruction_now+='\n前次业务回复：\n'+str(failure.get('reply',''))+'\n具体校验问题：'+dumps(failure['problems'])+'\n只修正上述问题，提交符合要求的业务对象。'
             if len(attempts) <= attempt:
                 art = self._continuous_art(eid, stage)
                 expert = self.episode_expert(eid)
@@ -81,37 +126,26 @@ class ContinuousJudgments:
                     workspace_revision=art['revision'], **options,
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')
                 attempts.append(dict(runId=job['runId']))
-                receipts = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
-                receipts[key] = receipt
-                self._continuous_cursor(cid, judgmentReceipts=receipts)
+                save_receipt()
             rid = attempts[attempt]['runId']
             self._continuous_cursor(cid, stage=stage, phase='judgment', judgmentKind=kind)
             self._continuous_execute(cid, rid)
             # Automatic provider switches may have replaced the original run.
             actual = self._continuous_record(cid)['cursor']['runId']
             raw = json.loads((self.store.run_dir(actual)/'result.json').read_text())['reply']
-            try:
-                answer = json.loads(raw)
-                problems = validate(answer)
-            except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                answer = None
-                problems = ['业务 JSON 无效：' + str(exc)]
+            answer, problems = read_answer(raw)
             attempts[attempt].update(actualRunId=actual, reply=raw, problems=problems)
             if not problems:
                 receipt.update(result=answer, runId=actual)
-            receipts = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
-            receipts[key] = receipt
-            self._continuous_cursor(cid, judgmentReceipts=receipts)
+            save_receipt()
             if not problems:
                 return answer, basis
-            instruction_now = instruction + '\n前次业务回复：\n' + raw + '\n具体校验问题：' + dumps(problems) + '\n只修正上述问题，提交完整业务对象。'
+            instruction_now = instruction + '\n前次业务回复：\n' + raw + '\n具体校验问题：' + dumps(problems) + '\n只修正上述问题，提交符合要求的业务对象。'
         if fallback:
             answer=fallback()
             if not validate(answer):
                 receipt.update(result=answer,decisionSource='local_fallback')
-                receipts=self._continuous_record(cid)['cursor'].get('judgmentReceipts',{})
-                receipts[key]=receipt
-                self._continuous_cursor(cid,judgmentReceipts=receipts)
+                save_receipt()
                 return answer,basis
         self._continuous_problem(cid,kind + '：' + '；'.join(problems),allow_content_repair=False)
 
@@ -148,7 +182,7 @@ class ContinuousJudgments:
             command_id=f'{cid}:bind:{vid}:{source}:v2:{fingerprint(payload)}',need_key=need_key)
         self._continuous_log(cid,'plan','fill_observation',vid,f'已匹配 {len(shots)} 个素材参考镜头',dict(source=source,shotIds=shots,reason=reason,basisHash=basis))
 
-    def _continuous_empty_scene_bindings(self,cid):
+    def _continuous_empty_scene_bindings(self,cid,segments=None):
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan')
         plan=self._continuous_version(art['adopted_version_id']);shots={s['id']:s for s in plan['shots']}
         matrix=self.cast_matrix(eid);cast={r['segment']:r['cells'] for r in matrix['rows']}
@@ -158,7 +192,9 @@ class ContinuousJudgments:
             operations,_=referenceops.decisions(db,eid,plan)
         pending=[]
         for seg in plan['segments']:
-            sid=seg['id'];group=[s for s in shots.values() if s['segment']==sid]
+            sid=seg['id']
+            if segments is not None and sid not in segments:continue
+            group=[s for s in shots.values() if s['segment']==sid]
             ids={s['id'] for s in group}
             if seg.get('strategy')=='grid' or any(s.get('startAssetId') or s.get('endAssetId') for s in group):continue
             if any(b.get('status')=='ok' and b.get('assetVersionId') for b in cast.get(sid,{}).values()):continue
@@ -321,6 +357,8 @@ class ContinuousJudgments:
         """An expert resolves the scope conflict before any manuscript or binding edit."""
         from .materialcontext import material_context
         from .errors import Conflict
+        from .deliverybindings import _owner
+        stage=_owner(self,cid)
         shots={s['id']:s for s in plan['shots']}
         # Same small batches as matching, with only the affected segment evidence.
         for start in range(0,len(items),6):
@@ -357,7 +395,7 @@ class ContinuousJudgments:
                 '核对必用图与当前镜头用途的冲突，先独立决定再执行。不复审图片质量，不因有一张图就新增剧情。'
                 'reply {"resolutions":[{"versionId":"本批图短代号如I1","action":"drop_requirement/bind_shots/revise_plan","reason":"具体依据与最小改法","shots":[],"segments":[]}]}。'
                 'drop_requirement 仅可解除非导演显式必用图在 dropShotIds（未列时为 scopeShotIds）内的要求；bind_shots 仅选 candidateShotIds；'
-                '确需改正文才选 revise_plan，点名 segments，保留导演决定和采用剧情。',material,validate,stage='plan')
+                '确需改正文才选 revise_plan，点名 segments，保留导演决定和采用剧情。',material,validate,stage=stage)
             self._continuous_checkpoint(cid)
             if self._continuous_art(eid,'plan')['adopted_version_id']!=plan_id:raise Conflict('分镜采用版已变化，重新核对用途冲突')
             ops=[];segments=set();instructions=[]
@@ -380,6 +418,8 @@ class ContinuousJudgments:
                 detail.update(review=gate['review'],acceptance=gate.get('revisionAcceptance'))
                 if not segments:
                     detail.update(expectedBindingBasis=binding_basis,segments=sorted({shots[s]['segment'] for s in scope}))
+            if segments and stage != 'plan':
+                self._continuous_problem(cid,reason,stage=stage,segments=sorted(segments))
             oid=referenceops.record_order(self,cid,plan_id,reason,detail)
             if binding_basis is not None and not segments:
                 referenceops.apply(self,cid,plan_id,oid)

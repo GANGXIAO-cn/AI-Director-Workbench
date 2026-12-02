@@ -190,7 +190,7 @@ del.d { color: var(--red); text-decoration: line-through; } ins.d { color: var(-
 .hero h1 { font-size: 2.15rem; margin-bottom: 26px; }
 .bigbox { width: 900px; max-width: 100%; margin: 0 auto; background: #141518; border: 1px solid var(--line); border-radius: 18px;
   text-align: left; overflow: hidden; }
-.bigbox .tabs5 { display: grid; grid-template-columns: repeat(5, 1fr); border-bottom: 1px solid var(--line); }
+.bigbox .tabs5 { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); border-bottom: 1px solid var(--line); }
 .bigbox .tabs5 button { background: transparent; border: 0; padding: 12px 0; color: var(--ink2); }
 .bigbox .tabs5 button.on { background: #1c1d21; color: var(--ink); font-weight: 600; }
 .drop { width: 170px; height: 136px; border: 1px dashed #3a3b42; border-radius: 12px; display: grid; place-items: center;

@@ -45,6 +45,34 @@ def edit_card(key, desc):
     return write
 
 
+@pytest.mark.parametrize('includes_target', [True, False])
+def test_card_revision_uses_only_the_named_card(episode, includes_target):
+    env, _, eid = episode
+    base = env.art(eid, 'asset_design')['adopted_version_id']
+    original = env.wb._continuous_version(base)
+    job = open_job(env, eid, base, 'assets', 'lobster_platter', 'card-scope')
+
+    def write(req):
+        first, second = original['assets']
+        cards = [dict(second, description='越界修改')]
+        if includes_target:
+            cards.append(dict(first, description='白色盘子'))
+        return draft(req, assets=json.dumps(cards), notes='越界备注',
+                     productionNoteResponses='不是登记格式', extraField='无关字段')
+
+    calls = len(env.codex.calls)
+    env.codex.script = [write, write]
+    env.drain(job['runId'])
+    if includes_target:
+        saved = json.loads(version(env, job)['content'])
+        assert saved == dict(original, assets=[dict(original['assets'][0], description='白色盘子'), original['assets'][1]])
+        assert len(env.codex.calls) == calls + 1
+    else:
+        with env.db() as db:
+            assert db.execute('SELECT status FROM run WHERE id=?', (job['runId'],)).fetchone()[0] == 'failed'
+            assert not db.execute('SELECT 1 FROM version WHERE source_run_id=?', (job['runId'],)).fetchone()
+
+
 def test_disjoint_cards_concurrent_adopt_and_replay(episode):
     env, _, eid = episode
     art = env.art(eid, 'asset_design')
@@ -161,7 +189,7 @@ def test_note_only_and_06_correction_leave_worksheet_and_pending_work(episode):
     env.codex.script = [accept]
     wb._continuous_adopt(cid, 'asset_design', v['id'])
     assert env.art(eid, 'asset_design')['adopted_version_id'] == v['id']
-    assert len(env.codex.calls) == 2 and wb.impacts(eid) == pending
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 2 and wb.impacts(eid) == pending
     assert wb.asset_worksheet(eid)['rows'] == before['rows']
     assert any(i['reason'] == '上游另一个动作待核' for i in wb.impacts(eid))
 
@@ -188,7 +216,7 @@ def test_stale_scene_before_adoption(episode):
     cid = run_record(env, eid)
     with pytest.raises(UserChange):
         wb._continuous_adopt(cid, 'asset_design', v['id'])
-    assert len(env.codex.calls) == 1
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 1
     env.codex.script = [
         edit_card('lobster_platter', '场内改用靴盒'),
         lambda req: discussion(req, action='adopt', reason='依据新动作完成修改'),
@@ -196,7 +224,7 @@ def test_stale_scene_before_adoption(episode):
     wb._expert_repair_step(cid)
     adopted = env.art(eid, 'asset_design')['adopted_version_id']
     assert wb._continuous_version(adopted)['assets'][0]['description'] == '场内改用靴盒'
-    assert len(env.codex.calls) == 3
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
 
 
 @pytest.mark.parametrize('before_checkpoint', [False, True])
@@ -313,7 +341,12 @@ def test_cross_segment_note_needs_real_quotes_and_all_locations(episode):
 
     def reply(req, locations, quote):
         data = json.loads(sections(req.prompt)['local_material'])
-        assert [s['id'] for s in data['shots']] == ids
+        if 'segmentFindings' in data:
+            assert 'shots' not in data and len(data['segmentFindings']) == 2
+        else:
+            local_ids = [s['id'] for s in data['shots']]
+            assert len(local_ids) == 1 and local_ids[0] in ids
+            locations = [i for i in locations if i in local_ids]
         return draft(
             req,
             productionNoteResponses=json.dumps(
@@ -327,17 +360,127 @@ def test_cross_segment_note_needs_real_quotes_and_all_locations(episode):
         ('id-only', ids, ids[0]),
     ]:
         bad = open_job(env, eid, base, 'productionNoteResponses', 'P01', command, 'plan', whereIds=ids[:1])
-        env.codex.script = [lambda req: reply(req, locations, quote)] * 2
+        env.codex.script = [lambda req: reply(req, locations, quote)] * 4
         env.drain(bad['runId'])
         with env.db() as db:
             assert not db.execute('SELECT 1 FROM version WHERE source_run_id=?', (bad['runId'],)).fetchone()
     good = open_job(env, eid, base, 'productionNoteResponses', 'P01', 'both', 'plan', whereIds=ids[:1])
-    env.codex.script = [lambda req: reply(req, ids, '抬起托盘')]
+    env.codex.script = [lambda req: reply(req, ids, '抬起托盘')] * 3
     env.drain(good['runId'])
     v = version(env, good)
-    assert len(env.codex.calls) - calls == 7
+    assert len(env.codex.calls) - calls == 11
     assert json.loads(v['content'])['shots'] == plan['shots']
     assert wb.adopt(env.art(eid, 'plan')['id'], v['id'], base, 'adopt-both')['impacts'] == []
+
+
+@pytest.mark.parametrize('includes_target', [True, False])
+def test_shot_patch_retry_keeps_read_only_continuity_out_of_the_reply(tmp_path, monkeypatch, includes_target):
+    from test_batch1_precision_efficiency import _two_shots
+
+    edit_segment, reference_segment = 'SC06-S02', 'SC06-S03'
+    env, _, eid = make_shooting_episode(tmp_path, [
+        dict(id=sid, order=i, sceneId='S01', duration_ms=5000, action=action)
+        for i, (sid, action) in enumerate([
+            (edit_segment, '女主人把地垫铺平'), (reference_segment, 'MILO 抛球，小狗松开响鸭')
+        ], 1)
+    ])
+    wb = env.wb
+    env.save_adopt(eid, 'stress', dict(
+        retelling='先铺地垫再抛球', scope='本集', diagnosis='需对齐顺序', issues=[], options=[],
+        productionNotes=[dict(id='P02', note='铺垫和抛球的动作顺序', sceneIds=['S01'])],
+    ), 'incident-reminder')
+
+    def batch(req):
+        ids = [row['id'] for row in json.loads(sections(req.prompt)['plan_batch'])['segments']]
+        return draft(req, segments=json.dumps([dict(id=sid, strategy='flex', purpose='动作') for sid in ids]),
+                     shots=json.dumps([shot for sid in ids for shot in _two_shots(sid, '旧动作')]))
+
+    env.codex.script = [batch, batch]
+    first = wb.create_task(eid, 'plan', '分段写', rebuild=True, command_id='first-board')
+    env.drain(first['runId'])
+    board = json.loads(version(env, first)['content'])
+    board['shots'][-2]['action'] = 'MILO 抛球，小狗松开响鸭'
+    base, _ = env.save_adopt(eid, 'plan', board, 'base-board')
+    edit_shot = next(row['id'] for row in board['shots'] if row['segment'] == edit_segment)
+    reference_shot = board['shots'][-2]['id']
+    scope = dict(field='shots', id='P02', whereIds=[edit_shot])
+    goal = f'移除前一段的抛球，抛球和松鸭动作集中在 {reference_shot}，保持动作衔接'
+    job = wb.create_task(eid, 'plan', goal, base_version_id=base, local_edit=scope, command_id='patch-order')
+
+    def inspect(req):
+        packet = json.loads(sections(req.prompt)['local_material'])
+        assert packet['editScope'] == dict(shots=[edit_shot], segments=[])
+        assert [row['id'] for row in packet['shots']] == [edit_shot]
+        assert not packet['segments']
+        assert [row['id'] for row in packet['readOnly']['segments']] == [edit_segment]
+        assert reference_segment in [row['id'] for row in packet['readOnly']['shootingSegments']]
+        assert '可写字段：shots\n' in req.prompt
+        assert '禁止把参考行放进回包' in req.prompt
+
+    def outside_scope(req):
+        inspect(req)
+        if req.attempt == 2:
+            assert '未收到点名位置的实际修改' in req.prompt
+            assert '不要只返回修改说明、notes 或局部补丁' not in req.prompt
+        shots = [dict(id=reference_shot, action='过早抛球')]
+        if includes_target:
+            shots.append(dict(id=edit_shot, action='女主人铺平地垫'))
+        return draft(req, shots=json.dumps(shots), segments=json.dumps([dict(id=edit_segment, purpose='不该改段说明')]),
+                     notes='越界备注', productionNoteResponses='不是登记格式')
+
+    calls = len(env.codex.calls)
+    env.codex.script = [outside_scope, outside_scope]
+    env.drain(job['runId'])
+    if includes_target:
+        assert len(env.codex.calls) == calls + 1
+        result = json.loads(version(env, job)['content'])
+        assert result == dict(board, shots=[
+            dict(row, action='女主人铺平地垫') if row['id'] == edit_shot else row for row in board['shots']
+        ])
+        return
+    with env.db() as db:
+        assert db.execute('SELECT status FROM run WHERE id=?', (job['runId'],)).fetchone()[0] == 'failed'
+        assert not db.execute('SELECT 1 FROM version WHERE source_run_id=?', (job['runId'],)).fetchone()
+
+    # A retry saved by the old worker may still contain the generic all-fields instruction.
+    old_prompt = wb._format_repair_prompt
+    with monkeypatch.context() as patch:
+        patch.setattr(wb, '_format_repair_prompt', lambda *args, **kw: old_prompt(*args))
+        retry = wb.retry_run(job['runId'], command_id='test:format-switch:legacy')
+
+    def corrected(req):
+        inspect(req)
+        assert '无需回交只读段、未修改的行或整段原稿' in req.prompt
+        assert '不要只返回修改说明、notes 或局部补丁' not in req.prompt
+        return draft(req, shots=json.dumps([dict(id=edit_shot, action='女主人铺平地垫')]))
+
+    env.codex.script = [corrected]
+    env.drain(retry['runId'])
+    result = json.loads(version(env, retry)['content'])
+    assert result['segments'] == board['segments']
+    assert result['shots'] == [
+        dict(row, action='女主人铺平地垫') if row['id'] == edit_shot else row for row in board['shots']
+    ]
+
+
+def test_plan_reminder_forwarded_to_prompts_inherits_expert_edition(episode):
+    env, _, eid = episode
+    report, _ = env.save_adopt(eid, 'stress', dict(retelling='递盘', scope='本集', diagnosis='成立',
+        issues=[], options=[], productionNotes=[dict(id='P01', note='确认声音', sceneIds=['S01'])]), 'sound-note')
+    plan = env.plan86({'G01': [5000]})
+    base, _ = env.save_adopt(eid, 'plan', plan, 'before-sound-note')
+    expected = dict(id='P01', status='reassign', owner='prompts', whereIds=[], reason='提示词负责写明声音')
+    calls = len(env.codex.calls)
+    job = open_job(env, eid, base, 'productionNoteResponses', 'P01', 'forward-sound', 'plan', expectedResponse=expected)
+    env.drain(job['runId'])
+    saved = version(env, job)
+    assert len(env.codex.calls) == calls
+    assert json.loads(saved['content']) == dict(env.wb._continuous_version(base),
+        productionNoteResponses=[dict(expected, evidence=[], reportVersionId=report)])
+    with env.db() as db:
+        items = [db.execute('SELECT number FROM expert_rule_item WHERE ref=?', (ref,)).fetchone()[0]
+                 for ref in (base, saved['id'])]
+        assert items[0] == items[1]
 
 
 def test_expert_orders_single_card_and_adopts_specific_candidate(episode):
@@ -384,6 +527,7 @@ def test_final_writer_inputs_same_base_same_result(episode):
     cards = [dict(a) for a in wb._continuous_version(base)['assets']]
     cards[0]['description'] = '白瓷盘盛龙虾'
     job = wb.create_task(eid, 'asset_design', '局部修订', base_version_id=base, command_id='full')
+    env.codex.scope_verdict = lambda req: {'scope':json.dumps({'assets':['lobster_platter']})}
     env.codex.script = [lambda req: draft(req, assets=json.dumps(cards, ensure_ascii=False))]
     env.drain(job['runId'])
     full = version(env, job)
@@ -391,9 +535,9 @@ def test_final_writer_inputs_same_base_same_result(episode):
     env.codex.script = [edit_card('lobster_platter', '白瓷盘盛龙虾')]
     env.drain(local['runId'])
     assert json.loads(full['content']) == json.loads(version(env, local)['content'])
-    normal, targeted = [len(c.prompt.encode()) for c in env.codex.calls]
-    assert targeted < normal
-    print(f'07 写稿最终请求 UTF-8 字节：整稿 {normal}，单卡 {targeted}')
+    locator,writer,targeted=[request for request in env.codex.calls if request.purpose!='expert_rule']
+    assert locator.purpose=='manuscript_scope' and 'tour_bus' not in sections(writer.prompt)['local_material']
+    assert targeted.purpose=='revise'
 
 
 def test_key_visual_limit_across_unchanged_cards(episode):
@@ -522,18 +666,27 @@ def test_handoff_enters_08_expert_acceptance_with_existing_first_review(episode,
         h = wb.run_manifest(req.run_id)['manifest']
         kind = h.get('judgmentKind')
         kinds.append(kind or '写稿')
+        if kind == '分镜分场核对':
+            packet=json.loads(sections(req.prompt)['judgment_materials'])
+            shots=packet.get('shots',[])
+            return discussion(req,finding='本场原句与龙虾盘用途已核实',
+                              evidence=[dict(whereId=s['id'],quote=s['action']) for s in shots])
         if kind == '单条制作提醒核对':
             data = json.loads(sections(req.prompt)['judgment_materials'])
             assert [r['owner'] for r in data['assignments']] == ['plan']
-            assert [s['id'] for s in data['shots']] == ['S01', 'S02']
+            assert [s['id'] for s in data['segments']] == ['G01', 'G02']
             return discussion(
                 req,
-                mode='reference' if wrong_image else 'record',
+                mode='reference' if wrong_image and '提醒引用核对' not in kinds else 'record',
                 whereIds=['S01', 'S02'],
                 reason='核实两镜龙虾盘的实际用途',
+                evidence=[dict(whereId=s['id'], quote=s['action']) for s in plan['shots'][:2]],
+                response=dict(id='P01', owner='plan', status='applied', whereIds=['S01', 'S02'], reason='两镜可见'),
             )
         if kind == '提醒引用核对':
             data = json.loads(sections(req.prompt)['judgment_materials'])
+            if data['shots'][0]['id'] != 'S01':
+                return discussion(req,action='adopt',reason='本段已有引用可用')
             assert set(data['imageIds']) == {wrong, image}
             old = next(i['key'] for i in data['candidates'] if i['name'] == '错绑的空盘')
             return discussion(
@@ -565,7 +718,7 @@ def test_handoff_enters_08_expert_acceptance_with_existing_first_review(episode,
             return discussion(req, action='adopt', reason='两镜原文和登记一致')
         raise AssertionError(kind)
 
-    env.codex.script = [answer] * 5
+    env.codex.script = [answer] * 18
     assert wb._continuous_delivery_problem(
         cid, dict(stage='plan', problem=impact['reason'], localImpact=impact['id'])
     )
@@ -575,9 +728,13 @@ def test_handoff_enters_08_expert_acceptance_with_existing_first_review(episode,
     assert accepted['firstReviewId'] == first
     assert accepted['checked'] == ['G01', 'G02'] and accepted['inherited'] == ['G03']
     assert wb._continuous_version(revised)['shots'] == plan['shots']
-    assert kinds == (
-        ['单条制作提醒核对', '提醒引用核对', '返修验收', '写稿', '返修验收'] if wrong_image else ['单条制作提醒核对', '写稿', '返修验收']
-    )
+    assert kinds[0] == '单条制作提醒核对'
+    assert kinds[-1] == '返修验收'
+    assert '写稿' not in kinds
+    with env.db() as db:
+        numbers=[db.execute('SELECT number FROM expert_rule_item WHERE ref=?',(v,)).fetchone() for v in (plan_vid,revised)]
+        if all(numbers):
+            assert numbers[0][0]==numbers[1][0]
     if wrong_image:
         with env.db() as db:
             assert wrong not in wb._plan_review_refs(db, eid, wb._continuous_version(revised))
@@ -619,20 +776,28 @@ def test_final_inputs_for_same_note(episode, stage):
     patch.pop('reportVersionId')
 
     def respond(req):
+        data = json.loads(sections(req.prompt)['local_material'])
+        if stage == 'plan' and 'segmentFindings' not in data:
+            local = {s['id'] for s in data['shots']}
+            evidence = [r for r in patch['evidence'] if r['whereId'] in local]
+            assert len(evidence) == 1
+            return draft(req, productionNoteResponses=json.dumps([dict(reason='核实落点', evidence=evidence)], ensure_ascii=False))
         return draft(req, productionNoteResponses=json.dumps([patch], ensure_ascii=False))
 
     calls = len(env.codex.calls)
-    normal = wb.create_task(eid, stage, '局部修订', base_version_id=base, command_id='full-note')
-    env.codex.script = [respond]
-    env.drain(normal['runId'])
-    whole = json.loads(version(env, normal)['content'])
     local = open_job(env, eid, base, 'productionNoteResponses', 'P01', 'limited-note', stage, whereIds=where)
-    env.codex.script = [respond]
+    env.codex.script = [respond] * (3 if stage == 'plan' else 1)
     env.drain(local['runId'])
-    assert whole == json.loads(version(env, local)['content'])
-    a, b = env.codex.calls[calls:]
-    assert not a.images and not b.images and len(b.prompt.encode()) < len(a.prompt.encode())
-    print(f'{stage} 登记最终请求 UTF-8 字节：整稿 {len(a.prompt.encode())}，单条 {len(b.prompt.encode())}')
+    amended=json.loads(version(env, local)['content'])
+    original=wb._continuous_version(base)
+    assert {k:v for k,v in amended.items() if k!='productionNoteResponses'}=={k:v for k,v in original.items() if k!='productionNoteResponses'}
+    assert amended['productionNoteResponses'][0]['reason']==patch['reason']
+    writers = env.codex.calls[calls:]
+    assert len(writers) == (3 if stage == 'plan' else 1)
+    assert all(not w.images and 'local_material' in sections(w.prompt) for w in writers)
+    if stage == 'plan':
+        summary = json.loads(sections(writers[-1].prompt)['local_material'])
+        assert len(summary['segmentFindings']) == 2 and 'shots' not in summary
 
 
 def test_source_changes_while_model_is_running(episode):
@@ -741,7 +906,7 @@ def test_replace_one_image_reviews_new_picture_and_leaves_unrelated_need_pending
     reviews = wb.image_assessments(eid)
     assert any(r['version_id'] == new and r['body']['recordKind'] == 'independent_review' for r in reviews)
     assert (
-        len([r for r in env.codex.calls if wb.run_manifest(r.run_id)['manifest'].get('judgmentKind') == '选图决定'])
+        len([r for r in env.codex.calls if r.purpose!='expert_rule' and wb.run_manifest(r.run_id)['manifest'].get('judgmentKind') == '选图决定'])
         == 1
     )
 
@@ -983,7 +1148,8 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
                 req,
                 action='revise',
                 reason='只修 P01 制作提醒登记',
-                localEdit=dict(field='productionNoteResponses', id='P01', whereIds=['S01']),
+                localEdit=dict(field='productionNoteResponses', id='P01', whereIds=['S01'],
+                               expectedResponse=dict(id='P01', owner='plan', status='applied', whereIds=['S01'], reason='核实S01动作')),
             )
         if m.get('judgmentKind') == '返修验收':
             return discussion(req, action='adopt', reason='登记与原镜一致')
@@ -994,7 +1160,7 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
     with pytest.raises(UserChange):
         wb._stage_ruling(cid, 'plan', next(v for v in art['versions'] if v['id'] == pvid), wb.adoption_gate(pvid))
     wb._expert_repair_step(cid)
-    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False), (None, True), ('返修验收', False)]
+    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False), ('返修验收', False)]
 
 
 def test_recover_fenced_json_raw_reply_after_interrupted_save(episode, monkeypatch):

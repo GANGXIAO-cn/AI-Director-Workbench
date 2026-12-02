@@ -36,12 +36,16 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             instruction,context,check,stage=stage,legacy=context)
         return answer
 
-    def _continuous_cast(self,cid):
+    def _continuous_cast(self,cid,segments=None):
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan')
         plan=next(v['content'] for v in art['versions'] if v['id']==art['adopted_version_id'])
         matrix=self.cast_matrix(eid)
+        missing_items=[]
+        missing_segments=[]
         for segment in matrix['rows']:
-            sid=segment['segment'];shots=[s for s in plan['shots'] if s['segment']==sid]
+            sid=segment['segment']
+            if segments is not None and sid not in segments:continue
+            shots=[s for s in plan['shots'] if s['segment']==sid]
             visible={role for shot in shots for role in shot.get('visibleRoles',[])}
             for role in matrix['roles']:
                 cell=segment['cells'].get(role,{})
@@ -49,9 +53,20 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                 vid=cell.get('assetVersionId');note='按采用方案的 visibleRoles 确认出镜'
                 present=role in visible
                 vid=vid or matrix['roster'][role].get('assetVersionId')
-                if present and not vid:self._continuous_problem(cid,sid+' · '+role+' 在镜头中出场，但尚无采用的身份图')
+                if present and not vid:
+                    missing_items.append(f'{sid} · {role}')
+                    if sid not in missing_segments:
+                        missing_segments.append(sid)
+                    continue
                 self.set_cast(eid,sid,role,'ok' if present else 'absent',vid if present else None,note=note,command_id=f'{cid}:cast:{art["adopted_version_id"]}:{sid}:{role}:{vid}:{present}')
                 self._continuous_log(cid,'plan','fill_observation',sid+':'+role,note,dict(status='ok' if present else 'absent',assetVersionId=vid if present else None))
+        if missing_items:
+            summary = (
+                missing_items[0] + ' 在镜头中出场，但尚无采用的身份图'
+                if len(missing_items) == 1
+                else '以下段与角色在镜头中出场，但尚无采用的身份图（请一轮合并处理）：' + '；'.join(missing_items)
+            )
+            self._continuous_problem(cid, summary, stage='plan', segments=missing_segments)
 
     def _continuous_shot_observations(self,cid,vid,segments=None):
         # Compatibility entry point for existing repair callers. Observations
@@ -199,35 +214,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         return self._set_prompt_candidate(cid,self._continuous_shot_observations(cid,result,affected))
 
     def _continuous_structure(self,cid,vid,segment,issues):
-        eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan');base=art['adopted_version_id'];plan=self._continuous_version(base)
-        shots=[s for s in plan['shots'] if s['segment']==segment]
-        def validate_structure(a):
-            if not isinstance(a,dict):return ['回复须为对象']
-            errors=[]
-            if a.get('action') not in ('simplify','split'):errors.append('action 只能是 simplify 或 split')
-            if not isinstance(a.get('reason'),str) or not a['reason'].strip():errors.append('reason 须写明具体改法')
-            if a.get('action')=='split' and a.get('firstShotOfSecond') not in {s['id'] for s in shots[1:]}:errors.append('firstShotOfSecond 须为本段第二镜及之后的镜号')
-            return errors
-        answer=self._continuous_json(cid,'plan','解决该段结构问题，决定简化动作或拆段。reply JSON {"action":"simplify|split","firstShotOfSecond":"拆段时第二段首镜编号，否则 null","reason":"具体改法"}。\n'+dumps(dict(segment=segment,shots=shots,issues=issues)),validate_structure,base)
-        affected={segment}
-        if answer['action']=='split':
-            split=self.split_segment(base,segment,answer['firstShotOfSecond'],f'{cid}:split:{new_id()}')
-            plan_vid=self._continuous_internal_version(cid,split['versionId']);affected.update(split['mapping'][segment])
-        else:
-            self._continuous_create(cid,'plan','只简化 '+segment+' 段动作与结构，其他段及镜头保持不变。'+answer['reason']+'\n问题原文：'+dumps(issues),base=base,plan_segments=[segment])
-            candidate=self._continuous_art(eid,'plan')['versions'][-1];changed=candidate['content']
-            old_units=timeline.ordered_segment_units(plan)
-            new_units=timeline.ordered_segment_units(changed)
-            if any(new_units.get(k)!=old_units.get(k) for k in (old_units.keys()|new_units.keys())-{segment}):
-                self._continuous_problem(cid,'结构修订改变了未受影响段，需保留原段后重试')
-            plan_vid=candidate['id']
-        self._continuous_adopt(cid,'plan',plan_vid)
-        self._continuous_cast(cid)
-        self._continuous_required_bindings(cid)
-        self._continuous_empty_scene_bindings(cid)
-        self._continuous_products(cid)
-        self._grid_artwork(cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
-        return self._continuous_prompt_revision(cid,vid,affected,'按新采用镜头方案和段号映射重写受影响段，更新受影响段的引用和用途说明，继承已采用绑定，不新增逐镜图片审核。'+dumps(answer))
+        return self._continuous_prompt_revision(
+            cid, vid, {segment}, '按已采用分镜在本段提示词内理顺动作、时长与衔接，只改本段：' + dumps(issues))
 
     def _prompt_problem_segments(self,cid,vid,reason):
         import re
@@ -266,62 +254,52 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         return vid
 
     def _continuous_finish_stages(self,cid):
-        from .stressrepairs import pending_changes
         eid=self._continuous_record(cid)['episode_id']
-        for stage in ('plan',):
-            art=self._continuous_art(eid,stage)
-            with connect(self.db_path) as db:
-                impacted=any(i['stage']==stage for i in pending_changes(db,eid))
-                skipped=db.execute('SELECT reason FROM optional_stage_choice WHERE episode_id=? AND stage=?',(eid,stage)).fetchone()
-            if skipped and skipped[0]:continue
-            if stage=='plan' and art and art['adopted_version_id']:
-                with connect(self.db_path) as db:
-                    segment_changes=[dict(r) for r in db.execute("SELECT target_ref,reason FROM impact WHERE episode_id=? AND kind='script_change' AND target_ref LIKE 'plan:%' AND state='pending'",(eid,))]
-                if segment_changes:
-                    changed_ids=[c['target_ref'].split(':',1)[1] for c in segment_changes if ':' in c.get('target_ref','')]
-                    plan_order=[s['id'] for s in self._continuous_version(art['adopted_version_id']).get('segments',[])]
-                    scoped_segs=set(changed_ids)
-                    for sid in changed_ids:
-                        if sid in plan_order:
-                            idx=plan_order.index(sid)
-                            if idx>0:scoped_segs.add(plan_order[idx-1])
-                            if idx+1<len(plan_order):scoped_segs.add(plan_order[idx+1])
-                    self._continuous_create(cid,'plan','按当前剧本拍摄段仅同步这些段号及直接相邻接点，其他段保留原镜号、顺序和内容；不重写上游：'+dumps(segment_changes),art['adopted_version_id'],plan_segments=sorted(scoped_segs) if scoped_segs else None)
-                    impacted=True
-            if not art or not art['adopted_version_id'] or impacted:self._continuous_stage(cid,stage)
-        self._continuous_cast(cid)
-        prompt_art=self._continuous_art(eid,'prompts')
-        if prompt_art and prompt_art['adopted_version_id']:
-            from . import promptbindings
-            promptbindings.repair_known_targets(self,cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
-        self._continuous_required_bindings(cid)
-        self._continuous_empty_scene_bindings(cid)
-        self._continuous_products(cid)
-        cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
-        receipt=cursor.get('finishingReceipt')
-        if receipt and art and receipt==dict(worksheetRefs=1,plan=self._continuous_art(eid,'plan')['adopted_version_id'],prompts=art['adopted_version_id']):
-            if (not self.adoption_gate(art['adopted_version_id'])['formatErrors']
-                    and not self._continuous_reference_gaps(eid,self._continuous_version(art['adopted_version_id']),cid=cid)
-                    and not self.adoption_gate(receipt['plan']).get('bindingPending')):return True
-        # Last whole-content review belongs to 08, after actual reference bindings.
+        from .continuous import production_position, PROGRESS
+        cursor=self._continuous_record(cid)['cursor']
         plan_art=self._continuous_art(eid,'plan')
-        plan_id=plan_art['adopted_version_id']
-        gate=self.adoption_gate(plan_id)
-        if gate.get('bindingPending'):
-            self._continuous_adopt(cid,'plan',plan_id)
+        accepted=plan_art and plan_art['adopted_version_id'] and self.adoption_gate(plan_art['adopted_version_id']).get('revisionAcceptance')
+        if production_position(cursor)<PROGRESS.index('prompts') and not accepted:
+            for stage in ('plan',):
+                art=self._continuous_art(eid,stage)
+                with connect(self.db_path) as db:
+                    skipped=db.execute('SELECT reason FROM optional_stage_choice WHERE episode_id=? AND stage=?',(eid,stage)).fetchone()
+                if skipped and skipped[0]:continue
+                if not art or not art['adopted_version_id']:
+                    self._continuous_stage(cid,stage)
+            self._continuous_cast(cid)
+            prompt_art=self._continuous_art(eid,'prompts')
+            if prompt_art and prompt_art['adopted_version_id']:
+                from . import promptbindings
+                promptbindings.repair_known_targets(self,cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
+            self._continuous_required_bindings(cid)
+            self._continuous_empty_scene_bindings(cid)
+            self._continuous_products(cid)
+            cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
+            receipt=cursor.get('finishingReceipt')
+            if receipt and art and receipt==dict(worksheetRefs=1,plan=self._continuous_art(eid,'plan')['adopted_version_id'],prompts=art['adopted_version_id']):
+                if (not self.adoption_gate(art['adopted_version_id'])['formatErrors']
+                        and not self._continuous_reference_gaps(eid,self._continuous_version(art['adopted_version_id']),cid=cid)
+                        and not self.adoption_gate(receipt['plan']).get('bindingPending')):return True
+            # Last whole-content review belongs to 08, after actual reference bindings.
+            plan_art=self._continuous_art(eid,'plan')
+            plan_id=plan_art['adopted_version_id']
             gate=self.adoption_gate(plan_id)
-        if gate['review'] is None and not gate.get('revisionAcceptance'):
-            self._continuous_cursor(cid,stage='plan',phase='plan_review',judgmentKind=None)
-            self._continuous_submit_review(cid,plan_id,f'{cid}:plan-review:{plan_id}')
-            gate=self.adoption_gate(plan_id)
-        if gate['blocking'] or gate['unresolved']:
-            version=next(v for v in plan_art['versions'] if v['id']==plan_id)
-            self._stage_ruling(cid,'plan',version,gate)
-        grids=self._grid_artwork(cid,eid,plan_id)
-        self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'],grids)
-        placements=self.product_placements(eid,check_prompt_refs=False)
-        if placements['verified']<placements['minimum']:
-            self._continuous_problem(cid,'镜头交接的商品落点未完成：对应镜头缺少商品参考绑定。')
+            if gate.get('bindingPending'):
+                self._continuous_adopt(cid,'plan',plan_id)
+                gate=self.adoption_gate(plan_id)
+            if gate['review'] is None and not gate.get('revisionAcceptance'):
+                self._continuous_cursor(cid,stage='plan',phase='plan_review',judgmentKind=None)
+                self._continuous_submit_review(cid,plan_id,f'{cid}:plan-review:{plan_id}')
+                gate=self.adoption_gate(plan_id)
+            if gate['blocking'] or gate['unresolved']:
+                version=next(v for v in plan_art['versions'] if v['id']==plan_id)
+                self._stage_ruling(cid,'plan',version,gate)
+            grids=self._grid_artwork(cid,eid,plan_id)
+            self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'],grids)
+            placements=self.product_placements(eid,check_prompt_refs=False)
+            if placements['verified']<placements['minimum']:
+                self._continuous_problem(cid,'镜头交接的商品落点未完成：对应镜头缺少商品参考绑定。')
         cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
         # Only a newer candidate can supersede an adopted draft, even if an old cursor lost its receipt.
         adopted_prompts=art['adopted_version_id'] if art else None

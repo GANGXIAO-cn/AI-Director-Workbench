@@ -11,11 +11,46 @@ VALIDATOR = Draft202012Validator(SCHEMA)
 BRANCH = {"draft": "draft", "review": "review", "proposal": "proposal", "image_assessment": "imageAssessment", "clarification": "clarification", "cut_explanation": "cutExplanation"}
 
 
+def _format_error(err, result) -> str:
+    parts = []
+    path = list(err.absolute_path)
+    for idx, elem in enumerate(path):
+        if isinstance(elem, int):
+            label = f"[{elem}]"
+            if (
+                idx > 0
+                and path[idx - 1] == "changes"
+                and isinstance(result, dict)
+                and isinstance(result.get("changes"), list)
+                and 0 <= elem < len(result["changes"])
+                and isinstance(result["changes"][elem], dict)
+                and isinstance(result["changes"][elem].get("field"), str)
+            ):
+                label = f"[{elem}]({result['changes'][elem]['field']})"
+            parts.append(label)
+        else:
+            parts.append(f".{elem}" if parts else str(elem))
+    location = "".join(parts)
+    msg = err.message
+    if len(msg) > 240:
+        msg = msg[:237] + "..."
+    return f"{location}: {msg}" if location else msg
+
+
 def validate(result) -> list[str]:
-    return [e.message for e in VALIDATOR.iter_errors(result)][:5]
+    if not isinstance(result, dict):
+        return ["结果须为 JSON 对象"]
+    kind = result.get("kind")
+    if kind in BRANCH:
+        validator = Draft202012Validator(branch_schema(kind, strict_review=False))
+        errors = sorted(validator.iter_errors(result), key=lambda e: list(e.absolute_path))
+        return [_format_error(e, result) for e in errors[:5]]
+    if not isinstance(kind, str) or not kind.strip():
+        return ["结果缺少有效的 kind 字段"]
+    return [f"不支持的结果类型 kind={kind!r}"]
 
 
-def branch_schema(kind: str) -> dict:
+def branch_schema(kind: str, *, strict_review: bool = True) -> dict:
     """Single branch with $refs inlined, for CLIs that accept a JSON Schema subset."""
     defs = SCHEMA["$defs"]
 
@@ -29,7 +64,7 @@ def branch_schema(kind: str) -> dict:
         return node
 
     schema = inline(copy.deepcopy(defs[BRANCH[kind]]))
-    if kind == "review":
+    if kind == "review" and strict_review:
         # Strict structured output requires every declared key on newly generated
         # results. The ingestion contract still accepts old issues without this key.
         schema["properties"]["issues"]["items"]["required"].append("decisionId")

@@ -57,7 +57,10 @@ def test_published_music_and_handoff_use_frozen_sources(tmp_path):
     earlier_plan["decisionNotes"]=[dict(decision="D02",status="applied",where="S01",quote=earlier_plan["shots"][0]["action"])]
     env.save_adopt(eid,"plan",earlier_plan,"changed-clock")
     assert wb.compose_publish(eid,original)==settings
-    assert any(p["stage"]=="publish" and "时窗" in p["problem"] for p in wb.delivery_problems(eid)[0])
+    problems,current=wb.delivery_problems(eid)
+    assert not any(p["stage"]=="publish" and "时窗" in p["problem"] for p in problems)
+    assert current['cueBasis']['segments'][0]['at']=='00:00.000–00:09.000'
+    assert wb.compose_publish(eid,original)==settings
 
 
 def test_music_coverage_and_older_unscoped_cues():

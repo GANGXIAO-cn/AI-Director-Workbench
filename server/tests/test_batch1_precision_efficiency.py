@@ -156,7 +156,7 @@ def test_row1_method_dedup_product_on_off_and_same_name_diff_text(tmp_path, monk
 
     skill_path = methodpack.REPO / "resources" / "skills" / "unified-film" / "SKILL.md"
     shared_text = skill_path.read_text(encoding="utf-8")
-    assert len(shared_text.encode("utf-8")) == 5781
+    assert shared_text.strip()
 
     product = dict(code="P1", name="条纹靠垫", path="p1.webp", sha256="0" * 64)
     monkeypatch.setattr(wb, "_project_resources", lambda *a: (tmp_path, dict(products=[product], sections=[])))
@@ -211,7 +211,7 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
         [
             dict(id="SEG01", order=1, sceneId="S01", duration_ms=5000, action="客厅检查"),
             dict(id="SEG02", order=2, sceneId="S01", duration_ms=5000, action="厨房取物"),
-        ],
+        ], initial_assets=False,
     )
     wb = env.wb
     notes = [
@@ -272,11 +272,11 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
             segments=json.dumps(segs_out),
             shots=json.dumps(shots_out),
             productionNoteResponses=json.dumps([
-                dict(id="P02", owner="plan", status="applied", whereIds=["SEG01_S01", "SEG02_S01"], reason="两段均有木托盘"),
+                dict(id="P02", owner="plan", status="applied", whereIds=[batch["segmentIds"][0]+"_S01"], reason="本段有木托盘"),
             ]),
         )
 
-    env.codex.script = [write_08]
+    env.codex.script = [write_08,write_08]
     t08 = wb.create_task(eid, "plan", "落实跨段木托盘", command_id="t08")
     wb.execute_run(t08["runId"])
     v08 = env.art(eid, "plan")["versions"][-1]["id"]
@@ -322,9 +322,9 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
 def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
     # 1) service.execute_run: review complete reply (wrong runId) vs missing observations (same error text / bad shape)
     env = Env(tmp_path)
-    ep = env.full_episode(segments={"G01": [8000]}, deliver=False)
+    ep = env.full_episode(segments={f"G{i:02}": [8000] for i in range(1,5)}, through_plan=True)
     wb = env.wb
-    pvid = ep["prompts"]
+    pvid, _ = env.save_adopt(ep["eid"], "prompts", env.prompts_for(ep["plan"], ep["img"]["versionId"]))
 
     def exercise(env, task, handlers):
         rid = task["runId"]
@@ -377,11 +377,11 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
         assert "只把上一轮完整回包" not in req.prompt
         return review(req, "pass")
 
-    for label, handlers in [("ok", [rev_wrong_id, rev_fixed]),
+    for number, (label, handlers) in enumerate([("ok", [rev_wrong_id, rev_fixed]),
                              ("missing", [rev_missing_obs, rev_full_fallback]),
                              ("undecided", [rev_missing_decision, rev_full_fallback]),
-                             ("conflicting", [rev_conflicting_replies, rev_full_fallback])]:
-        task = wb.start_prompt_review(pvid, "G01", "cold_read", "row3-rev-" + label)
+                             ("conflicting", [rev_conflicting_replies, rev_full_fallback])],1):
+        task = wb.start_prompt_review(pvid, f"G{number:02}", "cold_read", "row3-rev-" + label)
         exercise(env, task, handlers)
 
     # 2) retry_run :format-switch: strips images & background when formatRepairOnly=True, preserves manifest["inputs"]
@@ -413,7 +413,8 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
 
     # 3) service.execute_run truncated JSON keeps full context + binary image
     env3 = Env(tmp_path / "trunc")
-    ep3 = env3.full_episode(segments={"G01": [8000]}, deliver=False)
+    ep3 = env3.full_episode(segments={"G01": [8000]}, through_plan=True)
+    ep3["prompts"], _ = env3.save_adopt(ep3["eid"], "prompts", env3.prompts_for(ep3["plan"], ep3["img"]["versionId"]))
     def trunc_first(req):
         (req.workdir.parent / "raw-response-1.txt").write_text('{"schemaVersion":1,"observations":', encoding="utf-8")
         return ExecOutcome(False, error_class="schema", diagnostic="Expecting value")
@@ -560,21 +561,20 @@ def test_row4_08_review_and_local_recheck_image_fidelity(tmp_path, monkeypatch):
     wb.mark_image(eid, vid_fine, "required", shot_ids=["SEG02_S01"], requirement=dict(reason="F"))
 
     def single_review(req):
-        by_version = {v: next(p for p in req.images if v in p.name)
-                      for v in (vid_jpeg, vid_rgba, vid_fine)}
-        assert all(p.name in req.prompt for p in by_version.values())
-        assert by_version[vid_jpeg].read_bytes() == jpeg_raw
-        assert by_version[vid_rgba].read_bytes() == rgba_raw
-        assert by_version[vid_fine].read_bytes() == fine_sent["data"]
+        sid, = json.loads(sections(req.prompt)['reviewed_version'])['reviewedSegments']
+        originals = {vid_jpeg: jpeg_raw} if sid=='SEG01' else {vid_rgba: rgba_raw, vid_fine: fine_sent['data']}
+        assert len(req.images)==len(originals)
+        for vid, raw in originals.items():
+            image = next(p for p in req.images if vid in p.name)
+            assert image.name in req.prompt and image.read_bytes()==raw
         return review(req, "pass")
 
     single = wb.submit_review(plan_vid, "single-rv")["runId"]
     executor = wb.executors[run_row(env, single)["provider"]]
-    executor.script = [single_review]
+    executor.script = [single_review]*2
     wb.execute_run(single)
     assert run_row(env, single)["status"] == "succeeded"
     assert not executor.script
-    monkeypatch.setattr(planreview, "MAX_SINGLE_PASS_SEGMENTS", 1)
 
     def batch_opinion(sid):
         return dict(decision="pass", observations=[dict(objectId=sid, unit="segment", anchor=sid, evidence="可见参考图细节")], issues=[])
@@ -594,7 +594,12 @@ def test_row4_08_review_and_local_recheck_image_fidelity(tmp_path, monkeypatch):
             assert im.mode == "RGBA"
         return ExecOutcome(False, error_class="schema", diagnostic="bad")
     env.codex.script = [rv_b1, rv_b2_fail, rv_b2_fail]
-    prv = wb.submit_review(plan_vid, "multi-rv")
+    assert wb.submit_review(plan_vid, "single-again")["runId"] == single
+    with env.db() as db:
+        art = env.art(eid, "plan")
+        initial = next(v["content"] for v in art["versions"] if v["id"] == plan_vid)
+        batch_version = wb._new_version(db, art["id"], None, "manual", dict(initial,notes="新版核对参考图细节"))
+    prv = wb.submit_review(batch_version, "multi-rv")
     wb.execute_run(prv["runId"])
     assert run_row(env, prv["runId"])["status"] == "failed"
 

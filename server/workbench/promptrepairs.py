@@ -94,24 +94,36 @@ class PromptRepairs:
             state=pn.coverage_status('prompts',content,basis,coverage=False)
             proof=note_proof(content,basis)
             if not state['problems']:return vid
-            # Upstream assignments/design use the existing owning-stage flow.
-            targets={state['owners'][key] for key in state['missing']}
-            if any(t!='prompts' for t in targets):return vid
             if attempt:self._continuous_problem(cid,'；'.join(p['message'] for p in state['problems']))
             keys={p['id'] for p in state['problems'] if p['id']}
-            keys.update(key for key,owner in state['owners'].items() if owner=='prompts')
+            keys.update(state['missing'])
             if not keys and not state['problems']:return vid
             if not keys:self._continuous_problem(cid,'制作提醒记录结构无效，须修正 productionNoteResponses')
             notes=[n for n in basis['notes'] if n['id'] in keys]
             segments=content['segments'];valid=set(segments)
+            plan=basis['stages'].get('plan') or {}
+            rows=[r for source in [content,*basis['stages'].values()] for r in source.get('productionNoteResponses',[])
+                  if isinstance(r,dict) and r.get('id') in keys]
+            locations={k for r in rows for k in (r.get('whereIds') or [])}
+            scenes={scene for n in notes for scene in (n.get('sceneIds') or [])}
+            selected=(valid & locations) | {s['segment'] for s in plan.get('shots',[])
+                       if s['id'] in locations or (s.get('origin') or {}).get('scene') in scenes}
+            if not selected and len(valid)==1:selected=valid
+            if not selected:
+                catalog={s['id']:s.get('purpose','') for s in plan.get('segments',[]) if s['id'] in valid}
+                located,_=self._continuous_bounded_json(cid,'提醒定位提示词段',vid,'仅定位这些提醒实际涉及的段号，返回 {"segments":["段号"]}。',
+                    dict(notes=notes,segments=catalog or sorted(valid)),lambda r:[] if isinstance(r,dict) and isinstance(r.get('segments'),list)
+                    and r['segments'] and all(isinstance(i,str) and i in valid for i in r['segments']) else ['请点名当前提示词段号'],stage='prompts')
+                selected=set(located['segments'])
+            valid=selected & valid
             material=dict(candidateVersion=vid,reportVersionId=basis['reportVersionId'],notes=notes,
-                          responses=content.get('productionNoteResponses',[]),segments={sid:e.get('txt','') for sid,e in segments.items()},validIds=sorted(valid))
+                          responses=[r for r in responses if r.get('id') in keys],segments={sid:segments[sid].get('txt','') for sid in sorted(valid)},validIds=sorted(valid))
             instruction=('核对制作提醒在当前提示词文字层是否落实，不把未来视频验收当作本阶段未完成。'
-                'reply 业务对象 {"resolutions":[{"id":"提醒编号","mode":"record_only|revise_segments|upstream_issue",'
+                'reply 业务对象 {"resolutions":[{"id":"提醒编号","mode":"record_only|revise_segments",'
                 '"whereIds":["段号"],"evidence":[{"segmentId":"段号","quote":"当前正文准确原句"}],'
                 '"reason":"落实或缺失依据","missingSegments":[],"revisionInstruction":"", "owner":"prompts"}]}。'
                 '每条提醒一个结果。record_only 必须根据正文证据确认内容成立，不仅确认编号存在；每个 whereIds 段提供准确引文。'
-                '正文缺失用 revise_segments，写具体缺失及修改段；上游矛盾用 upstream_issue 指明负责阶段，不擅自编造完成。')
+                '对照上游采用标准，当前提示词需要修改时用 revise_segments 指明本段具体改法。')
             def validate(answer):
                 values=answer.get('resolutions') if isinstance(answer,dict) else None
                 if not isinstance(values,list) or any(not isinstance(v,dict) for v in values):return ['resolutions 须为对象数组']
@@ -119,7 +131,7 @@ class PromptRepairs:
                 errors=[]
                 for v in values:
                     key=v['id'];mode=v.get('mode')
-                    if mode not in ('record_only','revise_segments','upstream_issue'):errors.append(key+' mode 无效');continue
+                    if mode not in ('record_only','revise_segments'):errors.append(key+' mode 无效');continue
                     if not isinstance(v.get('reason'),str) or not v['reason'].strip():errors.append(key+' 缺少具体依据')
                     if mode=='record_only':
                         try:ids=pn.normalize_where_ids(v)
@@ -137,18 +149,13 @@ class PromptRepairs:
                         ids=v.get('missingSegments')
                         if not isinstance(ids,list) or not ids or any(not isinstance(s,str) or s not in valid for s in ids):errors.append(key+' missingSegments 无效')
                         if not isinstance(v.get('revisionInstruction'),str) or not v['revisionInstruction'].strip():errors.append(key+' 缺修订指令')
-                    elif v.get('owner') not in ('asset_design','plan'):errors.append(key+' 上游负责阶段无效')
                 return errors
             answer,_=self._continuous_bounded_json(cid,'制作提醒核对',vid,instruction,material,validate,stage='prompts')
-            patches=[];affected=set();instructions=[];upstream=[]
+            patches=[];affected=set();instructions=[]
             for v in answer['resolutions']:
                 if v['mode']=='record_only':patches.append(dict(id=v['id'],reportVersionId=basis['reportVersionId'],owner='prompts',status='applied',whereIds=pn.normalize_where_ids(v),reason=v['reason'],evidence=v['evidence']))
                 elif v['mode']=='revise_segments':affected.update(v['missingSegments']);instructions.append(v['id']+'：'+v['revisionInstruction'])
-                else:upstream.append(v)
             if patches:vid=self._patch_prompt_notes(cid,vid,patches,basis)
-            if upstream:
-                self._continuous_cursor(cid,upstreamNoteRepair=upstream)
-                return vid
             if affected:
                 if not allow_revision:self._continuous_problem(cid,'制作提醒正文返修后仍未落实：'+'；'.join(instructions))
                 vid=self._continuous_prompt_revision(cid,vid,affected,'；'.join(instructions))

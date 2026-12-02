@@ -3,7 +3,7 @@ import json
 
 from . import workflow
 from .db import dumps
-from .errors import Conflict, row
+from .errors import Conflict, ReportLimitReached, row
 from .topicruntime import read_runtime
 
 
@@ -36,7 +36,7 @@ def register_dispatch(db, cid, eid, rid):
     if record['state'] != 'running' or record['pause_requested'] or cursor.get('pendingUserChange'):
         raise Conflict('连续制作状态已变化，请从当前进度接续')
     if cursor.get('stressReports', 0) >= REPORT_LIMIT:
-        raise Conflict('整份故事审查已到本轮上限，请接续专家裁决')
+        raise ReportLimitReached('整份故事审查已到本轮上限，请接续专家裁决')
     cursor['stressRouting'] = 1
     cursor['stressReports'] = cursor.get('stressReports', 0) + 1
     cursor['nextRepair'] = None
@@ -84,9 +84,9 @@ def recover_legacy(wb, db, record, cursor):
 INSTRUCTION = (
     '06 报告采用决定：你只决定这份诊断报告是否准确可用。报告准确、所列正文有错，应 adopt 报告，'
     '开工未定的规格只影响相应判断，已采用的文字预算及作品形态可作为审查依据。规格缺项本身不派返修。'
-    '保留问题交给后续专家按问题编号选择方案、放行或派回01至05，采用诊断不代表正文过关。'
+    '保留问题交给后续专家按问题编号选择方案、放行或在本次剧本审查中局部修改，采用诊断不代表正文过关。'
     '已能逐项裁决全部必改问题时，可随 adopt 提交 issueDecisions 数组，每项 issueId、waive、reason、'
-    'optionIndex 或 newProposal，需要同步别阶段时列 alsoStages（01至05）。改法和具体场次写明。'
+    'optionIndex 或 newProposal，写清本剧本指定场次和具体改法。'
     '只有报告自己的复述、引文、诊断或登记确实写错，才选 revise_report，'
     '在 reportFields 给出报告自身需要改的字段名，reason 写明报告原文哪里错和应怎样改；'
     '禁止以重写报告代替修改已采用的正文。'
@@ -107,7 +107,7 @@ def ruling_errors(answer, report):
 
 
 def correct_report_fields(wb, cid, report, order, fields):
-    """At the full-report limit, obtain only the corrections the expert ordered."""
+    """Apply corrections to the existing report and retain the original cold reading."""
     from .db import connect, transaction
     from .stressrepairs import upstream_basis
 
@@ -118,23 +118,59 @@ def correct_report_fields(wb, cid, report, order, fields):
         script = wb._adopted_content(db, eid, 'script') or {}
     changes = {}
     if 'retelling' in fields:
-        # Preserve the blind read: no diagnosis, settings, old retelling or instruction on plot.
-        answer, _ = wb._continuous_bounded_json(cid, '06复述勘误', report['id'],
-            '只读剧本正文，按观众看到的次序复述。reply 提交 {"retelling":"复述"}。',
-            dict(scenes=[{k:s[k] for k in ('id','heading','action','dialogue','sound') if k in s}
-                         for s in script.get('scenes', [])]),
-            lambda a: [] if isinstance(a,dict) and isinstance(a.get('retelling'),str) and a['retelling'].strip() else ['缺少冷读复述'],
-            stage='stress')
-        changes['retelling'] = answer['retelling']
+        original=report['content'].get('retelling','')
+        scenes=script.get('scenes',[])
+        named=[r for r in scenes if r['id'] in order['reason']]
+        if not named and len(scenes)>1:
+            ids={r['id']:r.get('heading','') for r in scenes}
+            answer,_=wb._continuous_bounded_json(cid,'06勘误定位',report['id'],
+                '只指出复述错误涉及的实际场号。reply 返回 {"sceneIds":["场号"]}。',
+                dict(reason=order['reason'],scenes=ids),lambda a:[] if isinstance(a,dict) and isinstance(a.get('sceneIds'),list)
+                and a['sceneIds'] and all(isinstance(i,str) and i in ids for i in a['sceneIds']) else ['请点名具体场次'],stage='stress')
+            named=[r for r in scenes if r['id'] in answer['sceneIds']]
+        def valid(a):
+            return [] if isinstance(a,dict) and isinstance(a.get('before'),str) and a['before'] and original.count(a['before'])==1 and isinstance(a.get('after'),str) and a['after'].strip() else ['点名复述中唯一的原句及订正句']
+        patch,_=wb._continuous_bounded_json(cid,'06复述勘误',report['id'],
+            '对照点名场次订正复述的一处错误。reply 返回 {"before":"准确原句","after":"订正句"}。',
+            dict(original=original,reason=order['reason'],scenes=named or scenes[:1]),valid,stage='stress')
+        changes['retelling']=original.replace(patch['before'],patch['after'],1)
     other = sorted(set(fields) - {'retelling'})
     if other:
         with connect(wb.db_path) as db:
-            source = {s:wb._adopted_content(db,eid,s) for s in basis}
             settings = wb._kickoff(db,eid)['settings_snapshot']
+        import re
+        keys={'issues':'id','options':'issueId','productionNotes':'id'}
+        scope={}
+        for field in other:
+            if field not in keys or not report['content'].get(field):continue
+            key=keys[field]
+            rows=report['content'][field]
+            ids=list(dict.fromkeys(r[key] for r in rows))
+            selected=[i for i in ids if re.search(r'(?<![\w-])'+re.escape(i)+r'(?![A-Za-z0-9_-])',order['reason'],re.ASCII)]
+            if not selected and len(ids)==1:selected=ids
+            if not selected:
+                selected,_=wb._continuous_bounded_json(cid,'06条目定位',report['id']+':'+field,
+                    '只返回本次报告勘误涉及的条目编号数组。',
+                    dict(field=field,reason=order['reason'],items=[{k:v for k,v in r.items() if k in (key,'problem','note','proposal')} for r in rows]),
+                    lambda a:[] if isinstance(a,list) and a and all(isinstance(v,str) and v in ids for v in a) else ['请点名实际条目'],stage='stress')
+            scope[field]=set(selected)
+        def scoped_changes(answer):
+            result=dict(answer)
+            for field,ids in scope.items():
+                key=keys[field]
+                patches=answer[field]
+                old=report['content'][field]
+                if (not isinstance(patches,list) or any(not isinstance(r,dict) for r in patches)
+                        or [r.get(key) for r in patches]!=[r[key] for r in old if r[key] in ids]):
+                    raise ValueError('按原顺序仅提交点名记录：'+field)
+                it=iter(patches)
+                result[field]=[dict(r,**next(it)) if r[key] in ids else r for r in old]
+            return result
         def validate(answer):
             if not isinstance(answer,dict) or set(answer)!=set(other):
                 return ['只返回专家点名的字段：'+dumps(other)]
-            merged = {**report['content'], **changes, **answer}
+            try:merged = {**report['content'], **changes, **scoped_changes(answer)}
+            except ValueError as exc:return [str(exc)]
             issues = merged.get('issues')
             if not isinstance(issues,list) or any(not isinstance(i,dict) or i.get('severity') not in ('normal','blocking') for i in issues):
                 return ['每条问题须有明确分级']
@@ -144,9 +180,9 @@ def correct_report_fields(wb, cid, report, order, fields):
             return errors + workflow.check('stress', merged, new_receipt=True)
         answer, _ = wb._continuous_bounded_json(cid, '06诊断勘误', report['id'],
             '按专家指出的报告错误局部订正。reply 只返回 fields 中的字段及其完整值，保留其他已确认问题和编号。',
-            dict(fields=other,report={**report['content'],**changes},reason=order['reason'],source=source,settings=settings),
+            dict(fields=other,report={k:([r for r in report['content'][k] if r[keys[k]] in scope[k]] if k in scope else report['content'].get(k)) for k in other},reason=order['reason'],settings=settings),
             validate, stage='stress')
-        changes.update(answer)
+        changes.update(scoped_changes(answer))
     state = wb._continuous_checkpoint(cid)
     kind = '06诊断勘误' if other else '06复述勘误'
     rid = state['cursor']['judgmentReceipts'][kind+':'+report['id']]['runId']

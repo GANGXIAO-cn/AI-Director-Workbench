@@ -41,9 +41,16 @@ def remix(work, request):
             return remix(work, {k:v for k,v in request.items() if k != "recipe"} | {"sourceAudio": str(source)})
     original, source, bgm = (request[k] for k in ("movie", "sourceAudio", "bgm"))
     total = request["bodySeconds"]
-    windows = music_windows(total, probe(bgm)["duration"])
+    windows = request['music'] if 'music' in request else music_windows(total, probe(bgm)["duration"])
+    gain=request.get('gain',-7)
+    intervals=request.get('gainWindows') or []
+    if intervals:
+        adjusted=work/"dialog-adjusted.wav"
+        filters=[f"volume={v['db']}dB:enable='gte(t,{v['start']})*lt(t,{v['end']})'" for v in intervals]
+        run(["ffmpeg","-v","error","-y","-i",source,"-vn","-af",",".join(filters),"-c:a","pcm_s24le",str(adjusted)])
+        source=str(adjusted)
     mix(SimpleNamespace(total=total), str(work), bgm=bgm, music=windows,
-        bgm_gain_db=-7, duck=True, raw_audio=source)
+        bgm_gain_db=gain, sfx=request.get("sfx",[]), duck=True, raw_audio=source)
     movie_seconds = probe(original)["duration"]
     audio = f"[1:a]apad,atrim=0:{total:.6f},asetpts=PTS-STARTPTS[body]"
     if movie_seconds - total > .01:
@@ -63,6 +70,6 @@ def remix(work, request):
         raise ValueError("重混后时长或音轨不一致，保留原成片")
     report = dict(videoPacketsUnchanged=True, videoHash=after, bodySeconds=total,
                   duration=info["duration"], musicSeconds=sum(w["out1"]-w["out0"] for w in windows),
-                  music=windows, gainDb=-7, duck=True, originalSoundPreserved=True, outroAudioPreserved=True,
+                  music=windows, gainDb=gain, duck=True, originalSoundPreserved=True, outroAudioPreserved=True,
                   audioListened=False, loudness=loudness(str(work/"master.wav")))
     (work/"result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))

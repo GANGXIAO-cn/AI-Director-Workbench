@@ -108,7 +108,7 @@ class ProductionMixin:
                     run_id = self._queue_story_proposal(db,task_id,task["artifact_id"])
                 else:
                     run_id = self._queue_run(db, task_id, "revise" if info.get("baseVersionId") else "create",
-                                         info.get("baseVersionId"), request, None)
+                                         info.get("baseVersionId"), request, selection)
                 mid = self._message(db, thread, "user", answer, selection, None, run_id, kind="answer")
                 return dict(messageId=mid, runId=run_id)
             return self._command(db, command_id, "answer", payload, run)
@@ -277,7 +277,7 @@ class ProductionMixin:
         return items
 
     def _after_adopt(self, db, art, version_id, previous_id):
-        from .workflow import DEPENDENCIES, LABELS
+        from .workflow import LABELS
         self._mark_deliveries_stale(db, art["episode_id"], LABELS.get(art["stage"], art["stage"]) + "已采用新稿",
                                     stage=art["stage"], adopted=version_id)
         self._register_supplements(db,art,version_id)
@@ -308,31 +308,9 @@ class ProductionMixin:
         out = self._stage_specific_impacts(db, art, version_id, previous_id)
         if local_impacts is not None:
             return out + self._record_impacts(db,art,local_impacts,'local_revision',art['stage']+':'+version_id)
-        if not previous_id:
-            return out
-        before, after = [db.execute("SELECT content FROM version WHERE id=?", (vid,)).fetchone()[0] for vid in (previous_id, version_id)]
-        old, new = json.loads(before), json.loads(after)
-        from .productionnotes import same_handoff
-        if art['stage']=='stress' and same_handoff(old,new):
-            return out
-        if all(old.get(k) == new.get(k) for k in (old.keys() | new.keys()) - {"decisionNotes"}):
-            return out
-        # plan already emits segment/joint impacts; a second whole-prompts impact
-        # would force unchanged segments back through the complete workflow.
-        if art['stage']=='plan':
-            return out
-        if art['stage']=='script' and all(old.get(k)==new.get(k) for k in (old.keys()|new.keys())-{'shootingSegments','decisionNotes'}):
-            return out
-        changed = {art["stage"]}
-        while True:
-            expanded = changed | {s for s,deps in DEPENDENCIES.items() if changed.intersection(deps)}
-            if expanded == changed:
-                break
-            changed = expanded
-        items = [dict(target="workflow:" + r["stage"], reason=f"{LABELS.get(art['stage'],art['stage'])}已采用新稿，须核对依赖内容")
-                 for r in db.execute("SELECT stage FROM artifact WHERE episode_id=? AND adopted_version_id IS NOT NULL", (art["episode_id"],))
-                 if r["stage"] in changed - {art["stage"]}]
-        return out + self._record_impacts(db, art, items, "workflow_change", art["stage"] + ":" + version_id)
+        # Concrete segment, reference and reminder changes are recorded above.
+        # A new version number alone supplies no work for an adopted stage.
+        return out
 
     def _stage_specific_impacts(self, db, art, version_id, previous_id):
         content = json.loads(db.execute("SELECT content FROM version WHERE id=?", (version_id,)).fetchone()[0])
@@ -381,8 +359,6 @@ class ProductionMixin:
         with transaction(self.db_path) as db:
             def run():
                 impact = row(db, "SELECT * FROM impact WHERE id=?", impact_id)
-                if impact["kind"]=="workflow_change" and impact["target_ref"] in ("workflow:story","workflow:characters","workflow:world","workflow:treatment","workflow:script") and impact["state"]=="pending":
-                    raise Rejected("请从返修与核对检查下游采用稿，或提交并采用对应的新稿")
                 db.execute("UPDATE impact SET state='resolved' WHERE id=?", (impact_id,))
                 return dict(impactId=impact_id)
             return self._command(db, command_id, "resolve_impact", dict(i=impact_id), run)
@@ -755,6 +731,8 @@ class ProductionMixin:
                               text=dumps(self.publish_settings(task["project_id"]) or {})))
         if task["stage"] == "prompts":
             plan = self._adopted_content(db, task["episode_id"], "plan") or {}
+            from .promptbindings import prompt_plan
+            plan=prompt_plan(db,task['episode_id'],plan)
             packets = self._script_scene_packets(db, task["episode_id"], plan)
             scenes, bindings = {}, {}
             for sid, packet in packets.items():
@@ -779,7 +757,7 @@ class ProductionMixin:
             reads_images = task.get("reads_images")
             try:
                 from .promptdraft import draft
-                scaffold = draft(self,task["episode_id"],bindings_only=True)["segments"]
+                scaffold = draft(self,task["episode_id"],bindings_only=True,segments=task.get('promptSegments'))["segments"]
             except Rejected:
                 if binding:
                     raise
@@ -1190,6 +1168,8 @@ class ProductionMixin:
             return self._cast_matrix(db, episode_id)
 
     def _cast_matrix(self, db, episode_id):
+        from .shotrefs import synchronized_cast, visible_roles
+
         plan = self._adopted_content(db, episode_id, "plan") or {}
         story = self._adopted_content(db, episode_id,"story") or {}
         cells = [loads(dict(r), "cells") for r in db.execute(
@@ -1259,16 +1239,7 @@ class ProductionMixin:
                                             else ["补身份参考", "改动作让身份可见"])
                     row_["cells"][c["role"]] = entry
             segment_shots = [shot for shot in plan.get("shots", []) if shot["id"] in seg["shots"]]
-            if segment_shots and all(isinstance(shot.get("visibleRoles"), list) for shot in segment_shots):
-                visible = {role for shot in segment_shots for role in shot["visibleRoles"]}
-                for role in roles:
-                    baseline = roster[role].get("assetVersionId")
-                    explicit = row_["cells"].get(role)
-                    if baseline and not explicit:
-                        row_["cells"][role] = dict(
-                            status="ok" if role in visible else "absent",
-                            assetVersionId=baseline if role in visible else None,
-                            cells=[], note="", automatic=True)
+            row_["cells"] = synchronized_cast(row_["cells"], roster, visible_roles(segment_shots))
             matrix.append(row_)
         return dict(roles=roles, roster=roster, rows=matrix, fixedStandards=standards, roleStates=self._role_states(db,episode_id))
 

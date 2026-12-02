@@ -182,44 +182,39 @@ def test_legacy_done_plan_settles_without_new_fields(tmp_path):
 
 
 @pytest.mark.parametrize('boundary',['before','after'])
-def test_candidate_restart_reuses_completed_and_unrecorded_drafts(tmp_path,monkeypatch,boundary):
+def test_stress_ruling_restart_keeps_completed_work(tmp_path,monkeypatch,boundary):
     from test_continuous import repair_fixture
-    env,eid,counts=repair_fixture(tmp_path,core=True);wb=env.wb
-    cid=run_record(env,eid);create=wb._continuous_create
+    env,eid,counts=repair_fixture(tmp_path,core=True)
+    wb=env.wb
+    cid=run_record(env,eid)
+    prior=[v['id'] for v in env.art(eid,'world')['versions']]
+    rule=wb._stress_final_ruling
     def interrupt(*args,**kwargs):
-        if ':B:0' in kwargs.get('command_id',''):
-            if boundary=='after':create(*args,**kwargs)
-            raise RuntimeError('candidate handoff interrupted')
-        return create(*args,**kwargs)
-    monkeypatch.setattr(wb,'_continuous_create',interrupt)
-    with pytest.raises(RuntimeError):wb._continuous_stress(cid)
-    pending=wb._continuous_record(cid)['cursor']['pendingStressDecision']
-    candidate_a=pending['candidateProgress']['candidates']['A']['versionId']
-    assert counts['selection']==1
+        if boundary=='after':
+            rule(*args,**kwargs)
+        raise RuntimeError('interrupted stress ruling')
+    monkeypatch.setattr(wb,'_stress_final_ruling',interrupt)
+    with pytest.raises(RuntimeError,match='interrupted stress ruling'):
+        wb._continuous_stress(cid)
     wb=restart(wb)
-    with pytest.raises(UserChange):wb._continuous_stress(cid)
-    assert not wb._continuous_record(cid)['cursor']['pendingStressDecision']
+    wb._continuous_stress(cid)
     assert counts['selection']==1
+    assert not wb._continuous_record(cid)['cursor'].get('pendingStressDecision')
+    assert [v['id'] for v in env.art(eid,'world')['versions']]==prior
     with env.db() as db:
-        jobs=[json.loads(r[0]) for r in db.execute("SELECT result FROM command WHERE command_id GLOB ?",(f'{cid}:stress-candidate:*',))]
-        assert len(jobs)==2
-        assert all(db.execute('SELECT count(*) FROM version WHERE source_run_id=?',(j['runId'],)).fetchone()[0]==1 for j in jobs)
-    assert any(v['id']==candidate_a for v in env.art(eid,'world')['versions'])
+        assert db.execute("SELECT count(*) FROM stress_resolution WHERE issue_id='I01' AND disposition='expert_accepted'").fetchone()[0]==1
 
 
-def test_invalid_candidate_choice_never_adopts_by_program_fallback(tmp_path):
+def test_old_candidate_choice_is_never_dispatched(tmp_path):
     from test_continuous import repair_fixture
-    env,eid,_=repair_fixture(tmp_path,core=True);wb=env.wb
-    base=env.art(eid,'world')['adopted_version_id'];original=env.codex.script[0]
-    def invalid_choice(req):
-        if wb.run_manifest(req.run_id)['manifest'].get('judgmentKind')=='返修选稿':
-            return reply(dict(key='missing',reason='错误候选'))(req)
-        return original(req)
-    env.codex.script=[invalid_choice]*80
-    value=wb.start_continuous(eid,command_id='test-invalid-candidate')
-    assert value['state']=='waiting_external'
-    assert env.art(eid,'world')['adopted_version_id']==base
-    assert value['cursor']['pendingStressDecision']['candidateProgress']['candidates'].keys()=={'A','B'}
+    env,eid,_=repair_fixture(tmp_path,core=True)
+    prior=env.art(eid,'world')['versions']
+    value=env.wb.start_continuous(eid,command_id='old-candidate-choice')
+    assert value['state']=='done',value['reason']
+    assert env.art(eid,'world')['versions']==prior
+    with env.db() as db:
+        assert not any(env.wb.store.load_manifest(r[0])[0].get('judgmentKind')=='返修选稿'
+                       for r in db.execute('SELECT manifest_relpath FROM run'))
 
 
 @pytest.mark.parametrize('director',[False,True])

@@ -99,7 +99,7 @@ def test_quota_retry_uses_saved_second_model_and_unknown_receipt_stays_original(
 
 
 def test_mid_segment_cli_to_api_and_format_repair_keep_original_text(tmp_path, monkeypatch):
-    env,case,_,_=finishing_fixture(tmp_path)
+    env,case,_,_=finishing_fixture(tmp_path,through_plan=True)
     wb,eid=env.wb,case['eid']
     api = connection(wb)
     aid=env.art(eid,"prompts")["id"]

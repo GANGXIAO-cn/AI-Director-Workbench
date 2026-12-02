@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AttentionTag, useAttention, useAttentionTitle } from "./Attention";
+import { remakeApi } from "./api";
 import { BookOpen, Clapperboard, FileClock, FolderOpen, Images, ListChecks, Menu,
   MessagesSquare, NotebookPen, Palette, PanelLeftClose, PencilLine, Settings,
   type LucideIcon } from "lucide-react";
@@ -36,6 +37,10 @@ export function SideNav({active, projects, projectId, owner, episode, hash}:{
     const saved = owner && sessionStorage.getItem("director.workspace."+owner);
     if (saved?.startsWith("#/e/")) workspace = saved;
   } catch { /* use recent episodes */ }
+  const [remakeRecent, setRemakeRecent] = useState<any[]>([]);
+  useEffect(() => {
+    remakeApi<{ sessions?: any[] }>("GET", "sessions").then(d => setRemakeRecent((d?.sessions || []).slice(0, 5))).catch(() => {});
+  }, [hash]);
   const items:NavItem[] = [["idea","创作","#/",PencilLine],["projects","项目","#/projects",FolderOpen]];
   items.push(["library","资产库",owner ? "#/p/"+owner+"/library" : "#/library",Images]);
   items.push(["knowledge","剧本知识库","#/knowledge",BookOpen],["palette","导演风格与色卡","#/palette",Palette]);
@@ -53,7 +58,9 @@ export function SideNav({active, projects, projectId, owner, episode, hash}:{
       {items.map(link)}
       <div className="nav-history">
         {!!attention.length && <><h2>正在等候外部服务</h2>{attention.map(a=><div key={"attn-"+a.episodeId} className="nav-episode">{link(["attn-"+a.episodeId,a.displayCode+" "+(a.title||"未命名"),"#/e/"+a.episodeId+"/"+(a.stage || "story"),FileClock])}<AttentionTag item={a}/></div>)}</>}
-        {!!recent.length && <><h2>最近剧集</h2>{recent.map(e=><div key={e.id} className="nav-episode">{link([e.id,e.display_code+" "+(e.title||"未命名"),"#/e/"+e.id+"/"+(e.currentStage || "story"),FileClock])}<AttentionTag item={attention.find(a=>a.episodeId===e.id)}/></div>)}</>}
+        {(!!recent.length || !!remakeRecent.length) && <><h2>最近剧集</h2>
+          {remakeRecent.map(rm=><div key={rm.id} className="nav-episode">{link([rm.id,"[拉片] "+rm.title,"#/remake/"+rm.id,FileClock])}</div>)}
+          {recent.map(e=><div key={e.id} className="nav-episode">{link([e.id,e.display_code+" "+(e.title||"未命名"),"#/e/"+e.id+"/"+(e.currentStage || "story"),FileClock])}<AttentionTag item={attention.find(a=>a.episodeId===e.id)}/></div>)}</>}
         {!!projects.length && <><h2>项目列表</h2>{projects.map(p=><div key={p.id}>{link([p.id,p.name,"#/p/"+p.id,FolderOpen])}
           {p.id===projectId&&<div className="project-subnav">{link(["topics","选题池","#/p/"+p.id+"/topics",NotebookPen])}</div>}</div>)}</>}
       </div>

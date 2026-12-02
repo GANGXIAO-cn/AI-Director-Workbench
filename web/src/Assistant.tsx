@@ -2,7 +2,7 @@ import {RoleModelSelect} from "./RoleModelSelect";
 import {SharedFilmProgress} from "./VideoProduction";
 import { ContinuousStatus, ContinuousChoice } from "./Continuous";
 import { StressReviewChat } from "./StressReviewChat";
-import { FirstDraft } from "./FirstDraft";
+import { FirstDraft, promptDraftRun } from "./FirstDraft";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ChatReviewIssue } from "./ReviewEvidence";
 import { DecisionAdoption, RecordMessageDecision, episodeScenes } from "./Decisions";
@@ -159,6 +159,10 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
     requestAnimationFrame(()=>input.current?.focus());
   };
   const expertRuns = new Set<string>(continuous.data?.run?.cursor?.ownedRuns ?? []);
+  const promptRecovery=chatStage==="prompts" && continuous.data && !continuous.data.execution?.canResubmitUnknown
+    ? [...(!art?.versions?.length ? [promptDraftRun(art)] : []), ...runs]
+      .filter((r:any)=>r?.canResubmitUnknown && !expertRuns.has(r.id)).at(-1)
+    : null;
   const deliveryFinished = continuous.data?.run?.state === "done" && continuous.data.run.target_stage === "delivery";
   const continuousStatus = <ContinuousStatus data={continuous.data?{...continuous.data,episodeId:view.episode.id,projectId:view.episode.project_id}:null} error={continuous.error} reload={async()=>{await continuous.reload();await reload();}}/>;
   return (
@@ -194,11 +198,18 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
             })}>根据故事稿起草角色小传</button>
           </div>}
         {!tasks.length && art?.stage==="story" && view.kickoff && <div className="mcard" data-chat-kind="action"><b>本集来源已保存</b><button className="btn" disabled={!standardGoals.data || act.busy} onClick={()=>act.run(async()=>{await submit("create_task",{episode_id:view.episode.id,stage:"story",propose_story:true,goal:standardGoals.data?.story},[]);await reload();})}>{view.kickoff.source_type==="import"?"按开工资料起草":"请写稿人提出讲法"}</button></div>}
-        {stage==="treatment" && art?.adopted_version_id && <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
+        {stage==="treatment" && art?.adopted_version_id && !view.artifacts.some((a:any)=>a.stage==="script" && a.versions.length) && <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
           await cmd("start_repair_plan",{episode_id:view.episode.id,mode:"early"});await reload();go(`#/e/${view.episode.id}/stress`);
         })}>先做一次结构体检（可选）</button>}
         <EpisodeMessages key={view.episode.id+":"+chatStage} view={view} stage={chatStage} reload={reload} revise={startRevision}/>
         <FirstDraft stage={chatStage} view={view} art={art} reload={reload}/>
+        {promptRecovery && <div className="mcard" data-chat-kind="action">
+          <p className="small">原请求尚无完整回包。补发会沿用已保存的段，原请求是否计费仍未知。</p>
+          <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
+            await cmd("retry_run",{run_id:promptRecovery.id,resubmit_unknown:true,command_id:`resubmit-unknown:${promptRecovery.id}`});
+            await reload();
+          })}>补发未完成的段</button>
+        </div>}
         {art?.stage==="prompts" && art.tasks.some((t:any)=>t.goal==="两遍独审" && (t.messageCount ?? t.messages.length)>0) &&
           <a className="btn" href={`#/e/${view.episode.id}/review`}>查看分段独审记录</a>}
         {live.map((r: any) => (

@@ -150,7 +150,7 @@ def test_internal_version_mismatch_rejected_never_triggers_content_rewrite(tmp_p
     assert wb._continuous_art(eid, 'treatment')['adopted_version_id'] == treatment_vid
 
 
-def test_continuous_repair_syncs_cursor_stage_for_each_step(tmp_path, monkeypatch):
+def test_legacy_dependency_check_ends_without_dispatch(tmp_path, monkeypatch):
     from helpers import Env
     from workbench.db import dumps, transaction
 
@@ -180,6 +180,6 @@ def test_continuous_repair_syncs_cursor_stage_for_each_step(tmp_path, monkeypatc
         return {}
 
     monkeypatch.setattr(wb, 'advance_repair_plan', fake_advance)
-    assert wb._continuous_repair('c-sync', 'p-sync') == 'done'
-    assert observed == ['script']
-    assert wb._continuous_record('c-sync')['cursor']['stage'] == 'script'
+    assert wb._continuous_repair('c-sync', 'p-sync') == 'superseded'
+    assert observed == []
+    assert wb._continuous_record('c-sync')['cursor']['stage'] == 'treatment'

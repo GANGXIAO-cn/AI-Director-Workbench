@@ -1,7 +1,7 @@
 """Single-item revisions in 07/08. Keep the writer's scope and its source evidence together."""
 import json
 
-from . import decisions, productionnotes as pn, prompts, supplements
+from . import decisions, productionnotes as pn, prompts, supplements, noteprotocol
 from .db import dumps
 from .errors import Conflict, Rejected
 from .storage import canonical, sha256_bytes
@@ -13,6 +13,7 @@ VERSION_NOTE = '按点名条目局部修订'
 NOTES = "productionNoteResponses"
 INSTRUCTION = (
     '只改单张已有素材卡时，在 revise 决定附 localEdit={"field":"assets","id":"素材编号"}。'
+    '只修登记须在 localEdit.expectedResponse 明确 {id,owner,status,whereIds,reason}，不得把待核验派成登记落实。'
     '正文已落实、只修一条提醒登记或责任分工时，附 localEdit={"field":"productionNoteResponses",'
     '"id":"提醒编号","whereIds":["需核对的卡、段或镜号"]}。正文缺动作或图错绑时派回对应正文或引用。'
     '旧登记错指实际动作时另附 obsoleteWhereIds 和原因。新增引用的商品或素材依赖可用 productCodes、dependsOn 点名。需要新增、删除或改多项时仍按实际范围返修。'
@@ -27,7 +28,7 @@ def validate_scope(stage, scope, content, notes):
     if not isinstance(scope, dict) or stage not in ('asset_design', 'plan'):
         raise Rejected('局部修订需要 07 或 08 的具体范围')
     field, key = scope.get('field'), scope.get('id')
-    if set(scope) - {'id', 'field', 'whereIds', 'sceneIds', 'productCodes', 'dependsOn', 'obsoleteWhereIds'}:
+    if set(scope) - {'id', 'field', 'whereIds', 'sceneIds', 'productCodes', 'dependsOn', 'obsoleteWhereIds', 'expectedResponse', 'confirmedEvidence'}:
         raise Rejected('局部修订范围含未知字段')
     for name in ('whereIds', 'sceneIds', 'productCodes', 'dependsOn', 'obsoleteWhereIds'):
         if name in scope and (
@@ -38,8 +39,23 @@ def validate_scope(stage, scope, content, notes):
         raise Rejected('请指定本次条目编号')
     if field == 'assets' and stage == 'asset_design' and key in index(content.get('assets', [])):
         return
+    if field == 'shots' and stage == 'plan' and key in index(notes):
+        locations = set(scope.get('whereIds') or [])
+        if locations and locations <= (index(content['shots']).keys() | index(content['segments']).keys()):
+            return
+        raise Rejected('镜头修改须定位在当前候选')
+    if field == 'assets' and stage == 'plan':
+        raise Rejected('08 分镜阶段不得用 localEdit 修改 07 素材卡；如需换绑/移除错图请改用 referenceOps，或在 segments 中点名本场镜头就地调整画面描写')
     if field != NOTES or key not in index(notes):
+        if stage == 'plan':
+            raise Rejected('08 分镜局部修订仅支持本稿制作提醒（productionNoteResponses）或点名镜头（shots），不得指向素材卡')
         raise Rejected('局部修订须指向底稿的素材卡或当前采用报告的制作提醒')
+    if 'confirmedEvidence' in scope and (not isinstance(scope['confirmedEvidence'],list) or not scope.get('expectedResponse')):
+        raise Rejected('登记引文须随确定的登记结果提供')
+    if 'expectedResponse' in scope:
+        response = scope['expectedResponse']
+        if not isinstance(response, dict) or response.get('id') != key:
+            raise Rejected('登记决定与提醒编号不一致')
     locations = scope.get('whereIds', [])
     if not isinstance(locations, list) or any(
         not isinstance(v, str) or v not in pn.identifiers(stage, content) for v in locations
@@ -56,12 +72,20 @@ def material(wb, db, task, scope, content):
     ).fetchone()
     notes = json.loads(report['content']).get('productionNotes', []) if report else []
     validate_scope(stage, scope, content, notes)
+    if scope.get('expectedResponse'):
+        errors = noteprotocol.response_errors(stage, scope['id'], scope['expectedResponse'], content, pn.context(db, eid))
+        if errors:raise Rejected('；'.join(errors))
     key, field = scope['id'], scope['field']
     rows = [r for r in content.get(NOTES, []) if isinstance(r, dict)]
     assets = index(content.get('assets', []))
     old = next((r for r in rows if r.get('id') == key), {})
     locations = set(scope.get('whereIds', []))
-    if field == NOTES:
+    locations.update(scope.get('expectedResponse', {}).get('whereIds', []))
+    if field == 'shots':
+        note = index(notes)[key]
+        scenes = set(note.get('sceneIds', []))
+        related = [note]
+    elif field == NOTES:
         try:
             locations.update(pn.normalize_where_ids(old))
         except ValueError:
@@ -75,6 +99,11 @@ def material(wb, db, task, scope, content):
         ids = {r['id'] for r in rows if key in (r.get('whereIds') or [r.get('where')])}
         related = [n for n in notes if n['id'] in ids or scenes.intersection(n.get('sceneIds', []))]
     shots = [s for s in content.get('shots', []) if s['id'] in locations or s['segment'] in locations]
+    if field == 'shots':
+        # A segment and its individual shots may both be named. The segment row is
+        # writable, but its other shots are context only when individual shots exist.
+        named_segments = {s['segment'] for s in shots if s['id'] in locations}
+        shots = [s for s in shots if s['id'] in locations or s['segment'] not in named_segments]
     cards = {k: v for k, v in assets.items() if k in locations}
     if not shots and not cards and field == NOTES:
         cards = {k: v for k, v in assets.items() if scenes.intersection(v.get('sceneIds', []))}
@@ -98,7 +127,12 @@ def material(wb, db, task, scope, content):
     roles = {r for s in shots for r in s.get('visibleRoles', [])}
     roles.update(card.get('roleId') for card in cards.values())
     roles.update(c.get('roleId') for c in assets.values() if scenes.intersection(c.get('sceneIds', [])))
-    breakdown = [s for s in script.get('breakdown', []) if s.get('sceneId') in scenes]
+    raw_breakdown = script.get('breakdown', [])
+    breakdown = (
+        [s for s in raw_breakdown if isinstance(s, dict) and s.get('sceneId') in scenes]
+        if isinstance(raw_breakdown, list)
+        else []
+    )
     roles.update(r for s in breakdown for r in s.get('roles', []) if isinstance(r, str))
     script_segments = [s for s in script.get('shootingSegments', []) if s.get('sceneId') in scenes]
     roles.update(r for s in script_segments for r in s.get('roles', []) if isinstance(r, str))
@@ -212,6 +246,28 @@ def digest(data):
     return sha256_bytes(canonical(data))
 
 
+def shot_patch_targets(scope, data):
+    # Material already resolves segment-only requests to the shots it authorizes.
+    # Every explicit shot is present there, so the remaining named IDs are segments.
+    shot_ids = set(index(data['shots']))
+    return dict(shots=sorted(shot_ids), segments=sorted(set(scope['whereIds']) - shot_ids))
+
+
+def shot_writer_material(scope, data):
+    targets = shot_patch_targets(scope, data)
+    writable_segments = set(targets['segments'])
+    packet = dict(data)
+    segments = packet['segments']
+    packet['segments'] = [row for row in segments if row['id'] in writable_segments]
+    packet['editScope'] = targets
+    packet['readOnly'] = dict(
+        segments=[row for row in segments if row['id'] not in writable_segments],
+        scriptScenes=packet.pop('scriptScenes'),
+        shootingSegments=packet.pop('shootingSegments'),
+    )
+    return packet
+
+
 def recover_reply(wb, db, run):
     """A worker can stop after the adapter saved a reply but before the ingest checkpoint."""
     from . import formatrepair
@@ -275,6 +331,8 @@ def prose(value):
             'description',
             'imagePrompt',
             'purpose',
+            'startState',
+            'endState',
             'attention',
             'continuity',
             'txtAnchor',
@@ -294,13 +352,47 @@ def prose(value):
             yield from prose(state)
 
 
+def scoped_shot_patch(updates, scope, data):
+    targets = shot_patch_targets(scope, data)
+    selected = {}
+    for name, ids in targets.items():
+        if not ids or name not in updates:
+            continue
+        rows = updates[name]
+        if not isinstance(rows, list):
+            raise ValueError(f'{name} 必须是修改行数组')
+        if any(not isinstance(r, dict) or not isinstance(r.get('id'), str) or not r['id'] for r in rows):
+            raise ValueError(f'{name} 修改行须有原 id')
+        kept = [r for r in rows if r['id'] in ids]
+        if len(index(kept)) != len(kept):
+            raise ValueError(f'{name} 点名位置的编号重复')
+        if kept:
+            selected[name] = kept
+    return selected
+
+
 def merge(content, updates, scope, data, report, stage):
     field, key = scope['field'], scope['id']
+    if field == 'shots':
+        merged = dict(content)
+        for name, rows in scoped_shot_patch(updates, scope, data).items():
+            patches = index(rows)
+            merged[name] = [dict(row, **patches.get(row['id'], {})) for row in content[name]]
+            for before, after in zip(content[name], merged[name]):
+                if any(before.get(k) != after.get(k) for k in ('id','segment','order')):
+                    raise ValueError('局部动作修订不得移动其他镜头或段号')
+        if merged == content:
+            raise ValueError('未收到点名位置的实际修改')
+        return merged
     rows = updates.get(field)
-    # Older executors sometimes echo unchanged manuscript fields.
-    other = {k for k, v in updates.items() if k != field and content.get(k) != v}
+    selected = [r for r in rows if isinstance(r, dict) and r.get('id') == key] if isinstance(rows, list) else []
+    if len(selected) != 1:
+        raise ValueError('须提交点名条目的完整一行：' + key)
+    patch = dict(selected[0])
+    if field == 'assets' and patch == index(content.get('assets', [])).get(key):
+        raise ValueError('未收到点名素材卡的实际修改：' + key)
     decision_rows = content.get('decisionNotes', [])
-    if field == 'assets' and 'decisionNotes' in other:
+    if field == 'assets' and 'decisionNotes' in updates and updates['decisionNotes'] != decision_rows:
         submitted = updates['decisionNotes']
         allowed = {d['code'] for d in data['decisions']}
         if not isinstance(submitted, list) or any(not isinstance(r, dict) for r in submitted):
@@ -311,29 +403,26 @@ def merge(content, updates, scope, data, report, stage):
             raise ValueError('导演决定落点重复')
         kept = [by_code.pop(r['decision'], r) for r in decision_rows]
         content = dict(content, decisionNotes=kept + list(by_code.values()))
-        other.discard('decisionNotes')
-    if (
-        other
-        or not isinstance(rows, list)
-        or len(rows) != 1
-        or not isinstance(rows[0], dict)
-        or rows[0].get('id') != key
-    ):
-        raise ValueError('只提交点名条目的完整一行：' + key)
-    patch = dict(rows[0])
     if field == NOTES:
+        expected = scope.get('expectedResponse')
+        if expected and any(patch.get(k) != v for k, v in expected.items()):
+            raise noteprotocol.NoteConflict(key, ['登记结果未遵照专家确定的状态、负责人、落点或理由；如事实矛盾须交专家重新决定'])
         patch['reportVersionId'] = report
         if patch.get('status') == 'applied':
             locations = pn.normalize_where_ids(patch)
             sources = index(data['cards'] + data['shots'])
+            seg_shot_ids = {}
             for seg in data['segments']:
-                sources[seg['id']] = [seg, *(s for s in data['shots'] if s['segment'] == seg['id'])]
+                seg_shots = [s for s in data['shots'] if s['segment'] == seg['id']]
+                sources[seg['id']] = [seg, *seg_shots]
+                seg_shot_ids[seg['id']] = {s['id'] for s in seg_shots}
             evidence = patch.get('evidence')
             if not isinstance(evidence, list) or any(not isinstance(e, dict) for e in evidence):
                 raise ValueError('已落实的每个位置须提供本稿准确引文')
             for loc in locations:
+                acceptable_ids = {loc} | seg_shot_ids.get(loc, set())
                 if loc not in sources or not any(
-                    e.get('whereId') == loc
+                    e.get('whereId') in acceptable_ids
                     and any(pn.contains_quote(t, e.get('quote')) for t in prose(sources[loc]))
                     for e in evidence
                 ):
@@ -512,7 +601,7 @@ def impacts(wb, db, eid, stage, old, new):
     return [dict(target=k, reason='；'.join(reasons)) for k, reasons in sorted(targets.items())]
 
 
-def route_note(wb, cid, stage, vid, key, reason, inspected=()):
+def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources=(), *, references_checked=False):
     """The expert distinguishes a bad register entry from actual missing creative work."""
     from .db import connect
 
@@ -536,6 +625,22 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=()):
             for r in doc.get(field, [])
         }
         data['upstreamStages'] = [s for s in upstream if upstream[s]]
+        basis_notes = pn.context(db, eid)
+        catalog, sources = noteprotocol.evidence_catalog(wb, db, eid, stage)
+        data['evidenceCatalog'] = catalog
+        data['inspectedSources'] = {k: sources[k] for k in inspected_sources if k in sources}
+        data['recordContract'] = pn.CONTRACT
+        failures = wb._continuous_record(cid)['cursor'].get('noteConflictHistory', {})
+        data['previousFailures'] = [dict(attempt=digest(rid), **item) for rid, item in list(failures.items())[-3:] if item['id'] == key]
+        for item in data['previousFailures']:item.pop('version', None)
+        for packet in data['inspectedSources'].values():
+            if packet['stage'] == 'asset_design' and packet.get('field') == 'assets':
+                card = packet['content']
+                if isinstance(card, dict) and card.get('id'):
+                    evidence, _ = material(wb, db, dict(task, stage='asset_design'), dict(field='assets', id=card['id']), upstream['asset_design'])
+                    packet['references'] = evidence['references']
+                    packet['observations'] = evidence['observations']
+                    data['imageIds'] = sorted(set(data['imageIds']) | set(evidence['imageIds']))
         seen = {r['id'] for field in ('cards', 'shots', 'segments') for r in data[field]}
 
     def validate(answer):
@@ -549,8 +654,8 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=()):
         if not isinstance(obsolete, list) or any(not isinstance(i, str) or i not in allowed for i in obsolete):
             return ['obsoleteWhereIds 只用于明确指出已失效的旧落点']
         mode = answer.get('mode')
-        if mode == 'upstream' and answer.get('stage') in data['upstreamStages']:
-            return []
+        if mode == 'upstream':  # Historical expert replies described the source, not the writing target.
+            mode = 'body'
         ids = answer.get('whereIds')
         modes = ('record', 'body', 'reference', 'inspect') if stage == 'plan' else ('record', 'body', 'inspect')
         if (
@@ -558,72 +663,143 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=()):
             or not isinstance(ids, list)
             or any(not isinstance(i, str) or i not in allowed for i in ids)
         ):
-            return ['选择 record/body 与有效落点，或 upstream 与原责任阶段']
-        if mode in ('body', 'reference') and not ids:
+            return ['选择当前稿的处理方式并列出有效落点']
+        if mode == 'reference' and references_checked:
+            return ['点名引用已经核对。如正文已落实请给出登记参数，否则点名正文改法']
+        if mode in ('body','reference') and (not ids or not set(ids) <= data['locations'].keys()):
             return ['正文缺失须点名对应卡、镜头或段']
-        if mode == 'inspect' and not set(ids) - seen:
-            return ['已提供这些位置的正文，请据此判断或点名尚未提供的位置']
+        requests = answer.get('sourceKeys', [])
+        if not isinstance(requests, list) or any(not isinstance(k, str) or k not in sources for k in requests):
+            return ['sourceKeys 只能选择 evidenceCatalog 中真实存在的资料键；目录没有的记录不能当作已存在']
+        if mode == 'inspect' and not (set(ids) - seen or set(requests) - set(inspected_sources)):
+            return ['这些位置和资料已提供或已确认缺失，请据现有依据作可执行决定，或点名尚未读取的资料']
+        if mode == 'record':
+            errors = noteprotocol.response_errors(stage, key, answer.get('response'), doc, basis_notes)
+            if errors:return errors
+            if not set(answer['response']['whereIds']).issubset(set(ids)):
+                return ['whereIds 须包含登记 response 的全部落点以便提供准确正文']
         return []
 
-    answer, basis = wb._continuous_bounded_json(
-        cid,
-        '单条制作提醒核对',
-        vid + ':' + key + (':' + digest(sorted(inspected)) if inspected else ''),
+    original_data = data
+    note_instruction = (
         '只判断这一条制作提醒。依据实际正文、图片用途和导演要求判断。reply 提交 {mode,whereIds,reason,stage}。'
         '正文已落实或仅须登记转交用 record，点名准确位置与依据。只有旧登记指错动作时另填 obsoleteWhereIds 并解释。正文有错用 body，点名位置、错误和改法。08 正文正确、仅错绑图片用 reference。'
-        '证据不足时用 inspect 点名要查看的其他位置。上游确有实质问题用 upstream 并给出原责任阶段和具体稿件依据。禁止仅凭编号认定动作成立。',
-        dict(data, problem=reason),
-        validate,
-        stage=stage,
+        '08 的 body 只把确实要改的当前段或镜号列入 whereIds。只用于核对时序、承接或已经拍对的邻段，'
+        '在 reason 中明写「仅作衔接参考，沿用原样」，把具体改法限定在 whereIds。'
+        'record 可另附 evidence 数组，逐项给出 whereId 和该处正文逐字 quote 供系统直接回填。record 必须同时提交 response={id,owner,status,whereIds,reason}，按 recordContract 给出可执行的完整登记结果，不用待核验冒充落实。'
+        '证据不足时用 inspect，以 whereIds 点名其他位置，或 sourceKeys 从 evidenceCatalog 选择上游资料。目录未列的报告不能假设存在；已确认缺项不能重复空查。'
+        '资料不足不等于上游错误；按本阶段尺度判断是否需局部补充、修改或现有依据已足够，不额外要求精确实测。上游采用稿只作标准。把时序或衔接问题落实为当前阶段的具体改法和位置，禁止回退。禁止仅凭编号认定动作成立。'
     )
-    target = answer.get('stage') if answer['mode'] == 'upstream' else stage
-    if target != stage:
-        wb._continuous_problem(
+    basis_token = digest([sorted(inspected), sorted(inspected_sources)])
+    if stage == 'plan':
+        from . import boardsegments
+        answer, basis, data = boardsegments.run_scene_note_ruling(
+            wb,
             cid,
-            answer['reason'],
-            stage=target,
-            repair_base=wb._continuous_art(eid, target)['adopted_version_id'],
-            expert_revision=True,
+            vid,
+            key,
+            data,
+            reason,
+            doc,
+            note_instruction,
+            validate,
+            basis_token,
+            allowed=allowed,
+            sources=sources,
+            seen=seen,
+            inspected_sources=inspected_sources,
+            references_checked=references_checked,
+            basis_notes=basis_notes,
+        )
+    else:
+        answer, basis = wb._continuous_bounded_json(
+            cid,
+            '单条制作提醒核对',
+            vid + ':' + key + ':' + basis_token,
+            note_instruction,
+            pn.model_value(dict(data, problem=reason)),
+            validate,
+            stage=stage,
         )
     ids = answer.get('whereIds', [])
-    if set(ids) - seen:
-        return route_note(wb, cid, stage, vid, key, reason, sorted(seen | set(inspected) | set(ids)))
+    requested_sources = set(answer.get('sourceKeys', []))
+    if set(ids) - seen or requested_sources - set(inspected_sources):
+        return route_note(wb, cid, stage, vid, key, reason, sorted(seen | set(inspected) | set(ids)),
+                          sorted(set(inspected_sources) | requested_sources), references_checked=references_checked)
+    if answer['mode']=='upstream':
+        evidence=dict(problem=answer['reason'],note=key,locations=ids,
+                      current=data.get('segmentFindings') or [r for k in ('assets','segments','shots') for r in doc.get(k,[]) if r['id'] in ids])
+        order,basis=wb._continuous_bounded_json(cid,'本阶段动作处理',vid+':'+key,
+            '上游稿作为标准。根据所列动作、时间与空间关系，在当前成果内提出可执行的拍摄或素材处理。'
+            '只提交 {stage, instruction}；instruction 写观众能看见的动作、顺序或切点。',
+            evidence,lambda a: [] if isinstance(a,dict) and a.get('stage')==stage and isinstance(a.get('instruction'),str)
+            and a['instruction'].strip() and a['instruction']!=answer['reason'] else ['须给出当前阶段的具体改法'],stage=stage)
+        answer=dict(answer,mode='body',reason=order['instruction'])
     scope = dict(scope, whereIds=ids)
+    if answer['mode'] == 'record':
+        scope['expectedResponse'] = answer['response']
     if answer.get('obsoleteWhereIds'):
         scope['obsoleteWhereIds'] = answer['obsoleteWhereIds']
+    if stage == 'plan' and answer.get('mode') == 'record' and answer['response']['status'] == 'applied':
+        evidence = [e for r in data.get('segmentFindings', []) for e in r.get('evidence', [])]
+        if isinstance(answer.get('evidence'),list):
+            evidence.extend(answer['evidence'])
+        evidence = [e for e in evidence if isinstance(e,dict) and e.get('whereId') in answer['response']['whereIds'] and isinstance(e.get('quote'),str)]
+        if evidence:
+            try:
+                merge(doc,{NOTES:[dict(answer['response'],evidence=evidence)]},scope,original_data,basis_notes['reportVersionId'],stage)
+            except ValueError:
+                pass  # Older or incomplete quotations go through the scoped writer.
+            else:
+                scope['confirmedEvidence'] = evidence
     segments = sorted(
         {s['segment'] for s in doc.get('shots', []) if s['id'] in ids}
         | {s['id'] for s in doc.get('segments', []) if s['id'] in ids}
     )
     if answer['mode'] == 'body':
         scope = dict(field='assets', id=ids[0]) if stage == 'asset_design' and len(ids) == 1 else None
+        if stage == 'plan':
+            scope = dict(field='shots', id=key, whereIds=ids)
+        if stage == 'asset_design' and len(ids) > 1:
+            for key_id in dict.fromkeys(ids):
+                vid = ordered_revision(wb, cid, eid, stage, vid, answer['reason'], [],
+                                       dict(field='assets', id=key_id), f'note:{key}:{basis}:{key_id}')
+            return vid
     if answer['mode'] == 'reference':
-        from . import referenceops, revisionreview
+        from . import planscenes, referenceops, revisionreview
 
-        shots = {s['id'] for s in doc['shots'] if s['id'] in ids or s['segment'] in ids}
+        operations = []
+        reasons = []
         with connect(wb.db_path) as db:
-            packet, candidates = referenceops.material(wb, db, eid, doc, shots)
-        packet.update(
-            problem=answer['reason'],
-            shots=[s for s in doc['shots'] if s['id'] in shots],
-            reminder=index(data['notes'])[key],
-        )
-        choice, _ = wb._continuous_bounded_json(
-            cid,
-            '提醒引用核对',
-            vid + ':' + key,
-            '检查实际图片，只纠正点名镜头的引用。已有引用可用时可 adopt 并说明理由。' + referenceops.INSTRUCTION,
-            packet,
-            lambda a: referenceops.validate(a, packet)
-            or (
-                []
-                if a.get('reason')
-                and (a.get('action') == 'adopt' or a.get('referenceOps') and a.get('manuscriptChange') is False)
-                else ['给出局部换绑或沿用的依据']
-            ),
-            stage=stage,
-        )
-        if choice.get('referenceOps'):
+            script_doc = wb._adopted_content(db, eid, 'script')
+        resolved = planscenes.resolve_plan_scenes(doc, script_doc)
+        seg_set = set(segments)
+        scene_groups = [
+            (u['sceneId'], [sid for sid in u['segmentIds'] if sid in seg_set])
+            for u in resolved['scenes']
+        ]
+        scene_groups = [(sc, sids) for sc, sids in scene_groups if sids]
+        for scene_id, scene_segs in scene_groups:
+            scene_seg_set = set(scene_segs)
+            shots = [
+                s for s in doc['shots']
+                if s['segment'] in scene_seg_set and (s['id'] in ids or s['segment'] in ids)
+            ]
+            if not shots:
+                continue
+            with connect(wb.db_path) as db:
+                packet, candidates = referenceops.material(wb, db, eid, doc, [s['id'] for s in shots])
+            packet.update(reviewScene=scene_id, problem=answer['reason'], shots=shots, reminder=index(data['notes'])[key])
+            choice, _ = wb._continuous_bounded_json(
+                cid, '提醒引用核对', vid + ':' + key + ':' + scene_id,
+                f'按分场（{scene_id}）检查实际图片，只纠正本场点名镜头的引用，严禁跨分场对照。已有引用可用时可 adopt 并说明理由。' + referenceops.INSTRUCTION,
+                packet, lambda a: referenceops.validate(a, packet) or (
+                    [] if a.get('reason') and (a.get('action') == 'adopt' or a.get('referenceOps') and a.get('manuscriptChange') is False)
+                    else ['给出局部换绑或沿用的依据']), stage=stage)
+            if choice.get('referenceOps'):
+                operations.extend(referenceops.resolve(choice, candidates, doc))
+                reasons.append(choice['reason'])
+        if operations:
             gate = wb.adoption_gate(vid)
             detail = dict(
                 versionId=vid,
@@ -631,16 +807,17 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=()):
                 segments=segments,
                 review=gate.get('review'),
                 acceptance=gate.get('revisionAcceptance'),
-                referenceOps=referenceops.resolve(choice, candidates, doc),
+                referenceOps=operations,
                 referenceBasis={s['id']: referenceops.shot_basis(s) for s in doc['shots']},
                 manuscriptChange=False,
                 referencePlanBase=wb._continuous_record(cid)['cursor']['base'].get(stage),
             )
-            order = referenceops.record_order(wb, cid, vid, choice['reason'], detail)
+            order = referenceops.record_order(wb, cid, vid, '；'.join(reasons), detail)
             referenceops.apply(wb, cid, vid, order)
             review = revisionreview.prepare(wb, cid, stage, vid)
             if review:
                 wb._stage_ruling(cid, stage, dict(id=vid, content=doc), wb.adoption_gate(vid), review)
+        return route_note(wb,cid,stage,vid,key,'本轮点名引用已核对，请依据当前绑定确认提醒是否落实。'+answer['reason'],ids,inspected_sources,references_checked=True)
     return ordered_revision(wb, cid, eid, stage, vid, answer['reason'], segments, scope, f'note:{key}:{basis}')
 
 
@@ -693,10 +870,11 @@ def repair_invalid_note(wb, cid, stage, vid):
         basis = pn.context(db, eid)
         problems = pn.coverage_status(stage, doc, basis)['problems']
     keys = {p['id'] for p in problems}
-    if len(keys) != 1 or not keys.issubset(index(basis['notes'])):
+    if not keys or not keys.issubset(index(basis['notes'])):
         return vid
+    key=next(n['id'] for n in basis['notes'] if n['id'] in keys)
     wb._continuous_problem(
-        cid, '；'.join(p['message'] for p in problems), stage=stage, repair_base=vid, note_key=keys.pop()
+        cid, '；'.join(p['message'] for p in problems if p['id']==key), stage=stage, repair_base=vid, note_key=key
     )
 
 
@@ -795,22 +973,7 @@ def recheck_impact(wb, cid, impact_id):
                     stage, wb._continuous_version(revised), pn.context(db, eid), coverage=True
                 )
             if key in coverage['missing']:
-                upstream = next(
-                    (
-                        r
-                        for r in wb._continuous_record(cid)['cursor'].get('upstreamNoteRepair', [])
-                        if r['id'] == key
-                    ),
-                    None,
-                )
-                owner = upstream['owner'] if upstream else coverage['owners'][key]
-                wb._continuous_problem(
-                    cid,
-                    (upstream or {}).get('reason') or impact['reason'],
-                    stage=owner,
-                    repair_base=wb._continuous_art(eid, owner)['adopted_version_id'],
-                    note_key=key if owner in ('asset_design', 'plan') else None,
-                )
+                wb._continuous_problem(cid,impact['reason'],stage='prompts',repair_base=vid)
         else:
             revised = route_note(wb, cid, stage, vid, key, impact['reason'])
         if revised != vid:

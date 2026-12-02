@@ -513,7 +513,7 @@ def test_quota_wait_honors_director_model_change_on_same_provider(tmp_path):
     wb.save_stage_executor(env.art(eid,'story')['id'],'create','codex','replacement')
     assert wb.changed_continuous_runs()==[cid]
     wb._continuous_execute(cid)
-    assert [r.model for r in env.codex.calls]==['original','replacement']
+    assert [r.model for r in env.codex.calls if r.purpose!='expert_rule']==['original','replacement']
 
 
 def test_pause_during_quota_failure_enters_paused_not_waiting_external(tmp_path):

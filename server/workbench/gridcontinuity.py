@@ -43,11 +43,11 @@ def restore(wb, cid, eid):
     return owned
 
 
-def reconcile(wb, cid, eid, plan_id, owned):
+def reconcile(wb, cid, eid, plan_id, owned, segments=None):
     """Release superseded AI contributions, including those left by older runs."""
     plan = wb._continuous_version(plan_id)
     selected = {s['id']: owned[s['id']]['versionId'] for s in plan['segments']
-                if s['strategy'] == 'grid' and s['id'] in owned}
+                if s['strategy'] == 'grid' and s['id'] in owned and (segments is None or s['id'] in segments)}
     with connect(wb.db_path) as db:
         rules = imagechoices.requirements(db, eid)
     by_version = {r['versionId']: r for r in rules}
@@ -68,6 +68,8 @@ def reconcile(wb, cid, eid, plan_id, owned):
             if not source.startswith('grid:') or not active_source(rule, source):
                 continue
             sid = source[5:]
+            if segments is not None and sid not in segments:
+                continue
             if selected.get(sid) == rule['versionId']:
                 continue
             expected = wb._continuous_image_rule(eid, rule['versionId'])

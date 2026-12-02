@@ -93,7 +93,7 @@ def test_record_patch_preserves_prose_and_recovers_owned_candidate(tmp_path,monk
     original=wb._continuous_version(vid)
     quote=original['segments']['G01']['txt'].splitlines()[1]
     before=len(env.codex.calls)
-    env.codex.script=[reply({'resolutions':[dict(id='P01',mode='record_only',whereIds=['G01'],evidence=[dict(segmentId='G01',quote=quote)],reason='正文有对应动作') ]})]
+    env.codex.script=[reply({'segments':['G01']}),reply({'resolutions':[dict(id='P01',mode='record_only',whereIds=['G01'],evidence=[dict(segmentId='G01',quote=quote)],reason='正文有对应动作') ]})]
     final=wb._repair_prompt_notes(cid,vid)
     updated=wb._continuous_version(final)
     assert final!=vid and updated['segments']==original['segments']
@@ -102,7 +102,7 @@ def test_record_patch_preserves_prose_and_recovers_owned_candidate(tmp_path,monk
     wb._set_prompt_candidate(cid,vid)
     assert wb._resume_prompt_candidate(cid,vid)==final
     assert wb._repair_prompt_notes(cid,final)==final
-    assert len(env.codex.calls)==before+1
+    assert len(env.codex.calls)==before+2
     manifest=wb.run_manifest(env.codex.calls[-1].run_id)['manifest']
     assert manifest['stage']=='prompts'
 
@@ -137,7 +137,7 @@ def test_fabricated_quote_cannot_mark_applied(tmp_path,monkeypatch):
     monkeypatch.setattr(pn,'context',lambda db,eid:b)
     invalid=dict(resolutions=[dict(id='P01',mode='record_only',reason='声称完成',whereIds=['G01'],evidence=[dict(segmentId='G01',quote='根本不存在的正文')])])
     before=len(env.art(case['eid'],'prompts')['versions'])
-    env.codex.script=[reply(invalid),reply(invalid)]
+    env.codex.script=[reply(dict(segments=["G01"])),reply(invalid),reply(invalid)]
     with pytest.raises(Halt):wb._repair_prompt_notes(cid,vid)
     assert len(env.art(case['eid'],'prompts')['versions'])==before
     assert '引文不属于' in wb._continuous_record(cid)['reason']

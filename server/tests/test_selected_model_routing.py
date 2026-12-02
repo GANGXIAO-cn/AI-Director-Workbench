@@ -41,9 +41,11 @@ def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
     cid = run_record(env, eid, stage='story')
     owned = []
     versions = []
-    for fields in [dict(title='A',synopsis='A'),dict(title='B',synopsis='B'),STORY,dict(synopsis='尚未起标题的恢复草稿')]:
+    # Four independent legacy requests were queued before any draft existed.
+    variants=[dict(title='A',synopsis='A'),dict(title='B',synopsis='B'),STORY,dict(synopsis='尚未起标题的恢复草稿')]
+    jobs=[wb.create_task(eid,'story','历史草稿 '+str(i+1)) for i in range(len(variants))]
+    for fields,job in zip(variants,jobs):
         env.codex.script = [lambda req, fields=fields: draft(req, **fields)]
-        job = wb.create_task(eid, 'story', '写稿', rebuild=True)
         owned.append(job['runId'])
         wb._continuous_cursor(cid,ownedRuns=owned)
         wb.execute_run(job['runId'])
@@ -56,8 +58,9 @@ def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
     art=env.art(eid,'story')
     assert art['adopted_version_id']==versions[2] and len(art['versions'])==4
     assert env.ag.calls[-1].model=='review-model' and env.ag.calls[-1].session_mode=='ephemeral'
-    assert len(env.codex.calls)==5
-    assert '退回写稿人' in env.codex.calls[-1].prompt
+    creative=[req for req in env.codex.calls if req.purpose!='expert_rule']
+    assert len(creative)==5
+    assert '退回写稿人' in creative[-1].prompt
 
 
 def test_image_assessment_uses_episode_expert_and_actual_image(tmp_path):
@@ -134,7 +137,7 @@ with queue.db() as db:
 def test_queued_and_mid_batch_writes_follow_episode_selection(tmp_path):
     from test_continuous_finishing import finishing_fixture
     from workbench.executors.fake import sections
-    env,case,_,_=finishing_fixture(tmp_path)
+    env,case,_,_=finishing_fixture(tmp_path,through_plan=True)
     wb,eid=env.wb,case['eid']
     job=wb.create_task(eid,'prompts','逐段起草',rebuild=True,prompt_images=False)
     wb.save_film_executor(eid,'finecut','create','antigravity','first')

@@ -107,6 +107,23 @@ def context(db,eid):
 
 
 
+def current_board_records(db,eid,document):
+    """Archive only responses demonstrably inherited from a superseded local 06 report."""
+    records=document.get('productionNoteResponses',[])
+    if not isinstance(records,list) or not records:
+        return records
+    basis=context(db,eid)
+    current=basis['reportVersionId']
+    if not current:
+        return records
+    known={r[0] for r in db.execute('SELECT id FROM version WHERE artifact_id=(SELECT artifact_id FROM version WHERE id=?)',(current,))}
+    def obsolete(record):
+        if not isinstance(record,dict):return False
+        prior=record.get('reportVersionId')
+        return prior in known and prior!=current and prior not in basis['equivalentNoteReports'].get(record.get('id'),[])
+    return [record for record in records if not obsolete(record)]
+
+
 def identifiers(stage,content):
     field,key={'asset_design':('assets','id'),'acting':('scenes','sceneId'),'plan':('shots','id'),'prompts':('segments',None)}[stage]
     values=content.get(field,{})
@@ -218,6 +235,41 @@ def coverage_status(stage,content,basis,coverage=False):
 def check(stage,content,basis,coverage=False):
     if stage not in STAGES:return []
     return [p['message'] for p in coverage_status(stage,content,basis,coverage)['problems']]
+
+
+def asset_ruling_material(material, content, basis):
+    """Give the 07 expert the current checklist without reopening validated handoffs."""
+    status = coverage_status('asset_design', content, basis)
+    invalid = {problem['id'] for problem in status['problems']}
+    forwarded = {key: owner for key, owner in status['owners'].items()
+                 if owner != 'asset_design' and key not in invalid}
+    if not forwarded:
+        return material
+
+    note_lists = {'productionNotes', 'productionNoteResponses', 'notes', 'responses', 'assignments'}
+
+    def project(value):
+        if isinstance(value, list):
+            return [project(row) for row in value]
+        if not isinstance(value, dict):
+            return value
+        result = {}
+        for key, item in value.items():
+            if key in note_lists and isinstance(item, list):
+                item = [row for row in item if not isinstance(row, dict) or row.get('id') not in forwarded]
+            result[key] = project(item)
+        return result
+
+    result = project(material)
+    if 'revisionHistory' in result:
+        # Prior free-text orders can mix legitimate asset changes with obsolete
+        # reminder requests. The current before/after and scope carry the edits.
+        result['revisionHistory'].pop('recentReasons', None)
+    result['productionNoteHandoffs'] = {
+        owner: sum(target == owner for target in forwarded.values())
+        for owner in STAGES if owner in forwarded.values()
+    }
+    return result
 
 
 def model_context(db, eid):

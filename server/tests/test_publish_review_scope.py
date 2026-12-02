@@ -51,16 +51,17 @@ def test_old_upstream_verdict_is_corrected_without_manuscript_revision(tmp_path)
     env.codex.script = [reply(old), reply(dict(action='adopt', reason='发布稿准确，沿用已采用分镜'))]
     result = wb._stage_ruling(cid, 'publish', version, wb.adoption_gate(version['id']))
     assert result == '发布稿准确，沿用已采用分镜'
-    assert len(env.codex.calls) == 2
-    material = json.loads(sections(env.codex.calls[0].prompt)['judgment_materials'])
+    rulings=[r for r in env.codex.calls if r.purpose!="expert_rule"]
+    assert len(rulings) == 2
+    material = json.loads(sections(rulings[0].prompt)['judgment_materials'])
     assert 'publishBasis' not in material and 'upstream' not in material
     assert material['content'] == version['content']
     assert material['revisionHistory'] == dict(completedRounds=0, recentReasons=[])
     assert material['publishSettings']
     assert material['adoptedContext']['segments']
     assert all('actions' not in s and 'shots' not in s for s in material['adoptedContext']['segments'])
-    assert '不得要求修改' in env.codex.calls[0].prompt
-    assert 'fixes' in env.codex.calls[1].prompt
+    assert '不得要求修改' in rulings[0].prompt
+    assert 'fixes' in rulings[1].prompt
     assert not wb._continuous_record(cid)['cursor'].get('nextRepair')
     with env.db() as db:
         assert list(db.execute('SELECT id,adopted_version_id FROM artifact WHERE episode_id=?', (eid,))) == before

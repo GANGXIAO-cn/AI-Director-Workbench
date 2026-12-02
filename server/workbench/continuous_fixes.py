@@ -46,7 +46,7 @@ class ContinuousFixes:
             if not isinstance(a.get('segments'),list) or any(not isinstance(v,str) or v not in segments for v in a['segments']):errors.append('segments 含不存在的段号：'+dumps(a.get('segments')))
             if a.get('kind')=='change' and a.get('earliestStage') not in workflow.ORDER:errors.append('earliestStage 不属于制作阶段')
             return errors
-        answer=self._continuous_json(cid,'prompts','判断用户是在讨论还是要求修改。reply JSON {"kind":"discussion|change","earliestStage":"最早受影响阶段","instruction":"保留用户原话的指令或问题答复","segments":[],"reason":"依据"}。不把问题自动当修改。\n'+dumps(model_value(dict(userText=text,**context))),validate_classification,base=context['adopted']['prompts']['versionId'])
+        answer=self._continuous_json(cid,'prompts','判断用户是在讨论还是要求修改。reply JSON {"kind":"discussion|change","earliestStage":"导演点名的修改阶段","instruction":"保留用户原话的指令或问题答复","segments":[],"reason":"依据"}。不把问题自动当修改。\n'+dumps(model_value(dict(userText=text,**context))),validate_classification,base=context['adopted']['prompts']['versionId'])
         if answer['kind']=='discussion':
             prior=value['cursor'].get('priorChoice')
             self._continuous_cursor(cid,fixPhase='discussion',reply=answer['instruction'])
@@ -72,7 +72,7 @@ class ContinuousFixes:
                     known=segments|needs|scenes|reminders|{field for stage in item['stages'] for field in stages.WRITABLE[stage]}
                     if not isinstance(item.get('targets'),list) or not item['targets'] or any(not isinstance(t,str) or t not in known for t in item['targets']):return [prefix+'targets 须为现有段号、场次、素材或可写字段']
             return []
-        instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。story 仅剧本本身确有问题。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。类型不限制用户需求。\n'+dumps(model_value(dict(userText=text,rangeJudgment=answer,**context)))
+        instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。仅当导演明确要求修改剧本才使用 story；当前成果的动作、时序和衔接在点名成果内处理。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。不要把未点名阶段列为自动同步任务。\n'+dumps(model_value(dict(userText=text,rangeJudgment=answer,**context)))
         tasks=self._continuous_json(cid,'prompts',instruction,valid,base=context['adopted']['prompts']['versionId'])
         order={'story':0,'image':1,'continuity':2,'prompt':3,'other':4};tasks.sort(key=lambda t:order[t['type']])
         for task in tasks:
@@ -114,8 +114,16 @@ class ContinuousFixes:
                     vid=localrevision.route_note(self,cid,stage,base,next(iter(keys)),instruction)
                     self._continuous_adopt(cid,stage,vid)
                     return vid
-        job = self._continuous_create(cid,stage,instruction,base=base,command_id=f'{cid}:fix:{step}:{base}',local_edit=local,prompt_images=stage=='prompts' and not notes_only,
+        scope=None
+        from . import manuscriptscope
+        if stage in manuscriptscope.STAGES and not local:
+            fields=manuscriptscope.catalog(stage,old)
+            targets=set(task['scenes'])|set(task.get('mappedScenes',[]))|keys|set(task['segments'])
+            scope={field:(None if values is None else sorted(targets & values.keys())) for field,values in fields.items()
+                   if (values is None and field in targets) or (values and targets & values.keys())}
+        job = self._continuous_create(cid,stage,instruction,base=base,manuscript_scope=scope,command_id=f'{cid}:fix:{step}:{base}',local_edit=local,prompt_images=stage=='prompts' and not notes_only,
                                 **({'prompt_segments':scoped} if scoped else {}),
+                                **({'plan_segments':task['segments']} if stage=='plan' and task.get('segments') else {}),
                                 **({'prompt_notes_only':True} if notes_only else {}))
         vid=self._written_candidate(job)
         if local:
@@ -247,14 +255,14 @@ class ContinuousFixes:
         if not selected['sceneVersionId']:
             art=self._continuous_art(eid,'asset_design');old=self._continuous_version(art['adopted_version_id'])
             if not selected.get('newNeedKey'):
-                self._continuous_create(cid,'asset_design','保留全部已有条目，新增一个不含角色和剧情状态的标准场景图条目，用于以下两段共用空间；不要设为 keyVisual。'+task['instruction']+'\n'+selected['newSceneInstruction'],base=art['adopted_version_id'])
+                self._continuous_create(cid,'asset_design','保留全部已有条目，新增一个不含角色和剧情状态的标准场景图条目，用于以下两段共用空间；不要设为 keyVisual。'+task['instruction']+'\n'+selected['newSceneInstruction'],base=art['adopted_version_id'],manuscript_scope={'assets':{'add':'scene'}})
                 new=self._continuous_art(eid,'asset_design')['versions'][-1]
                 added=[item for item in new['content']['assets'] if item['id'] not in {a['id'] for a in old['assets']}]
                 if len(added)!=1 or added[0]['kind']!='scene':self._continuous_problem(cid,'连续性修订须新增一个标准场景图条目')
                 if any(next((a for a in new['content']['assets'] if a['id']==item['id']),None)!=item for item in old['assets']):self._continuous_problem(cid,'标准场景新增改动了原素材条目')
                 self._continuous_adopt(cid,'asset_design',new['id'])
                 selected['newNeedKey']=added[0]['id'];self._continuous_cursor(cid,continuitySelection=selected)
-            if not self._continuous_images(cid):return False
+            if not self._continuous_images(cid,only_keys={selected['newNeedKey']}):return False
             selected['sceneVersionId']=self._need(eid,selected['newNeedKey'])['adopted_version_id']
             self._continuous_cursor(cid,continuitySelection=selected)
         scene=selected['sceneVersionId']
@@ -304,26 +312,7 @@ class ContinuousFixes:
                 affected=set(task['segments'])|{s['segment'] for s in plan['shots'] if s.get('origin',{}).get('scene') in task['scenes']}
                 task=dict(task,segments=sorted(affected))
                 for stage in sorted(requested,key=workflow.ORDER.index):
-                    vid=self._fix_stage(cid,stage,task)
-                from . import localrevision
-                with connect(self.db_path) as db:
-                    local_only=len(requested)==1 and bool(localrevision.local_manifest(self,db,vid).get('localEdit'))
-                if not local_only and any(workflow.ORDER.index(stage)<workflow.ORDER.index('plan') for stage in requested):
-                    # Model identifies required image changes rather than assuming
-                    # a rewritten scene can use mismatching previous images.
-                    context=self._fix_context(eid)
-                    keys={n['needKey'] for n in context['needs']}
-                    def validate_images(a):
-                        if not isinstance(a,dict):return ['回复须为对象']
-                        errors=[]
-                        if not isinstance(a.get('needKeys'),list) or any(not isinstance(v,str) or v not in keys for v in a['needKeys']):errors.append('needKeys 含不存在的素材条目：'+dumps(a.get('needKeys')))
-                        if not isinstance(a.get('reason'),str):errors.append('reason 须为依据文本')
-                        return errors
-                    repair=self._continuous_json(cid,'asset_design','上游指定范围已修改。核对哪些采用图片必须随之改变。reply JSON {"needKeys":[],"reason":"依据"}。只列实际不匹配的现有条目。\n'+dumps(dict(task=task,context=context)),validate_images)
-                    if repair['needKeys']:
-                        if not self._fix_images(cid,dict(task,needKeys=repair['needKeys'])):return self._continuous_record(cid)
-                    self._fix_stage(cid,'plan',task);self._continuous_cast(cid)
-                if not local_only and 'prompts' not in requested and any(workflow.ORDER.index(stage)<workflow.ORDER.index('prompts') for stage in requested):self._fix_stage(cid,'prompts',task)
+                    self._fix_stage(cid,stage,task)
             self._continuous_log(cid,'prompts','apply_user_change',cid,'已完成：'+task['reason'],dict(task=task,phase='completed'))
             self._continuous_cursor(cid,fixIndex=index+1)
             value=self._continuous_record(cid)

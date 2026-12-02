@@ -80,6 +80,14 @@ class FakeExecutor(Executor):
 
     def start(self, req: ExecRequest) -> ExecOutcome:
         self.calls.append(req)
+        if req.purpose == 'manuscript_scope':
+            material=_json.loads(req.prompt.splitlines()[-1])
+            fields=material['fields']
+            default=dict(story='synopsis',script='scenes',characters='characters',world='rules',treatment='scenes',asset_design='assets',acting='scenes',plan='shots',stress='diagnosis',publish='body')[material['stage']]
+            selected=next((k for k in fields if k in material['request']),default)
+            scope={selected:None if fields[selected] is None else list(fields[selected])[:1]}
+            result=getattr(self,'scope_verdict',lambda _:dict(scope=_json.dumps(scope)))(req)
+            return ExecOutcome(ok=True,structured=result)
         if req.purpose == 'expert_rule':
             verdict = getattr(self, 'rule_verdict', None)
             return ExecOutcome(ok=True, structured=verdict(req) if verdict else dict(action='continue',reason='隔离用例专家放行'))
@@ -190,6 +198,19 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     p = req.prompt
     sec = sections(p)
     request = sec.get("request", "")
+    if '只看当前拍摄段及相邻接点' in sec.get('judgment_instruction',''):
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(finding='已核对本段及前后接点。')))
+    if '根据问题定位要修改的字段' in sec.get('judgment_instruction',''):
+        material=_json.loads(sec['judgment_materials'])
+        fields=material['fields']
+        explicit=[k for k in fields if k in material['problem']]
+        if not explicit and '角色资料' in material['problem'] and 'cast' in fields:explicit=['cast']
+        if not explicit and material.get('fields'):
+            preferred={'story':'synopsis','script':'scenes','characters':'characters','world':'rules','treatment':'scenes','asset_design':'assets','publish':'body'}
+            stage=next((stage for stage,key in preferred.items() if key in fields),None)
+            if stage:explicit=[preferred[stage]]
+        selected={k:None if fields[k] is None else list(fields[k])[:1] for k in explicit}
+        return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(selected))
     if '按定稿分镜选本段实际需要的参考图' in sec.get('judgment_instruction',''):
         material = _json.loads(sec['judgment_materials'])
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(

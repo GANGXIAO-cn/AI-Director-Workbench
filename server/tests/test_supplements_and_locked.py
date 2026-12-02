@@ -59,7 +59,7 @@ def test_supplement_registry_and_conflict(tmp_path):
     wb.decide_supplement(record["id"],"replace","手机在手袋中","replace")
     wb.adopt(aid,vid,None,"apply")
     assert [r["state"] for r in wb.production_supplements(eid)]==["superseded","confirmed"]
-    assert any(i["kind"]=="supplement_change" and i["target_ref"]=="workflow:script" for i in wb.impacts(eid))
+    assert not any(i["kind"]=="supplement_change" and i["target_ref"]=="workflow:script" for i in wb.impacts(eid))
     assert not any("未经导演确认" in i["problem"] for i in wb.delivery_problems(eid)[0])
 
 

@@ -7,10 +7,12 @@ from .errors import PromptBindingRequired, Rejected
 from .workflow import binding_candidate
 from .delivery import fmt
 
-def draft(wb, eid, *, bindings_only=False):
+def draft(wb, eid, *, bindings_only=False, segments=None):
     with connect(wb.db_path) as db:
         ep = wb._kickoff(db, eid)
         plan = wb._adopted_content(db,eid,"plan")
+        from .promptbindings import prompt_plan
+        plan=prompt_plan(db,eid,plan)
         if not plan: raise Rejected("请先采用本集制作方案")
         working = binding_candidate.get()
         plan_id = (working['version'] if working and working['episode']==eid else
@@ -52,7 +54,9 @@ def draft(wb, eid, *, bindings_only=False):
                 board_scope.setdefault((row["段ID"],role), []).append(shot)
     out={}
     for seg in lay["segments"]:
-        sid=seg["id"]; grid=seg["strategy"]=="grid"
+        sid=seg["id"]
+        if segments is not None and sid not in segments:continue
+        grid=seg["strategy"]=="grid"
         refs={}; identities=[]; lines=[]; role_ids=set(); bound_text={}
         def add(vid, use, shot_ids=(), usage=None, subjects=()):
             if assets.get(vid, {}).get('supersededProductReference'):
@@ -140,7 +144,7 @@ def draft(wb, eid, *, bindings_only=False):
             if len(candidates)!=1:
                 message=f"{sid} 请先为本段镜头明确选图：在镜卡绑定起落幅，或为本段标记必用图。"
                 # An orphaned required image can itself be the reason no reference was selected.
-                _,issues=imagechoices.check_scope(requirements,plan,"full",{s["id"] for s in lay["segments"]},{})
+                _,issues=imagechoices.check_scope(requirements,plan,"trial" if segments is not None else "full",segments if segments is not None else {s["id"] for s in lay["segments"]},{})
                 unplaced={r['versionId'] for r in requirements if not r['targetSegments'] and not r['shotIds']}
                 findings=[p for p in issues if p['kind']=='binding_target_missing'
                           or p['kind']=='binding_drift' and sid in p['affectedSegments']
@@ -194,7 +198,7 @@ def draft(wb, eid, *, bindings_only=False):
         readable.flat_windows(join(*lines),seg['duration_ms'],sid)
         out[sid]=dict(materialUses=inherited_uses, refs=list(refs.values()), txt=readable.render(parts), prompt_format="readable_v3", fixedSections=fixed_sections,
                       blocks=parts, sound=sound)
-    _, missing = imagechoices.check_scope(requirements, plan, "full", out, used)
+    _, missing = imagechoices.check_scope(requirements, plan, "trial" if segments is not None else "full", out, used)
     if missing:
         raise PromptBindingRequired("请在素材页确认必用图的目标段：" + "、".join(dict.fromkeys(p["file"] for p in missing)), plan_id, missing)
     return dict(segments=out)
