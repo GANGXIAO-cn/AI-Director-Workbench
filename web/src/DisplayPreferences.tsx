@@ -35,20 +35,57 @@ export function DisplayProvider({children}:{children:ReactNode}) {
 export function DisplaySettings() {
   const {size, focusChat, setSize, setFocusChat} = useDisplay();
   const index = sizes.findIndex(value=>value===size);
-  return <section className="display-settings"><h1>界面与快捷键</h1>
-    <h2>界面</h2>
-    <div className="setting-line"><label id="font-label">界面字号</label><div className="row" role="group" aria-labelledby="font-label">
-      <button className="btn" aria-label="缩小字号" disabled={index===0} onClick={()=>setSize(sizes[index-1])}>A−</button>
-      <output aria-live="polite">{size} px</output>
-      <button className="btn" aria-label="放大字号" disabled={index===sizes.length-1} onClick={()=>setSize(sizes[index+1])}>A+</button>
-      <button className="btn ghost" disabled={size===defaults.size} onClick={()=>setSize(defaults.size)}>恢复默认字号</button>
-    </div></div>
-    <label className="setting-line"><span>专注对话</span><input type="checkbox" checked={focusChat} onChange={e=>setFocusChat(e.target.checked)}/></label>
-    <p className="muted">打开单集时展开导演助手。可在助手顶部返回成果文档。</p>
-    <h2>快捷键</h2><dl className="shortcuts">
-      <dt>发送导演助手消息</dt><dd><kbd>⌘</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd></dd>
-      <dt>退出专注对话</dt><dd><kbd>Esc</kbd></dd>
-      <dt>调整分栏宽度</dt><dd>聚焦分隔线后按 <kbd>←</kbd> 或 <kbd>→</kbd></dd>
-      <dt>恢复分栏宽度</dt><dd>聚焦分隔线后按 <kbd>Home</kbd>，或双击分隔线</dd>
-    </dl></section>;
+  return <section className="set-page display-settings">
+    <header className="set-header">
+      <div>
+        <h1>界面与快捷键</h1>
+        <p className="set-subtitle">调整工作台阅读字号、默认对话布局，以及查看常用键盘快捷键。</p>
+      </div>
+    </header>
+
+    <div className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>界面显示</h2>
+          <p className="set-card-desc">偏好设置仅保存在当前浏览器，即时生效。</p>
+        </div>
+      </div>
+      <div className="set-toggle-list">
+        <div className="set-toggle-row">
+          <div>
+            <div className="set-toggle-title" id="font-label">界面字号</div>
+            <div className="set-toggle-desc">按屏幕分辨率调整全局文字大小（默认 13 px）。</div>
+          </div>
+          <div className="row" role="group" aria-labelledby="font-label">
+            <button className="btn" aria-label="缩小字号" disabled={index===0} onClick={()=>setSize(sizes[index-1])}>A−</button>
+            <output className="set-size-out" aria-live="polite">{size} px</output>
+            <button className="btn" aria-label="放大字号" disabled={index===sizes.length-1} onClick={()=>setSize(sizes[index+1])}>A+</button>
+            <button className="btn ghost" disabled={size===defaults.size} onClick={()=>setSize(defaults.size)}>恢复默认</button>
+          </div>
+        </div>
+        <label className="set-toggle-row set-toggle-check">
+          <div>
+            <div className="set-toggle-title">专注对话</div>
+            <div className="set-toggle-desc">打开单集时默认展开导演助手，可在助手顶部随时返回成果文档。</div>
+          </div>
+          <input type="checkbox" checked={focusChat} onChange={e=>setFocusChat(e.target.checked)}/>
+        </label>
+      </div>
+    </div>
+
+    <div className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>快捷键</h2>
+          <p className="set-card-desc">在制作工作区中常用的键盘操作。</p>
+        </div>
+      </div>
+      <dl className="set-kv">
+        <div className="set-kv-row"><dt>发送导演助手消息</dt><dd><kbd>⌘</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd></dd></div>
+        <div className="set-kv-row"><dt>退出专注对话</dt><dd><kbd>Esc</kbd></dd></div>
+        <div className="set-kv-row"><dt>调整分栏宽度</dt><dd>聚焦分隔线后按 <kbd>←</kbd> 或 <kbd>→</kbd></dd></div>
+        <div className="set-kv-row"><dt>恢复分栏宽度</dt><dd>聚焦分隔线后按 <kbd>Home</kbd>，或双击分隔线</dd></div>
+      </dl>
+    </div>
+  </section>;
 }

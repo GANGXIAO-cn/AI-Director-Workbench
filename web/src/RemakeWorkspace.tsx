@@ -1,6 +1,8 @@
+import {RoleModelSelect, remakeSlot} from "./RoleModelSelect";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, Check, MessageSquare, Package, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { remakeApi, videoApi } from "./api";
-import { PROVIDER_LABEL, useQuery } from "./ui";
+import { Modal, useQuery } from "./ui";
 
 type RemakeSegment = {
   id: string;
@@ -18,7 +20,10 @@ type RemakeAsset = {
   category: "character" | "scene" | "prop" | "added_role";
   title: string;
   origName: string;
-  origFrameUrl?: string;
+  origClipUrl?: string;
+  captionPending?: boolean;
+  captionError?: string;
+  imageVersions?: string[];
   actionMode: "replace" | "generate" | "keep" | "remove";
   boundAssetName: string;
   boundAssetNote: string;
@@ -40,6 +45,7 @@ type ProjectLibItem = {
   imageUrl: string;
 };
 
+type Comparison = {status:string; startedAt?:number; finishedAt?:number; evidence?:string; error?:string; suggestion?:string; originalPrompt?:string; changeNote?:string};
 type RemakeState = {
   id: string;
   title: string;
@@ -49,7 +55,10 @@ type RemakeState = {
   models: {
     visionModel: string;
     promptModel: string;
+    visionEffort?: string;
+    writingEffort?: string;
     imageProvider: string;
+    imageModel?: string;
     targetAspect?: string;
     imageAspect: string;
     videoChannel: string;
@@ -74,7 +83,7 @@ type RemakeState = {
     version: number;
     versionLabel: string;
     selectedVersion?: number;
-    versions?: Array<{ version: number; versionLabel: string; videoPath: string; createdAt?: number }>;
+    versions?: Array<{ version: number; versionLabel: string; videoPath: string; comparison?: Comparison; createdAt?: number }>;
     duration: number;
     channel: string;
     account?: string;
@@ -116,6 +125,7 @@ type RemakeState = {
     outputVideo: string | null;
     renderedAt?: number;
   };
+  publishCopyError?: string;
   publishCopy: {
     platforms: Record<"tiktok" | "facebook" | "instagram" | "youtube", {
       platform: string;
@@ -131,6 +141,8 @@ type RemakeState = {
     role: "user" | "assistant";
     text: string;
     modifiedSegments?: string[];
+    imageId?: string;
+    segmentId?: string;
     createdAt: number;
   }>;
   updatedAt?: number;
@@ -182,7 +194,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   const [selectedPromptSeg, setSelectedPromptSeg] = useState<string>("S01");
   const [activePlatform, setActivePlatform] = useState<"all" | "tiktok" | "facebook" | "instagram" | "youtube">("all");
   const [copiedMsg, setCopiedMsg] = useState<string>("");
-  const modelCatalog = useQuery<any>("model_catalog");
+  const modelCatalog = useQuery<any>("model_catalog", {video_only:true});
+  const writingCatalog = useQuery<any>("model_catalog");
   const imageProviders = useQuery<any>("image_providers");
   const [rhAccounts, setRhAccounts] = useState<Array<{ name: string; isDefault?: boolean }>>([]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -229,9 +242,60 @@ export default function RemakeWorkspace({ id }: { id: string }) {
 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [bgmPromptDraft, setBgmPromptDraft] = useState("");
-  const [showAssistant, setShowAssistant] = useState(true);
+  const [showAssistant, setShowAssistant] = useState(false);
+  const [showModels, setShowModels] = useState(false);
+  const [compareModalSeg, setCompareModalSeg] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [compareImage,setCompareImage] = useState("");
+  const [imageSegment, setImageSegment] = useState<string | null>(null);
+  const contextualSegment = compareImage ? imageSegment : activeStep === 3 ? selectedPromptSeg : null;
+  const [showSegmentImages,setShowSegmentImages] = useState(false);
+  const chatContext = useRef(0);
+  function selectAssistantSegment(segment: string, image = "") {
+    chatContext.current++;
+    setSelectedPromptSeg(segment);
+    setCompareImage(image);
+    setImageSegment(image ? segment : null);
+    setShowSegmentImages(false);
+    visualTurn.current = "";
+  }
+  useEffect(() => {
+    selectAssistantSegment("S01");
+    setChatInput("");
+  }, [id]);
+  const visualTurn = useRef("");
+  async function attachImage(file:File) {
+    const context = chatContext.current;
+    const form = new FormData();
+    form.append("file",file);
+    setChatBusy(true);
+    try {
+      const result = await remakeApi<{imageId:string}>("POST",`sessions/${id}/assistant/image`,undefined,form);
+      if (context === chatContext.current) {
+        selectAssistantSegment(selectedPromptSeg, result.imageId);
+        setImageSegment(contextualSegment);
+      }
+    } catch(e:any){ setError(e.message); } finally {setChatBusy(false);}
+  }
+  async function sendAssistant(message:string) {
+    message = message.trim() || (compareImage ? "请比较这张结果图与对应原片的可见差异。" : "");
+    if (chatBusy || !message) return;
+    const context = chatContext.current;
+    setChatBusy(true);
+    setError("");
+    try {
+      if(!visualTurn.current) visualTurn.current=crypto.randomUUID();
+      const result = await remakeApi<RemakeState>("POST",`sessions/${id}/assistant/chat`,{
+        message, currentSegmentId:contextualSegment,
+        turnId:visualTurn.current, imageId:compareImage || null});
+      setState(current => current?.id === result.id ? result : current);
+      if(context !== chatContext.current) return;
+      visualTurn.current="";
+      if(compareImage && result.assistantChat?.[result.assistantChat.length-1]?.imageId) setCompareImage(result.assistantChat[result.assistantChat.length-1].imageId!);
+      setChatInput("");
+    } catch(e:any){setError(e.message);} finally {setChatBusy(false);}
+  }
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -248,7 +312,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   useEffect(() => {
     if (!state) return;
     const activeStatuses = ["queued", "uploading", "submitting", "generating", "retrying"];
-    const anyVideoActive = Object.values(state.videos || {}).some(v => activeStatuses.includes(v.status));
+    const anyVideoActive = Object.values(state.videos || {}).some(v => activeStatuses.includes(v.status) || v.versions?.some(h => ["queued","running"].includes(h.comparison?.status ?? "")));
     const bgmActive = !!(state.bgm && activeStatuses.includes(state.bgm.status));
     if (!anyVideoActive && !bgmActive) return;
     const tickTimer = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
@@ -452,162 +516,73 @@ export default function RemakeWorkspace({ id }: { id: string }) {
 
   const filteredAssets = state.assets.filter(a => assetFilter === "all" || a.category === assetFilter);
 
+  const hasPrompts = Object.keys(state.prompts || {}).length > 0;
+  const hasVideos = Object.keys(state.videos || {}).length > 0;
+  const maxUnlocked = Math.max(state.step, hasVideos ? 5 : hasPrompts ? 4 : state.step);
+  const targetAr = state.models.targetAspect || state.models.imageAspect || state.video.aspect;
+  const arConverted = Boolean(targetAr && state.video.aspect && targetAr !== state.video.aspect);
+
   return (
-    <div style={{ display: "flex", height: "calc(100vh - 44px)", maxHeight: "calc(100vh - 44px)", overflow: "hidden", background: "#0b0c0f", color: "#eef0f4", fontSize: 13 }}>
-      {/* Left 5-Step Sidebar */}
-      <aside style={{ width: 204, flexShrink: 0, height: "100%", overflowY: "auto", borderRight: "1px solid #252830", background: "#0e1014", padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontWeight: 700, fontSize: 13 }}>拉片对标 · 5 步</span>
-          <span style={{ fontSize: 11, padding: "2px 6px", borderRadius: 5, background: "#133023", color: "#2ec785" }}>无审核</span>
-        </div>
-        <button className="btn" style={{ width: "100%", fontSize: 12 }} onClick={() => { location.hash = "#/"; }}>← 返回首页创作</button>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-          {STEPS.map(st => {
-            const hasPrompts = Object.keys(state.prompts || {}).length > 0;
-            const hasVideos = Object.keys(state.videos || {}).length > 0;
-            const maxUnlocked = Math.max(state.step, hasVideos ? 5 : hasPrompts ? 4 : state.step);
-            const isCur = activeStep === st.n;
-            const isDone = !isCur && (st.n < activeStep || st.n < state.step || (st.n === 3 && hasPrompts && activeStep >= 4));
-            const enabled = st.n <= maxUnlocked;
-            return (
-              <button
-                key={st.n}
-                onClick={() => enabled && setActiveStep(st.n)}
-                style={{
-                  textAlign: "left", padding: "9px 10px", borderRadius: 8, cursor: enabled ? "pointer" : "not-allowed",
-                  border: isCur ? "1px solid #4c7dfc" : isDone ? "1px solid rgba(46,199,133,0.4)" : "1px solid #252830",
-                  background: isCur ? "#4c7dfc" : "#15171c",
-                  color: isCur ? "#fff" : isDone ? "#2ec785" : "#eef0f4",
-                  opacity: enabled ? 1 : 0.5,
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 12 }}>{isDone ? "✓ " : ""}{st.title}</div>
-                <div style={{ fontSize: 10, opacity: 0.78, marginTop: 2 }}>{st.sub}</div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Model & Image Generation Method Controls (live configured models only!) */}
-        <div style={{ marginTop: "auto", padding: 10, borderRadius: 8, background: "#15171c", border: "1px solid #252830", display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ fontSize: 11, fontWeight: 600, color: "#9ea4b2" }}>已配置的模型与通道</div>
-          <label style={{ fontSize: 11, color: "#9ea4b2" }}>
-            识别与写词模型
-            <select
-              value={state.models.visionModel}
-              onChange={e => updateModels({ visionModel: e.target.value, promptModel: e.target.value })}
-              style={{ width: "100%", marginTop: 2, background: "#1d2027", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 6, padding: "4px 6px", fontSize: 11 }}
-            >
-              {Object.entries(modelCatalog.data?.text ?? {}).map(([provider, source]: any) => {
-                const pname = source.label ?? PROVIDER_LABEL[provider] ?? provider;
-                return (
-                  <optgroup key={provider} label={pname}>
-                    {(source.models || []).filter((m: any) => m.enabled !== false).map((m: any) => (
-                      <option key={JSON.stringify([provider, m.id])} value={JSON.stringify([provider, m.id])}>
-                        {pname} · {m.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                );
-              })}
-              {!Object.keys(modelCatalog.data?.text ?? {}).length && <option value={state.models.visionModel}>读取中…</option>}
-            </select>
-          </label>
-          <label style={{ fontSize: 11, color: "#9ea4b2" }}>
-            生图通道
-            <select
-              value={state.models.imageProvider}
-              onChange={e => updateModels({ imageProvider: e.target.value })}
-              style={{ width: "100%", marginTop: 2, background: "#1d2027", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 6, padding: "4px 6px", fontSize: 11 }}
-            >
-              {Object.entries(imageProviders.data ?? {}).map(([key, item]: any) => (
-                <option key={key} value={key}>{item?.capabilities?.label || key}</option>
-              ))}
-              {!Object.keys(imageProviders.data ?? {}).length && <option value={state.models.imageProvider}>读取中…</option>}
-            </select>
-          </label>
-          <label style={{ fontSize: 11, color: "#9ea4b2" }}>
-            目标成片画幅（可跨比例改拍）
-            <select
-              value={state.models.targetAspect || state.models.imageAspect || state.video.aspect || "9:16"}
-              onChange={e => updateModels({ targetAspect: e.target.value, imageAspect: e.target.value })}
-              style={{ width: "100%", marginTop: 2, background: "#1d2027", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 6, padding: "4px 6px", fontSize: 11 }}
-            >
-              <option value="9:16">9:16（竖屏）{state.video.aspect === "9:16" ? " · 同原片" : ""}</option>
-              <option value="16:9">16:9（横屏）{state.video.aspect === "16:9" ? " · 同原片" : ""}</option>
-              <option value="3:4">3:4（竖版）{state.video.aspect === "3:4" ? " · 同原片" : ""}</option>
-              <option value="4:3">4:3（横版）{state.video.aspect === "4:3" ? " · 同原片" : ""}</option>
-              <option value="1:1">1:1（方形）{state.video.aspect === "1:1" ? " · 同原片" : ""}</option>
-              <option value="2:3">2:3（竖版照片）</option>
-              <option value="3:2">3:2（横版照片）</option>
-              <option value="21:9">21:9（超宽银幕）</option>
-            </select>
-          </label>
-          <label style={{ fontSize: 11, color: "#9ea4b2" }}>
-            H3 视频 Key
-            <select
-              value={state.models.videoChannel}
-              onChange={e => updateModels({ videoChannel: e.target.value })}
-              style={{ width: "100%", marginTop: 2, background: "#1d2027", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 6, padding: "4px 6px", fontSize: 11 }}
-            >
-              {rhAccounts.map(acc => (
-                <option key={acc.name} value={acc.name}>
-                  {acc.name}{acc.isDefault ? "（默认）" : ""}
-                </option>
-              ))}
-              {!rhAccounts.length && <option value="h3-ref2va">H3 默认账户</option>}
-            </select>
-          </label>
-        </div>
-      </aside>
-
-      {/* Right Main Area */}
-      <main style={{ flex: 1, minWidth: 0, height: "100%", padding: 14, overflow: activeStep === 1 ? "hidden" : "auto", display: "flex", flexDirection: "column", gap: 12 }}>
-        {/* Header Bar */}
-        <div style={{ flexShrink: 0, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, padding: "10px 14px", borderRadius: 10, background: "#19253f", border: "1px solid #2e4b7c" }}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 8, overflow: "hidden" }}>
-              <span title={state.title} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{state.projectName} / {state.title}</span>
-              <span style={{ flexShrink: 0, fontSize: 11, padding: "2px 8px", borderRadius: 6, background: "#4c7dfc", color: "#fff" }}>拉片模式</span>
-              {(() => {
-                const targetAr = state.models.targetAspect || state.models.imageAspect || state.video.aspect;
-                const converted = targetAr && state.video.aspect && targetAr !== state.video.aspect;
-                return (
-                  <span style={{ flexShrink: 0, fontSize: 11, padding: "2px 8px", borderRadius: 6, background: converted ? "#2e1f4d" : "#222630", color: converted ? "#c4b5fd" : "#9ea4b2", border: converted ? "1px solid #7c3aed" : "1px solid #2f333d" }}>
-                    {converted ? `原片 ${state.video.aspect} → 目标 ${targetAr}` : `画幅 ${targetAr}`}
-                  </span>
-                );
-              })()}
+    <div className="rm-shell">
+      {/* Unified Top Studio Header + Horizontal 5-Step Progress Bar */}
+      <header className="rm-topbar">
+        <div className="rm-topbar-main">
+          <div className="rm-topbar-left">
+            <button type="button" className="btn ghost rm-back-btn" onClick={() => { location.hash = "#/"; }} title="返回首页创作">
+              <ArrowLeft size={15} />
+              <span>首页</span>
+            </button>
+            <div className="rm-title-block">
+              <div className="rm-title-row">
+                <strong className="rm-title" title={`${state.projectName} / ${state.title}`}>{state.projectName} / {state.title}</strong>
+                <span className="rm-pill blue">拉片模式</span>
+                <span className={`rm-pill ${arConverted ? "violet" : "neutral"}`}>
+                  {arConverted ? `原片 ${state.video.aspect} → 目标 ${targetAr}` : `画幅 ${targetAr}`}
+                </span>
+                <span className="rm-pill green">无审核</span>
+              </div>
+              {state.initialInstructions && (
+                <div className="rm-subtitle" title={state.initialInstructions}>导演初步指令：{state.initialInstructions}</div>
+              )}
             </div>
-            {state.initialInstructions && (
-              <div style={{ fontSize: 12, color: "#b9c8e8", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>导演初步指令：{state.initialInstructions}</div>
-            )}
           </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {busy && <span style={{ fontSize: 12, color: "#f59e0b" }}>⏳ {busy}…</span>}
-            {(activeStep === 3 || activeStep === 4) && (
+
+          <div className="rm-topbar-actions">
+            {busy && <span className="rm-busy-pill">⏳ {busy}…</span>}
+            <button
+              type="button"
+              className={`btn rm-icon-btn${showModels ? " is-active" : ""}`}
+              aria-expanded={showModels}
+              onClick={() => setShowModels(v => !v)}
+            >
+              <SlidersHorizontal size={14} />
+              <span>模型与通道</span>
+            </button>
+            {(activeStep >= 2 && activeStep <= 4) && (
               <button
-                className={showAssistant ? "btn primary" : "btn"}
-                style={{ fontSize: 12 }}
+                type="button"
+                className={`btn rm-icon-btn${showAssistant ? " is-active" : ""}`}
+                aria-expanded={showAssistant}
                 onClick={() => setShowAssistant(v => !v)}
               >
-                💬 {showAssistant ? "收起 AI 助手" : "AI 导演助手（总结/改词）"}
+                <MessageSquare size={14} />
+                <span>AI 助手{(state.assistantChat?.length ?? 0) > 0 ? ` (${state.assistantChat?.length})` : ""}</span>
               </button>
             )}
             {activeStep === 1 && (
               <button className="btn primary" disabled={!!busy} onClick={async () => {
                 const u = await runAction("后台识别视频并自动绑定素材", () => apiJson(`/api/remake/sessions/${state.id}/segments/confirm`, { method: "POST" }));
                 if (u) setActiveStep(2);
-              }}>确认分段，后台识别并进入第 2 步 →</button>
+              }}>确认分段，进入第 2 步 →</button>
             )}
             {activeStep === 2 && (
               <button className="btn primary" disabled={!!busy} onClick={async () => {
                 const u = await runAction("生成全单图 Ref2VA 提示词", () => apiJson(`/api/remake/sessions/${state.id}/prompts/build`, { method: "POST" }));
                 if (u) { setSelectedPromptSeg(u.segments[0]?.id || "S01"); setActiveStep(3); }
-              }}>确认全部素材，进入第 3 步：提示词 →</button>
+              }}>确认素材，进入第 3 步 →</button>
             )}
             {activeStep === 3 && (
-              <button className="btn primary" disabled={!!busy} onClick={() => setActiveStep(4)}>全部确认，进入第 4 步：生成视频 →</button>
+              <button className="btn primary" disabled={!!busy} onClick={() => setActiveStep(4)}>进入第 4 步：生成视频 →</button>
             )}
             {activeStep === 4 && (
               <button className="btn primary" disabled={!!busy} onClick={async () => {
@@ -626,7 +601,115 @@ export default function RemakeWorkspace({ id }: { id: string }) {
           </div>
         </div>
 
-        {error && <div style={{ padding: "8px 12px", borderRadius: 8, background: "#321619", border: "1px solid #ef4444", color: "#fca5a5" }}>{error}</div>}
+        {/* Horizontal 5-Step Progress Bar */}
+        <nav className="rm-stepper" aria-label="拉片 5 步流程">
+          {STEPS.map(st => {
+            const isCur = activeStep === st.n;
+            const isDone = !isCur && (st.n < activeStep || st.n < state.step || (st.n === 3 && hasPrompts && activeStep >= 4));
+            const enabled = st.n <= maxUnlocked;
+            return (
+              <button
+                key={st.n}
+                type="button"
+                disabled={!enabled}
+                onClick={() => enabled && setActiveStep(st.n)}
+                className={`rm-step${isCur ? " active" : ""}${isDone ? " done" : ""}${!enabled ? " locked" : ""}`}
+              >
+                <span className="rm-step-num">{isDone ? <Check size={12} /> : st.n}</span>
+                <span className="rm-step-text">
+                  <span className="rm-step-title">{st.title.replace(/^0\d\s*/, "")}</span>
+                  <span className="rm-step-sub">{st.sub}</span>
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Collapsible Model & Channel Configuration Drawer */}
+        {showModels && (
+          <div className="rm-models-drawer">
+            <div className="rm-models-head">
+              <div>
+                <strong>模型与通道配置</strong>
+                <span className="muted small" style={{ marginLeft: 10 }}>修改后自动保存并应用于当前拉片任务</span>
+              </div>
+              <button type="button" className="btn ghost" style={{ padding: "4px 8px" }} onClick={() => setShowModels(false)}>
+                <X size={15} />
+              </button>
+            </div>
+            <div className="rm-models-grid">
+              <div className="rm-model-cell">
+                <RoleModelSelect label="看画面" catalog={modelCatalog.data} slot={remakeSlot(state.models.visionModel,state.models.visionEffort)}
+                  onChange={slot=>updateModels({visionModel:JSON.stringify([slot.provider,slot.model]),visionEffort:slot.effort ?? ""})} />
+              </div>
+              <div className="rm-model-cell">
+                <RoleModelSelect label="写文字" catalog={writingCatalog.data} slot={remakeSlot(state.models.promptModel,state.models.writingEffort)}
+                  onChange={slot=>updateModels({promptModel:JSON.stringify([slot.provider,slot.model]),writingEffort:slot.effort ?? ""})} />
+              </div>
+              <label className="set-field">
+                <span className="rh-label">生图通道</span>
+                <select
+                  value={state.models.imageProvider}
+                  onChange={e => updateModels({ imageProvider: e.target.value, imageModel: imageProviders.data?.[e.target.value]?.capabilities?.defaultModel ?? "" })}
+                >
+                  {Object.entries(imageProviders.data ?? {}).map(([key, item]: any) => (
+                    <option key={key} value={key}>{item?.capabilities?.label || key}</option>
+                  ))}
+                  {!Object.keys(imageProviders.data ?? {}).length && <option value={state.models.imageProvider}>读取中…</option>}
+                </select>
+              </label>
+              {Boolean(imageProviders.data?.[state.models.imageProvider]?.capabilities?.models?.length) && (
+                <label className="set-field">
+                  <span className="rh-label">生图型号</span>
+                  <select value={state.models.imageModel??""} onChange={e=>updateModels({imageModel:e.target.value})}>
+                    <option value="" disabled>选择生图型号</option>
+                    {imageProviders.data[state.models.imageProvider].capabilities.models.map((m:string)=><option key={m}>{m}</option>)}
+                  </select>
+                </label>
+              )}
+              <label className="set-field">
+                <span className="rh-label">目标成片画幅（可跨比例改拍）</span>
+                <select
+                  value={state.models.targetAspect || state.models.imageAspect || state.video.aspect || "9:16"}
+                  onChange={e => updateModels({ targetAspect: e.target.value, imageAspect: e.target.value })}
+                >
+                  <option value="9:16">9:16（竖屏）{state.video.aspect === "9:16" ? " · 同原片" : ""}</option>
+                  <option value="16:9">16:9（横屏）{state.video.aspect === "16:9" ? " · 同原片" : ""}</option>
+                  <option value="3:4">3:4（竖版）{state.video.aspect === "3:4" ? " · 同原片" : ""}</option>
+                  <option value="4:3">4:3（横版）{state.video.aspect === "4:3" ? " · 同原片" : ""}</option>
+                  <option value="1:1">1:1（方形）{state.video.aspect === "1:1" ? " · 同原片" : ""}</option>
+                  <option value="2:3">2:3（竖版照片）</option>
+                  <option value="3:2">3:2（横版照片）</option>
+                  <option value="21:9">21:9（超宽银幕）</option>
+                </select>
+              </label>
+              <label className="set-field">
+                <span className="rh-label">H3 视频 Key</span>
+                <select
+                  value={state.models.videoChannel}
+                  onChange={e => updateModels({ videoChannel: e.target.value })}
+                >
+                  {rhAccounts.map(acc => (
+                    <option key={acc.name} value={acc.name}>
+                      {acc.name}{acc.isDefault ? "（默认）" : ""}
+                    </option>
+                  ))}
+                  {!rhAccounts.length && <option value="h3-ref2va">H3 默认账户</option>}
+                </select>
+              </label>
+            </div>
+            <div className="rm-models-receipts">
+              <ModelReceipts id={id} />
+            </div>
+          </div>
+        )}
+      </header>
+
+      <div className="rm-body">
+      {/* Main Content Area */}
+      <main className="rm-main" style={{ overflow: activeStep === 1 ? "hidden" : "auto" }}>
+
+        {error && <div style={{ padding: "8px 12px", borderRadius: 8, background: "#321619", border: "1px solid #ef4444", color: "#fca5a5" }}>{error}{/服务端处理中/.test(error) && <button className="btn" onClick={()=>runAction("停止并重试",()=>remakeApi("POST",`sessions/${id}/segments/confirm?cancel_pending=true`))}>停止原分析并重试</button>}</div>}
 
         {/* ================= STEP 1: NLE Video Cutter (Fixed Single-Screen Viewport!) ================= */}
         {activeStep === 1 && (
@@ -830,8 +913,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     ⚡ 一键并发生成全部缺图 ({state.assets.filter(a => a.actionMode === "generate" && !a.boundImageUrl).length})
                   </button>
                 )}
-                <button className="btn" disabled={!!busy} onClick={() => runAction("抽帧并调用视觉模型重新识别全片素材", () => apiJson(`/api/remake/sessions/${state.id}/segments/confirm`, { method: "POST" }))}>
-                  ↻ 重新识别全片素材
+                <button className="btn" disabled={!!busy} onClick={() => runAction("补齐缺少的分段分析", () => apiJson(`/api/remake/sessions/${state.id}/segments/confirm`, { method: "POST" }))}>
+                  补齐分段分析
                 </button>
                 <button className="btn" onClick={() => { setNewRoleSegs(state.segments.slice(0, 1).map(s => s.id)); setShowAddRole(true); }}>
                   + 补角色（从项目资产库 / 新建）
@@ -969,10 +1052,10 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     {/* Dual Visual Comparison Slots: REAL Original Frame -> REAL Bound Image (or Empty Dashed) */}
                     <div style={{ display: "flex", alignItems: "center", gap: 6, height: 158 }}>
                       <div style={{ position: "relative", flex: 1, height: "100%", borderRadius: 8, overflow: "hidden", background: "#1d2027", border: "1px solid #2f333d", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
-                        {asset.origFrameUrl ? (
+                        {(asset.origClipUrl || (!asset.isAddedRole && asset.segments.length > 0)) ? (
                           <>
-                            <img src={asset.origFrameUrl} alt={asset.origName} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                            <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "4px 6px", background: "linear-gradient(transparent, rgba(0,0,0,0.85))", fontSize: 11, color: "#fff" }}>
+                            <video controls preload="metadata" src={asset.origClipUrl || `/api/remake/sessions/${state.id}/media/source-clip?segmentId=${asset.segments[0]}`} aria-label={asset.origName} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                            <div style={{ position: "absolute", left: 0, right: 0, top: 0, pointerEvents:"none", padding: "4px 6px", fontSize: 11, color: "#fff" }}>
                               原片：{asset.origName}
                             </div>
                           </>
@@ -1011,15 +1094,18 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     </div>
 
                     <div style={{ fontWeight: 700, fontSize: 13 }}>{asset.title}</div>
+                    {asset.boundImageUrl && <button className="btn" onClick={()=>{selectAssistantSegment(asset.segments.includes(selectedPromptSeg) ? selectedPromptSeg : asset.segments[0] || selectedPromptSeg,asset.id);setShowAssistant(true);}}>与原片对照</button>}
+                    {asset.captionPending && asset.captionError && <small>{asset.captionError}</small>}
+                    {asset.captionPending && <button onClick={()=>runAction("补图片描述",()=>apiJson(`/api/remake/sessions/${state.id}/assets/${asset.id}/caption`,{method:"POST"}))}>补图片描述</button>}
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 4, fontSize: 10 }}>
-                      <span style={{ color: "#6e7483" }}>场次（点切换原帧）：</span>
+                      <span style={{ color: "#6e7483" }}>分段（点切换原片）：</span>
                       {asset.segments.slice(0, 8).map(sid => (
                         <button
                           key={sid}
-                          title={`切换左侧原片截图为 ${sid}`}
+                          title={`切换左侧原片为 ${sid}`}
                           onClick={() => setState(prev => prev ? {
                             ...prev,
-                            assets: prev.assets.map(a => a.id === asset.id ? { ...a, origFrameUrl: `/api/remake/sessions/${state.id}/media/frame?segmentId=${sid}` } : a),
+                            assets: prev.assets.map(a => a.id === asset.id ? { ...a, origClipUrl: `/api/remake/sessions/${state.id}/media/source-clip?segmentId=${sid}` } : a),
                           } : prev)}
                           style={{ padding: "1px 5px", borderRadius: 4, background: "#1d2027", border: "1px solid #2f333d", color: "#eef0f4", cursor: "pointer", fontSize: 10 }}
                         >{sid}</button>
@@ -1074,82 +1160,94 @@ export default function RemakeWorkspace({ id }: { id: string }) {
 
         {/* ================= STEP 3: All-Image Ref2VA Prompts (<=9 single images, no 9-grid) ================= */}
         {activeStep === 3 && (
-          <div style={{ display: "grid", gridTemplateColumns: "220px 1fr", gap: 14 }}>
-            <div style={{ background: "#15171c", border: "1px solid #252830", borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                <div style={{ fontWeight: 700 }}>按段查看提示词</div>
+          <div className="rm-step3">
+            <div className="rm-seg-toolbar">
+              <div className="rm-seg-strip" role="tablist" aria-label="按段查看提示词">
+                {state.segments.map(seg => {
+                  const p = state.prompts[seg.id];
+                  const cnt = p?.bindings.length ?? 0;
+                  const ok = (p?.validation.ok ?? true) && cnt > 0;
+                  const isSel = selectedPromptSeg === seg.id;
+                  return (
+                    <button
+                      key={seg.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSel}
+                      onClick={() => selectAssistantSegment(seg.id)}
+                      className={`rm-seg-pill${isSel ? " active" : ""}`}
+                    >
+                      <span className="rm-seg-pill-title">{seg.label}</span>
+                      <span className="rm-seg-pill-dur">{seg.duration.toFixed(1)}s</span>
+                      <span className={`rm-seg-pill-status ${ok ? "ok" : "warn"}`}>
+                        {cnt}/9 {ok ? "✓" : "⚠"}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-              <button
-                className="btn primary"
-                disabled={!!busy}
-                style={{ fontSize: 12, padding: "6px 8px" }}
-                onClick={() => runAction("并发重写全部纯英文 H3 提示词（自动补齐漏绑段）", () => apiJson(`/api/remake/sessions/${state.id}/prompts/build`, { method: "POST" }))}
-              >
-                ↻ 并发重写全部提示词
-              </button>
-              <button
-                className="btn"
-                disabled={!!busy}
-                style={{ fontSize: 12, padding: "6px 8px", borderColor: "#2ec785", color: "#86efac" }}
-                onClick={handleExportH3Canvas}
-              >
-                📦 导出 H3 画布项目包
-              </button>
-              {state.segments.map(seg => {
-                const p = state.prompts[seg.id];
-                const cnt = p?.bindings.length ?? 0;
-                const ok = p?.validation.ok ?? true;
-                return (
-                  <button key={seg.id} onClick={() => setSelectedPromptSeg(seg.id)} style={{
-                    textAlign: "left", padding: "8px 10px", borderRadius: 8, cursor: "pointer",
-                    background: selectedPromptSeg === seg.id ? "#19253f" : "#1c1f26",
-                    border: selectedPromptSeg === seg.id ? "1px solid #4c7dfc" : "1px solid #252830", color: "#eef0f4",
-                  }}>
-                    <div style={{ fontWeight: 600 }}>{seg.label} · {seg.duration.toFixed(1)}s</div>
-                    <div style={{ fontSize: 11, color: (ok && cnt > 0) ? "#2ec785" : "#f59e0b" }}>
-                      {cnt} / 9 张单图 {ok && cnt > 0 ? "✓" : "⚠ 需重写"}
-                    </div>
-                  </button>
-                );
-              })}
+              <div className="rm-seg-actions">
+                <button
+                  type="button"
+                  className="btn rm-icon-btn"
+                  disabled={!!busy}
+                  onClick={() => runAction("并发重写全部纯英文 H3 提示词（自动补齐漏绑段）", () => apiJson(`/api/remake/sessions/${state.id}/prompts/build`, { method: "POST" }))}
+                >
+                  <RefreshCw size={13} />
+                  <span>重写全部提示词</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn rm-icon-btn rm-export-btn"
+                  disabled={!!busy}
+                  onClick={handleExportH3Canvas}
+                >
+                  <Package size={13} />
+                  <span>导出 H3 画布包</span>
+                </button>
+              </div>
             </div>
 
             {state.prompts[selectedPromptSeg] && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div style={{ background: "#15171c", border: "1px solid #252830", borderRadius: 10, padding: 14 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 10, flexWrap: "wrap" }}>
-                    <strong>{selectedPromptSeg} · 绑定单图对照表（全单图 Ref2VA · 无九宫格）</strong>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      <span style={{ fontSize: 11, color: state.prompts[selectedPromptSeg].validation.ok ? "#2ec785" : "#f59e0b" }}>
-                        {state.prompts[selectedPromptSeg].bindings.length} / 9 张单图 · {state.prompts[selectedPromptSeg].validation.ok ? "校验通过 ✓" : state.prompts[selectedPromptSeg].validation.errors.join("；")}
+              <div className="rm-step3-content">
+                <div className="rm-card">
+                  <div className="rm-card-head">
+                    <div className="row">
+                      <strong>{selectedPromptSeg} · 绑定单图对照表</strong>
+                      <span className="muted small">全单图 Ref2VA · 无九宫格</span>
+                    </div>
+                    <div className="row">
+                      <span className={`rm-pill ${state.prompts[selectedPromptSeg].validation.ok ? "green" : "amber"}`}>
+                        {state.prompts[selectedPromptSeg].bindings.length} / 9 张单图 · {state.prompts[selectedPromptSeg].validation.ok ? "校验通过" : state.prompts[selectedPromptSeg].validation.errors.join("；")}
                       </span>
                       <button
-                        className="btn"
+                        type="button"
+                        className="btn rm-icon-btn"
                         disabled={!!busy}
-                        style={{ fontSize: 11, padding: "4px 10px" }}
                         onClick={() => runAction(`看原片重写 ${selectedPromptSeg} 纯英文提示词`, () => apiJson(`/api/remake/sessions/${state.id}/prompts/${selectedPromptSeg}/regenerate`, { method: "POST" }))}
                       >
-                        ↻ 重写本段提示词
+                        <RefreshCw size={13} />
+                        <span>重写本段</span>
                       </button>
                     </div>
                   </div>
                   {state.prompts[selectedPromptSeg].bindings.length === 0 ? (
-                    <div style={{ fontSize: 12, color: "#f59e0b", padding: "8px 0" }}>
-                      本段目前未绑定任何参考单图。点击上方「并发重写全部提示词」或「重写本段提示词」会自动补齐漏绑素材并重写纯英文提示词。
+                    <div className="set-notice-warn">
+                      本段目前未绑定任何参考单图。点击上方「重写全部提示词」或「重写本段」会自动补齐漏绑素材并重写纯英文提示词。
                     </div>
                   ) : (
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    <div className="rm-bind-grid">
                       {state.prompts[selectedPromptSeg].bindings.map(b => {
                         const imgUrl = b.imageUrl || state.assets.find(a => a.id === b.assetId)?.boundImageUrl || "";
                         return (
-                          <div key={b.pictureLabel} style={{ padding: 8, borderRadius: 8, background: "#1d2027", border: "1px solid #2f333d", width: 150, display: "flex", flexDirection: "column", gap: 6 }}>
-                            <div style={{ fontSize: 11, color: "#93c5fd", fontWeight: 700 }}>{b.pictureLabel} → {b.subjectLabel}</div>
+                          <div key={b.pictureLabel} className="rm-bind-card">
+                            <div className="rm-bind-tag" title={`${b.pictureLabel} → ${b.subjectLabel}`}>{b.pictureLabel} → {b.subjectLabel}</div>
                             {imgUrl ? (
-                              <img src={imgUrl} alt={b.name} style={{ width: "100%", height: 96, objectFit: "cover", borderRadius: 6, background: "#0e1014" }} />
+                              <img src={imgUrl} alt={b.name} className="rm-bind-img" />
                             ) : (
-                              <div style={{ width: "100%", height: 96, borderRadius: 6, background: "#0e1014", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, color: "#6e7483" }}>无缩略图</div>
+                              <div className="rm-bind-img rm-bind-empty">无缩略图</div>
                             )}
-                            <div style={{ fontWeight: 600, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={b.name}>{b.name}</div>
+                            <div className="rm-bind-name" title={b.name}>{b.name}</div>
                           </div>
                         );
                       })}
@@ -1157,8 +1255,11 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                   )}
                 </div>
 
-                <div style={{ background: "#15171c", border: "1px solid #252830", borderRadius: 10, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <strong>H3 全单图 6 段式纯英文提示词（可直接手改，失焦自动保存）</strong>
+                <div className="rm-card">
+                  <div className="rm-card-head">
+                    <strong>H3 全单图 6 段式纯英文提示词</strong>
+                    <span className="muted small">可直接手改，失焦自动保存</span>
+                  </div>
                   <textarea
                     value={state.prompts[selectedPromptSeg].promptText}
                     onChange={e => {
@@ -1167,7 +1268,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     }}
                     onBlur={e => runAction("保存提示词", () => apiJson(`/api/remake/sessions/${state.id}/prompts/${selectedPromptSeg}`, { method: "PUT", body: JSON.stringify({ promptText: e.target.value }) }))}
                     rows={18}
-                    style={{ width: "100%", background: "#0e1014", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 8, padding: 12, fontFamily: "monospace", fontSize: 12, lineHeight: 1.55 }}
+                    className="rm-prompt-editor"
                   />
                 </div>
               </div>
@@ -1206,7 +1307,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 14 }}>
+            <div className="rm-video-grid">
               {state.segments.map(seg => {
                 const v = state.videos[seg.id];
                 const isRunning = v && ["queued", "uploading", "submitting", "generating", "retrying"].includes(v.status);
@@ -1214,6 +1315,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 const isError = v && v.status === "error";
                 const histVersions = v?.versions || [];
                 const activeVer = v?.selectedVersion || (histVersions.length ? histVersions[histVersions.length - 1].version : v?.version);
+                const activeVerObj = histVersions.find(h => h.version === activeVer);
+                const comp = activeVerObj?.comparison;
                 const liveElapsed = v
                   ? (isRunning && v.startedAt ? Math.max(0, nowSec - Math.floor(v.startedAt)) : (v.elapsedSec ?? 0))
                   : 0;
@@ -1226,55 +1329,69 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                       ? `✗ 失败${liveElapsed > 0 ? ` · ${fmtElapsed(liveElapsed)}` : ""}`
                       : "待生成";
                 return (
-                  <div key={seg.id} style={{ background: "#15171c", border: isRunning ? "1px solid #4c7dfc" : "1px solid #252830", borderRadius: 12, padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <div key={seg.id} className={`rm-video-card${isRunning ? " is-running" : ""}`}>
+                    <div className="rm-video-card-head">
                       <strong>{seg.label} · {seg.duration.toFixed(1)}s</strong>
                       <span style={{ fontSize: 11, color: badgeColor, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{badgeText}</span>
                     </div>
-                    {histVersions.length > 0 && (
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
-                        <span style={{ fontSize: 10, color: "#6e7483" }}>版本：</span>
-                        {histVersions.map(hv => {
-                          const isSel = activeVer === hv.version;
-                          return (
-                            <button
-                              key={hv.version}
-                              disabled={!!busy}
-                              title={isSel ? `当前采用 ${hv.versionLabel} 进精剪` : `点击切换预览并采用 ${hv.versionLabel} 进精剪`}
-                              onClick={() => runAction(`切换 ${seg.label} 采用 ${hv.versionLabel}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/select`, { method: "PUT", body: JSON.stringify({ version: hv.version }) }))}
-                              style={{
-                                fontSize: 10, padding: "2px 6px", borderRadius: 5, cursor: "pointer",
-                                background: isSel ? "#133023" : "#1d2027",
-                                border: isSel ? "1px solid #2ec785" : "1px solid #2f333d",
-                                color: isSel ? "#86efac" : "#cbd5e1",
-                                fontWeight: isSel ? 700 : 400,
-                              }}
-                            >
-                              {isSel ? `✓ ${hv.versionLabel}` : hv.versionLabel}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    <div className="rm-video-versions">
+                      {histVersions.length > 0 ? (
+                        <>
+                          <span style={{ fontSize: 11, color: "var(--muted)" }}>版本：</span>
+                          {histVersions.map(hv => {
+                            const isSel = activeVer === hv.version;
+                            return (
+                              <button
+                                key={hv.version}
+                                disabled={!!busy}
+                                title={isSel ? `当前采用 ${hv.versionLabel} 进精剪` : `点击切换预览并采用 ${hv.versionLabel} 进精剪`}
+                                onClick={() => runAction(`切换 ${seg.label} 采用 ${hv.versionLabel}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/select`, { method: "PUT", body: JSON.stringify({ version: hv.version }) }))}
+                                className={`rm-ver-pill${isSel ? " active" : ""}`}
+                              >
+                                {isSel ? `✓ ${hv.versionLabel}` : hv.versionLabel}
+                              </button>
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>尚未出片</span>
+                      )}
+                    </div>
+
                     {isDone ? (
-                      <video key={`${seg.id}_v${activeVer}`} src={`/api/remake/sessions/${state.id}/media/segment?segmentId=${seg.id}&version=${activeVer}`} controls style={{ width: "100%", height: 220, borderRadius: 8, background: "#000" }} />
+                      <video key={`${seg.id}_v${activeVer}`} src={`/api/remake/sessions/${state.id}/media/segment?segmentId=${seg.id}&version=${activeVer}`} controls className="rm-video-player" />
                     ) : isRunning ? (
-                      <div style={{ height: 220, borderRadius: 8, background: "#131c31", border: "1px dashed #4c7dfc", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, padding: 12, textAlign: "center", color: "#93c5fd" }}>
+                      <div className="rm-video-placeholder is-running">
                         <div style={{ fontSize: 13, fontWeight: 600 }}>{v.statusText || "RunningHub H3 生成中…"}</div>
                         <div style={{ fontSize: 12, color: "#e2e8f0", fontVariantNumeric: "tabular-nums" }}>已耗时 {fmtElapsed(liveElapsed)}</div>
                         {v.account && <div style={{ fontSize: 11, color: "#9ea4b2" }}>通道：{v.account}{(v.retryCount ?? 0) > 0 ? ` · 已重试 ${v.retryCount} 次` : ""}</div>}
                         {v.taskId && <div style={{ fontSize: 10, color: "#6e7483" }}>任务号：{v.taskId}</div>}
                       </div>
                     ) : isError ? (
-                      <div style={{ height: 220, borderRadius: 8, background: "#261518", border: "1px solid #7f1d1d", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, padding: 12, textAlign: "center", color: "#fca5a5", fontSize: 11 }}>
+                      <div className="rm-video-placeholder is-error">
                         <strong>生成失败{(v.retryCount ?? 0) > 0 ? `（已重试 ${v.retryCount} 次）` : ""}</strong>
                         <div style={{ wordBreak: "break-word" }}>{v.error || "请检查 RunningHub Key 与余额后重试"}</div>
                         {v.taskId && <div style={{ fontSize: 10, color: "#9ea4b2" }}>保留原任务号：{v.taskId}（点恢复不会重复提交）</div>}
                       </div>
                     ) : (
-                      <div style={{ height: 220, borderRadius: 8, background: "#1d2027", display: "flex", alignItems: "center", justifyContent: "center", color: "#6e7483" }}>点击下方提交 H3 生成</div>
+                      <div className="rm-video-placeholder">点击下方提交 H3 生成</div>
                     )}
-                    <div style={{ display: "flex", gap: 6 }}>
+
+                    {comp && activeVerObj && (
+                      <div className={`rm-comp-bar${comparisonActive(comp) ? " is-comparing" : ""}`}>
+                        <div className="rm-comp-status"><span className="muted small">原片对比</span>
+                          <ComparisonStatus comparison={comp} now={nowSec}/>
+                        </div>
+                        {comp.status === "idle" ?
+                          <button type="button" className="btn primary rm-comp-btn" disabled={!!busy}
+                            onClick={() => runAction("启动本段对比", () => remakeApi("POST", `sessions/${id}/videos/${seg.id}/comparison`, {action:"start",version:activeVerObj.version}))}>开始对比</button>
+                          : <button type="button" className="btn ghost rm-comp-btn" onClick={() => setCompareModalSeg(seg.id)}>
+                            {comp.status === "error" ? "查看 / 重试 ›" : comp.suggestion ? "查看建议 ›" : "查看详情 ›"}
+                          </button>}
+                      </div>
+                    )}
+
+                    <div className="rm-video-card-actions">
                       {isError ? (
                         <button
                           className="btn primary"
@@ -1304,7 +1421,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                           {isDone ? "↻ 重新生成本段" : "▶ 生成本段"}
                         </button>
                       )}
-                      <button className="btn" onClick={() => { setSelectedPromptSeg(seg.id); setActiveStep(3); }}>改词</button>
+                      <button className="btn" onClick={() => { selectAssistantSegment(seg.id); setActiveStep(3); }}>改词</button>
                     </div>
                   </div>
                 );
@@ -1515,6 +1632,9 @@ export default function RemakeWorkspace({ id }: { id: string }) {
               </div>
 
               {/* Unified 4-Platform Publishing Copy (All-4 Grid + Instant Tab Switch, Zero Video Reload!) */}
+              {state.publishCopyError && <div role="status">成片已保存。四平台文案未更新 · {state.publishCopyError}
+                <button className="btn" disabled={!!busy} onClick={()=>runAction("补写发布文案",()=>remakeApi("POST",`sessions/${id}/publish-copy/regenerate`))}>只补写文案</button>
+              </div>}
               {state.publishCopy && (
                 <div style={{ background: "#15171c", border: "1px solid #252830", borderRadius: 12, padding: 16, display: "flex", flexDirection: "column", gap: 14, minWidth: 0, overflow: "hidden" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -1674,33 +1794,25 @@ export default function RemakeWorkspace({ id }: { id: string }) {
         )}
       </main>
 
-      {/* Right Collapsible AI Director Assistant Panel (Step 3 & Step 4: Summarize, Local Edit, Global Edit) */}
-      {(activeStep === 3 || activeStep === 4) && showAssistant && (
-        <aside style={{
-          width: 360, flexShrink: 0, height: "100%", borderLeft: "1px solid #252830",
-          background: "#0e1014", display: "flex", flexDirection: "column",
-        }}>
-          <div style={{ padding: "12px 14px", borderBottom: "1px solid #252830", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      {/* Right Collapsible AI Director Assistant Panel (Step 2-4) */}
+      {(activeStep >= 2 && activeStep <= 4) && showAssistant && (
+        <aside className="rm-assistant">
+          <div className="rm-assistant-head">
             <div>
-              <strong style={{ fontSize: 13 }}>💬 AI 导演助手</strong>
-              <div style={{ fontSize: 11, color: "#9ea4b2", marginTop: 2 }}>总结剧情 · 局部改词 · 全局统一改词</div>
+              <strong style={{ fontSize: 13 }}>AI 导演助手</strong>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>可查看原片、讨论全片或一次改多段提示词</div>
             </div>
-            <button className="btn" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => setShowAssistant(false)}>收起</button>
+            <button type="button" className="btn ghost" style={{ padding: "4px 8px" }} onClick={() => setShowAssistant(false)} aria-label="收起 AI 助手">
+              <X size={15} />
+            </button>
           </div>
 
-          <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-            {(!state.assistantChat || state.assistantChat.length === 0) && (
-              <div style={{ fontSize: 12, color: "#9ea4b2", background: "#15171c", border: "1px solid #252830", borderRadius: 10, padding: 12, lineHeight: 1.65 }}>
-                您可以直接用大白话吩咐我：
-                <ul style={{ margin: "6px 0 0 16px", padding: 0 }}>
-                  <li>「总结一下女主人从第 5 段到第 13 段做了什么」</li>
-                  <li>「把第 13 段的柿子改成金黄油炸面饼」</li>
-                  <li>「第 8 段面粉炸脸后加上女主人给猫擦脸」</li>
-                  <li>「全片所有段都改成更温暖的傍晚夕阳光感」</li>
-                </ul>
+          <div className="rm-assistant-messages">
+            {(state.assistantChat || []).length === 0 && !chatBusy && (
+              <div className="rm-assistant-empty">
+                例如：“第 1 段开头加上人群的惊叫，第 3 段让女主人喊 MILO。” 也可以粘贴结果图与原片对照。
               </div>
             )}
-
             {(state.assistantChat || []).map(msg => (
               <div key={msg.id} style={{
                 alignSelf: msg.role === "user" ? "flex-end" : "flex-start",
@@ -1710,6 +1822,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 borderRadius: 10, padding: "9px 11px", fontSize: 12, lineHeight: 1.6,
                 display: "flex", flexDirection: "column", gap: 8,
               }}>
+                {msg.role==="user" && msg.segmentId && !msg.imageId && <small>{state.segments.find(s => s.id === msg.segmentId)?.label}</small>}
+                {msg.role==="user" && msg.imageId && <button className="btn" onClick={()=>{selectAssistantSegment(msg.segmentId || selectedPromptSeg,msg.imageId!);setImageSegment(msg.segmentId || null);}}>再次对照这张图</button>}
                 <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", color: "#eef0f4" }}>{msg.text}</div>
                 {msg.role === "assistant" && msg.modifiedSegments && msg.modifiedSegments.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, borderTop: "1px solid #252830", paddingTop: 6 }}>
@@ -1722,7 +1836,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                             key={sid}
                             className="btn"
                             style={{ fontSize: 10, padding: "2px 6px", borderColor: "#2ec785", color: "#86efac" }}
-                            onClick={() => { setSelectedPromptSeg(sid); setActiveStep(3); }}
+                            onClick={() => { selectAssistantSegment(sid); setActiveStep(3); }}
                           >
                             {segLbl}
                           </button>
@@ -1749,96 +1863,55 @@ export default function RemakeWorkspace({ id }: { id: string }) {
             ))}
             {chatBusy && (
               <div style={{ alignSelf: "flex-start", background: "#15171c", border: "1px solid #252830", borderRadius: 10, padding: "8px 12px", fontSize: 12, color: "#93c5fd" }}>
-                ⏳ AI 助手正在阅读全片提示词并处理您的指令…
+                ⏳ 正在处理你的要求…
               </div>
             )}
             <div ref={chatEndRef} />
           </div>
 
           <div style={{ padding: "8px 12px", borderTop: "1px solid #252830", display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-              {[
-                "帮我总结女主人各段做了什么",
-                "检查跨段道具外观是否一致",
-                "总结全片 13 段剧情节奏",
-              ].map(q => (
-                <button
-                  key={q}
-                  className="btn"
-                  disabled={chatBusy}
-                  style={{ fontSize: 10, padding: "3px 7px", color: "#cbd5e1" }}
-                  onClick={async () => {
-                    setChatBusy(true);
-                    setError("");
-                    try {
-                      const updated = await apiJson<RemakeState>(`/api/remake/sessions/${state.id}/assistant/chat`, {
-                        method: "POST",
-                        body: JSON.stringify({ message: q, currentSegmentId: activeStep === 3 ? selectedPromptSeg : null }),
-                      });
-                      setState(updated);
-                    } catch (e: any) {
-                      setError(e.message || "AI 助手请求失败");
-                    } finally {
-                      setChatBusy(false);
-                    }
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
+            <div className="remake-chat-tools">
+              {state.assets.some(a => a.boundImageUrl && (!contextualSegment || a.segments.includes(contextualSegment))) &&
+                <button type="button" className="btn" aria-expanded={showSegmentImages} disabled={chatBusy} onClick={() => setShowSegmentImages(v => !v)}>{contextualSegment ? "本段素材" : "项目素材"}</button>}
             </div>
+            {showSegmentImages && <div className="remake-chat-images">
+              {state.assets.filter(a => a.boundImageUrl && (!contextualSegment || a.segments.includes(contextualSegment))).flatMap(a => [
+                {key:a.id, label:a.boundAssetName || a.title, url:a.boundImageUrl, segments:a.segments},
+                ...(a.imageVersions || []).map((key,i) => ({key,segments:a.segments,label:a.title + " · 出图 " + (i+1),url:`/api/remake/sessions/${id}/assistant/image/${key}`}))
+              ]).map(image => <button type="button" className="btn" key={image.key} title={image.label} onClick={() => {
+                const segment = contextualSegment || (image.segments.length === 1 ? image.segments[0] : null);
+                selectAssistantSegment(segment || selectedPromptSeg, image.key);
+                setImageSegment(segment);
+              }}>
+                <img src={image.url} alt="" />{image.label}
+              </button>)}
+            </div>}
+            {compareImage && <div className="remake-chat-attachment">
+              <img alt="待对照的结果图" src={compareImage.startsWith("upload-") ? `/api/remake/sessions/${id}/assistant/image/${compareImage}` : state.assets.find(a=>a.id===compareImage)?.boundImageUrl}/>
+              <span>待对照的结果图</span>
+              <button type="button" className="btn" aria-label="移除对照图" disabled={chatBusy} onClick={() => selectAssistantSegment(selectedPromptSeg)}>×</button>
+            </div>}
             <div style={{ display: "flex", gap: 6, alignItems: "flex-end" }}>
               <textarea
                 rows={2}
                 value={chatInput}
                 disabled={chatBusy}
                 onChange={e => setChatInput(e.target.value)}
-                onKeyDown={async e => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    const text = chatInput.trim();
-                    if (!text || chatBusy) return;
-                    setChatInput("");
-                    setChatBusy(true);
-                    setError("");
-                    try {
-                      const updated = await apiJson<RemakeState>(`/api/remake/sessions/${state.id}/assistant/chat`, {
-                        method: "POST",
-                        body: JSON.stringify({ message: text, currentSegmentId: activeStep === 3 ? selectedPromptSeg : null }),
-                      });
-                      setState(updated);
-                    } catch (err: any) {
-                      setError(err.message || "AI 助手请求失败");
-                    } finally {
-                      setChatBusy(false);
-                    }
-                  }
+                onPaste={e => {
+                  const data = e.clipboardData;
+                  const image = Array.from(data.files).find(f => f.type.startsWith("image/"))
+                    || Array.from(data.items).find(item => item.type.startsWith("image/"))?.getAsFile();
+                  if (image) { e.preventDefault(); void attachImage(image); }
                 }}
-                placeholder="输入问题或修改意见（回车发送，Shift+回车换行）…"
+                onKeyDown={e=>{if(e.key==="Enter" && !e.shiftKey && !e.nativeEvent.isComposing){e.preventDefault();void sendAssistant(chatInput);}}}
+                placeholder="说说想看什么、改哪里，也可粘贴结果图…"
                 style={{ flex: 1, background: "#15171c", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 8, padding: "7px 9px", fontSize: 12, resize: "none" }}
               />
               <button
                 className="btn primary"
-                disabled={chatBusy || !chatInput.trim()}
+                disabled={chatBusy || (!chatInput.trim() && !compareImage)}
                 style={{ padding: "8px 12px", fontSize: 12 }}
-                onClick={async () => {
-                  const text = chatInput.trim();
-                  if (!text || chatBusy) return;
-                  setChatInput("");
-                  setChatBusy(true);
-                  setError("");
-                  try {
-                    const updated = await apiJson<RemakeState>(`/api/remake/sessions/${state.id}/assistant/chat`, {
-                      method: "POST",
-                      body: JSON.stringify({ message: text, currentSegmentId: activeStep === 3 ? selectedPromptSeg : null }),
-                    });
-                    setState(updated);
-                  } catch (err: any) {
-                    setError(err.message || "AI 助手请求失败");
-                  } finally {
-                    setChatBusy(false);
-                  }
-                }}
+                onClick={()=>sendAssistant(chatInput)}
               >
                 发送
               </button>
@@ -1846,6 +1919,134 @@ export default function RemakeWorkspace({ id }: { id: string }) {
           </div>
         </aside>
       )}
+      </div>
+
+      {/* Video Comparison Detail Modal */}
+      {compareModalSeg && (() => {
+        const seg = state.segments.find(s => s.id === compareModalSeg);
+        const v = state.videos[compareModalSeg];
+        const histVersions = v?.versions || [];
+        const activeVer = v?.selectedVersion || (histVersions.length ? histVersions[histVersions.length - 1].version : v?.version);
+        const activeVerObj = histVersions.find(h => h.version === activeVer);
+        const comp = activeVerObj?.comparison;
+        const isRunning = Boolean(v && ["queued", "uploading", "submitting", "generating", "retrying"].includes(v.status));
+        if (!seg || !comp) return null;
+        return (
+          <Modal width={900} onClose={() => setCompareModalSeg(null)}>
+            <VideoComparison
+              key={seg.id + (activeVerObj?.versionLabel || "")}
+              title={`${seg.label} · ${activeVerObj?.versionLabel || ""}`}
+              comparison={comp} now={nowSec}
+              sourceUrl={`/api/remake/sessions/${id}/media/source-clip?segmentId=${seg.id}`}
+              generatedUrl={v?.status === "done" ? `/api/remake/sessions/${state.id}/media/segment?segmentId=${seg.id}&version=${activeVer}` : undefined}
+              busy={!!busy || isRunning}
+              onClose={() => setCompareModalSeg(null)}
+              onAction={async (action, promptText) => {
+                await runAction("更新本段对比", () => remakeApi("POST", `sessions/${id}/videos/${seg.id}/comparison`, { action, promptText, version: activeVerObj?.version }));
+                if (action === "apply" || action === "keep") setCompareModalSeg(null);
+              }}
+            />
+          </Modal>
+        );
+      })()}
     </div>
   );
+}
+
+
+function comparisonActive(c:Comparison) {
+  return c.status === "queued" || c.status === "running";
+}
+
+function ComparisonStatus({comparison:c,now}:{comparison:Comparison;now:number}) {
+  const active=comparisonActive(c);
+  const label=({idle:"未开始",queued:"已启动",running:"正在对比",ready:"已完成",kept:"已保留",error:"未完成"} as Record<string,string>)[c.status] || c.status;
+  const tone=active ? "blue" : c.status === "error" ? "amber" : c.status === "idle" ? "neutral" : "green";
+  const end=active ? now : c.finishedAt;
+  const seconds=c.startedAt && end ? Math.max(0, Math.floor(end-c.startedAt)) : null;
+  return <span className={`rm-pill rm-comp-indicator ${tone}`}>{active && <span className="rm-comp-spinner" aria-hidden="true"/>}{label}
+    {seconds !== null && <span role="timer" aria-label="对比用时">{Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")}</span>}
+  </span>;
+}
+
+function VideoComparison({title,comparison:c,now,sourceUrl,generatedUrl,busy,onAction,onClose}:{title:string;comparison:Comparison;now:number;sourceUrl:string;generatedUrl?:string;busy:boolean;onAction:(action:string,prompt?:string)=>unknown;onClose:()=>void}) {
+  const [draft,setDraft]=useState<string|null>(null);
+  return <div className="rm-comp-modal">
+    <div className="rm-comp-modal-head">
+      <div className="row">
+        <h2 style={{margin:0}}>{title} · 原片对比</h2>
+        <ComparisonStatus comparison={c} now={now}/>
+      </div>
+      <button type="button" className="btn ghost" style={{padding:"4px 8px"}} onClick={onClose} aria-label="关闭"><X size={16}/></button>
+    </div>
+
+    <div className="rm-comp-videos">
+      <div className="rm-comp-video-box">
+        <div className="rm-comp-video-label">原片段</div>
+        <video controls preload="metadata" src={sourceUrl} className="rm-video-player"/>
+      </div>
+      {generatedUrl && <div className="rm-comp-video-box">
+        <div className="rm-comp-video-label">当前生成结果</div>
+        <video controls preload="metadata" src={generatedUrl} className="rm-video-player"/>
+      </div>}
+    </div>
+
+    {c.error && <div className="set-notice-warn" role="status">{c.error}</div>}
+    {c.evidence && <div className="rm-comp-section">
+      <div className="rh-label">逐段对比分析</div>
+      <div className="rm-comp-evidence">{c.evidence}</div>
+    </div>}
+    {c.status==="ready" && !c.suggestion && <div className="rh-notice">对比通过，建议保留当前版本。</div>}
+    {c.originalPrompt && <details className="set-details">
+      <summary><span>本版实投提示词</span></summary>
+      <div className="set-details-body"><pre className="rm-comp-pre">{c.originalPrompt}</pre></div>
+    </details>}
+    {["ready","kept"].includes(c.status) && <>
+      {c.changeNote && <div className="rm-comp-section">
+        <div className="rh-label">修改要点</div>
+        <p style={{margin:0,lineHeight:1.6,color:"var(--ink)"}}>{c.changeNote}</p>
+      </div>}
+      {c.suggestion && <label className="set-field">
+        <span className="rh-label">建议提示词（可微调后采用）</span>
+        <textarea className="rm-prompt-editor" rows={7} value={draft ?? c.suggestion} onChange={e=>setDraft(e.target.value)}/>
+      </label>}
+    </>}
+
+    <div className="set-card-footer" style={{justifyContent:"flex-end"}}>
+      {c.status==="error" && <button className="btn primary" disabled={busy} onClick={()=>onAction("retry")}>继续对比或补写建议</button>}
+      {["ready","kept"].includes(c.status) && c.status!=="kept" && <button className="btn" disabled={busy} onClick={()=>onAction("keep")}>保留当前版本</button>}
+      {["ready","kept"].includes(c.status) && c.suggestion && <button className="btn primary" disabled={busy || !(draft ?? c.suggestion).trim()} onClick={()=>onAction("apply",draft ?? c.suggestion)}>采用建议并重新生成本段</button>}
+      <button type="button" className="btn ghost" onClick={onClose}>关闭</button>
+    </div>
+  </div>;
+}
+
+
+type ModelReceipt = {role:string;model:string;provider:string;reportedModel?:string;effort?:string;stage:string;run?:string;usage?:Record<string,any>;images:number;queries:number;status:string;error?:string};
+function ModelReceipts({id}:{id:string}) {
+  const [rows,setRows]=useState<ModelReceipt[]>([]);
+  const [error,setError]=useState("");
+  async function refresh(){
+    try {setRows(await remakeApi<ModelReceipt[]>("GET",`sessions/${id}/model-receipts`));setError("");}
+    catch(e:any){setError(e.message);}
+  }
+  return <details onToggle={e=>{if(e.currentTarget.open) void refresh();}}><summary>模型调用记录</summary>
+    <button className="btn" onClick={refresh}>刷新记录</button>
+    {error || (!rows.length && "暂无调用")}
+    <div style={{maxHeight:240,overflow:"auto"}}>
+      {rows.map((r,i)=>{
+        const u=r.usage;
+        const stage=({vision_run:"原片分析",asset_descriptions:"素材描述",language_runs:"文字翻译",assistant_runs:"助手",generated_videos:"视频对比",prompt_runs:"分段写词",prompt_edits:"修改提示词",caption_run:"精剪字幕",publish_run:"发布文案"} as Record<string,string>)[r.stage.split("/")[0]];
+        const segment=r.stage.match(/(?:^|[/_])(S\d+)(?=[_/-]|$)/)?.[1] || "";
+        return <details key={i}><summary>{stage} {segment} · {r.reportedModel || r.model}</summary>
+          <div>{r.role==="vision"?"看画面":"写文字"} · {r.effort || "默认强度"} · {r.status}</div>
+          <div>附件 {r.images} 张 · 查询 {r.queries} 次</div>
+          <div>输入 {u?.prompt_tokens ?? u?.input_tokens ?? u?.inputTokens ?? "未返回"} · 输出 {u?.completion_tokens ?? u?.output_tokens ?? u?.outputTokens ?? "未返回"}</div>
+          {(u?.prompt_tokens_details?.cached_tokens ?? u?.cached_input_tokens ?? u?.cachedReadTokens)!=null && <div>缓存 {u?.prompt_tokens_details?.cached_tokens ?? u?.cached_input_tokens ?? u?.cachedReadTokens}</div>}
+          {(u?.completion_tokens_details?.reasoning_tokens ?? u?.thoughtTokens)!=null && <div>推理 {u?.completion_tokens_details?.reasoning_tokens ?? u?.thoughtTokens}</div>}
+          {r.error && <div>{r.error}</div>}
+        </details>;
+      })}
+    </div>
+  </details>;
 }

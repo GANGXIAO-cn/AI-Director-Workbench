@@ -1,13 +1,14 @@
+import type {ModelType} from "./imageModel";
 import { useState } from "react";
 import { cmd, setCliPath, setProviderKey } from "./api";
 import { ExecutorConnection } from "./ExecutorConnection";
 import { ExecutorDefaults } from "./ExecutorDefaults";
 import { ErrorLine, PROVIDER_LABEL, pickable, Tag, useAction, useQuery } from "./ui";
 
-const kinds = {language: "语言", image: "图片", vision: "识图", video: "视频", audio: "音频", "effort:low": "推理 low", "effort:medium": "推理 medium", "effort:high": "推理 high", "effort:xhigh": "推理 xhigh", "effort:max": "推理 max"} as const;
+const kinds = {language: "语言", image: "生图", vision: "识图", video: "读视频", audio: "音频", "effort:low": "推理 low", "effort:medium": "推理 medium", "effort:high": "推理 high", "effort:xhigh": "推理 xhigh", "effort:max": "推理 max"} as const;
 type Category = keyof typeof kinds;
-type Model = {id: string; categories: Category[]};
-type Provider = {id: string; revision: number; name: string; address: string; auth: string; keyConfigured: boolean; envName: string;
+type Model = {id: string; categories: Category[]; profile?: ModelType};
+type Provider = {id: string; revision: number; name: string; address: string; auth: string; protocol?: string; proxy?: string; keyConfigured: boolean; envName: string;
   models: Model[]; customModels?: Model[]; checkedAt: number | null; syncedAt: number | null; diagnostic: string | null};
 const categories = Object.keys(kinds) as Category[];
 const effortCategories = categories.filter(c=>c.startsWith("effort:"));
@@ -18,7 +19,7 @@ type ManagedSource = {
   binding?: string;
   label?: string;
   connection?: {revision: number; proxy: string; model: string | null; effort: string | null};
-  models: {id: string | null; label: string; enabled: boolean; efforts?: (string | null)[]; source?: string; status?: string}[];
+  models: {id: string | null; label: string; enabled: boolean; profile?:ModelType; efforts?: (string | null)[]; source?: string; status?: string}[];
 };
 
 function LocalModelCard({provider, source, probeInfo, reload}: {
@@ -182,6 +183,7 @@ function LocalModelCard({provider, source, probeInfo, reload}: {
             <div key={JSON.stringify(m.id)} className="local-enabled-row">
               <div className="local-enabled-info">
                 <strong className="local-enabled-label">{m.label}</strong>
+                {m.profile && <span className="muted tiny">{m.profile.manual && !m.id ? "执行器默认" : m.profile.kind}</span>}
                 {m.id && m.id !== m.label && <code className="model-chip-id">{m.id}</code>}
                 {m.efforts && m.efforts.filter(Boolean).length > 0 && (
                   <span className="local-enabled-efforts" title="支持的推理强度">
@@ -214,12 +216,15 @@ function ProviderForm({current, done, cancel}: {current?: Provider; done: () => 
   const act = useAction();
   const [name, setName] = useState(current?.name ?? "");
   const [address, setAddress] = useState(current?.address ?? "");
+  const [protocol, setProtocol] = useState(current?.protocol ?? "openai");
+  const [proxy, setProxy] = useState(current?.proxy ?? "off");
+  const [proxyMode, setProxyMode] = useState(["off","system"].includes(proxy) ? proxy : "custom");
   const [auth, setAuth] = useState(current?.auth ?? "bearer");
   return (
     <form className="card line provider-edit-form" onSubmit={event => {
       event.preventDefault();
       act.run(async () => {
-        await cmd("save_provider", {name, address, auth, provider_id: current?.id, revision: current?.revision});
+        await cmd("save_provider", {name, address, auth, protocol, proxy: proxyMode === "custom" ? proxy : proxyMode, provider_id: current?.id, revision: current?.revision});
         await done();
         cancel();
       });
@@ -231,18 +236,32 @@ function ProviderForm({current, done, cancel}: {current?: Provider; done: () => 
           <input required maxLength={120} placeholder="如：DeepSeek / OpenAI / 本地 Ollama" value={name} onChange={e => setName(e.target.value)} />
         </label>
         <label className="col small">
+          <span>接口类型</span>
+          <select value={protocol} onChange={e => {
+            setProtocol(e.target.value);
+            if (e.target.value === "gemini") {setAddress("https://generativelanguage.googleapis.com/v1beta");setAuth("bearer");}
+          }}><option value="openai">OpenAI 兼容接口</option><option value="gemini">Google Gemini 原生接口</option></select>
+        </label>
+        <label className="col small">
+          <span>代理</span>
+          <select value={proxyMode} onChange={e=>setProxyMode(e.target.value)}>
+            <option value="off">不使用代理</option><option value="system">跟随系统代理</option><option value="custom">指定本机代理</option>
+          </select>
+          {proxyMode==="custom" && <input required placeholder="http://127.0.0.1:7890" value={proxy==="off"||proxy==="system"?"":proxy} onChange={e=>setProxy(e.target.value)} />}
+        </label>
+        <label className="col small">
           <span>接口基址 (Base URL)</span>
           <input required type="url" placeholder="https://api.example.com/v1" value={address} onChange={e => setAddress(e.target.value)} />
         </label>
         <label className="col small">
           <span>鉴权方式</span>
           <select value={auth} onChange={e => setAuth(e.target.value)}>
-            <option value="bearer">Bearer 密钥</option>
+            <option value="bearer">{protocol==="gemini"?"Google API Key":"Bearer 密钥"}</option>
             <option value="local">本地免鉴权</option>
           </select>
         </label>
       </div>
-      {current && (address !== current.address || auth !== current.auth) && (
+      {current && (address !== current.address || auth !== current.auth || protocol !== current.protocol) && (
         <p className="provider-warn-note">更换基址或鉴权方式后，需要重新配置密钥并拉取目录，旧型号分类会清空。</p>
       )}
       <ErrorLine error={act.error} />
@@ -254,8 +273,41 @@ function ProviderForm({current, done, cancel}: {current?: Provider; done: () => 
   );
 }
 
+export function GeminiPrice({provider,model}: {provider:string; model:string}) {
+  const query=useQuery<any>("gemini_price",{provider_id:provider,model},[provider,model]);
+  const act=useAction();
+  const [changes,setChanges]=useState<Record<string,any>>({});
+  const [verified,setVerified]=useState<Record<string,string>>({});
+  if(!query.data) return <span className="small">{query.error ?? "读取计价设置…"}</span>;
+  const policy={...query.data.policy,...changes};
+  const set=(key:string,value:any)=>setChanges(current=>({...current,[key]:value}));
+  return <div className="col small">
+    <label><input type="checkbox" checked={policy.pricing} onChange={e=>set("pricing",e.target.checked)}/>按单价统计费用</label>
+    <label><input type="checkbox" checked={policy.limited} onChange={e=>set("limited",e.target.checked)}/>启用该型号限额</label>
+    {Object.entries({input:"基础输入单价",imageInput:"参考图输入单价（留空沿用基础输入）",videoInput:"视频输入单价（留空沿用基础输入）",audio:"音频输入单价（留空沿用输入）",output:"文字与思考输出单价",image:"图片输出单价",perImage1K:"1K 单图价（美元，仅未填图片 Token 单价时使用）",perImage2K:"2K 单图价（美元）",limit:"累计限额（美元）",maxOutput:"限额开启时最大输出 Token"}).map(([key,label])=>
+      <label key={key}>{label}{["input","imageInput","videoInput","audio","output","image"].includes(key)?"（美元/百万 Token）":""}
+        <input type="number" min={0} step="any" value={policy[key]??""} onChange={e=>set(key,key==="maxOutput"?Number(e.target.value):e.target.value)}/></label>)}
+    <span>已结算 ${(query.data.settled/1e6).toFixed(6)} · 占用 ${(query.data.held/1e6).toFixed(6)} · 待核 {query.data.pending} 笔</span>
+    <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
+      await cmd("save_gemini_price",{provider_id:provider,model,policy});await query.reload();setChanges({});
+    })}>保存计价与限额</button><ErrorLine error={act.error}/>
+    {query.data.receipts.length>0 && <details><summary>最近请求与分项金额</summary>
+      {query.data.receipts.map((r:any)=><div key={r.id} className="col small">
+        <strong>{new Date(r.time*1000).toLocaleString()} · {({unknown:"待核",reserved:"执行中",settled:"已结算",verified:"账单已核",cancelled:"未计费"} as Record<string,string>)[r.state]}</strong>
+        {Object.entries({input:"文字及未细分输入",imageInput:"参考图输入",videoInput:"视频输入",audio:"音频输入",output:"文字输出",thinking:"思考",image:"图片输出"}).map(([k,label])=>
+          r.counts[k]>0 && <span key={k}>{label} {r.counts[k]} Token · {r.fees[k]===null?"单价未配置":"$"+(r.fees[k]/1e6).toFixed(6)}</span>)}
+        {r.state==="unknown" && <label>核实账单金额（美元） <input type="number" min={0} step="any" value={verified[r.id]??""}
+          onChange={e=>setVerified({...verified,[r.id]:e.target.value})}/>
+          <button className="btn" disabled={!verified[r.id]||act.busy} onClick={()=>act.run(async()=>{
+            await cmd("settle_gemini_bill",{provider_id:provider,model,request_id:r.id,dollars:verified[r.id]});await query.reload();
+          })}>按账单结算</button></label>}
+      </div>)}</details>}
+  </div>;
+}
+
 function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource; reload: () => Promise<void>}) {
   const act = useAction();
+  const [priceModel,setPriceModel]=useState<string|null>(null);
   const [openKeyBox, setOpenKeyBox] = useState(!p.keyConfigured && p.auth === "bearer");
   const [edit, setEdit] = useState(false);
   const [key, setKey] = useState("");
@@ -271,9 +323,9 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
   const enabled = new Set(source?.models.filter(m => m.enabled).map(m => m.id));
   const downloadedIds = new Set(p.models.map(m => m.id));
   const mergedMap = new Map<string, Model>();
-  for (const m of p.models) mergedMap.set(m.id, {id: m.id, categories: Array.isArray(m.categories) ? m.categories : []});
+  for (const m of p.models) mergedMap.set(m.id, {...m, categories: Array.isArray(m.categories) ? m.categories : []});
   for (const cm of p.customModels ?? []) {
-    if (!mergedMap.has(cm.id)) mergedMap.set(cm.id, {id: cm.id, categories: Array.isArray(cm.categories) ? cm.categories : []});
+    if (!mergedMap.has(cm.id)) mergedMap.set(cm.id, {...cm, categories: Array.isArray(cm.categories) ? cm.categories : []});
   }
   const allKnownModels: Model[] = Array.from(mergedMap.values());
   const enabledModels = allKnownModels.filter(m => enabled.has(m.id));
@@ -287,7 +339,10 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
   const visibleModels = baseList
     .filter(m => {
       if (filter === "enabled") return enabled.has(m.id);
-      if (filter === "unknown") return !m.categories.length;
+      if (filter === "unknown") return m.profile?.manual && !m.profile.uses.length;
+      if (filter.startsWith("type:")) return m.profile?.kind === filter.slice(5);
+      if (filter.startsWith("effort:") && !m.profile?.levels.includes(filter.slice(7))) return false;
+      if (useCategories.includes(filter as Category)) return m.profile?.uses.includes(filter);
       if (filter !== "all") return m.categories.includes(filter as Category);
       return true;
     })
@@ -303,7 +358,8 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
   }
 
   function setCategory(m: Model, c: Category, checked: boolean) {
-    const next = checked ? [...m.categories, c] : m.categories.filter(v => v !== c);
+    const applicable = m.categories.filter(v => !v.startsWith("effort:") || m.profile?.levels.includes(v.slice(7)));
+    const next = checked ? [...applicable, c] : applicable.filter(v => v !== c);
     setPending({id: m.id, categories: next});
     act.run(async () => {
       try { await cmd("label_provider_model", {provider_id: p.id, revision: p.revision, model: m.id, categories: next, prior: m.categories}); }
@@ -366,7 +422,7 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
               <div className="provider-key-row">
                 <label className="provider-key-label">
                   <span>API 密钥（保存到服务器 .env）</span>
-                  <input type="password" autoComplete="new-password" placeholder={p.keyConfigured ? "输入新密钥以覆盖现有配置…" : "粘贴 Bearer API Key…"} value={key} onChange={e => setKey(e.target.value)} />
+                  <input type="password" autoComplete="new-password" placeholder={p.keyConfigured ? "输入新密钥以覆盖现有配置…" : "粘贴 API Key…"} value={key} onChange={e => setKey(e.target.value)} />
                 </label>
                 <button className="btn primary" disabled={!key || act.busy} onClick={() => act.run(async () => {
                   const saved = await setProviderKey(p.id, p.revision, key);
@@ -402,6 +458,7 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
             <select value={filter} onChange={e => setFilter(e.target.value)}>
               <option value="all">全部</option>
               <option value="enabled">仅看已启用 ({enabled.size})</option>
+              {Array.from(new Set(allKnownModels.map(m=>m.profile?.kind).filter(Boolean))).map(kind=><option key={kind} value={"type:"+kind}>{kind}</option>)}
               {categories.map(c => <option key={c} value={c}>{kinds[c]}</option>)}
               <option value="unknown">未分类</option>
             </select>
@@ -421,8 +478,8 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
                 <tr>
                   <th style={{width: 72}}>启用</th>
                   <th>型号 ID</th>
-                  <th>推理档位（勾选后供起草 / 独审 / 专家选择）</th>
-                  <th>手工标注的用途</th>
+                  <th>可选推理档位</th>
+                  <th>模型用途</th>
                 </tr>
               </thead>
               <tbody>
@@ -445,17 +502,22 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
                       <td>
                         <div className="model-id-cell">
                           <strong className="mono">{m.id}</strong>
+                          {m.profile && <span className="muted tiny">{m.profile.kind}</span>}
+                          {p.protocol==="gemini" && <button className="btn tiny" onClick={()=>setPriceModel(priceModel===m.id?null:m.id)}>计价与限额</button>}
+                          {priceModel===m.id && <GeminiPrice provider={p.id} model={m.id}/>}
                           {isEnabled && <Tag tone="green">已启用</Tag>}
                         </div>
                       </td>
                       <td>
                         <div className="cat-pill-group">
-                          {effortCategories.map(c => categoryChip(m, c, c.slice(7), true))}
+                          {m.profile?.levels.length ? effortCategories.filter(c=>m.profile?.levels.includes(c.slice(7))).map(c => categoryChip(m,c,c.slice(7),true))
+                            : <span className="muted tiny">{m.profile?.role ? "使用模型默认" : "不适用"}</span>}
                         </div>
                       </td>
                       <td>
                         <div className="cat-pill-group">
-                          {useCategories.map(c => categoryChip(m, c, kinds[c], false))}
+                          {m.profile?.manual ? useCategories.map(c => categoryChip(m,c,kinds[c],false))
+                            : <span>{m.profile?.uses.map(c=>kinds[c as Category]).join(" · ") || m.profile?.kind || "待识别"}</span>}
                         </div>
                       </td>
                     </tr>
@@ -475,7 +537,7 @@ function ProviderCard({p, source, reload}: {p: Provider; source?: ManagedSource;
 
         <div className="provider-card-foot">
           <span className="small muted">
-            目录用途统计 · {useCategories.map(c => kinds[c] + " " + p.models.filter(m => m.categories.includes(c)).length).join(" · ")}
+            已识别型号自动显示用途。自定义型号可补充用途，供筛选及制作时选择。
           </span>
           {!statusOk && p.diagnostic && <span className="small error">诊断提示：{p.diagnostic}</span>}
         </div>
@@ -515,7 +577,7 @@ export function Providers() {
       <div className="providers-section-head">
         <div>
           <h2>服务商与型号管理</h2>
-          <p className="muted small">管理本机 CLI（含登录验证与代理配置）与第三方 API 服务商。在一个列表里完成启用型号、勾选推理档位与多模态用途标注。</p>
+          <p className="muted small">管理本机 CLI（含登录验证与代理配置）与第三方 API 服务商。按型号类型显示用途和可配置的推理档位。</p>
         </div>
         <div className="row">
           {policy.data && (

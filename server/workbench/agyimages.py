@@ -54,8 +54,6 @@ class AntigravityImageProvider:
         return ImageOutcome(saved["state"], error=saved.get("error"))
 
     def submit(self, req):
-        if req.get("model"):
-            return ImageOutcome("failed", error="此原生出图工具未提供指定图像型号的参数，请选择原生工具默认或可指定型号的通道")
         rid = req["local_request_id"]
         folder = self.directory(rid)
         if not self.executor.binary():
@@ -110,7 +108,7 @@ class AntigravityImageProvider:
                 "new",
                 work,
                 timeout=360,
-                model=connection.get('model'),
+                model=req.get('model') or connection.get('model'),
                 effort=connection.get('effort'),
                 connection=connection,
             )

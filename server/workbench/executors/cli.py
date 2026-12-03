@@ -249,6 +249,7 @@ class CodexExecutor(CliExecutor):
             cwd.mkdir()
             rc, out, err = invoke(args, cwd, req.prompt, req.timeout, req.run_id,
                                   extra_env={**env, "HOME":str(home), "CODEX_HOME":str(state)})
+        usage = None
         web_items = []
         events, session, messages, failed = [], None, [], []
         for line in out.splitlines():
@@ -256,6 +257,8 @@ class CodexExecutor(CliExecutor):
                 event = json.loads(line)
             except ValueError:
                 continue
+            if event.get("type") == "turn.completed":
+                usage = event.get("usage")
             events.append(event.get("type"))
             if event.get("type") == "thread.started":
                 session = event.get("thread_id")
@@ -271,7 +274,7 @@ class CodexExecutor(CliExecutor):
                 messages.append(item.get("text", ""))
         if messages:
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(messages[-1], encoding="utf-8")
-        base = dict(session_id=session, events=events, executable=str(binary),
+        base = dict(usage=usage, session_id=session, events=events, executable=str(binary),
                     isolation=dict(session=req.session_mode, sandbox="read-only", tools="web_search" if research else "disabled", ephemeral=True, profile="isolated",
                                    user_config="ignored", rules="ignored", cwd="empty run dir"))
         if rc or failed or not events or events[-1] != "turn.completed" or not messages:
@@ -387,6 +390,12 @@ class AntigravityExecutor(CliExecutor):
     name = "antigravity"
     union_schema = False       # verified 2026-11-07: an anyOf wrapper yields status ERROR
     isolation = "session"      # Reviews open a fresh ACP session in a dedicated worker.
+    video_input_error = "当前 Antigravity CLI 会跳过 MP4 附件，请选择支持分段 MP4 的连接和型号"
+
+    def supports_video(self, model):
+        # ACP embeddedContext does not imply video/mp4 blob support (agy 1.5.22).
+        return False
+
     shared_image_reader = True
     reads_images = True
     required_flags = ("--print", "--output-format", "--json-schema", "--print-timeout", "--sandbox")
@@ -404,6 +413,8 @@ class AntigravityExecutor(CliExecutor):
         return dict(authenticated=None, accountLabel=None)
 
     def start(self, req: ExecRequest) -> ExecOutcome:
+        if req.videos:
+            return ExecOutcome(ok=False, error_class="unavailable", diagnostic=self.video_input_error)
         binary = self.binary()
         if not binary:
             return ExecOutcome(ok=False, error_class="unavailable", diagnostic="agy not found")
@@ -441,6 +452,7 @@ class AntigravityExecutor(CliExecutor):
             text = out + "\n" + err
             return ExecOutcome(ok=False, error_class=classify(text), diagnostic=redact(text),
                                quota_resets_at=resets_at(text), **base)
+        base["usage"] = receipt.get("usage")
         if isinstance(receipt.get("response"), str):
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(receipt["response"], encoding="utf-8")
             if not isinstance(receipt.get("structured_output"), dict) and antigravity_quota_notice(receipt["response"]):

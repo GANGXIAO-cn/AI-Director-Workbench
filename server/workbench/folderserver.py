@@ -49,7 +49,12 @@ def inspect_folder(path):
                 kickoff_forms.add(legacy.execute("SELECT sql FROM sqlite_master WHERE name='kickoff_check'").fetchone()[0])
                 legacy.execute("ALTER TABLE kickoff_check ADD COLUMN error_class TEXT")
                 kickoff_forms.add(legacy.execute("SELECT sql FROM sqlite_master WHERE name='kickoff_check'").fetchone()[0])
-            if any(sql not in kickoff_forms if name=='kickoff_check' else trusted.get(name) != sql for name,sql in actual.items()):
+            provider_forms = {trusted["api_provider"]}
+            model.execute("ALTER TABLE api_provider ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'")
+            model.execute("ALTER TABLE api_provider ADD COLUMN proxy TEXT NOT NULL DEFAULT 'off'")
+            provider_forms.add(model.execute("SELECT sql FROM sqlite_master WHERE name='api_provider'").fetchone()[0])
+            accepted = {"kickoff_check": kickoff_forms, "api_provider": provider_forms}
+            if any(name not in trusted or sql not in accepted.get(name, {trusted[name]}) for name, sql in actual.items()):
                 raise ValueError("项目数据库包含未知结构")
             if [r[0] for r in db.execute("SELECT id FROM project")] != [pid]:
                 raise ValueError("项目目录须包含且仅包含标记中的项目")

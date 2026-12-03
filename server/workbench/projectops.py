@@ -569,7 +569,8 @@ class ProjectOpsMixin(HistoryMixin):
         self.register_api_executors()
         owner = getattr(self, 'parent', self)
         for api in owner.api_providers():
-            models = [dict(id=m['id'], label=m['id'], efforts=[None, *(c[7:] for c in m['categories'] if c.startswith('effort:'))],
+            models = [dict(id=m['id'], label=m['id'], profile=m["profile"],
+                           efforts=[None, *(e for e in m["profile"]["levels"] if "effort:"+e in m["categories"])],
                            status='pending', source=api['name']) for m in api['models'] + api['customModels']]
             catalog['api:'+api['id']] = dict(label=api['name'], models=models, effortFlag='reasoning_effort', binding=api['binding'])
         if isinstance(self.executors.get("claude"), ClaudeExecutor):
@@ -642,7 +643,8 @@ class ProjectOpsMixin(HistoryMixin):
                 if provider not in self.executors or slot.get('model') not in enabled:
                     raise Rejected('该型号未在「我的模型服务」启用，请重新选择或先启用型号')
 
-    def model_catalog(self, management=False):
+    def model_catalog(self, management=False, video_only=False):
+        from .modeltypes import profile
         text = {}
         owner = getattr(self, 'parent', self)
         with connect(owner.db_path) as db:
@@ -656,8 +658,23 @@ class ProjectOpsMixin(HistoryMixin):
                     if model not in models:
                         models[model] = dict(id=model, label=model, efforts=[None], status='pending', source='已配置型号')
                 choices = [dict(m,enabled=m['id'] in ids) for m in models.values() if management or m['id'] in ids]
+                if not provider.startswith("api:"):
+                    choices = [dict(m, profile=profile(m["id"])) for m in choices]
+                    for m in choices:
+                        if not m["profile"]["role"] or (provider == "antigravity" and
+                                re.search(r"-(?:low|medium|high|xhigh|max)$", m["id"] or "")):
+                            m["efforts"] = [None]
+                if not management:
+                    choices = [m for m in choices if m.get("profile", {}).get("role", True)]
+                if video_only:
+                    from .executors.base import film_input_mode
+                    choices = [dict(m, filmInput=mode) for m in choices if m["enabled"]
+                               and (mode := film_input_mode(self.executors[provider], m["id"]))]
                 if choices or management:
                     text[provider] = dict(catalog,models=choices,connection=settings)
+        if video_only:
+            return dict(text=text, remakeDefault=owner.get_setting("remake-default-model"),
+                        writingDefault=owner.get_setting("remake-default-writer"))
         return dict(text=text,
                     image=self.image_providers(),quotaRetryPolicy=self.get_setting("quota_retry_policy", "manual_cli"))
 

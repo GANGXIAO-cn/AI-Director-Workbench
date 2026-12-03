@@ -39,6 +39,26 @@ class SlotTimeout(TimeoutError):
     pass
 
 
+class ImageAPIConcurrency:
+    """One configured limit. Each direct channel tracks its own active requests."""
+    def __init__(self, root):
+        self.condition = threading.Condition()
+        self.path = root / "image-api-concurrency.json"
+        self.limit = 1
+        for path in (self.path, root / "image-api/settings.json", root / "gemini-images/settings.json"):
+            if path.is_file():
+                self.limit = json.loads(path.read_bytes())["maxConcurrency"]
+                break
+
+    def save(self, limit):
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise Rejected("API并发限额须为 1–64 的整数")
+        with self.condition:
+            write_atomic(self.path, canonical(dict(maxConcurrency=limit)))
+            self.limit = limit
+            self.condition.notify_all()
+
+
 class OpenAIImageAPIProvider:
     remote_status = False
     name = "openai-image-api"
@@ -51,17 +71,18 @@ class OpenAIImageAPIProvider:
                         models=["gpt-image-2.5-sunburst", "gpt-image-2.5-flare",
                                 "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"])
 
-    def __init__(self, root, credential_path=None, transport=None):
+    def __init__(self, root, credential_path=None, transport=None, *, concurrency=None):
         self.root = Path(root)
         self.credential_path = Path(credential_path) if credential_path else None
         self.credentials = LocalCredentials(self.root.parent)
         self.transport = transport
-        self.condition = threading.Condition()
+        self.concurrency = concurrency or ImageAPIConcurrency(self.root.parent)
+        self.condition = self.concurrency.condition
         self.active = 0
-        self.max_concurrency = 1
-        config = self.root / "settings.json"
-        if config.is_file():
-            self.max_concurrency = json.loads(config.read_text())["maxConcurrency"]
+
+    @property
+    def max_concurrency(self):
+        return self.concurrency.limit
 
     def _credentials(self):
         names = ("OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
@@ -70,7 +91,7 @@ class OpenAIImageAPIProvider:
         db_path = self.root.parent / "workbench.sqlite"
         if not config["OPENAI_API_KEY"] and db_path.is_file():
             with connect(db_path) as db:
-                official = db.execute("SELECT * FROM api_provider WHERE base_url=? AND auth='bearer' LIMIT 2",
+                official = db.execute("SELECT * FROM api_provider WHERE base_url=? AND auth='bearer' AND protocol='openai' LIMIT 2",
                                       (OPENAI_BASE,)).fetchall()
             if len(official) == 1:
                 config["OPENAI_API_KEY"] = provider_key(official[0], self.credentials) or ""
@@ -88,12 +109,7 @@ class OpenAIImageAPIProvider:
                         keyConfigured=bool(self._credentials()["OPENAI_API_KEY"]))
 
     def save_settings(self, max_concurrency):
-        if type(max_concurrency) is not int or not 1 <= max_concurrency <= 64:
-            raise Rejected("最大并发须为 1–64 的整数")
-        with self.condition:
-            write_atomic(self.root / "settings.json", canonical(dict(maxConcurrency=max_concurrency)))
-            self.max_concurrency = max_concurrency
-            self.condition.notify_all()
+        self.concurrency.save(max_concurrency)
         return self.settings()
 
     @contextmanager

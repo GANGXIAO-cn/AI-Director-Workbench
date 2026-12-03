@@ -245,6 +245,18 @@ for line in sys.stdin:
     assert (work / "received.txt").read_text(encoding="utf-8") == prompt
 
 
+def test_antigravity_video_rejected_before_launch(tmp_path, monkeypatch):
+    from workbench.executors.cli import AntigravityExecutor
+    from workbench.executors.base import ExecRequest
+    adapter = AntigravityExecutor()
+    monkeypatch.setattr(adapter, "binary", lambda: pytest.fail("MP4 must not launch the CLI"))
+    model = "gemini-4-hydrogen-medium"
+    assert not adapter.supports_video(model)
+    result = adapter.start(ExecRequest("clip", "create", "draft", "分析 MP4", None,
+                           "ephemeral", tmp_path, model=model, videos=["segment.mp4"]))
+    assert not result.ok and "跳过 MP4" in result.diagnostic
+
+
 def test_empty_video_acp_reply_records_transport_diagnostics(tmp_path,monkeypatch):
     import io,json
     from types import SimpleNamespace

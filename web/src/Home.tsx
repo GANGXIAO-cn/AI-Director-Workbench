@@ -1,3 +1,4 @@
+import {RoleModelSelect, remakeSlot, type Slot} from "./RoleModelSelect";
 import { ArchiveControls } from "./ArchiveControls";
 import {ExecutorPlanFields,useExecutorPlan} from "./ExecutorDefaults";
 import {useStoryImport} from "./storyExcerpt";
@@ -49,11 +50,21 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
     setReferencePreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [referenceFile]);
-  const modelCatalog = useQuery<any>("model_catalog");
+  const modelCatalog = useQuery<any>("model_catalog", {video_only:true});
   const imageProviders = useQuery<any>("image_providers");
   const defaultImageChannel = useQuery<any>("system_image_channel");
   const [remakeModelKey, setRemakeModelKey] = useState("");
+  const [effortOverride, setRemakeEffort] = useState<string | null>(null);
+  const writingCatalog = useQuery<any>("model_catalog");
+  const [writerOverride, setWriter] = useState<Slot | null>(null);
+  const writer = writerOverride ?? modelCatalog.data?.writingDefault ?? remakeSlot("");
+  const defaultRemake = modelCatalog.data?.remakeDefault;
+  const selectedModel = remakeModelKey || (defaultRemake ? JSON.stringify([defaultRemake.provider, defaultRemake.model]) : "");
+  const remakeEffort = effortOverride ?? defaultRemake?.effort ?? "";
   const [remakeImageProvider, setRemakeImageProvider] = useState("");
+  const [remakeImageModel, setRemakeImageModel] = useState("");
+  const remakeImageModels:string[] = imageProviders.data?.[remakeImageProvider]?.capabilities?.models ?? [];
+  const selectedImageModel=remakeImageModels.includes(remakeImageModel)?remakeImageModel:(imageProviders.data?.[remakeImageProvider]?.capabilities?.defaultModel ?? "");
   const [remakeAspect, setRemakeAspect] = useState("");
   const [remakeSessions, setRemakeSessions] = useState<any[]>([]);
   useEffect(() => {
@@ -213,6 +224,10 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
     } else if (mode === "remake") {
       const file = referenceFile;
       if (!file) throw new Error("拉片模式仅支持上传影片，请先选择本地参考片");
+      const listed = Object.entries(modelCatalog.data?.text ?? {}).some(([provider, source]: any) =>
+        source.models.some((m: any) => JSON.stringify([provider, m.id]) === selectedModel));
+      if (!listed) throw new Error("请选择已启用的看画面型号");
+      if (!writingCatalog.data?.text?.[writer.provider]?.models.some((m:any) => m.id === writer.model)) throw new Error("请选择已启用的写文字型号");
       const pid = await ensureProject(projectId, text.slice(0, 12) || "拉片对标项目");
       setProjectId(pid);
       const projObj = list.find((p: any) => p.id === pid);
@@ -221,11 +236,12 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
       fd.append("projectId", pid);
       fd.append("projectName", projObj?.name || "PUGGY ROOM");
       fd.append("initialInstructions", text);
-      const selectedModel = remakeModelKey || JSON.stringify([executorPlan.create.provider, executorPlan.create.model ?? null]);
       fd.append("modelsJson", JSON.stringify({
         visionModel: selectedModel,
-        promptModel: selectedModel,
+        promptModel: JSON.stringify([writer.provider,writer.model]),
+        visionEffort: remakeEffort, writingEffort: writer.effort ?? "",
         imageProvider: remakeImageProvider || defaultImageChannel.data?.provider || "",
+        imageModel: selectedImageModel,
         targetAspect: remakeAspect || "",
         imageAspect: remakeAspect || "",
       }));
@@ -331,58 +347,45 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
             )}
             <div className="row home-controls">
               <button className="btn ghost" onClick={() => setPop(pop === "project" ? "" : "project")}>{projectLabel}<ChevronDown size={14} aria-hidden="true"/></button>
-              {mode === "remake" && <>
-                <select
-                  className="chip"
-                  value={remakeModelKey || JSON.stringify([executorPlan.create.provider, executorPlan.create.model ?? null])}
-                  onChange={e => setRemakeModelKey(e.target.value)}
-                  title="采用「我的模型服务」中已启用的模型"
-                >
-                  {Object.entries(modelCatalog.data?.text ?? {}).map(([provider, source]: any) => {
-                    const pname = source.label ?? PROVIDER_LABEL[provider] ?? provider;
-                    return (
-                      <optgroup key={provider} label={pname}>
-                        {(source.models || []).filter((m: any) => m.enabled !== false).map((m: any) => (
-                          <option key={JSON.stringify([provider, m.id])} value={JSON.stringify([provider, m.id])}>
-                            模型：{pname} · {m.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
-                  {!Object.keys(modelCatalog.data?.text ?? {}).length && (
-                    <option value="">正在读取已配置的模型…</option>
-                  )}
-                </select>
-                <select
-                  className="chip"
-                  value={remakeImageProvider || defaultImageChannel.data?.provider || ""}
-                  onChange={e => setRemakeImageProvider(e.target.value)}
-                  title="采用「图像通道」中已配置的生图通道"
-                >
-                  {Object.entries(imageProviders.data ?? {}).map(([key, item]: any) => (
-                    <option key={key} value={key}>
-                      生图：{item?.capabilities?.label || key}
-                    </option>
-                  ))}
-                  {!Object.keys(imageProviders.data ?? {}).length && (
-                    <option value="">正在读取生图通道…</option>
-                  )}
-                </select>
-                <select
-                  className="chip"
-                  value={remakeAspect}
-                  onChange={e => setRemakeAspect(e.target.value)}
-                  title="可把任意比例原片转为目标成片画幅（如 9:16 转 16:9）"
-                >
-                  <option value="">画幅：跟随原片</option>
-                  <option value="9:16">画幅：9:16（竖屏）</option>
-                  <option value="16:9">画幅：16:9（横屏）</option>
-                  <option value="3:4">画幅：3:4（竖版）</option>
-                  <option value="4:3">画幅：4:3（横版）</option>
-                  <option value="1:1">画幅：1:1（方形）</option>
-                </select>
-              </>}
+              {mode === "remake" && (() => {
+                return <>
+                  <RoleModelSelect label="看画面" catalog={modelCatalog.data} slot={remakeSlot(selectedModel,remakeEffort)}
+                    onChange={slot=>{setRemakeModelKey(JSON.stringify([slot.provider,slot.model]));setRemakeEffort(slot.effort ?? "");}} />
+                  <RoleModelSelect label="写文字" catalog={writingCatalog.data} slot={writer} onChange={setWriter} />
+                  <select
+                    className="chip"
+                    value={remakeImageProvider || defaultImageChannel.data?.provider || ""}
+                    onChange={e => {setRemakeImageProvider(e.target.value);setRemakeImageModel("");}}
+                    title="采用「图像通道」中已配置的生图通道"
+                  >
+                    {Object.entries(imageProviders.data ?? {}).map(([key, item]: any) => (
+                      <option key={key} value={key}>
+                        生图：{item?.capabilities?.label || key}
+                      </option>
+                    ))}
+                    {!Object.keys(imageProviders.data ?? {}).length && (
+                      <option value="">正在读取生图通道…</option>
+                    )}
+                  </select>
+                  {remakeImageModels.length>0 && <select className="chip" aria-label="拉片生图型号"
+                    value={selectedImageModel} onChange={e=>setRemakeImageModel(e.target.value)}>
+                    {remakeImageModels.map(m=><option key={m}>{m}</option>)}
+                  </select>}
+                  <select
+                    className="chip"
+                    value={remakeAspect}
+                    onChange={e => setRemakeAspect(e.target.value)}
+                    title="可把任意比例原片转为目标成片画幅（如 9:16 转 16:9）"
+                  >
+                    <option value="">画幅：跟随原片</option>
+                    <option value="9:16">画幅：9:16（竖屏）</option>
+                    <option value="16:9">画幅：16:9（横屏）</option>
+                    <option value="3:4">画幅：3:4（竖版）</option>
+                    <option value="4:3">画幅：4:3（横版）</option>
+                    <option value="1:1">画幅：1:1（方形）</option>
+                  </select>
+                </>;
+              })()}
               {kickoffMode && <button className="btn ghost" onClick={() => setPop(pop === "style" ? "" : "style")}><Palette size={14} aria-hidden="true"/>风格{paletteCards.length ? " · "+paletteCards.map(c=>c.name).join("、") : styleNote && " · " + styleNote.slice(0,12)}</button>}
               {["idea","episode"].includes(mode) && <button className="btn ghost" onClick={() => setPop(pop === "topic" ? "" : "topic")}><NotebookPen size={14} aria-hidden="true"/>选题{topic && " · " + topic.code}</button>}
               {kickoffMode && <><button className="chip" onClick={() => setPop("settings")}><Ratio size={14} aria-hidden="true"/>{ratio || project.data?.project?.spec_preset?.aspectRatio || "9:16"}</button>
@@ -506,11 +509,11 @@ function ProjectCard({ p }: { p: any }) {
 }
 
 function NewEpisodeImageChannel() {
-  const channel = useQuery<{provider:string|null}>("system_image_channel");
+  const channel = useQuery<{provider:string|null;model:string|null}>("system_image_channel");
   const providers = useQuery<Record<string,{capabilities:{label?:string}}>>("image_providers");
   const id = channel.data?.provider;
   const label = id ? providers.data?.[id]?.capabilities.label || id : "未配置";
-  return <div>生图通道　{channel.error || providers.error || (!channel.data || !providers.data ? "读取中…" : label)}</div>;
+  return <div>生图通道　{channel.error || providers.error || (!channel.data || !providers.data ? "读取中…" : [label,channel.data.model].filter(Boolean).join(" · "))}</div>;
 }
 
 function Popover({ configs, listNotice, topicQuery, projectLabel, kind, close, projects, projectId, setProjectId, topics, pickTopic, addTopic, styleNote, paletteCards, saveStyle, onOriginal, chooseOwner, researchOnOpen, referenceDraft, settings }: any) {

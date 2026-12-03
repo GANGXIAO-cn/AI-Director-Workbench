@@ -165,10 +165,40 @@ export function ResourceBrowser({kind,storyPicker=false,episodePicker,settingsOn
       })}>{act.busy?"处理中…":"更新所选目录索引"}</button>
       {indexResult&&<span role="status">索引新增 {indexResult.added}、更新 {indexResult.changed}、移出 {indexResult.removed} · 共 {indexResult.documents} 份，正文加速 {indexResult.indexedDocuments} 份</span>}
     </>;
-  if (settingsOnly) return <section><h1>{books?"剧本知识库与索引":"色卡资料位置"}</h1>
-    <p className="muted">选择{books?"含 knowledgeIndex.sqlite 的本机目录":"导演色卡目录或 ZIP 文件"}。</p>
-    {mountControl}{books&&<div className="row">{indexControl}</div>}
-    {mounts.error&&<p className="error">{mounts.error}</p>}<ErrorLine error={act.error}/></section>;
+  if (settingsOnly) return <section className="set-page">
+    <header className="set-header">
+      <div>
+        <h1>{books?"剧本知识库与索引":"色卡资料位置"}</h1>
+        <p className="set-subtitle">指定{books?"包含 knowledgeIndex.sqlite 的本机剧本资料目录，并按需刷新正文检索索引":"本机导演色卡目录或 ZIP 资料包位置，挂载后即可在创作与项目中直接选用"}。</p>
+      </div>
+    </header>
+    <div className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>本机资料路径</h2>
+          <p className="set-card-desc">输入绝对路径后点击「挂载并刷新」立即生效。</p>
+        </div>
+      </div>
+      <div className="set-input-row">
+        <input aria-label="资料路径" value={path ?? mounts.data?.[kind] ?? ""} onChange={e=>setPath(e.target.value)} placeholder={books?"含 knowledgeIndex.sqlite 的目录":"色卡目录或 ZIP"}/>
+        <button className="btn primary" disabled={act.busy} onClick={()=>act.run(async()=>{await cmd("mount_resource",{kind,path:path ?? mounts.data?.[kind]});await mounts.reload();setPath(null);setPage(1);await listing.reload();})}>挂载并刷新</button>
+      </div>
+      {mounts.error&&<p className="error">{mounts.error}</p>}
+      <ErrorLine error={act.error}/>
+    </div>
+    {books && <div className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>正文检索索引</h2>
+          <p className="set-card-desc">当本机剧本目录新增或修改文档后，点击更新索引即可同步到全文检索与步骤推荐。</p>
+        </div>
+        <button className="btn" disabled={act.busy||!mounts.data?.knowledge} onClick={()=>act.run(async()=>{
+          setIndexResult(await cmd<IndexResult>("refresh_script_index",{expected_path:mounts.data?.knowledge}));setPage(1);await scripts.reload();
+        })}>{act.busy?"处理中…":"更新所选目录索引"}</button>
+      </div>
+      {indexResult && <div className="rh-notice" role="status">索引新增 {indexResult.added}、更新 {indexResult.changed}、移出 {indexResult.removed} · 共 {indexResult.documents} 份，正文加速 {indexResult.indexedDocuments} 份</div>}
+    </div>}
+  </section>;
   return <section className={"resource-browser"+(homePicker?" home-palette":"")}>
     {homePicker ? <div className="spread"><b>导演色卡{listing.data && ` · ${listing.data.total} 张`}</b>
       <button className="btn" onClick={()=>{setExpanded(!expanded);setSearch("");setQuery("");setCategory("");setPage(1);}}>

@@ -74,7 +74,7 @@ def decode_output(text, model):
 
 def retrieve_background(request, receipt, key):
     """Check a previously accepted Responses job once, without resubmitting the input."""
-    from ..providers import OPENAI_BASE
+    from ..providers import OPENAI_BASE, client_options
 
     response_id = receipt["responseId"]
     if not re.fullmatch(r"resp_[A-Za-z0-9_-]+", response_id):
@@ -83,7 +83,7 @@ def retrieve_background(request, receipt, key):
     headers = {"Authorization": "Bearer " + key} if key else {}
     receipt["retrievalCount"] = receipt.get("retrievalCount", 0) + 1
     try:
-        with httpx.Client(follow_redirects=False, trust_env=False, timeout=min(30, request.timeout)) as client:
+        with httpx.Client(**client_options(receipt.get("proxy","off")), timeout=min(30, request.timeout)) as client:
             response = client.get(OPENAI_BASE + "/responses/" + response_id, headers=headers)
         receipt["retrieveStatus"] = response.status_code
         if response.status_code == 200:
@@ -109,13 +109,14 @@ def retrieve_background(request, receipt, key):
 
 
 def start_background(request, config, key, content):
+    from ..providers import client_options
     marker = request.workdir / f"api-dispatch-{request.attempt}.json"
     # Never reinterpret an unresolved old Chat Completions call as a new Responses call.
     if marker.is_file() and json.loads(marker.read_bytes()).get("state") == "submitted":
         return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
     receipt = dict(provider="api:" + config["id"], binding=config["binding"], model=request.model,
                    effort=request.effort, state="submitted", clientRequestId=str(uuid4()),
-                   startedAt=time(), streaming=False, background=True, api="responses",
+                   startedAt=time(), proxy=config.get("proxy","off"), streaming=False, background=True, api="responses",
                    purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
     headers = {"X-Client-Request-Id": receipt["clientRequestId"]}
     if key:
@@ -142,7 +143,7 @@ def start_background(request, config, key, content):
 
     save()
     try:
-        with httpx.Client(follow_redirects=False, trust_env=False, timeout=request.timeout) as client:
+        with httpx.Client(**client_options(config.get("proxy","off")), timeout=request.timeout) as client:
             try:
                 with client.stream("POST", url, headers=headers, json=payload) as response:
                     receipt.update(status=response.status_code, responseHeadersMs=elapsed())

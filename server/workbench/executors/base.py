@@ -21,6 +21,8 @@ class ExecRequest:
     attempt: int = 1        # initial request or the single format retry
     independent_review: bool = False  # scoped review using the discussion reply format
     product_query: Optional[dict] = None  # official lookup only
+    videos: list = field(default_factory=list)
+    follow_background_receipt: bool = False  # unattended comparison jobs can keep querying an accepted response
 
 
 @dataclass
@@ -37,6 +39,7 @@ class ExecOutcome:
     executable: Optional[str] = None
     version: Optional[str] = None
     isolation: dict = field(default_factory=dict)
+    usage: Optional[dict] = None
 
 
 class Executor:
@@ -55,3 +58,7 @@ class Executor:
 def supports_images(executor, model):
     check = getattr(executor, "supports_images", None)
     return check(model) if check else getattr(executor, "reads_images", False)
+
+
+def film_input_mode(executor, model):
+    return "all-frames" if supports_images(executor, model) else None

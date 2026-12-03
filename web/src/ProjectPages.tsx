@@ -1,7 +1,6 @@
 import { ModelPick } from "./Project";
-import {RunningHubWorkflows} from "./RunningHubWorkflows";
-import {RunningHubKeys} from "./RunningHubKeys";
-import { ImageAPISettings } from "./ImageAPISettings";
+import {ThirdPartyPlatforms} from "./ThirdPartyPlatforms";
+import { GeminiImageSettings, ImageAPISettings } from "./ImageAPISettings";
 import { SeriesArchive } from "./SeriesArchive";
 import {useStoryImport} from "./storyExcerpt";
 import { FILM_STAGES } from "./workflow";
@@ -20,6 +19,7 @@ import { ProjectLibrary, HistoricalChecks } from "./ProjectLibrary";
 import { ProjectPresets } from "./ProjectPresets";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Fragment, useEffect, useState } from "react";
+import { Download, HardDrive, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
 import { blob, cmd, commandId, q, upload } from "./api";
 import { ErrorLine, Modal, PROVIDER_LABEL, Pills, Tag, fmtMs, useAction, usePoll, useQuery } from "./ui";
 
@@ -604,18 +604,20 @@ function RefFilm({ id, packId, p }: any) {
 export function SystemPage({ sub }: { sub: string }) {
   if (sub === "tasks") return <div className="page"><Tasks/></div>;
   const groups:[string,[string,string][]][] = [
-    ["执行与生成", [["providers","我的模型服务"],["images","图像通道"],["runninghub","RunningHub API Key 管理"],["workflows","在线工作流"],["packager","H3 打包器"]]],
+    ["执行与生成", [["providers","我的模型服务"],["images","图像通道"],["platforms","第三方AI平台管理"],["packager","H3 打包器"]]],
     ["制作资料", [["knowledge","剧本知识库与索引"],["palette","色卡资料位置"],["skills","方法包版本"]]],
     ["本机工作台", [["storage","服务、数据与备份"],["display","界面与快捷键"],["about","关于导演工作台"]]],
   ];
   const panels:Record<string,React.ReactNode> = {providers:<Providers/>,executors:<Providers/>,images:<ImageConnections/>,
-    runninghub:<RunningHubKeys/>,workflows:<RunningHubWorkflows editable/>,packager:<PackagerStatus/>,knowledge:<ResourceBrowser kind="knowledge" settingsOnly/>,palette:<ResourceBrowser kind="palette" settingsOnly/>,
+    platforms:<ThirdPartyPlatforms initialSection="keys"/>,runninghub:<ThirdPartyPlatforms initialSection="keys"/>,workflows:<ThirdPartyPlatforms initialSection="workflows"/>,
+    packager:<PackagerStatus/>,knowledge:<ResourceBrowser kind="knowledge" settingsOnly/>,palette:<ResourceBrowser kind="palette" settingsOnly/>,
     skills:<Skills/>,storage:<Storage/>,display:<DisplaySettings/>,about:<About/>};
   const activeKey = sub === "executors" ? "providers" : (Object.prototype.hasOwnProperty.call(panels,sub)?sub:"providers");
+  const activeNavKey = (activeKey === "runninghub" || activeKey === "workflows") ? "platforms" : activeKey;
   return <div className="page settings-page"><h1>设置</h1><div className="settings-layout">
     <nav className="settings-menu" aria-label="设置分类">{groups.map(([group,items])=><div key={group}>
       <h2>{group}</h2>{items.map(([key,label])=><a key={key} href={"#/sys/settings/"+key}
-        aria-current={activeKey===key?"page":undefined}>{label}</a>)}</div>)}</nav>
+        aria-current={activeNavKey===key?"page":undefined}>{label}</a>)}</div>)}</nav>
     <section className="settings-panel" key={activeKey} aria-label="设置内容">{panels[activeKey]}</section>
   </div></div>;
 }
@@ -624,43 +626,130 @@ declare const __ADW_BUILD__: {version:string; builtAt:string; commit:string|null
 
 function About() {
   const {version,builtAt,commit,modified}=__ADW_BUILD__;
-  return <section><h1>关于导演工作台</h1><dl className="shortcuts">
-    <dt>工作台版本</dt><dd>{version}</dd>
-    <dt>本页构建时间</dt><dd><time dateTime={builtAt}>{new Date(builtAt).toLocaleString("zh-CN",{hour12:false})}</time></dd>
-    <dt>源码提交</dt><dd>{commit ?? "未取得提交号"}{modified ? "（含本地前端改动）" : ""}</dd>
-  </dl></section>;
+  return <section className="set-page">
+    <header className="set-header">
+      <div>
+        <h1>关于导演工作台</h1>
+        <p className="set-subtitle">查看当前运行的工作台版本、构建时间与源码状态。</p>
+      </div>
+    </header>
+    <div className="set-card">
+      <dl className="set-kv">
+        <div className="set-kv-row"><dt>工作台版本</dt><dd><strong>{version}</strong></dd></div>
+        <div className="set-kv-row"><dt>本页构建时间</dt><dd><time dateTime={builtAt}>{new Date(builtAt).toLocaleString("zh-CN",{hour12:false})}</time></dd></div>
+        <div className="set-kv-row"><dt>源码提交</dt><dd><span className="mono">{commit ?? "未取得提交号"}</span>{modified ? <Tag tone="amber" >含本地前端改动</Tag> : null}</dd></div>
+      </dl>
+    </div>
+  </section>;
 }
 
 function PackagerStatus() {
   const status = useQuery<{path:string;sha256:string|null;state:string;reason?:string;lastPackage:{created_at:number;id:string}|null}>("packager_status");
   const tool=status.data;
-  return <section><h1>H3 打包器</h1><button className="btn" onClick={status.reload}>重新检查打包器</button>
-    {status.error && <p className="error">{status.error}</p>}{tool && <dl className="shortcuts">
-      <dt>本机路径</dt><dd className="mono">{tool.path}</dd>
-      <dt>文件检查</dt><dd>{tool.state==="ready"?"可读取，三个打包入口齐全":tool.reason}</dd>
-      {tool.sha256 && <><dt>文件指纹</dt><dd className="mono">{tool.sha256}</dd></>}
-      <dt>此版本最近成功出包</dt><dd>{tool.lastPackage ? new Date(tool.lastPackage.created_at*1000).toLocaleString()+" · "+tool.lastPackage.id : "暂无可追溯的出包记录"}</dd>
-    </dl>}</section>;
+  return <section className="set-page">
+    <header className="set-header">
+      <div>
+        <h1>H3 打包器</h1>
+        <p className="set-subtitle">检查本机 H3 打包工具路径、入口完整性与最近出包记录。</p>
+      </div>
+      <div className="set-header-actions">
+        <button className="btn rh-add-btn" onClick={status.reload}><RefreshCw size={14}/>重新检查打包器</button>
+      </div>
+    </header>
+    {status.error && <p className="error">{status.error}</p>}
+    {tool && <div className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>打包器状态</h2>
+          <p className="set-card-desc">{tool.state==="ready"?"本机工具可读取，三个打包入口齐全。":(tool.reason || "当前不可用")}</p>
+        </div>
+        <Tag tone={tool.state==="ready"?"green":"red"}>{tool.state==="ready"?"已就绪":"异常"}</Tag>
+      </div>
+      <dl className="set-kv">
+        <div className="set-kv-row"><dt>本机路径</dt><dd className="mono">{tool.path}</dd></div>
+        <div className="set-kv-row"><dt>文件检查</dt><dd>{tool.state==="ready"?"可读取，三个打包入口齐全":tool.reason}</dd></div>
+        {tool.sha256 && <div className="set-kv-row"><dt>文件指纹</dt><dd className="mono">{tool.sha256}</dd></div>}
+        <div className="set-kv-row"><dt>此版本最近成功出包</dt><dd>{tool.lastPackage ? new Date(tool.lastPackage.created_at*1000).toLocaleString()+" · "+tool.lastPackage.id : "暂无可追溯的出包记录"}</dd></div>
+      </dl>
+    </div>}
+  </section>;
 }
 
 function ImageConnections() {
   const providers = useQuery<any>("image_providers");
   const defaults=useQuery<any>("system_image_channel");
+  const [draft,setDraft]=useState<{provider:string;model:string}|null>(null);
+  const channel = draft?.provider ?? defaults.data?.provider ?? "";
+  const caps = providers.data?.[channel]?.capabilities;
+  const models: string[] = caps?.models ?? [];
+  const requested = draft?.model ?? defaults.data?.model;
+  const model = models.includes(requested) ? requested : "";
+  const refresh = async () => {await Promise.all([providers.reload(),defaults.reload()]);};
   const act=useAction();
-  return <section><h1>图像通道</h1><button className="btn" onClick={providers.reload}>刷新通道状态</button>
-    {defaults.data && providers.data && Object.keys(providers.data).length>0 && <section className="card"><label>系统默认生图通道 <select value={defaults.data.provider ?? ""} disabled={act.busy} onChange={e=>{const provider=e.target.value;act.run(async()=>{await cmd("save_system_image_channel",{provider});await defaults.reload();});}}>
-      {Object.entries(providers.data).map(([key,item]:any)=><option key={key} value={key}>{item.capabilities.label || key}</option>)}</select></label>
-      <p className="muted small">新集的手动和专家出图都使用此通道。07 工作单可以单独指定本集通道。</p></section>}
+  const entries = Object.entries<any>(providers.data ?? {});
+  const apiChannel = entries.find(([,item])=>item.settings?.sharedConcurrencyLimit);
+  const gemini = providers.data?.["gemini-image-api"]?.settings;
+  return <section className="set-page">
+    <header className="set-header">
+      <div>
+        <h1>图像通道</h1>
+        <p className="set-subtitle">选择新集默认使用的生图通道和型号，设置直连 API 同时出图的数量。</p>
+      </div>
+      <div className="set-header-actions">
+        <button className="btn rh-add-btn" onClick={refresh}><RefreshCw size={14}/>刷新通道状态</button>
+      </div>
+    </header>
+    {defaults.data && providers.data && Object.keys(providers.data).length>0 && <section className="set-card">
+      <div className="set-card-head">
+        <div>
+          <h2>系统默认生图通道</h2>
+          <p className="set-card-desc">新集的手动和专家出图都使用此通道。07 工作单可以单独指定本集通道。</p>
+        </div>
+      </div>
+      <div className="row">
+        <label className="set-field" style={{flex:"1 1 260px",maxWidth:360}}>
+          <span className="rh-label">默认通道</span>
+          <select aria-label="系统默认生图通道" value={channel} onChange={e=>{
+            const provider=e.target.value;
+            setDraft({provider,model:providers.data[provider]?.capabilities.defaultModel ?? ""});
+          }}>
+            {Object.entries(providers.data).map(([key,item]:any)=><option key={key} value={key}>{item.capabilities.label || key}</option>)}
+          </select>
+        </label>
+        <label className="set-field" style={{flex:"1 1 260px",maxWidth:360}}>
+          <span className="rh-label">默认生图型号</span>
+          <select aria-label="系统默认生图型号" value={model} disabled={!models.length}
+            onChange={e=>setDraft({provider:channel,model:e.target.value})}>
+            {!model && <option value="">{models.length?"请选择型号":caps?.requiresModel?"尚未启用可用的生图型号":"通道内置型号"}</option>}
+            {models.map(id=><option key={id} value={id}>{id}</option>)}
+          </select>
+        </label>
+      </div>
+      {caps?.requiresModel && !models.length && <p className="muted small">请在<a href="#/sys/settings/providers">我的模型服务</a>为此通道启用支持生图的型号。</p>}
+      <button className="btn" disabled={act.busy || !draft || (!!caps?.requiresModel && !model)}
+        onClick={()=>act.run(async()=>{await cmd("save_system_image_channel",{provider:channel,model:model||null});await refresh();setDraft(null);})}>
+        保存默认通道与型号
+      </button>
+    </section>}
     <ErrorLine error={act.error}/>{defaults.error && <p className="error">{defaults.error}</p>}
-    {providers.error && <p className="error">{providers.error}</p>}{providers.data && (Object.keys(providers.data).length
-      ? <table className="table"><thead><tr><th>通道</th><th>声明支持的操作</th><th>尺寸</th><th>验证状态</th></tr></thead>
-        <tbody>{Object.entries(providers.data).map(([key,item]:any)=><tr key={key}><td>{item.capabilities.label || key}</td>
+    {providers.error && <p className="error">{providers.error}</p>}
+    {providers.data && (Object.keys(providers.data).length
+      ? <div className="set-table-wrap"><table className="table"><thead><tr><th>通道</th><th>支持的操作</th><th>可选尺寸</th><th>型号与配置</th></tr></thead>
+        <tbody>{Object.entries(providers.data).map(([key,item]:any)=><tr key={key}>
+          <td><strong>{item.capabilities.label || key}</strong></td>
           <td>{item.capabilities.operations.map((op:string)=>({generate:"生成",edit:"编辑"}[op] || op)).join(" / ")}</td>
-          <td>{item.capabilities.sizes.join(" / ")}</td><td>{({simulated:"隔离测试通道",pending_verification:"待实际调用验证",verified_generation:"已实测文生图"}[item.verified] || item.verified)}</td></tr>)}</tbody></table>
-      : <p>当前服务未配置图像通道。</p>)}
-    {Object.entries(providers.data || {}).filter(([,item]:any)=>item.settings).map(([key,item]:any)=>
-      <ImageAPISettings key={key} provider={key} settings={item.settings} reload={providers.reload}/>)}
-    </section>;
+          <td className="mono">{item.capabilities.sizes.join(" / ")}</td>
+          <td>{item.capabilities.requiresModel
+            ? <a href="#/sys/settings/providers">{item.capabilities.models.length ? `已启用 ${item.capabilities.models.length} 个型号` : "去启用生图型号"}</a>
+            : "通道内置型号"}
+            {item.settings && !item.settings.keyConfigured && <div className="muted small">{key==="gemini-image-api" ? "请在下方选择连接，或在模型服务中配置密钥" : "请在模型服务中配置密钥"}</div>}
+          </td>
+        </tr>)}</tbody></table></div>
+      : <div className="rh-empty">当前服务未配置图像通道。</div>)}
+    {apiChannel && <ImageAPISettings provider={apiChannel[0]} settings={apiChannel[1].settings} reload={refresh}/>}
+    {apiChannel && gemini && <GeminiImageSettings settings={gemini} reload={refresh}/>}
+    {!apiChannel && entries.some(([,item])=>item.settings) && <p>重启工作台服务后可设置 API并发限额。</p>}
+  </section>;
 }
 
 function Skills() {
@@ -675,20 +764,57 @@ function Skills() {
   const reg = useQuery<any>("regress_pack", { ref });
   const act = useAction();
   return (
-    <div>
-      <h1>技能包与版本</h1><p><a href="/api/video/skills/finecut.zip" download>下载 PUGGY ROOM 完整精剪技能包</a></p><div className="muted small" style={{ margin: "6px 0 16px" }}>项目在单集开工时锁定方法版本。可按项目查看通用小节和项目专属小节的差异。</div>
-      <div className="row"><label>方法包 <select aria-label="方法包" value={ref} onChange={e => setRef(e.target.value)}>{(versions.data ?? [ref]).map((v: string) => <option key={v}>{v}</option>)}</select></label>
-        <select aria-label="应用方法包的项目" value={pid} onChange={e => setPid(e.target.value)}><option value="">选择项目</option>{projects.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
-        {selected.data && <><span>当前 {selected.data.method_pack}</span><button className="btn" disabled={!reg.data?.ok || selected.data.method_pack === ref || act.busy}
-          onClick={() => act.run(async () => { try {await cmd("adopt_pack", { project_id: pid, ref, expected_ref:selected.data.method_pack });} finally {await selected.reload();} })}>应用于新开工的集</button></>}
-      </div><ErrorLine error={act.error} />
+    <section className="set-page">
+      <header className="set-header">
+        <div>
+          <h1>技能包与版本</h1>
+          <p className="set-subtitle">项目在单集开工时锁定方法版本。可按项目查看通用小节和项目专属小节的差异。</p>
+        </div>
+        <div className="set-header-actions">
+          <a className="btn rh-add-btn" href="/api/video/skills/finecut.zip" download><Download size={14}/>下载精剪技能包</a>
+        </div>
+      </header>
+      <div className="set-card">
+        <div className="set-card-head">
+          <div>
+            <h2>选择方法包与应用项目</h2>
+            <p className="set-card-desc">切换上方版本可预览变更明细，选择项目后可将已通过回归检查的方法包应用于后续新开工的剧集。</p>
+          </div>
+          {selected.data && <Tag tone="blue">当前锁定：{selected.data.method_pack}</Tag>}
+        </div>
+        <div className="rh-form-grid">
+          <label className="set-field">
+            <span className="rh-label">方法包版本</span>
+            <select aria-label="方法包" value={ref} onChange={e => setRef(e.target.value)}>{(versions.data ?? [ref]).map((v: string) => <option key={v}>{v}</option>)}</select>
+          </label>
+          <label className="set-field">
+            <span className="rh-label">应用到项目</span>
+            <select aria-label="应用方法包的项目" value={pid} onChange={e => setPid(e.target.value)}><option value="">选择项目</option>{projects.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
+          </label>
+        </div>
+        {selected.data && <div className="set-card-footer">
+          <button className="btn primary" disabled={!reg.data?.ok || selected.data.method_pack === ref || act.busy}
+            onClick={() => act.run(async () => { try {await cmd("adopt_pack", { project_id: pid, ref, expected_ref:selected.data.method_pack });} finally {await selected.reload();} })}>应用于新开工的集</button>
+          <span className="muted small">{selected.data.method_pack === ref ? "该项目当前已使用此版本" : `将从 ${selected.data.method_pack} 切换为 ${ref}`}</span>
+        </div>}
+        <ErrorLine error={act.error} />
+      </div>
       {pid && <UploadedMethods key={pid} pid={pid}/>}
       {reg.error && <p className="error">{reg.error}</p>}
       {reg.data && <MethodChanges key={ref+":"+pid} candidate={ref} versions={reg.data.versions} pid={pid} current={selected.data?.method_pack}/>}
-      {reg.data && <details className="card line"><summary>方法文件与隔离样例检查</summary><div className="spread"><b>{reg.data.ref}</b><Tag tone={reg.data.ok ? "green" : "red"}>隔离样例回归 {reg.data.ok ? "通过" : "未通过"}</Tag></div>
-        {Object.entries(reg.data.files).map(([k, f]: any) => <div key={k} className="small" style={{ margin: "4px 0" }}>{f.path} <span className="mono muted">{f.sha256.slice(0, 16)}</span></div>)}
-        {reg.data.results.map((r: any) => <div key={r.sample} className="muted small">样例 {r.sample}：{r.inputs} 项输入，泄漏 {r.leaked.length} 项（不计入质量统计）</div>)}</details>}
-    </div>
+      {reg.data && <details className="set-details">
+        <summary>
+          <span>方法文件与隔离样例检查</span>
+          <Tag tone={reg.data.ok ? "green" : "red"}>隔离样例回归 {reg.data.ok ? "通过" : "未通过"}</Tag>
+        </summary>
+        <div className="set-details-body">
+          <div className="small"><strong>{reg.data.ref}</strong></div>
+          {Object.entries(reg.data.files).map(([k, f]: any) => <div key={k} className="set-file-row"><span>{f.path}</span><span className="mono muted">{f.sha256.slice(0, 16)}</span></div>)}
+          <div className="hr"/>
+          {reg.data.results.map((r: any) => <div key={r.sample} className="muted small">样例 {r.sample}：{r.inputs} 项输入，泄漏 {r.leaked.length} 项（不计入质量统计）</div>)}
+        </div>
+      </details>}
+    </section>
   );
 }
 
@@ -723,29 +849,90 @@ function Storage() {
   const [target, setTarget] = useState("");
   const act = useAction();
   return (
-    <div>
-      <h1>服务与存储 · 备份恢复</h1><div className="muted small" style={{ margin: "6px 0 16px" }}>检测、隔离、手动备份与恢复。凭证只显示配置状态。</div>
-      {s.data && <div className="card line"><div>资料目录 <span className="mono">{s.data.dataDir}</span> · {s.data.writable ? <Tag tone="green">可写</Tag> : <Tag tone="red">不可写</Tag>}</div>
-        <div className="small" style={{ marginTop: 6 }}>最近备份：{s.data.lastBackup ? `${new Date(s.data.lastBackup.created_at * 1000).toLocaleString()} · ${s.data.lastBackup.files} 个文件` : "无"}</div></div>}
-      <div className="card" style={{ marginTop: 12 }}>
-        <strong>最终结果长期保留 · 中间文件保留 10 天</strong>
-        <p className="muted small">发布文案完成并采用后自动记录项目完成时间。备份最多保留两份，最新成功备份长期保留。</p>
-        <p className="small">{s.data?.maintenance?.policy?.enabled ? "自动维护已启用，升级前文件继续保留。" : "当前仅扫描，不删除现有文件。"}</p>
-        {s.data?.maintenance?.last && <p className="small">最近检查：{new Date(s.data.maintenance.last.at * 1000).toLocaleString()} · 待清理 {s.data.maintenance.last.files} 个文件，逻辑大小 {(s.data.maintenance.last.bytes / 1024 / 1024).toFixed(1)} MB（实际释放量可能更少）</p>}
-        <label className="small"><input type="checkbox" disabled={act.busy} checked={!!s.data?.maintenance?.policy?.enabled} onChange={e => { const enabled=e.target.checked; act.run(async()=>{await cmd("set_storage_cleanup",{enabled});s.reload();}); }}/> 自动清理升级后产生的到期中间文件</label>
-        <button className="btn" disabled={act.busy} onClick={() => act.run(async () => { setStorageReport(await cmd("storage_scan", {})); s.reload(); })}>检查存储</button>
-        {storageReport && <details className="small"><summary>查看待清理明细 · {storageReport.files} 个文件</summary>{storageReport.candidates.slice(0,100).map((f:any)=><p key={f.path}>{f.path} · {(f.bytes/1024/1024).toFixed(1)} MB{f.historical ? " · 升级前文件，仅列出，继续保留" : ""}</p>)}{storageReport.files>100 && <p>页面显示前 100 项。</p>}</details>}
+    <section className="set-page">
+      <header className="set-header">
+        <div>
+          <h1>服务与存储 · 备份恢复</h1>
+          <p className="set-subtitle">查看本机资料目录状态、管理中间文件清理策略，以及执行手动备份与校验恢复。凭证只显示配置状态。</p>
+        </div>
+      </header>
+
+      {s.data && <div className="set-card">
+        <div className="set-card-head">
+          <div className="row">
+            <HardDrive size={16} className="rh-card-icon"/>
+            <h2>本机资料目录</h2>
+          </div>
+          {s.data.writable ? <Tag tone="green">可写</Tag> : <Tag tone="red">不可写</Tag>}
+        </div>
+        <dl className="set-kv">
+          <div className="set-kv-row"><dt>目录路径</dt><dd className="mono">{s.data.dataDir}</dd></div>
+          <div className="set-kv-row"><dt>最近备份</dt><dd>{s.data.lastBackup ? `${new Date(s.data.lastBackup.created_at * 1000).toLocaleString()} · ${s.data.lastBackup.files} 个文件` : "暂无备份记录"}</dd></div>
+        </dl>
+      </div>}
+
+      <div className="set-card">
+        <div className="set-card-head">
+          <div>
+            <h2>自动维护与中间文件清理</h2>
+            <p className="set-card-desc">最终结果长期保留，中间文件保留 10 天。发布文案完成并采用后自动记录项目完成时间；备份最多保留两份，最新成功备份长期保留。</p>
+          </div>
+          <Tag tone={s.data?.maintenance?.policy?.enabled ? "green" : undefined}>
+            {s.data?.maintenance?.policy?.enabled ? "自动维护已启用" : "仅扫描不删除"}
+          </Tag>
+        </div>
+        {s.data?.maintenance?.last && (
+          <div className="rh-meta-item" style={{alignSelf:"flex-start"}}>
+            最近检查：{new Date(s.data.maintenance.last.at * 1000).toLocaleString()} · 待清理 {s.data.maintenance.last.files} 个文件，逻辑大小 {(s.data.maintenance.last.bytes / 1024 / 1024).toFixed(1)} MB（实际释放量可能更少）
+          </div>
+        )}
+        <div className="set-card-footer" style={{justifyContent:"space-between"}}>
+          <label className="set-check-label">
+            <input type="checkbox" disabled={act.busy} checked={!!s.data?.maintenance?.policy?.enabled} onChange={e => { const enabled=e.target.checked; act.run(async()=>{await cmd("set_storage_cleanup",{enabled});s.reload();}); }}/>
+            <span>自动清理升级后产生的到期中间文件（升级前文件继续保留）</span>
+          </label>
+          <button className="btn" disabled={act.busy} onClick={() => act.run(async () => { setStorageReport(await cmd("storage_scan", {})); s.reload(); })}>检查存储</button>
+        </div>
+        {storageReport && <details className="set-details">
+          <summary><span>查看待清理明细</span><Tag>{storageReport.files} 个文件</Tag></summary>
+          <div className="set-details-body">
+            {storageReport.candidates.slice(0,100).map((f:any)=><div className="set-file-row" key={f.path}>
+              <span className="mono">{f.path}</span>
+              <span className="muted small">{(f.bytes/1024/1024).toFixed(1)} MB{f.historical ? " · 升级前文件，仅列出，继续保留" : ""}</span>
+            </div>)}
+            {storageReport.files>100 && <p className="muted small" style={{margin:0}}>页面仅显示前 100 项。</p>}
+          </div>
+        </details>}
       </div>
-      <div className="row" style={{ marginTop: 12 }}><button className="btn primary" onClick={() => act.run(async () => { setOut(await cmd("backup", {})); s.reload(); })}>立即备份</button></div>
-      {out?.backupId && <div className="small" style={{ marginTop: 8 }}>备份 <span className="mono">{out.backupId}</span> · {out.files} 个文件</div>}
-      <p className="muted small">备份包含项目、上传技能、自定义色卡和本地导出的 H3 包。外部挂载的剧本库和导演资料包保留挂载位置。</p>
-      <h2 style={{ marginTop: 20 }}>恢复到单独位置</h2>
-      <div className="row"><input style={{ flex: 1 }} placeholder="恢复目录（绝对路径，须不存在）" value={target} onChange={(e) => setTarget(e.target.value)} />
-        <button className="btn" disabled={!out?.backupId && !s.data?.lastBackup} onClick={() => act.run(async () => setOut({ ...out, restored: await cmd("restore", { backup_id: out?.backupId ?? s.data.lastBackup.id, target_dir: target }) }))}>验证并恢复</button></div>
-      {out?.restored && <div className="ok small" style={{ marginTop: 8 }}>已恢复到 {out.restored.restoredTo}（{out.restored.files} 个文件校验通过）。结果未知的付费请求不会被重发。</div>}
-      {out?.restored?.notes?.map((note:string)=><p className="small" key={note}>{note}</p>)}
+
+      <div className="set-card">
+        <div className="set-card-head">
+          <div>
+            <h2>手动备份</h2>
+            <p className="set-card-desc">备份包含项目、上传技能、自定义色卡和本地导出的 H3 包。外部挂载的剧本库和导演资料包保留原挂载位置。</p>
+          </div>
+          <button className="btn primary rh-add-btn" disabled={act.busy} onClick={() => act.run(async () => { setOut(await cmd("backup", {})); s.reload(); })}><ShieldCheck size={14}/>立即备份</button>
+        </div>
+        {out?.backupId && <div className="rh-notice" role="status">已完成备份：<span className="mono">{out.backupId}</span> · 共 {out.files} 个文件</div>}
+      </div>
+
+      <div className="set-card">
+        <div className="set-card-head">
+          <div>
+            <h2>恢复到单独位置</h2>
+            <p className="set-card-desc">将最近一次备份校验并恢复到指定的新目录，避免覆盖当前运行数据。</p>
+          </div>
+        </div>
+        <div className="set-input-row">
+          <input placeholder="恢复目录（绝对路径，须不存在）" value={target} onChange={(e) => setTarget(e.target.value)} />
+          <button className="btn rh-add-btn" disabled={act.busy || (!out?.backupId && !s.data?.lastBackup)} onClick={() => act.run(async () => setOut({ ...out, restored: await cmd("restore", { backup_id: out?.backupId ?? s.data.lastBackup.id, target_dir: target }) }))}><RotateCcw size={14}/>验证并恢复</button>
+        </div>
+        {out?.restored && <div className="rh-notice">已恢复到 {out.restored.restoredTo}（{out.restored.files} 个文件校验通过）。结果未知的付费请求不会被重发。</div>}
+        {out?.restored?.notes?.map((note:string)=><p className="muted small" style={{margin:0}} key={note}>{note}</p>)}
+      </div>
+
       <ErrorLine error={act.error} />
-    </div>
+    </section>
   );
 }
 

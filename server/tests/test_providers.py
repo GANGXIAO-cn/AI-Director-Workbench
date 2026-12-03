@@ -107,3 +107,31 @@ def test_model_range_upgrades_existing_choices_and_survives_restart(tmp_path):
     assert not choices(wb, api)
     with pytest.raises(Conflict):
         wb.set_role_model_enabled(api,"other",True,"v1")
+
+
+def test_model_types_control_catalog_and_media_routing(tmp_path, monkeypatch):
+    wb = Env(tmp_path).wb
+    pid = wb.save_provider("gateway", "http://localhost/v1", "local")["id"]
+    api = "api:" + pid
+    names = ["deepseek-flash", "whisper-1", "gemini-3.1-flash-image", "music", "reader", "gpt-4.1", "other-embed"]
+    data = providers.CatalogIds(names, {"music":{"outputs":["audio"]}, "other-embed":{"methods":["embedContent"]}})
+    monkeypatch.setattr(providers, "catalog_ids", lambda *a, **kw: data)
+    wb.read_provider_models(pid, 1, True)
+    binding = wb.api_providers()[0]["binding"]
+    for m in names:
+        wb.set_role_model_enabled(api,m,True,binding)
+    wb.label_provider_model(pid,1,"reader",["vision","video","effort:high"],[])
+    # Old generic annotations cannot turn an ASR into a writer or enable reasoning on GPT-4.1.
+    wb.label_provider_model(pid,1,"whisper-1",["language","video","effort:high"],[])
+    wb.label_provider_model(pid,1,"gpt-4.1",["effort:high"],[])
+    catalog = {m["id"]:m for m in wb.model_catalog()["text"][api]["models"]}
+    assert set(catalog) == {"reader","deepseek-flash","gpt-4.1"}
+    assert catalog["gpt-4.1"]["efforts"] == [None]
+    assert catalog["reader"]["efforts"] == [None,"high"]
+    assert wb.executors[api].supports_video("reader")
+    assert not wb.executors[api].supports_video("whisper-1")
+    profiles = {m["id"]:m["profile"] for m in wb.api_providers()[0]["models"]}
+    assert profiles["music"]["kind"] == "音频生成"
+    assert profiles["other-embed"]["kind"] == "向量化"
+    assert profiles["gemini-3.1-flash-image"]["uses"] == ["image"]
+    assert profiles["deepseek-flash"]["levels"] == ["low","high","max"]

@@ -1378,7 +1378,7 @@ function AssetsView({ ctx }: { ctx: Ctx }) {
           <div className="spread"><span>{b.provider} · {b.operation === "edit" ? "局部重画" : "生成"} · {b.count} 张 · {b.size} · {BATCH_LABEL[b.state] ?? b.state}</span><button className="btn" onClick={() => ctx.openBatch(b)}>打开</button></div>
           <div className="row small" style={{ marginTop: 6 }}>{b.requests.map((r: any) => <Tag key={r.id} tone={r.state === "succeeded" ? "green" : r.state === "unknown" ? "amber" : r.state === "failed" ? "red" : ""}>#{r.ordinal} {REQ[r.state] ?? r.state}</Tag>)}</div>
         </div>))}
-      {(libraryBatch || newBatch) && providers.data && channel.data && <NewBatch defaultProvider={channel.data.provider} key={editVersion || "new"} ctx={ctx} init={libraryBatch || newBatch} providers={providers.data} close={closeBatchForm}/>}
+      {(libraryBatch || newBatch) && providers.data && channel.data && <NewBatch defaultProvider={channel.data.provider} defaultModel={channel.data.model} key={editVersion || "new"} ctx={ctx} init={libraryBatch || newBatch} providers={providers.data} close={closeBatchForm}/>}
       {editVersion && !editBase && <p className="muted">正在查找本集的底图版本。<button className="btn" onClick={ctx.reload}>刷新素材</button><button className="btn" onClick={closeBatchForm}>返回选图</button></p>}
       <ErrorLine error={act.error} />
     </div>
@@ -1500,7 +1500,7 @@ function GridComparison({ id }: { id: string }) {
   return <p className="small">像素有变化的格：{cmp.data.changed.join("、") || "无"} · 像素完全一致的格：{cmp.data.unchanged.join("、") || "无"}</p>;
 }
 
-function NewBatch({ ctx, init, providers, close, defaultProvider }: { defaultProvider:string; ctx: Ctx; init: any; providers: any; close: () => void }) {
+function NewBatch({ ctx, init, providers, close, defaultProvider, defaultModel }: { defaultProvider:string; defaultModel?:string; ctx: Ctx; init: any; providers: any; close: () => void }) {
   const names = Object.keys(providers).filter(name=>providers[name].capabilities.operations.includes(init.operation));
   const [provider, setProvider] = useState(names.includes(defaultProvider)?defaultProvider:names[0] ?? "");
   const [prompt, setPrompt] = useState(init.base?.grid ? `局部重画 ${init.base.name}` : "");
@@ -1525,8 +1525,8 @@ function NewBatch({ ctx, init, providers, close, defaultProvider }: { defaultPro
     if (!caps) return;
     setSize(value=>caps.sizes.includes(value) ? value : caps.sizes[0]);
     setQuality(value=>caps.quality.includes(value) ? value : caps.quality[0]);
-    setModel(value=>caps.models?.includes(value) ? value : caps.models?.[0] || "");
-  }, [provider,caps]);
+    setModel(value=>caps.models?.includes(value) ? value : (defaultProvider===provider && defaultModel && caps.models?.includes(defaultModel) ? defaultModel : caps.defaultModel) || "");
+  }, [provider,caps,defaultModel,defaultProvider]);
   const create = () => act.run(async () => {
     const args = {episode_id:ctx.eid,provider,size,quality,...(model?{model}:{})};
     const extraInputs = Array.from(new Set([ref,...ordered].filter(id=>id && id!==init.base?.id)));

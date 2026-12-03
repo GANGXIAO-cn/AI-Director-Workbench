@@ -17,6 +17,8 @@ LEDGER = "临时媒体清单.json"
 RECIPE = "成片配方.json"
 PENDING = "待交片.json"
 WORK = "精剪过程"
+REMAKE_WORK = "渲染临时"
+REMAKE_FILES = frozenset(("cut_raw.mov", "cut_sub.mov", "main_mixed.mp4", "with_outro.mp4"))
 FIXED = (
     "source.mp4", "cut_raw.mov", "qa_timeline.png", "qa_cuts.jpg", "体检/dup_pairs.jpg",
     "待核验/本集_精剪_BGM.mp4", "待核验/本集_精剪_原声.mp4", "音轨修复/remixed.mp4",
@@ -58,7 +60,9 @@ def exclusive(folder, *, wait=False):
             operation_fd.reset(token)
 
 
-def allowed(rel):
+def allowed(rel, work_name=WORK):
+    if work_name == REMAKE_WORK:
+        return rel in REMAKE_FILES
     path = Path(rel)
     return rel in FIXED or bool(re.fullmatch(NUMBERED.get(str(path.parent), r"(?!)"), path.name))
 
@@ -88,9 +92,9 @@ def generating(path, work=None):
     work = Path(work).absolute()
     rel = path.relative_to(work).as_posix() if path.is_relative_to(work) else ""
     # The verified candidate waits for atomic publication one level above the media directory.
-    if path == work.parent/"rendering.mp4":
+    if work.name == WORK and path == work.parent/"rendering.mp4":
         rel = "@candidate"
-    if not (allowed(rel) or rel == "@candidate"):
+    if not (allowed(rel, work.name) or rel == "@candidate"):
         yield
         return
     if path.resolve() != path or work.resolve() != work:
@@ -118,9 +122,9 @@ def generating(path, work=None):
             write_atomic(ledger, canonical(record))
 
 
-def release(folder):
+def release(folder, *, work_name=WORK):
     """Caller holds the delivery lock and has verified publication or explicit end."""
-    work = folder/WORK
+    work = folder/work_name
     ledger = work/LEDGER
     if not ledger.is_file() or work.resolve() != work.absolute() or ledger.is_symlink():
         return
@@ -131,7 +135,8 @@ def release(folder):
     freed = {}
     for rel, entry in record["files"].items():
         path = folder/"rendering.mp4" if rel == "@candidate" else work/rel
-        if (not allowed(rel) and rel != "@candidate") or path.resolve() != path:
+        tracked = allowed(rel, work_name) or (work_name == WORK and rel == "@candidate")
+        if not tracked or path.resolve() != path:
             continue
         if path.is_file():
             identity = stamp(path)

@@ -78,20 +78,24 @@ def default_image_providers():
         from .images import FakeImageProvider
         return {"fake-image": FakeImageProvider("fake-image"),
                 "fake-image-unpriced": FakeImageProvider("fake-image-unpriced", price_cents=None)}
-    from .apiimages import OpenAIImageAPIProvider
+    from .gemini_images import GeminiImageProvider
+    from .apiimages import ImageAPIConcurrency, OpenAIImageAPIProvider
     from .agyimages import AntigravityImageProvider
     from .codeximages import CodexImageProvider
-    return {"codex-native":CodexImageProvider(Path(os.environ.get("ADW_DATA_DIR", REPO / "data")) / "codex-images",
+    root = Path(os.environ.get("ADW_DATA_DIR", REPO / "data"))
+    concurrency = ImageAPIConcurrency(root)
+    return {"codex-native":CodexImageProvider(root / "codex-images",
                                              os.environ.get("ADW_CODEX_PATH")),
-            "antigravity-native": AntigravityImageProvider(Path(os.environ.get("ADW_DATA_DIR", REPO / "data")) / "antigravity-images"),
+            "antigravity-native": AntigravityImageProvider(root / "antigravity-images"),
             "openai-image-mcp": OpenAIImageMCPProvider(),
-            "openai-image-api": OpenAIImageAPIProvider(Path(os.environ.get("ADW_DATA_DIR", REPO / "data")) / "image-api")}
+            "openai-image-api": OpenAIImageAPIProvider(root / "image-api", concurrency=concurrency),
+            "gemini-image-api": GeminiImageProvider(root / "gemini-images", concurrency=concurrency)}
 
 
 COMMANDS = {
     "apply_project_profile",
     "repair_plan_order",
-    "storage_scan", "set_storage_cleanup", "save_executor_defaults", "save_episode_expert", "save_film_executor", "save_episode_image_channel", "accept_material_issue",
+    "storage_scan", "set_storage_cleanup", "save_executor_defaults", "save_remake_defaults", "save_episode_expert", "save_film_executor", "save_episode_image_channel", "accept_material_issue",
     "expert_release_instruction", "quick_start", "start_continuous", "pause_continuous", "resume_continuous", "cancel_continuous",
     "carry_stress_issue", "start_repair_plan", "advance_repair_plan", "initialize_asset_worksheet", "set_asset_need", "prepare_asset_batch", "adopt_asset_needs",
     "decide_supplement", "confirm_role_state", "add_decision", "revoke_decision", "replace_decision", "record_decisions", "record_message_decision",
@@ -99,7 +103,7 @@ COMMANDS = {
     "revise_baseline", "follow_baseline",
     "start_topic_research", "accept_research_topic",
     "add_reply_to_canvas","send_free_chat","stop_free_chat","retry_free_chat","save_chat_selection",
-    "refresh_cli_models", "verify_executor_identity", "save_executor_connection", "set_quota_retry_policy", "set_role_model_enabled", "save_provider", "read_provider_models", "label_provider_model",
+    "refresh_cli_models", "verify_executor_identity", "save_executor_connection", "set_quota_retry_policy", "set_role_model_enabled", "save_provider", "save_gemini_price", "settle_gemini_bill", "read_provider_models", "label_provider_model",
     "start_story_comparison", "preview_acting",
     "add_script_document", "refresh_script_index", "restore_step_revision",
     "use_fixed_role", "import_historical_episode", "episode_contact_sheet", "save_contact_options", "export_episode_contact_sheet", "historical_contact_sheet", "export_historical_contact_sheet", "save_product_placement", "set_project_sections", "use_project_product", "use_uploaded_product", "mount_resource", "restore_version", "set_stage_methods", "sync_project_methods", "adopt_project_stage_methods", "set_custom_methods", "save_palettes", "add_palette", "set_episode_palettes", "save_step_config",
@@ -119,7 +123,7 @@ QUERIES = {
     "stress_worklist", "asset_worksheet",
     "production_supplements", "director_decisions", "decision_candidates",
     "free_chat","film_chat_context","free_chat_options","topic_researches",
-    "episode_contact_options", "space_locks", "api_providers",
+    "episode_contact_options", "space_locks", "api_providers", "gemini_price",
     "step_history", "prompt_scene_sources", "segment_palette_trace", "rhythm_review", "shot_reference_view",
     "project_role_assets", "historical_episodes", "historical_receipt", "historical_review_inputs", "product_placements", "project_resources", "project_section", "episode_project_sections", "available_configs", "groups", "project_knowledge",
     "resource_mounts", "browse_scripts", "search_script_bodies", "script_excerpt", "browse_palettes", "palette_detail", "project_palettes", "episode_palettes", "step_config", "step_form",
@@ -143,6 +147,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
     if not external and agy_images and isinstance(wb.executors.get("antigravity"), AntigravityExecutor):
         agy_images.executor = wb.executors["antigravity"]
         agy_images.connection = lambda: wb.get_setting("connection:antigravity", {}) or {}
+    from .gemini_billing import recover_charges
+    recover_charges(wb.db_path)
     worker = Worker(wb, inline=inline_worker)
     token = token or secrets.token_urlsafe(24)
     from .videoqueue import VideoQueue
@@ -154,16 +160,31 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
     @asynccontextmanager
     async def lifespan(app):
         stopped=threading.Event()
+        def recover_remake_images():
+            from .remake import RemakeStore
+            from .remake_images import recover as recover_cards
+            cards = RemakeStore(wb.store.root, wb)
+            while not stopped.wait(30):
+                try: recover_cards(cards)
+                except Exception: logging.exception("素材卡恢复失败")
+
         def monitor():
             while not stopped.wait(30):
                 try:worker.continue_changed()
                 except Exception:logging.exception('Continuous recovery check failed')
         def storage_monitor():
             from .storage_maintenance import maintain
+            from .remakefinecut import maintain as maintain_remake_finecut
             while not stopped.is_set():
                 try: maintain(wb)
                 except Exception: logging.exception('Storage maintenance check failed')
-                stopped.wait(86400)
+                for _ in range(24):
+                    if stopped.is_set():
+                        return
+                    try: maintain_remake_finecut(wb.store.root)
+                    except Exception: logging.exception('Remake finecut maintenance check failed')
+                    if stopped.wait(3600):
+                        return
         def start_films():
             from . import filmedit
             from .filmauto import advance, recover_existing
@@ -184,12 +205,15 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
         film_thread=None
         storage_thread=None
         monitor_thread=None
+        card_thread=None
         if not inline_worker and not external:
             videos.start()
             film_thread=threading.Thread(target=start_films,name="film-start",daemon=True)
             film_thread.start()
             monitor_thread=threading.Thread(target=monitor,name='continuous-recovery',daemon=True)
             monitor_thread.start()
+            card_thread=threading.Thread(target=recover_remake_images,name="remake-image-recovery",daemon=True)
+            card_thread.start()
             storage_thread=threading.Thread(target=storage_monitor,name='storage-maintenance',daemon=True)
             storage_thread.start()
         try:
@@ -200,6 +224,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
             videos.wake.set()
             if film_thread:film_thread.join()
             if monitor_thread:monitor_thread.join()
+            if card_thread:card_thread.join()
             if storage_thread:storage_thread.join()
             if worker.continuous_pool:worker.continuous_pool.shutdown(wait=True)
             if folders:

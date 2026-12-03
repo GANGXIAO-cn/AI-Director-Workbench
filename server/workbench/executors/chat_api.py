@@ -12,7 +12,7 @@ from .base import Executor, ExecOutcome
 from .cli import redact
 from ..storage import canonical, write_atomic
 from ..db import connect
-from ..providers import OPENAI_BASE, provider_key, validate_address
+from ..providers import OPENAI_BASE, client_options, provider_key, validate_address
 
 
 UNKNOWN_REPLY = "请求已经发出，结果待核对。请沿原连接查看原任务。"
@@ -143,10 +143,25 @@ class ChatAPIExecutor(Executor):
         with connect(self.db_path) as db:
             return dict(db.execute("SELECT * FROM api_provider WHERE id=?", (self.provider_id,)).fetchone())
 
+    def _profile(self, config, model):
+        from ..modeltypes import profile
+        from ..providers import model_metadata
+        labels = json.loads(config["labels"]).get(model, [])
+        with connect(self.db_path) as db:
+            metadata = model_metadata(db, config["binding"]).get(model)
+        return profile(model, labels, metadata)
+
+    def supports_video(self, model):
+        config = self.config()
+        capabilities = self._profile(config, model)
+        uses = capabilities["uses"]
+        return config["base_url"] != OPENAI_BASE and capabilities["role"] and (
+            "video" in uses or (capabilities["manual"] and not uses and config["protocol"] == "gemini"))
+
     def supports_images(self, model):
-        categories = json.loads(self.config()["labels"]).get(model)
-        # Older connections have no capability declarations. Preserve their existing attachments.
-        return not categories or "vision" in categories
+        capabilities = self._profile(self.config(), model)
+        return capabilities["role"] and ("vision" in capabilities["uses"] or
+                                         (capabilities["manual"] and not capabilities["uses"]))
 
     def probe(self):
         config = self.config()
@@ -165,13 +180,24 @@ class ChatAPIExecutor(Executor):
             return ExecOutcome(False, error_class="authentication", diagnostic="所选 API 尚未配置凭证")
         if not request.model:
             return ExecOutcome(False, error_class="unavailable", diagnostic="请指定 API 型号")
+        capabilities = self._profile(config, request.model)
+        if not capabilities["role"]:
+            return ExecOutcome(False, error_class="unavailable", diagnostic=f"所选型号用于{capabilities['kind']}，请选择对话型号")
+        if request.effort and not capabilities["manual"] and request.effort not in capabilities["levels"]:
+            from dataclasses import replace
+            request = replace(request, effort=None)
         if request.images and not self.supports_images(request.model):
             return ExecOutcome(False, error_class="unavailable", diagnostic="所选 API 型号未标注识图能力")
+        if request.videos and not self.supports_video(request.model):
+            return ExecOutcome(False, error_class="unavailable", diagnostic="所选型号未配置 MP4 视频理解能力")
+        if config["protocol"] == "gemini":
+            from ..gemini import execute
+            return execute(self.db_path, config, key, request)
         prompt = request.prompt
         if request.schema:
             prompt += "\nReturn one JSON object matching this schema:\n" + json.dumps(request.schema, ensure_ascii=False)
         content = prompt
-        if request.images:
+        if request.images or request.videos:
             content = [{"type": "text", "text": prompt}]
             for path in map(Path, request.images):
                 raw = path.read_bytes()
@@ -183,6 +209,9 @@ class ChatAPIExecutor(Executor):
                         mime = image.get_format_mimetype() or "image/png"
                 encoded = base64.b64encode(raw).decode("ascii")
                 content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+            for path in map(Path, request.videos):
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                content.append({"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + encoded}})
         # Official text tasks use durable background responses, regardless of stage.
         # Compatible providers retain their existing Chat Completions protocol.
         if config["base_url"].rstrip("/") == OPENAI_BASE:
@@ -201,14 +230,14 @@ class ChatAPIExecutor(Executor):
         if key:
             headers["Authorization"] = "Bearer " + key
         receipt = dict(provider=self.name, model=request.model, binding=config["binding"],
-                       state="submitted", clientRequestId=client_request_id, streaming=False,
+                       protocol=config["protocol"], proxy=config["proxy"], state="submitted", clientRequestId=client_request_id, streaming=False,
                        startedAt=time(), effort=request.effort,
                        purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
         write_atomic(marker, canonical(receipt))
         started = monotonic()
         read_phase = "response_headers"
         try:
-            with httpx.Client(follow_redirects=False, trust_env=False, timeout=request.timeout) as client:
+            with httpx.Client(**client_options(config["proxy"]), timeout=request.timeout) as client:
                 with client.stream("POST", url, headers=headers, json=payload) as response:
                     headers_ms = round((monotonic() - started) * 1000)
                     request_id = response.headers.get("x-request-id")

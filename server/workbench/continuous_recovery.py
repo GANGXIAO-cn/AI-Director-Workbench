@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from . import productfacts
 from .db import connect, transaction, dumps, new_id
-from .errors import Conflict, row
+from .errors import Conflict, Rejected, row
 from .stressrepairs import adopted
 from .continuous_images import cursor_lock
 from .images import image_wait_timeout
@@ -446,6 +446,11 @@ class ContinuousRecovery:
         if provider in self.executors and provider.startswith('api:'):
             adapter = self.executors[provider]
             key = adapter.key(adapter.config())
+        elif provider == "gemini-image-api" and provider in self.image_providers_map:
+            try:
+                _, key = self.image_providers_map[provider].selected()
+            except Rejected:
+                return ""
         elif provider == 'openai-image-api' and provider in self.image_providers_map:
             key = self.image_providers_map[provider]._credentials().get('OPENAI_API_KEY')
         else:

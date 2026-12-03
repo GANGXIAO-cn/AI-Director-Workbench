@@ -61,6 +61,9 @@ def copy_records(source, dest, pid):
         return f'{field} IN (SELECT id FROM "{parent}" WHERE {ownership(parent)})'
 
     for table in tables:
+        # Connection ledgers and standalone remake workers belong to this installation.
+        if table in ("gemini_price", "gemini_charge", "remake_image_job"):
+            continue
         if table in ("app_setting","api_provider","backup","command","storage_backup","storage_removed","storage_baseline"):
             continue
         if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch",

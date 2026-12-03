@@ -8,11 +8,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .connections import proxy_url
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, row
 
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-CATEGORIES = ("language", "image", "vision", "video", "audio", *("effort:" + e for e in EFFORT_LEVELS))
+from .modeltypes import EFFORTS as EFFORT_LEVELS, USES, profile
+
+CATEGORIES = (*USES, *("effort:" + e for e in EFFORT_LEVELS))
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -42,6 +44,7 @@ def credential_var(p):
     return "ADW_PROVIDER_KEY_" + hashlib.sha256(scope).hexdigest()[:32].upper()
 
 
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 OPENAI_BASE = "https://api.openai.com/v1"
 
 
@@ -50,6 +53,10 @@ def provider_key(config, credentials):
     scoped = credentials.get(name) or os.environ.get(name)
     if scoped or config["auth"] != "bearer":
         return scoped
+    if dict(config).get("protocol") == "gemini":
+        if config["base_url"].rstrip("/") == GEMINI_BASE:
+            return credentials.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        return None
     names = {
         OPENAI_BASE: ("OPENAI_API_KEY",),
         "https://api.deepseek.com": ("DEEPSEEK_API_KEY", "DeepSeek_KEY"),
@@ -62,30 +69,49 @@ def provider_key(config, credentials):
     return None
 
 
-def catalog_ids(base_url, key, all_pages):
+def client_options(proxy):
+    if proxy in ("system", "off"):
+        return {"trust_env": proxy == "system", "follow_redirects": False}
+    return {"proxy": proxy_url(proxy), "trust_env": False, "follow_redirects": False}
+
+
+class CatalogIds(list):
+    def __init__(self, ids, metadata):
+        super().__init__(ids)
+        self.metadata = metadata
+
+
+def model_metadata(db, binding):
+    saved = db.execute("SELECT value FROM app_setting WHERE key=?", ("model-capabilities:"+binding,)).fetchone()
+    return json.loads(saved[0]) if saved else {}
+
+
+def catalog_ids(base_url, key, all_pages, protocol="openai", proxy="off"):
+    native = protocol == "gemini"
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     if key:
-        headers["Authorization"] = "Bearer " + key
+        headers.update({"x-goog-api-key": key} if native else {"Authorization": "Bearer " + key})
     ids = {}
+    metadata = {}
     cursors = set()
     remaining = MAX_BYTES
     deadline = time.monotonic() + 30
     params = {}
     try:
-        with httpx.Client(follow_redirects=False, trust_env=False, timeout=6) as client:
+        with httpx.Client(**client_options(proxy), timeout=6) as client:
             for _ in range(100):
                 with client.stream("GET", base_url + "/models", params=params, headers=headers) as response:
                     if response.status_code != 200:
                         raise Rejected(f"模型目录返回 HTTP {response.status_code}")
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        raise Rejected("模型目录未按请求返回未压缩数据")
                     body = bytearray()
-                    for chunk in response.iter_raw():
+                    for chunk in response.iter_bytes():
                         remaining -= len(chunk)
                         if remaining < 0 or time.monotonic() > deadline:
                             raise Rejected("模型目录超过大小或时间上限")
                         body.extend(chunk)
                 page = json.loads(body)
+                if native and isinstance(page, dict) and isinstance(page.get("models"), list):
+                    page["data"] = [{**m, "id": str(m.get("name", "")).removeprefix("models/")} for m in page["models"] if isinstance(m, dict)]
                 if not isinstance(page, dict) or not isinstance(page.get("data"), list):
                     raise Rejected("模型目录应包含 data 列表")
                 for item in page["data"]:
@@ -93,13 +119,20 @@ def catalog_ids(base_url, key, all_pages):
                     if not isinstance(model, str) or not model.strip() or len(model) > 512 or any(ord(c) < 32 for c in model) or (key and key in model):
                         raise Rejected("模型目录包含无效的型号 ID")
                     ids[model] = None
-                if not all_pages or not page.get("has_more"):
-                    return list(ids)
+                    arch = item.get("architecture") or {}
+                    fields = {"methods":item.get("supportedGenerationMethods"), "parameters":item.get("supported_parameters")}
+                    if isinstance(arch, dict):
+                        fields.update(inputs=arch.get("input_modalities"), outputs=arch.get("output_modalities"))
+                    metadata[model] = {k:[v for v in values if isinstance(v,str) and len(v)<80] for k,values in fields.items() if isinstance(values,list)}
+                if not all_pages or not (page.get("nextPageToken") if native else page.get("has_more")):
+                    return CatalogIds(ids, metadata)
                 cursor = page.get("last_id") or (page["data"][-1]["id"] if page["data"] else None)
-                if not isinstance(cursor, str) or cursor not in ids or cursor in cursors:
+                if native:
+                    cursor = page.get("nextPageToken")
+                if not isinstance(cursor, str) or (not native and cursor not in ids) or cursor in cursors:
                     raise Rejected("模型目录分页游标缺失或重复")
                 cursors.add(cursor)
-                params = {"after": cursor}
+                params = {"pageToken" if native else "after": cursor}
     except (httpx.HTTPError, ValueError, UnicodeError, RecursionError):
         raise Rejected("无法读取有效模型目录，请核对基址、网络和返回格式") from None
     raise Rejected("模型目录超过分页上限")
@@ -122,17 +155,25 @@ class ProvidersMixin:
             for p in db.execute("SELECT * FROM api_provider ORDER BY name,id"):
                 models, labels = json.loads(p["models"]), json.loads(p["labels"])
                 _, enabled = self._role_model_ids(db, "api:"+p["id"], p["binding"])
+                facts = model_metadata(db,p["binding"])
+                def describe(m):
+                    tags = labels.get(m, [])
+                    return dict(id=m, categories=tags, profile=profile(m,tags,facts.get(m)))
                 downloaded = set(models)
                 env_name = credential_var(p)
-                providers.append(dict(id=p["id"], name=p["name"], address=p["base_url"], auth=p["auth"],
+                providers.append(dict(id=p["id"], name=p["name"], address=p["base_url"], auth=p["auth"], protocol=p["protocol"], proxy=p["proxy"],
                                       revision=p["revision"], binding=p["binding"], envName=env_name,
                                       keyConfigured=p["auth"] == "bearer" and bool(provider_key(p, self.credentials)),
-                                      models=[dict(id=m, categories=labels.get(m, [])) for m in models],
-                                      customModels=[dict(id=m, categories=labels.get(m, [])) for m in enabled if m not in downloaded],
+                                      models=[describe(m) for m in models],
+                                      customModels=[describe(m) for m in enabled if m not in downloaded],
                                       checkedAt=p["checked_at"], syncedAt=p["synced_at"], diagnostic=p["diagnostic"]))
         return providers
 
-    def save_provider(self, name, address, auth, provider_id=None, revision=None, command_id=None):
+    def save_provider(self, name, address, auth, provider_id=None, revision=None, command_id=None, protocol=None, proxy=None):
+        if protocol not in (None, "openai", "gemini"):
+            raise Rejected("未知接口类型")
+        if proxy is not None:
+            proxy_url(proxy)
         if not isinstance(name, str) or not name.strip() or len(name) > 120 or auth not in ("local", "bearer"):
             raise Rejected("请填写服务商名称并选择鉴权方式")
         address = validate_address(address, auth)
@@ -140,20 +181,23 @@ class ProvidersMixin:
             def save():
                 if not provider_id:
                     pid = new_id()
-                    db.execute("INSERT INTO api_provider(id,name,base_url,auth,binding) VALUES(?,?,?,?,?)",
-                               (pid, name.strip(), address, auth, new_id()))
+                    db.execute("INSERT INTO api_provider(id,name,base_url,auth,binding,protocol,proxy) VALUES(?,?,?,?,?,?,?)",
+                               (pid, name.strip(), address, auth, new_id(), protocol or "openai", proxy or "off"))
                     return {"id": pid}
                 p = row(db, "SELECT * FROM api_provider WHERE id=?", provider_id)
                 if p["revision"] != revision:
                     raise Conflict("服务商配置已更新，请刷新")
-                if (p["base_url"], p["auth"]) != (address, auth):
+                if (p["base_url"], p["auth"], p["protocol"]) != (address, auth, protocol or p["protocol"]):
                     db.execute("UPDATE api_provider SET binding=?,models='[]',labels='{}',checked_at=NULL,synced_at=NULL,diagnostic=NULL WHERE id=?",
                                (new_id(), provider_id))
                     self.credentials.forget(credential_var(p))
-                db.execute("UPDATE api_provider SET name=?,base_url=?,auth=?,revision=revision+1 WHERE id=?",
-                           (name.strip(), address, auth, provider_id))
+                db.execute("UPDATE api_provider SET name=?,base_url=?,auth=?,protocol=?,proxy=?,revision=revision+1 WHERE id=?",
+                           (name.strip(), address, auth, protocol or p["protocol"], proxy or p["proxy"], provider_id))
                 return {"id": provider_id}
-            result = self._command(db, command_id, "save_provider", [provider_id, revision, name, address, auth], save)
+            command = [provider_id, revision, name, address, auth]
+            if protocol is not None or proxy is not None:
+                command.extend([protocol, proxy])
+            result = self._command(db, command_id, "save_provider", command, save)
         self.register_api_executors()
         return result
 
@@ -183,7 +227,8 @@ class ProvidersMixin:
         try:
             if p["auth"] == "bearer" and not key:
                 raise Rejected("密钥未配置")
-            models = catalog_ids(p["base_url"], key, sync)
+            options = {} if (p["protocol"], p["proxy"]) == ("openai", "off") else dict(protocol=p["protocol"], proxy=p["proxy"])
+            models = catalog_ids(p["base_url"], key, sync, **options)
             diagnostic = None
         except Rejected as exc:
             models, diagnostic = [], str(exc)
@@ -194,6 +239,9 @@ class ProvidersMixin:
             if not updated.rowcount:
                 raise Conflict("检测期间配置或请求已更新，请刷新")
             if sync and diagnostic is None:
+                if hasattr(models, "metadata"):
+                    db.execute("INSERT INTO app_setting VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               ("model-capabilities:"+p["binding"], dumps(models.metadata)))
                 db.execute("UPDATE api_provider SET models=?,synced_at=? WHERE id=?", (dumps(models), stamp, provider_id))
         return {"ok": diagnostic is None, "diagnostic": diagnostic}
 
@@ -209,3 +257,19 @@ class ProvidersMixin:
             labels[model] = [category for category in CATEGORIES if category in categories]
             db.execute("UPDATE api_provider SET labels=? WHERE id=?", (dumps(labels), provider_id))
         return {"ok": True}
+
+    def gemini_price(self, provider_id, model):
+        from .gemini_billing import account
+        owner = getattr(self, "parent", self)
+        with connect(owner.db_path) as db:
+            return account(db, provider_id, model)
+
+    def settle_gemini_bill(self, provider_id, model, request_id, dollars):
+        from .gemini_billing import review_amount
+        owner = getattr(self, "parent", self)
+        return review_amount(owner.db_path, provider_id, model, request_id, dollars)
+
+    def save_gemini_price(self, provider_id, model, policy):
+        from .gemini_billing import configure
+        owner = getattr(self, "parent", self)
+        return configure(owner.db_path, provider_id, model, policy)

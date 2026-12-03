@@ -160,7 +160,8 @@ class OpenAIImageMCPProvider:
     price_cents = None
     verified = "pending_verification"
     capabilities = dict(operations=["generate", "edit"], sizes=["1024x1024", "864x1536", "1536x864"],
-                        quality=["low", "medium", "high"])
+                        quality=["low", "medium", "high"],
+                        models=["gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2", "gpt-image-1.5"])
 
     def __init__(self, root=Path.home() / "Documents/自媒体 2/tools/openai-image-mcp", poll_seconds=10, timeout=600):
         self.root, self.poll, self.timeout = Path(root), poll_seconds, timeout
@@ -530,15 +531,67 @@ class ImagesMixin:
         return dict(res, limits=e["limits"])
 
     # ============================================================ image batches
-    def image_providers(self):
-        return {name: dict(verified=p.verified, capabilities=p.capabilities, priceCents=p.price_cents, currency=p.currency,
-                           **({"settings":p.settings()} if hasattr(p, "save_settings") else {}))
-                for name, p in self.image_providers_map.items()}
+    def _image_capabilities(self, name):
+        from .providers import GEMINI_BASE, OPENAI_BASE, model_metadata
+        from .modeltypes import profile
+        channel = self.image_providers_map[name]
+        caps = dict(channel.capabilities)
+        owner = getattr(self, "parent", self)
+        if name in ("codex-native", "antigravity-native", "gemini-image-api", "openai-image-api", "openai-image-mcp"):
+            models = []
+            with connect(owner.db_path) as db:
+                if name in ("codex-native", "antigravity-native"):
+                    _, enabled = owner._role_model_ids(db, name.removesuffix("-native"), None)
+                    models = [m for m in enabled if isinstance(m, str) and m]
+                else:
+                    if name == "gemini-image-api":
+                        try:
+                            config, _ = channel.selected()
+                        except Rejected:
+                            config = None
+                    else:
+                        rows = db.execute("SELECT * FROM api_provider WHERE protocol='openai' AND base_url=? ORDER BY id",
+                                          (OPENAI_BASE,)).fetchall()
+                        config = rows[0] if len(rows) == 1 else None
+                    if config:
+                        _, enabled = owner._role_model_ids(db, "api:"+config["id"], config["binding"])
+                        labels = json.loads(config["labels"])
+                        facts = model_metadata(db, config["binding"])
+                        for model in enabled:
+                            if not model:
+                                continue
+                            if name == "gemini-image-api":
+                                info = profile(model, labels.get(model, []), facts.get(model))
+                                if "image" in info["uses"] and (not info["manual"] or config["base_url"] != GEMINI_BASE):
+                                    models.append(model)
+                            elif model.startswith("gpt-image-") and (name != "openai-image-mcp" or model in channel.capabilities["models"]):
+                                models.append(model)
+            caps.update(models=models, requiresModel=True)
+        saved = owner.get_setting("default-image-channel")
+        saved_model = saved.get("model") if isinstance(saved, dict) and saved.get("provider")==name else None
+        models = caps.get("models") or []
+        caps["defaultModel"] = saved_model if saved_model in models else (None if saved_model else next(iter(models), None))
+        return caps
 
-    def save_image_provider_settings(self, provider, max_concurrency):
+    def image_providers(self):
+        result = {}
+        for name, p in self.image_providers_map.items():
+            capabilities = self._image_capabilities(name)
+            item = dict(verified=p.verified, capabilities=capabilities, priceCents=p.price_cents, currency=p.currency)
+            if hasattr(p, "save_settings"):
+                item["settings"] = p.settings()
+                item["settings"]["sharedConcurrencyLimit"] = hasattr(p, "concurrency")
+                if name == "gemini-image-api":
+                    item["settings"]["billingModels"] = capabilities["models"]
+            result[name] = item
+        return result
+
+    def save_image_provider_settings(self, provider, max_concurrency=None, connection_id=None):
         channel = self.image_providers_map.get(provider)
         if channel is None or not hasattr(channel, "save_settings"):
             raise Rejected("此图像通道不支持并发设置")
+        if provider == "gemini-image-api":
+            return channel.save_settings(max_concurrency, connection_id)
         return channel.save_settings(max_concurrency)
 
     def create_batch(self, episode_id, provider, operation, items, size, model=None, quality=None, budget_cents=None,
@@ -553,8 +606,12 @@ class ImagesMixin:
         if provider not in self.image_providers_map:
             raise Rejected("未配置的图像通道")
         prov = self.image_providers_map[provider]
-        models = prov.capabilities.get("models")
-        if models and model not in models:
+        caps = self._image_capabilities(provider)
+        models = caps.get("models") or []
+        model = model or caps["defaultModel"]
+        if caps.get("requiresModel") and not models:
+            raise Rejected("请先在「我的模型服务」为该通道启用可用的生图型号")
+        if (model or models) and model not in models:
             raise Rejected("请选择本图像通道支持的型号")
         budget_cents = None  # Current production policy does not gate generation on cost.
         if operation not in prov.capabilities["operations"]:
@@ -566,6 +623,9 @@ class ImagesMixin:
             raise Rejected(f"{provider} 不支持质量 {quality}")
         if not items or any(not it.get("prompt", "").strip() for it in items):
             raise Rejected("批次至少需要一张图，每张须有绘图要求")
+        if hasattr(prov, "validate_inputs"):
+            for item in items:
+                prov.validate_inputs(model, item.get("inputs", []))
         if any(len(it.get("inputs", [])) > 16 or (operation == "edit" and not it.get("inputs")) for it in items):
             raise Rejected("带图请求须提供 1–16 张有序输入")
         ep = self._episode_in(db, episode_id)
@@ -581,6 +641,10 @@ class ImagesMixin:
                 if target["project_id"] != ep["project_id"] or target["episode_id"] not in (None, episode_id) or target["kind"] != "image":
                     raise Rejected("本批次只能为本项目、本集可用的图像生成新版本")
             ordered = [self.asset_version(i, db) for i in item.get("inputs", [])]
+            if provider == "gemini-image-api":
+                categories = [version["category"] for version in ordered]
+                prov.validate_inputs(model, ordered, categories)
+                item = dict(item, referenceCategories=categories)
             if any(v["kind"] != "image" or v["project_id"] != ep["project_id"]
                    or v["episode_id"] not in (None, episode_id) for v in ordered):
                 raise Rejected("出图输入必须是本项目、本集可用的图像版本")
@@ -611,6 +675,9 @@ class ImagesMixin:
             scene_inputs.append([dict(lock,positions=[n for n,h in enumerate(inputs[-1],1) if h==lock["sha256"]])
                                  for lock in relevant])
         spec = dict(items=prepared_items, inputs=inputs, model=model, quality=quality)
+        if provider == "gemini-image-api":
+            cfg, _ = prov.selected()
+            spec["connectionBinding"] = cfg["binding"]
         if library_sources:
             spec["librarySources"] = library_sources
         if any(scene_inputs):
@@ -805,7 +872,10 @@ class ImagesMixin:
             try:
                 out = prov.submit(dict(local_request_id=req["local_request_id"], operation=b["operation"],
                                        prompt=item["prompt"], inputs=inputs, size=b["size"], model=b["model"],
-                                       quality=spec.get("quality"), timeout=timeout))
+                                       quality=spec.get("quality"), timeout=timeout,
+                                       **({"connectionBinding": spec["connectionBinding"],
+                                           "referenceCategories": item.get("referenceCategories", [])}
+                                          if spec.get("connectionBinding") else {})))
             except Exception as exc:   # transport error after sending: outcome unknown, never re-sent
                 out = ImageOutcome("unknown", error=repr(exc)[:300])
             self._land(batch_id, req["id"], out, b, item)

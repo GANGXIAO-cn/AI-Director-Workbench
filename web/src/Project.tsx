@@ -22,6 +22,12 @@ export default function Project({ id }: { id: string }) {
   const { hash, active } = useProjectRoute();
   const o = useQuery<any>("project_overview", { project_id: id }, [active]);
   const [remakeList, setRemakeList] = useState<any[]>([]);
+  const [episodeTab, setEpisodeTab] = useState<"normal" | "remake">("normal");
+  const tabPickedRef = useRef(false);
+  useEffect(() => {
+    tabPickedRef.current = false;
+    setEpisodeTab("normal");
+  }, [id]);
   useEffect(() => {
     remakeApi<{ sessions?: any[] }>("GET", `sessions?projectId=${encodeURIComponent(id)}`)
       .then(d => setRemakeList(d?.sessions || []))
@@ -30,6 +36,11 @@ export default function Project({ id }: { id: string }) {
   const [kick, setKick] = useState<{ episodeId?: string; displayCode?:string; leftoverFacts?:string[]; idea?: string; importId?: string; topicId?: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const act = useAction();
+  useEffect(() => {
+    if (!tabPickedRef.current && o.data?.episodes?.length === 0 && remakeList.length > 0) {
+      setEpisodeTab("remake");
+    }
+  }, [o.data?.episodes?.length, remakeList.length]);
   useEffect(() => {
     if (!active) return;
     const scoped = "kickoff-prefill:"+id;
@@ -49,6 +60,7 @@ export default function Project({ id }: { id: string }) {
   const { project, episodes, settings, todos } = o.data;
   const activeEpisode=[...episodes].filter(e=>e.kickoff_id && !e.filmCompleted).sort((a,b)=>b.created_at-a.created_at)[0];
   const inProduction = episodes.filter((e: any) => e.kickoff_id && !e.filmCompleted).length;
+  const remakeInProduction = remakeList.filter((rm: any) => (rm.step ?? 0) < 5).length;
   const nextCode = () => {
     const nums = project.reservedEpisodeCodes.map((code: string) => parseInt(code.replace(/\D/g, ""), 10)).filter((n: number) => !isNaN(n));
     const prefix = project.reservedEpisodeCodes[0]?.replace(/\d+/g, "") || "E";
@@ -69,7 +81,9 @@ export default function Project({ id }: { id: string }) {
         <div className="spread project-header">
           <div>
             <h1>{project.name}</h1>
-            <div className="muted small" style={{ marginTop: 6 }}>{episodes.length} 集 · 各集规格可以不同 · 进行中 {inProduction} 集</div>
+            <div className="muted small" style={{ marginTop: 6 }}>
+              普通 {episodes.length} 集{remakeList.length > 0 ? ` · 拉片 ${remakeList.length} 集` : ""} · 各集规格可以不同 · 进行中 {inProduction + remakeInProduction} 集
+            </div>
           </div>
           <div className="row">
             {/* 实测 124：设定从待办行移到标题右侧按钮，待办行只放待办。 */}
@@ -104,32 +118,75 @@ export default function Project({ id }: { id: string }) {
               <div className="project-todo-action"><a className="btn primary" href={t.kind === "closure" ? `#/p/${id}/closure/${t.objectId}` : t.kind==="reconcile" ? `#/e/${t.episodeId}/assets?batch=${t.objectId}` : `#/e/${t.episodeId}/space`}>{t.action} ›</a></div>
             </div>))}
         </div>}
-        <div className="project-episodes">
-          {episodes.map((e: any) => <EpisodeCard key={e.id} e={e} projectId={id} onKick={() => setKick({ episodeId: e.id })} reload={o.reload} />)}
-          {[...remakeList].reverse().map((rm: any) => (
-            <div key={rm.id} className="epcard" style={{ borderColor: "rgba(76,125,252,0.55)" }}>
-              <div className="thumb" style={{ position: "relative", overflow: "hidden", background: "#000" }}>
-                <video src={`/api/remake/sessions/${rm.id}/media/source#t=0.1`} muted playsInline preload="metadata" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
-              </div>
-              <div className="epcard-body">
-                <div className="epcard-head">
-                  <div className="row" style={{ gap: 6 }}>
-                    <Tag tone="cyan">拉片模式</Tag>
-                    <Tag tone={rm.step >= 5 ? "green" : "amber"}>第 {rm.step} / 5 步</Tag>
-                  </div>
-                  <div className="epcard-title" title={rm.title}>{rm.title}</div>
-                  <div className="muted small epcard-meta">{rm.segmentCount} 段 · {fmtMs(Math.round((rm.duration || 0) * 1000))} · 独立 5 步对标改造</div>
-                </div>
-                <div className="epcard-foot">
-                  <div className="epcard-progress"><SegBar total={5} done={rm.step} now={rm.step < 5} /></div>
-                  <div className="epcard-actions">
-                    <a className="btn primary" href={`#/remake/${rm.id}`}>继续拉片</a>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ))}
+        <div className="project-mode-tabs" role="tablist" aria-label="剧集制作模式">
+          <div className="project-mode-tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={episodeTab === "normal"}
+              className={`project-mode-tab${episodeTab === "normal" ? " active" : ""}`}
+              onClick={() => { tabPickedRef.current = true; setEpisodeTab("normal"); }}
+            >
+              <span>普通模式</span>
+              <span className="project-mode-count">{episodes.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={episodeTab === "remake"}
+              className={`project-mode-tab${episodeTab === "remake" ? " active" : ""}`}
+              onClick={() => { tabPickedRef.current = true; setEpisodeTab("remake"); }}
+            >
+              <span>拉片模式</span>
+              <span className="project-mode-count">{remakeList.length}</span>
+            </button>
+          </div>
+          <div className="muted small project-mode-hint">
+            {episodeTab === "normal"
+              ? `完整 01–13 流程${inProduction > 0 ? ` · 进行中 ${inProduction} 集` : ""}`
+              : `独立 5 步对标改造${remakeInProduction > 0 ? ` · 进行中 ${remakeInProduction} 集` : ""}`}
+          </div>
         </div>
+
+        {episodeTab === "normal" ? (
+          episodes.length > 0 ? (
+            <div className="project-episodes" role="tabpanel">
+              {episodes.map((e: any) => <EpisodeCard key={e.id} e={e} projectId={id} onKick={() => setKick({ episodeId: e.id })} reload={o.reload} />)}
+            </div>
+          ) : (
+            <div className="rh-empty" style={{ marginTop: 18 }}>当前项目暂无普通模式剧集，点击右上角「＋ 新增一集」即可开始。</div>
+          )
+        ) : (
+          remakeList.length > 0 ? (
+            <div className="project-episodes" role="tabpanel">
+              {[...remakeList].reverse().map((rm: any) => (
+                <div key={rm.id} className="epcard" style={{ borderColor: "rgba(76,125,252,0.55)" }}>
+                  <div className="thumb" style={{ position: "relative", overflow: "hidden", background: "#000" }}>
+                    <video src={`/api/remake/sessions/${rm.id}/media/source#t=0.1`} muted playsInline preload="metadata" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
+                  </div>
+                  <div className="epcard-body">
+                    <div className="epcard-head">
+                      <div className="row" style={{ gap: 6 }}>
+                        <Tag tone="cyan">拉片模式</Tag>
+                        <Tag tone={rm.step >= 5 ? "green" : "amber"}>第 {rm.step} / 5 步</Tag>
+                      </div>
+                      <div className="epcard-title" title={rm.title}>{rm.title}</div>
+                      <div className="muted small epcard-meta">{rm.segmentCount} 段 · {fmtMs(Math.round((rm.duration || 0) * 1000))} · 独立 5 步对标改造</div>
+                    </div>
+                    <div className="epcard-foot">
+                      <div className="epcard-progress"><SegBar total={5} done={rm.step} now={rm.step < 5} /></div>
+                      <div className="epcard-actions">
+                        <a className="btn primary" href={`#/remake/${rm.id}`}>继续拉片</a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rh-empty" style={{ marginTop: 18 }}>当前项目暂无拉片模式剧集，可在「创作」页选择「拉片对标改造」并指定本项目创建。</div>
+          )
+        )}
         <ErrorLine error={act.error} />
       </div>
       {kick && <Kickoff projectId={id} prefill={kick} onClose={() => { setKick(null); o.reload(); }} />}
@@ -328,7 +385,7 @@ export function useChatModelSave(projectId:string, purpose:"free_chat"|"topic_re
 }
 
 export function ModelPick({label,provider,setProvider,sel,setSel,catalog,onCommit}:any) {
-  return <RoleModelSelect allowOtherEfforts label={label} slot={{...sel,provider}} catalog={catalog} onChange={slot=>{
+  return <RoleModelSelect label={label} slot={{...sel,provider}} catalog={catalog} onChange={slot=>{
     setProvider(slot.provider);
     setSel(slot);
     onCommit?.(slot.provider,slot.model,slot.effort);

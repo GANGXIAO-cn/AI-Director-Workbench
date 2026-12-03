@@ -108,6 +108,9 @@ def test_batch_parallelism_and_shared_cap(tmp_path):
     p=provider(tmp_path,handle)
     p.capabilities=dict(p.capabilities,sizes=["64x64"])
     env.wb.image_providers_map[p.name]=p
+    official = env.wb.save_provider("OpenAI", "https://api.openai.com/v1", "bearer")["id"]
+    binding = next(p["binding"] for p in env.wb.api_providers() if p["id"] == official)
+    env.wb.set_role_model_enabled("api:" + official, "gpt-image-2.5-flare", True, binding)
     env.wb.save_image_provider_settings(p.name,2)
     def batch(prefix):
         b=env.wb.create_batch(eid,p.name,"generate",[dict(prompt=f"{prefix}-{i}") for i in range(4)],"64x64",
@@ -123,6 +126,27 @@ def test_batch_parallelism_and_shared_cap(tmp_path):
     assert all(b["state"]=="completed" for b in results)
     assert peak==2 and sent==12  # Multiple batches still share the same limit.
     assert env.wb.image_providers()[p.name]["settings"]["maxConcurrency"]==2
+
+
+def test_direct_channels_share_setting_but_count_separately(tmp_path, monkeypatch):
+    from workbench.app import default_image_providers
+    monkeypatch.setenv("ADW_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("ADW_FAKE", raising=False)
+    for folder, limit in (("image-api", 20), ("gemini-images", 2)):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "settings.json").write_text(json.dumps({"maxConcurrency": limit}))
+    channels = default_image_providers()
+    openai, gemini = channels["openai-image-api"], channels["gemini-image-api"]
+    assert openai.max_concurrency == gemini.max_concurrency == 20
+    openai.save_settings(1)
+    assert gemini.max_concurrency == 1
+    with openai.slot():
+        assert gemini.active == 0
+        with gemini.slot():
+            assert openai.active == gemini.active == 1
+    restored = default_image_providers()
+    assert restored[gemini.name].max_concurrency == restored[openai.name].max_concurrency == 1
+    assert not hasattr(channels["codex-native"], "max_concurrency")
 
 
 def test_lowering_limit_waits_for_existing_requests(tmp_path):
@@ -191,3 +215,34 @@ def test_only_finished_unretrievable_direct_receipts_allow_replacement(tmp_path)
     path.write_text(json.dumps(original))
     (p.root/'request-1'/'result.png').write_bytes(png_bytes(64,64))
     assert not p.cannot_retrieve('request-1')
+
+
+def test_system_image_model_tracks_enabled_models_and_actual_order(tmp_path):
+    env = Env(tmp_path)
+    wb = env.wb
+    _, eid = env.new_episode()
+    channel = provider(tmp_path, lambda _: image_response())
+    channel.capabilities = dict(channel.capabilities, sizes=["64x64"])
+    wb.image_providers_map[channel.name] = channel
+    pid = wb.save_provider("OpenAI", "https://api.openai.com/v1", "bearer")["id"]
+    binding = next(p["binding"] for p in wb.api_providers() if p["id"] == pid)
+    def enable(m, value=True):
+        wb.set_role_model_enabled("api:" + pid, m, value, binding)
+    first, second = "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"
+    for model in (first, "text-only-model", second):
+        enable(model)
+    wb.put_setting("default-image-channel", channel.name)
+    assert wb.image_providers()[channel.name]["capabilities"]["models"] == [first, second]
+    assert wb.system_image_channel()["model"] == first
+    wb.save_system_image_channel(channel.name, second)
+    assert wb.episode_image_channel(eid)["model"] == second
+    batch = wb.create_batch(eid, channel.name, "generate", [{"prompt":"sample"}], "64x64")
+    with env.db() as db:
+        assert db.execute("SELECT model FROM image_batch WHERE id=?", (batch["batchId"],)).fetchone()[0] == second
+    enable(second, False)
+    assert wb.system_image_channel()["model"] is None
+    assert wb.image_providers()[channel.name]["capabilities"]["models"] == [first]
+    from workbench.errors import Rejected
+    import pytest
+    with pytest.raises(Rejected):
+        wb.create_batch(eid, channel.name, "generate", [{"prompt":"sample"}], "64x64", model=second)

@@ -86,7 +86,7 @@ export default function Canvas({ ctx, providers, openBatch, defaultProvider }: {
     if (!caps) throw new Error("请选择可用的出图通道");
     const settings = {
       provider: n.data.provider, size: n.data.size,
-      model: n.data.model || caps.models?.[0], quality: n.data.quality || caps.quality[0],
+      model: n.data.model || caps.defaultModel, quality: n.data.quality || caps.quality[0],
     };
     let r;
     if (n.data.operation === "edit") {
@@ -218,9 +218,9 @@ export default function Canvas({ ctx, providers, openBatch, defaultProvider }: {
           <div className="row tiny">{inputsOf(node).map((x) => <button key={x.n.id} className="tag" title="在要求中引用已连接节点" onClick={()=>patch(node.id,{data:{prompt:(node.data.prompt ?? "")+" @"+x.n.title}})}>{x.n.title}{x.e.kind === "ref" ? " · 只作画风" : ""}</button>)}</div>
           <textarea placeholder="对这个生成节点写要求，例：正面全身，中性站姿…" value={node.data.prompt} onChange={(e) => patch(node.id, { data: { prompt: e.target.value } }, false)} onBlur={() => save(doc)} style={{ marginTop: 6 }} />
           <div className="row small">
-            <select value={node.data.provider} onChange={(e) => patch(node.id, { data: { provider: e.target.value, size: providers[e.target.value]?.capabilities.sizes[0], model:providers[e.target.value]?.capabilities.models?.[0], quality:providers[e.target.value]?.capabilities.quality[0] } })}>{Object.keys(providers).map((p) => <option key={p}>{p}</option>)}</select>
+            <select value={node.data.provider} onChange={(e) => patch(node.id, { data: { provider: e.target.value, size: providers[e.target.value]?.capabilities.sizes[0], model:providers[e.target.value]?.capabilities.defaultModel, quality:providers[e.target.value]?.capabilities.quality[0] } })}>{Object.keys(providers).map((p) => <option key={p}>{p}</option>)}</select>
             {providers[node.data.provider]?.capabilities.models?.length > 0 && <label>图像任务创作型号
-              <select value={node.data.model || providers[node.data.provider].capabilities.models[0]} onChange={e=>patch(node.id,{data:{model:e.target.value}})}>
+              <select value={node.data.model || providers[node.data.provider].capabilities.defaultModel || ""} onChange={e=>patch(node.id,{data:{model:e.target.value}})}>
                 {providers[node.data.provider].capabilities.models.map((m:string)=><option key={m}>{m}</option>)}
               </select> {providers[node.data.provider].capabilities.effort}</label>}
             <select value={node.data.count} onChange={(e) => patch(node.id, { data: { count: +e.target.value } })}>{[1, 2, 3, 4].map((c) => <option key={c} value={c}>{c} 张</option>)}</select>

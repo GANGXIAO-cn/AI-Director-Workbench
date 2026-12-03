@@ -221,7 +221,9 @@ class ContinuousImages(ProgressExpert):
             from .errors import ExecutorUnavailable
             raise ExecutorUnavailable('所选图像通道未配置：'+str(provider))
         caps=channels[provider]['capabilities'];models=caps.get('models') or []
-        model=selected.get('model') or (models[0] if models else None)
+        model=selected.get('model') or caps.get('defaultModel')
+        if caps.get('requiresModel') and not model:
+            raise Rejected('请在图像通道选择已启用的生图型号')
         if model and model not in models:
             from .errors import ExecutorUnavailable
             raise ExecutorUnavailable('所选图像型号未由当前通道提供：'+str(model))
@@ -442,16 +444,26 @@ class ContinuousImages(ProgressExpert):
         self._image_state(cid,key,selected=vid)
 
     def system_image_channel(self):
-        channels=self.image_providers()
-        saved=self.get_setting('default-image-channel')
-        if saved:return dict(provider=saved)
-        api='openai-image-api'
-        return dict(provider=api if channels.get(api,{}).get('settings',{}).get('keyConfigured') else next(iter(channels),None))
+        saved = self.get_setting('default-image-channel')
+        provider = saved.get('provider') if isinstance(saved, dict) else saved
+        if not provider:
+            channels = self.image_providers()
+            api = 'openai-image-api'
+            provider = api if channels.get(api, {}).get('settings', {}).get('keyConfigured') else next(iter(channels), None)
+        caps = self._image_capabilities(provider) if provider in self.image_providers_map else {}
+        return dict(provider=provider, model=caps.get('defaultModel'))
 
-    def save_system_image_channel(self,provider):
-        if provider not in self.image_providers_map:raise Rejected('未配置的图像通道：'+str(provider))
-        self.put_setting('default-image-channel',provider)
-        return dict(provider=provider)
+    def save_system_image_channel(self, provider, model=None):
+        if provider not in self.image_providers_map:
+            raise Rejected('未配置的图像通道：'+str(provider))
+        caps = self._image_capabilities(provider)
+        if model is None:
+            model = caps['defaultModel']
+        if (model or caps.get("requiresModel")) and model not in (caps.get("models") or []):
+            raise Rejected('请先在「我的模型服务」启用该通道支持的生图型号')
+        selection = dict(provider=provider, model=model)
+        self.put_setting('default-image-channel', selection)
+        return selection
 
     def episode_image_channel(self,episode_id,options=None):
         """实测 139：本集出图通道与型号。优先导演在备图工作单选定并保存的；没选过时沿用本集最近一次出图的；
@@ -476,7 +488,7 @@ class ContinuousImages(ProgressExpert):
             from .errors import ExecutorUnavailable
             raise ExecutorUnavailable('所选图像通道未配置：'+str(provider))
         models=channels[provider]['capabilities'].get('models') or []
-        if models and model not in models:raise Rejected('所选图像型号不可用')
+        if (models or model or channels[provider]['capabilities'].get('requiresModel')) and model not in models:raise Rejected('所选图像型号不可用')
         with connect(self.db_path) as db:self._episode_in(db,episode_id)
         self.put_setting('image-channel:'+episode_id,dict(provider=provider,model=model if models else None))
         return self.episode_image_channel(episode_id)

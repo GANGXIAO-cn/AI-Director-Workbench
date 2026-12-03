@@ -43,12 +43,45 @@ class ProgressExpert:
                     review=saved.get('review', dict(provider='codex', model=None, effort=None)),
                     expert=saved.get('expert', dict(create))).items()}
 
-    def save_executor_defaults(self, plan, command_id=None):
+    def _remake_default_slot(self, slot, vision):
+        if getattr(self, "parent", None):
+            raise Rejected("请在主工作台设置拉片默认型号")
+        self.check_role_models([slot])
+        provider, model, effort = (slot.get(key) for key in ("provider", "model", "effort"))
+        catalog = self.model_catalog(video_only=vision)["text"]
+        choices = catalog.get(provider, {}).get("models", [])
+        selected = next((item for item in choices if item["id"] == model), None)
+        if selected is None:
+            raise Rejected("拉片看画面型号须支持识图" if vision else "请选择支持写文字的已启用型号")
+        if effort and effort not in selected["efforts"]:
+            raise Rejected("该型号未启用所选推理强度")
+        return dict(provider=provider, model=model, effort=effort)
+
+    def save_remake_defaults(self, vision=None, writing=None):
+        changes = {}
+        if vision is not None:
+            changes["remake-default-model"] = self._remake_default_slot(vision, True)
+        if writing is not None:
+            changes["remake-default-writer"] = self._remake_default_slot(writing, False)
+        if not changes:
+            raise Rejected("请选择要保存的拉片默认分工")
+        with transaction(self.db_path) as db:
+            db.executemany("INSERT INTO app_setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           [(key, dumps(slot)) for key, slot in changes.items()])
+        return changes
+
+    def save_executor_defaults(self, plan, command_id=None, remake=None):
         if not isinstance(plan, dict) or set(plan) != {'create', 'review', 'expert'}:
             raise Rejected('请设置起草、独审和专家')
         for slot in plan.values():
             self.validate_selection(slot.get('provider'), slot.get('model'), slot.get('effort'))
-        self.put_setting('executor-defaults', plan)
+        if remake is not None:
+            remake = self._remake_default_slot(remake, True)
+        with transaction(self.db_path) as db:
+            for key, value in (("executor-defaults", plan), ("remake-default-model", remake)):
+                if value is not None:
+                    db.execute("INSERT INTO app_setting VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (key, dumps(value)))
         return self.executor_defaults()
 
     def episode_expert(self, episode_id):

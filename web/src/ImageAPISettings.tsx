@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { Check } from "lucide-react";
+import { GeminiPrice } from "./Providers";
 import { cmd } from "./api";
-import { ErrorLine, useAction } from "./ui";
+import { ErrorLine, Tag, useAction } from "./ui";
 
 export function ImageAPISettings({ provider, settings, reload }: { provider:string; settings:any; reload:()=>Promise<any> }) {
   const [limit,setLimit]=useState(String(settings.maxConcurrency));
@@ -8,16 +10,48 @@ export function ImageAPISettings({ provider, settings, reload }: { provider:stri
   const act=useAction();
   useEffect(()=>setLimit(String(settings.maxConcurrency)),[settings.maxConcurrency]);
   const value=Number(limit);
-  return <section className="card">
-    <h2>OpenAI 图片 API · 最大并发</h2>
-    <p>密钥：{settings.keyConfigured?"已配置":"未配置"} · 当前请求 {settings.activeRequests} 个</p>
-    {!settings.keyConfigured && <p>可在服务器 .env 配置 OPENAI_API_KEY，或在「我的模型服务」为唯一的 OpenAI 官方连接保存密钥。</p>}
-    <label className="formrow"><span>同时出图上限</span><input aria-label="图片 API 最大并发" type="number" min={1} max={64} step={1}
-      value={limit} onChange={e=>{setLimit(e.target.value);setSaved(false);}}/></label>
-    <p className="muted small">同一工作台服务的所有 API 图片批次共用此上限（1–64）。调低后，已开始的请求会完成，后续请求等待空位；调高后的批内并行数从下一次执行批次生效。</p>
-    <button className="btn primary" disabled={act.busy || !Number.isInteger(value) || value<1 || value>64}
-      onClick={()=>act.run(async()=>{await cmd("save_image_provider_settings",{provider,max_concurrency:value});await reload();setSaved(true);})}>保存并发设置</button>
-    {saved && <span role="status"> 已保存</span>}
+  return <section className="set-card">
+    <div className="set-card-head">
+      <div>
+        <h2>API并发限额</h2>
+        <p className="set-card-desc">每批使用所选的直连生图通道。此值限制该通道同时进行的请求数，切换通道或型号时沿用。各通道分别计数，CLI 按原有方式出图。</p>
+      </div>
+    </div>
+    <div className="set-inline-field">
+      <label className="set-field" style={{maxWidth: 220}}>
+        <span className="rh-label">同时出图上限（1–64）</span>
+        <input aria-label="API并发限额" type="number" min={1} max={64} step={1}
+          value={limit} onChange={e=>{setLimit(e.target.value);setSaved(false);}}/>
+      </label>
+    </div>
+    <div className="set-card-footer">
+      <button className="btn primary" disabled={act.busy || !Number.isInteger(value) || value<1 || value>64}
+        onClick={()=>act.run(async()=>{await cmd("save_image_provider_settings",{provider,max_concurrency:value});await reload();setSaved(true);})}>保存限额</button>
+      {saved && <span className="rh-notice" role="status"><Check size={14}/>已保存</span>}
+      <ErrorLine error={act.error}/>
+    </div>
+  </section>;
+}
+
+export function GeminiImageSettings({settings, reload}: {settings:any; reload:()=>Promise<any>}) {
+  const [connection,setConnection]=useState<string|null>(null);
+  const [priceModel,setPriceModel]=useState("");
+  const act=useAction();
+  return <section className="set-card">
+    <h2>Gemini 生图连接与计价</h2>
+    <div className="row">
+      <label>生图连接 <select value={connection ?? settings.connectionId ?? ""} onChange={e=>setConnection(e.target.value)}>
+        <option value="">官方默认连接</option>{settings.connections.map((c:any)=><option key={c.id} value={c.id}>{c.name}</option>)}
+      </select></label>
+      <button className="btn" disabled={act.busy || connection===null || connection===settings.connectionId}
+        onClick={()=>act.run(async()=>{await cmd("save_image_provider_settings",{provider:"gemini-image-api",connection_id:connection});await reload();setConnection(null);setPriceModel("");})}>保存连接</button>
+      <Tag tone={settings.keyConfigured?"green":"amber"}>{settings.keyConfigured?"已配置凭证":"待配置连接或密钥"}</Tag>
+    </div>
     <ErrorLine error={act.error}/>
+    {settings.billingProvider && <details><summary>生图型号计价与费用限额</summary>
+      <select value={priceModel} onChange={e=>setPriceModel(e.target.value)}><option value="">选择生图型号</option>
+        {settings.billingModels.map((m:string)=><option key={m}>{m}</option>)}</select>
+      {priceModel && <GeminiPrice key={settings.billingProvider+priceModel} provider={settings.billingProvider} model={priceModel}/>}
+    </details>}
   </section>;
 }

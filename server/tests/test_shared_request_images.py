@@ -100,6 +100,9 @@ def test_registered_provider_can_recover_after_moving_project_or_restoring_backu
         return image_response()
     provider = OpenAIImageAPIProvider(wb.store.root/'image-api', credential, httpx.MockTransport(reply))
     provider.capabilities = dict(provider.capabilities, sizes=['64x64'])
+    official = wb.save_provider("OpenAI", "https://api.openai.com/v1", "bearer")["id"]
+    binding = next(p["binding"] for p in wb.api_providers() if p["id"] == official)
+    wb.set_role_model_enabled("api:" + official, "gpt-image-2.5-flare", True, binding)
     wb.image_providers_map[provider.name] = provider
     batch = wb.create_batch(eid, provider.name, 'generate', [dict(prompt='离线样图')], '64x64',model='gpt-image-2.5-flare')
     wb.authorize_batch(batch['batchId'],batch['summaryHash'],'fixture')

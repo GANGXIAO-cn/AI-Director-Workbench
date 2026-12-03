@@ -79,7 +79,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
   const channels=Object.keys(providers.data || {});
   const provider=channels.includes(episodeChannel.data?.provider)?episodeChannel.data.provider:channels[0];
   const caps=providers.data?.[provider]?.capabilities;
-  const model=caps?.models?.includes(episodeChannel.data?.model)?episodeChannel.data.model:caps?.models?.[0];
+  const model=caps?.models?.includes(episodeChannel.data?.model)?episodeChannel.data.model:caps?.defaultModel;
   // 尺寸默认取最接近本集画幅的一项（与连续制作一致），不再默认列表第一项。
   const ratio=String(ctx.view.kickoff?.spec?.aspectRatio||"9:16").split(":").map(Number);
   const fit=(v:string)=>{const [w,h]=v.split("x").map(Number);return Math.abs(Math.log(w/h/(ratio[0]/ratio[1])))||0;};
@@ -89,7 +89,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
   function changeChannel(values:any) {
     if(values.provider || "model" in values){
       const nextProvider=values.provider || provider;
-      const nextModel=values.provider ? (providers.data?.[nextProvider]?.capabilities?.models?.[0] ?? null) : values.model;
+      const nextModel=values.provider ? (providers.data?.[nextProvider]?.capabilities?.defaultModel ?? null) : values.model;
       act.run(async()=>{await cmd("save_episode_image_channel",{episode_id:ctx.eid,provider:nextProvider,model:nextModel||null});await episodeChannel.reload();});
       if(values.provider)choose({...preferences,size:""});
       return;

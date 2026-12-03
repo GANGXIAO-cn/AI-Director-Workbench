@@ -10,6 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import remake_compare
 from .errors import Rejected
 from .remake import PUGGY_FIXED_ROLES, RemakeStore
 
@@ -73,6 +74,9 @@ class BgmPatchBody(BaseModel):
 
 class AssistantChatBody(BaseModel):
     message: str
+    turnId: str = ""
+    viewSource: bool = False
+    imageId: str | None = None
     currentSegmentId: str | None = None
 
 
@@ -80,15 +84,27 @@ class SelectVersionBody(BaseModel):
     version: int
 
 
+class ComparisonBody(SelectVersionBody):
+    action: str
+    promptText: str | None = None
+
+
 def router(data_root: Path, wb: Any = None) -> APIRouter:
     store = RemakeStore(data_root, wb=wb)
     api = APIRouter(prefix="/api/remake", tags=["remake"])
+
+    if wb is not None:
+        remake_compare.recover(store)
 
     def _guard(fn):
         try:
             return fn()
         except Rejected as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/sessions/{session_id}/assets/{asset_id}/caption")
+    def caption_asset(session_id: str, asset_id: str):
+        return _guard(lambda: store.caption_asset(session_id, asset_id))
 
     @api.get("/sessions")
     def list_sessions(projectId: str | None = None):
@@ -135,6 +151,11 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
     def get_session(session_id: str):
         return _guard(lambda: store.load(session_id))
 
+    @api.get("/sessions/{session_id}/model-receipts")
+    def model_receipts(session_id: str):
+        from .remake_dispatch import receipts
+        return _guard(lambda: receipts(store,session_id))
+
     @api.put("/sessions/{session_id}/models")
     def update_models(session_id: str, body: ModelsPatchBody):
         return _guard(lambda: store.update_models(session_id, body.models))
@@ -148,8 +169,8 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
         return _guard(lambda: store.redetect_segments(session_id, body.threshold))
 
     @api.post("/sessions/{session_id}/segments/confirm")
-    def confirm_segments(session_id: str):
-        return _guard(lambda: store.confirm_segments_and_prepare_assets(session_id))
+    def confirm_segments(session_id: str, cancel_pending: bool = False):
+        return _guard(lambda: store.confirm_segments_and_prepare_assets(session_id, cancel_pending=cancel_pending))
 
     @api.patch("/sessions/{session_id}/assets/{asset_id}")
     def patch_asset(session_id: str, asset_id: str, body: AssetPatchBody):
@@ -206,7 +227,27 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
 
     @api.post("/sessions/{session_id}/assistant/chat")
     def assistant_chat(session_id: str, body: AssistantChatBody):
-        return _guard(lambda: store.chat_with_assistant(session_id, body.message, current_segment_id=body.currentSegmentId))
+        return _guard(lambda: store.chat_with_assistant(
+            session_id, body.message, current_segment_id=body.currentSegmentId,
+            image_id=body.imageId, turn_id=body.turnId))
+
+    @api.post("/sessions/{session_id}/assistant/image")
+    def upload_comparison_image(session_id: str, file: UploadFile):
+        return {"imageId": _guard(lambda: remake_compare.save_image(store, session_id, file.file))}
+
+    @api.get("/sessions/{session_id}/assistant/image/{image_id}")
+    def comparison_image(session_id: str, image_id: str):
+        import re
+        if not re.fullmatch(r"upload-[0-9a-f]{64}",image_id):
+            raise HTTPException(404)
+        path = _guard(lambda: store._dir(session_id))/"assistant_media"/(image_id+".png")
+        if not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path,media_type="image/png")
+
+    @api.post("/sessions/{session_id}/videos/{segment_id}/comparison")
+    def comparison_action(session_id: str, segment_id: str, body: ComparisonBody):
+        return _guard(lambda: remake_compare.decide(store,session_id,segment_id,body.version,body.action,body.promptText))
 
     @api.post("/sessions/{session_id}/h3-package")
     def build_h3_package(session_id: str, body: H3PackageBody | None = None):
@@ -268,9 +309,8 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
             p = Path(state["video"]["path"])
         elif kind == "final":
             p = Path(state.get("finecut", {}).get("outputVideo") or "")
-        elif kind == "frame" and segmentId:
-            p = store._dir(session_id) / "frames" / f"{segmentId}.jpg"
-            media_type = "image/jpeg"
+        elif kind == "source-clip" and segmentId:
+            p = Path(next((seg.get("clipPath", "") for seg in state["segments"] if seg["id"] == segmentId), ""))
         elif kind == "asset" and assetId:
             p = store._dir(session_id) / "assets" / f"{assetId}.png"
             media_type = "image/png"

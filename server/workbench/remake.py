@@ -11,6 +11,7 @@ Completely isolated from the 01-13 normal episode pipeline:
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -22,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import publishing
+from . import finecutmedia as media, publishing, remakefinecut, remake_compare, remake_language
 from .errors import Rejected
 from .storage import canonical, write_atomic
 
@@ -95,6 +96,7 @@ def probe_video(path: Path) -> dict[str, Any]:
         "width": width,
         "height": height,
         "fps": fps,
+        "hasVideo": bool(v_stream),
         "hasAudio": a_stream is not None,
         "sizeBytes": path.stat().st_size,
         "aspect": "16:9" if width > height else "9:16",
@@ -261,12 +263,12 @@ def _parse_initial_instructions(instructions: str, segment_ids: list[str]) -> di
 def _two_second_intervals(duration: float) -> list[dict[str, Any]]:
     intervals = []
     t = 0.0
-    while t < duration - 0.05:
+    while t < round(duration, 3):
         t_end = min(duration, t + 2.0)
         intervals.append({
             "t0": round(t, 3),
             "t1": round(t_end, 3),
-            "tag": f"At 00:{t:06.3f}-00:{t_end:06.3f}:",
+            "tag": f"00:{t:06.3f}-00:{t_end:06.3f}:",
         })
         t += 2.0
     return intervals
@@ -341,199 +343,158 @@ class RemakeStore:
                 return item
         return None
 
-    def _resolve_vision_executor(self, state: dict[str, Any], pref_key: str = "visionModel") -> tuple[Any | None, str | None]:
-        """Resolve user's selected multimodal executor (with graceful fallback to any image-capable executor)."""
-        if not self.wb or not getattr(self.wb, "executors", None):
-            return None, None
-        raw_model = state.get("models", {}).get(pref_key) or state.get("models", {}).get("visionModel") or ""
-        provider_name, model_name = None, None
+    @staticmethod
+    def _listed_effort(owner,provider,model,effort):
+        if not effort or not hasattr(owner,"_text_catalog"):
+            return True
+        if provider=="antigravity" and re.search(r"-(?:low|medium|high|xhigh|max)$",model or ""):
+            return False
+        models=owner._text_catalog().get(provider,{}).get("models",[])
+        entry=next((m for m in models if m["id"]==model),None)
+        return bool(entry and effort in entry.get("efforts",[]))
+
+    def _effective_models(self, models):
+        result = dict(models)
+        owner = getattr(self.wb, "parent", self.wb)
+        for role, key in (("vision", "visionModel"), ("writing", "promptModel")):
+            effort_key = role + "Effort"
+            slot = {}
+            if result.get(key) in (None, "", "gemini-video", "default-writer"):
+                if hasattr(owner, "get_setting"):
+                    setting = "remake-default-model" if role == "vision" else "remake-default-writer"
+                    slot = owner.get_setting(setting) or {}
+                if slot.get("provider"):
+                    result[key] = json.dumps([slot["provider"], slot.get("model")], separators=(",", ":"))
+            if effort_key not in result:
+                effort = result.get("reasoningEffort") or slot.get("effort") or ""
+                if effort and hasattr(owner, "validate_selection"):
+                    try:
+                        provider, model = json.loads(result[key])
+                        if not self._listed_effort(owner,provider,model,effort):
+                            effort = ""
+                    except (Rejected, ValueError, TypeError, KeyError):
+                        effort = ""
+                result[effort_key] = effort
+        return result
+
+    def _resolve_role(self, state, role):
+        key = "visionModel" if role == "vision" else "promptModel"
+        config = self._effective_models(state.get("models", {}))
+        label = "看画面" if role == "vision" else "写文字"
         try:
-            parsed = json.loads(raw_model)
-            if isinstance(parsed, list) and len(parsed) >= 1:
-                provider_name = parsed[0]
-                model_name = parsed[1] if len(parsed) > 1 else None
-        except Exception:
-            pass
-        executor = self.wb.executors.get(provider_name) if provider_name else None
-        if executor is None:
-            from .executors.base import supports_images
-            for pname, ex in self.wb.executors.items():
-                if supports_images(ex, None):
-                    provider_name, executor = pname, ex
-                    break
-        return executor, model_name
+            provider, model = json.loads(config.get(key, ""))
+            executor = self.wb.executors[provider]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise Rejected(f"请为{label}选择已启用的型号（当前选择 {config.get(key) or '为空'}）")
+        from .executors.base import supports_images
+        try:
+            if hasattr(self.wb, "check_role_models"):
+                self.wb.check_role_models([dict(provider=provider, model=model)])
+            if hasattr(self.wb, "validate_selection"):
+                effort = config[role + "Effort"] or None
+                self.wb.validate_selection(provider,model,effort)
+                if not self._listed_effort(self.wb,provider,model,effort):
+                    raise Rejected("该型号未启用所选推理强度，请重新选择")
+            if role == "writing" and hasattr(executor,"_profile") and not executor._profile(executor.config(),model)["role"]:
+                raise Rejected("所选型号不能写文字")
+            if role == "vision" and not supports_images(executor, model):
+                raise Rejected("所选连接不能读取全帧拼图")
+        except Rejected as exc:
+            raise Rejected(f"{label} · {provider} · {model}：{exc}") from exc
+        return executor, model
 
-    def _recognize_with_model(
-        self,
-        state: dict[str, Any],
-        frame_paths: list[tuple[str, Path]],
-    ) -> dict[str, Any] | None:
-        """Call user's selected vision-capable executor across ALL segments (in batches of 8, never skipping any segment)."""
-        if not frame_paths:
-            return None
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
-        if executor is None:
-            return None
+    def _resolve_vision_executor(self, state):
+        return self._resolve_role(state, "vision")
 
-        # Batch ALL segment frames (up to 8 per batch) so NO segment is ever skipped
-        batch_size = 8
-        batches = [frame_paths[i : i + batch_size] for i in range(0, len(frame_paths), batch_size)]
-        seg_map = {s["id"]: s for s in state["segments"]}
+    def _model_call(self, state, role, executor, request):
+        from .remake_dispatch import dispatch
+        return dispatch(self, state, role, executor, request)
 
-        schema = {
-            "type": "object",
-            "properties": {
-                "storyTheme": {"type": "string"},
-                "characters": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "origName": {"type": "string"},
-                            "visualDesc": {"type": "string"},
-                            "segments": {"type": "array", "items": {"type": "string"}},
-                            "representativeSegment": {"type": "string"},
-                            "suggestedReplaceName": {"type": "string"},
-                        },
-                        "required": ["origName", "visualDesc", "segments", "representativeSegment", "suggestedReplaceName"],
-                        "additionalProperties": False,
-                    },
-                },
-                "scenes": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "origName": {"type": "string"},
-                            "visualDesc": {"type": "string"},
-                            "segments": {"type": "array", "items": {"type": "string"}},
-                            "representativeSegment": {"type": "string"},
-                        },
-                        "required": ["origName", "visualDesc", "segments", "representativeSegment"],
-                        "additionalProperties": False,
-                    },
-                },
-                "props": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "origName": {"type": "string"},
-                            "visualDesc": {"type": "string"},
-                            "diffDesign": {"type": "string"},
-                            "segments": {"type": "array", "items": {"type": "string"}},
-                            "representativeSegment": {"type": "string"},
-                        },
-                        "required": ["origName", "visualDesc", "diffDesign", "segments", "representativeSegment"],
-                        "additionalProperties": False,
-                    },
-                },
-                "segmentBriefs": {"type": "object"},
-            },
-            "required": ["storyTheme", "characters", "scenes", "props", "segmentBriefs"],
-            "additionalProperties": False,
-        }
+    def _recognize_with_model(self, state, clips):
+        from .executors.base import ExecRequest, film_input_mode
+        from .remake_frames import analyze_frames
+        from jsonschema import validate, ValidationError
 
-        from .executors.base import ExecRequest
-        workdir = self._dir(state["id"]) / "vision_run"
-        workdir.mkdir(exist_ok=True)
+        executor, model = self._resolve_vision_executor(state)
+        if not film_input_mode(executor, model):
+            raise Rejected("看画面型号必须支持全帧拼图")
 
-        merged_chars: dict[str, dict[str, Any]] = {}
-        merged_scenes: dict[str, dict[str, Any]] = {}
-        merged_props: dict[str, dict[str, Any]] = {}
-        merged_briefs: dict[str, str] = {}
-        story_theme = ""
-        any_ok = False
+        from .remake_dispatch import reading_connection, reading_workdir, recover_legacy_batch
+        reader = reading_connection(executor, model)
 
-        for b_idx, batch in enumerate(batches):
-            batch_seg_ids = [sid for sid, _ in batch]
-            seg_summary = "\n".join(
-                f"- {sid} ({seg_map[sid]['start']:.1f}s–{seg_map[sid]['end']:.1f}s, {seg_map[sid]['duration']:.1f}s)"
-                for sid in batch_seg_ids if sid in seg_map
-            )
-            frame_summary = "\n".join(f"Image {idx + 1}: segment {sid}" for idx, (sid, _) in enumerate(batch))
-            known_hint = ""
-            if b_idx > 0 and (merged_chars or merged_scenes or merged_props):
-                known_hint = (
-                    "\n前序批次已识别出的实体名称（如果本批画面中再次出现同一实体，请严格沿用完全一致的 origName 以便合并）：\n"
-                    f"- 已有角色：{', '.join(c['origName'] for c in merged_chars.values()) or '无'}\n"
-                    f"- 已有场景：{', '.join(s['origName'] for s in merged_scenes.values()) or '无'}\n"
-                    f"- 已有道具：{', '.join(p['origName'] for p in merged_props.values()) or '无'}\n"
-                )
-            prompt = (
-                "你是一个专业的拉片拆解助手。请仔细观看按顺序附上的原片代表帧图片，识别出**本批次每一个分段**中真实出现的全部核心角色、主要场景和关键道具。\n"
-                f"本批分段列表（共 {len(batch_seg_ids)} 段，必须每一段都覆盖，不得遗漏任何段号）：\n{seg_summary}\n\n"
-                f"附带图片对应段号：\n{frame_summary}\n"
-                f"{known_hint}\n"
-                f"导演初步改造指令：{state.get('initialInstructions') or '无'}\n\n"
-                "请严格输出 JSON 对象，包含：\n"
-                "0. storyTheme: 用 4–10 个中文字概括本片核心内容作为剧集主题名（如“打枣做枣糕”“猫咪抢零食”，严禁含文件名乱码）\n"
-                "1. characters: 数组，每项 {origName, visualDesc, segments (本批中出现的段号数组), representativeSegment, suggestedReplaceName (若导演指令提到替换则填目标名如 MILO/LEO，否则空字符串)}\n"
-                "2. scenes: 数组，每项 {origName, visualDesc, segments, representativeSegment}。**重要**：只列真正不同的物理空间地点（全片通常只有 1–3 个主场景，如“户外后院”“室内厨房”）。**严禁**把同一地点里的仰拍蓝天/天空/白云、天花板、地面、墙角或局部特写虚化背景单独拆成新场景——例如仰拍蓝天实质仍在同一户外院子中，必须直接归入对应的户外主场景！\n"
-                "3. props: 数组，每项 {origName, visualDesc, diffDesign (必须是**唯一确定**的一个具体外观方案——明确单一颜色、单一材质、单一造型，严禁写“A或B”这种多选描述，确保跨所有分段外观完全一致！), segments, representativeSegment}。只列角色实际手持、使用或关键交互的实体道具，严禁把天空、云朵、阳光、树影、水花、烟尘等自然环境元素列为道具。\n"
-                "4. segmentBriefs: 对象，键为本批每个段号，值为该段简要英文画面描述。\n"
-                "务必只列画面中真实看到的实体，不要编造画面里不存在的场景或道具，并且确保本批每一个段号都至少匹配到对应的角色或场景！"
-            )
-            try:
-                outcome = executor.start(ExecRequest(
-                    run_id=f"rmk_vis_{b_idx}_{uuid.uuid4().hex[:6]}",
-                    purpose="create",
-                    kind="draft",
-                    prompt=prompt,
-                    schema=schema,
-                    session_mode="ephemeral",
-                    workdir=workdir,
-                    model=model_name,
-                    timeout=180,
-                    images=[str(p) for _, p in batch],
-                ))
-                if not outcome.ok or not isinstance(outcome.structured, dict):
+        def dispatch(prompt, images, work):
+            run_id = work.parent.name
+            work = reading_workdir(work, reader)
+            request = ExecRequest(
+                run_id=run_id, purpose="create", kind="draft", prompt=prompt,
+                schema=schema, session_mode="ephemeral", workdir=work, model=model,
+                images=images, timeout=300)
+            old = recover_legacy_batch(self,directory,request,len(images)==len(list((directory/"all-frames").glob("sheet-*.jpg"))),reader)
+            return old if old is not None else self._model_call(state,"vision",executor,request)
+
+        entity = {"type": "object", "properties": {key: {"type": "string"} for key in
+                  ("origName", "visualDesc", "diffDesign", "suggestedReplaceName", "imagePromptEn")}, "required": ["origName", "visualDesc"]}
+        beat = {"type": "object", "properties": {key: {"type": "string"} for key in ("action", "sound", "dialogue")},
+                "required": ["action", "sound", "dialogue"]}
+        props = {"storyTheme": {"type": "string"}, "brief": {"type": "string"},
+                 "beats": {"type": "array", "items": beat},
+                 **{key: {"type": "array", "items": entity} for key in ("characters", "scenes", "props")}}
+        schema = {"type": "object", "properties": props, "required": list(props)}
+        if getattr(executor, "name", None) == "codex":
+            # Codex validates strict JSON Schema before it looks at the images.
+            for obj in (schema, entity, beat):
+                obj["additionalProperties"] = False
+                obj["required"] = list(obj["properties"])
+        combined = {key: {} for key in ("characters", "scenes", "props")}
+        summaries, observations, errors = {}, {}, []
+        theme = ""
+        segments = {seg["id"]: seg for seg in state["segments"]}
+        for sid, clip in clips:
+            seg = segments[sid]
+            intervals = _two_second_intervals(seg["duration"])
+            # The cut filename includes the source revision and exact boundaries.
+            directory = self._dir(state["id"]) / "vision_run" / clip.stem
+            directory.mkdir(parents=True, exist_ok=True)
+            cached = directory / "analysis.json"
+            if cached.is_file():
+                result = json.loads(cached.read_bytes())
+            else:
+                source = Path(state["video"]["path"])
+                known = {k: list(items) for k, items in combined.items()}
+                context = f"本段 {sid}。已见实体：{known}。导演要求：{state.get('initialInstructions','')}"
+                try:
+                    result = analyze_frames(source, seg["start"], seg["duration"], directory, intervals, schema, context, dispatch)
+                except (Rejected, ValidationError, ValueError) as exc:
+                    errors.append(f"{sid}：{str(exc)[:240]}")
                     continue
-                any_ok = True
-                res = outcome.structured
-                if not story_theme and str(res.get("storyTheme") or "").strip():
-                    story_theme = str(res["storyTheme"]).strip()[:20]
-                for ch in res.get("characters") or []:
-                    key = str(ch.get("origName") or "").strip().lower()
-                    if not key:
-                        continue
-                    if key not in merged_chars:
-                        merged_chars[key] = dict(ch)
-                    else:
-                        merged_chars[key]["segments"] = sorted(set(merged_chars[key].get("segments") or []) | set(ch.get("segments") or []))
-                        if not merged_chars[key].get("suggestedReplaceName") and ch.get("suggestedReplaceName"):
-                            merged_chars[key]["suggestedReplaceName"] = ch["suggestedReplaceName"]
-                for sc in res.get("scenes") or []:
-                    key = str(sc.get("origName") or "").strip().lower()
-                    if not key:
-                        continue
-                    if key not in merged_scenes:
-                        merged_scenes[key] = dict(sc)
-                    else:
-                        merged_scenes[key]["segments"] = sorted(set(merged_scenes[key].get("segments") or []) | set(sc.get("segments") or []))
-                for pr in res.get("props") or []:
-                    key = str(pr.get("origName") or "").strip().lower()
-                    if not key:
-                        continue
-                    if key not in merged_props:
-                        merged_props[key] = dict(pr)
-                    else:
-                        merged_props[key]["segments"] = sorted(set(merged_props[key].get("segments") or []) | set(pr.get("segments") or []))
-                for k, v in (res.get("segmentBriefs") or {}).items():
-                    if isinstance(v, str) and v.strip():
-                        merged_briefs[k] = v.strip()
-            except Exception:
-                continue
-
-        if not any_ok:
-            return None
-        return {
-            "storyTheme": story_theme,
-            "characters": list(merged_chars.values()),
-            "scenes": list(merged_scenes.values()),
-            "props": list(merged_props.values()),
-            "segmentBriefs": merged_briefs,
-        }
+                write_atomic(cached, canonical(result))
+            evidence = result.get("source", "segment-mp4")
+            theme = theme or result["storyTheme"]
+            summaries[sid] = result["brief"]
+            sounds, lines = [], []
+            for interval, item in zip(intervals, result["beats"]):
+                action = item["action"].strip().removeprefix(interval["tag"]).strip()
+                lines.append(f"{interval['tag']} {action}")
+                if state["video"]["hasAudio"] and evidence == "segment-mp4":
+                    sounds.append(f"{interval['tag']} {item['sound']} {item['dialogue']}".strip())
+            observations[sid] = dict(source=evidence, bounds=[seg["start"],seg["end"]], intervals=intervals, lines=lines,
+                                     soundscape="\n".join(sounds) if sounds else "原片无音轨。",
+                                     brief=result["brief"])
+            if evidence == "all-frames":
+                observations[sid].update({k: result[k] for k in ("frameCount", "sheetCount", "batchCount", "batchUsage")})
+                if state["video"]["hasAudio"]:
+                    observations[sid]["soundscape"] = "原片有音轨，本次仅观察画面，未分析声音或对白。"
+            for kind, entities in combined.items():
+                for item in result[kind]:
+                    key = item["origName"].strip().casefold()
+                    if key:
+                        record = entities.setdefault(key, dict(item, segments=[], representativeSegment=sid))
+                        if sid not in record["segments"]:
+                            record["segments"].append(sid)
+        if errors:
+            raise Rejected(f"{len(observations)}/{len(clips)} 段分析完成。未完成分段：" + "；".join(errors))
+        state["backgroundDescriptions"] = observations
+        return dict(storyTheme=theme, segmentBriefs=summaries, **{k: list(v.values()) for k,v in combined.items()})
 
     def _dir(self, session_id: str) -> Path:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", session_id):
@@ -548,6 +509,7 @@ class RemakeStore:
         if not p.is_file():
             raise Rejected("未找到该拉片任务")
         state = json.loads(p.read_text(encoding="utf-8"))
+        state["models"] = self._effective_models(state.get("models", {}))
         # Auto-normalize legacy non-sequential '段 XX' labels (e.g. from pre-fix merges) to clean 01..N order
         for idx, seg in enumerate(state.get("segments") or [], 1):
             seg["order"] = idx
@@ -576,7 +538,9 @@ class RemakeStore:
                     if not m:
                         continue
                     vno = int(m.group(1))
+                    folder = remake_compare.run_dir(self, session_id, sid, vno)
                     found_versions.append({
+                        "comparison": remake_compare.version_report(folder, vno),
                         "version": vno,
                         "versionLabel": f"R{vno:02d}",
                         "videoPath": str(mp4),
@@ -651,6 +615,18 @@ class RemakeStore:
         initial_instructions: str = "",
         models: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        models = dict(models or {})
+        if self.wb and hasattr(self.wb, "system_image_channel"):
+            if not models.get("imageProvider"):
+                defaults = self.wb.system_image_channel()
+                models["imageProvider"] = defaults["provider"]
+            channel = models["imageProvider"]
+            if channel in self.wb.image_providers_map and not models.get("imageModel"):
+                models["imageModel"] = self.wb._image_capabilities(channel).get("defaultModel")
+        models = self._effective_models(models)
+        if self.wb:
+            for role in ("vision", "writing"):
+                self._resolve_role({"models": models}, role)
         sid = "rmk_" + uuid.uuid4().hex[:10]
         sdir = self._dir(sid)
         sdir.mkdir(parents=True, exist_ok=True)
@@ -685,6 +661,9 @@ class RemakeStore:
             "models": {
                 "visionModel": (models or {}).get("visionModel") or "gemini-video",
                 "promptModel": (models or {}).get("promptModel") or "default-writer",
+                "visionEffort": models.get("visionEffort", ""),
+                "writingEffort": models.get("writingEffort", ""),
+                "imageModel": (models or {}).get("imageModel") or "",
                 "imageProvider": (models or {}).get("imageProvider") or "openai-images",
                 "targetAspect": (models or {}).get("targetAspect") or (models or {}).get("imageAspect") or meta["aspect"],
                 "imageAspect": (models or {}).get("targetAspect") or (models or {}).get("imageAspect") or meta["aspect"],
@@ -760,83 +739,63 @@ class RemakeStore:
         state["segments"] = cut_info["segments"]
         return self.save(state)
 
-    # ---------- Step 1 -> Step 2: Real frame extraction + vision recognition + real project library binding ----------
-    def confirm_segments_and_prepare_assets(self, session_id: str) -> dict[str, Any]:
+    # Step 1 -> Step 2: analyze the original cuts and bind the resulting assets.
+    def confirm_segments_and_prepare_assets(self, session_id: str, cancel_pending=False) -> dict[str, Any]:
+        with (self._dir(session_id) / "analysis.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Rejected("本集正在分析全帧拼图")
+            if cancel_pending:
+                from .remake_dispatch import cancel_pending as cancel, reading_connection
+                reader = reading_connection(*self._resolve_vision_executor(self.load(session_id)))
+                cancel(self, session_id, reader)
+            return self._prepare_segment_assets(session_id)
+
+    def _prepare_segment_assets(self, session_id):
         state = self.load(session_id)
         sdir = self._dir(session_id)
         clips_dir = sdir / "clips"
-        frames_dir = sdir / "frames"
+        complete = state.get("backgroundDescriptions", {})
+        if state.get("step", 1) > 1 and all(
+                complete.get(seg["id"], {}).get("source") in ("segment-mp4", "all-frames")
+                and complete[seg["id"]].get("bounds") == [seg["start"],seg["end"]] for seg in state["segments"]):
+            return remake_language.localize_saved(self,state)
         clips_dir.mkdir(exist_ok=True)
-        frames_dir.mkdir(exist_ok=True)
         src_path = Path(state["video"]["path"])
-
-        frame_paths: list[tuple[str, Path]] = []
-        # Slice real MP4 clips + extract representative mid-frame JPEG for every segment
+        clips = []
         for seg in state["segments"]:
-            clip_out = clips_dir / f"{seg['id']}.mp4"
+            clip_out = clips_dir / f"{seg['id']}-{round(seg['start']*1000)}-{round(seg['end']*1000)}-{src_path.stat().st_mtime_ns}.mp4"
             if not clip_out.is_file():
-                subprocess.run(
-                    [
-                        "ffmpeg", "-v", "error", "-y",
-                        "-ss", f"{seg['start']:.3f}", "-t", f"{seg['duration']:.3f}",
-                        "-i", str(src_path),
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
-                        str(clip_out),
-                    ],
-                    check=True,
-                )
+                pending = clip_out.with_suffix(".partial.mp4")
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(seg["start"]), "-t", str(seg["duration"]),
+                    "-i", str(src_path), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags",
+                    "+faststart", str(pending)], check=True)
+                pending.replace(clip_out)
             seg["clipPath"] = str(clip_out)
-            mid_t = seg["start"] + min(seg["duration"] * 0.45, max(0.2, seg["duration"] - 0.1))
-            frame_out = frames_dir / f"{seg['id']}.jpg"
-            subprocess.run(
-                [
-                    "ffmpeg", "-v", "error", "-y",
-                    "-ss", f"{mid_t:.3f}", "-i", str(src_path),
-                    "-frames:v", "1", "-q:v", "3", str(frame_out),
-                ],
-                check=True,
-            )
-            seg["framePath"] = str(frame_out)
-            seg["frameUrl"] = f"/api/remake/sessions/{session_id}/media/frame?segmentId={seg['id']}"
-            frame_paths.append((seg["id"], frame_out))
+            clips.append((seg["id"], clip_out))
 
         seg_ids = [s["id"] for s in state["segments"]]
         hints = _parse_initial_instructions(state.get("initialInstructions", ""), seg_ids)
         library = self.list_project_library(state.get("projectId", ""))
         is_puggy = "puggy" in (state.get("projectName") or "").lower()
 
-        def frame_url_for(seg_id: str | None) -> str:
+        def clip_url_for(seg_id: str | None) -> str:
             sid = seg_id if seg_id in seg_ids else (seg_ids[0] if seg_ids else "S01")
-            return f"/api/remake/sessions/{session_id}/media/frame?segmentId={sid}"
+            return f"/api/remake/sessions/{session_id}/media/source-clip?segmentId={sid}"
 
-        # Call user's selected vision model to recognize real characters, scenes & props from extracted frames
-        recognized = self._recognize_with_model(state, frame_paths)
-        seg_briefs = (recognized or {}).get("segmentBriefs") or {}
+        # Call user's selected vision model to recognize real characters, scenes & props from segment MP4s
+        recognized = self._recognize_with_model(state, clips)
+        if state.get("step", 1) > 1:
+            return self.save(state)
         if recognized and str(recognized.get("storyTheme") or "").strip():
-            theme = str(recognized["storyTheme"]).strip()[:20]
+            theme = str(recognized["storyTheme"]).strip()
             code = state.get("code") or "R01"
             state["code"] = code
             # Upgrade default date placeholder title to rule-based 'R01 · 剧情主题'
             if re.match(r"^R\d+\s*·\s*拉片", str(state.get("title") or "")) or str(state.get("title") or "").startswith("拉片 · "):
-                state["title"] = f"{code} · {theme}"
-
-        # Silent background 2-second breakdown per segment
-        bg_descs = {}
-        for seg in state["segments"]:
-            intervals = _two_second_intervals(seg["duration"])
-            brief = str(seg_briefs.get(seg["id"]) or "").strip()
-            lines = [
-                f"{iv['tag']} {brief or 'Medium live-action shot; main characters interact naturally with key props and react clearly to the beat.'}"
-                for iv in intervals
-            ]
-            bg_descs[seg["id"]] = {
-                "style": "Live-action warm cinematic video, natural lighting, shallow depth of field.",
-                "intervals": intervals,
-                "lines": lines,
-                "soundscape": "Natural ambient sound, physical prop sounds, soft cat meows without human speech.",
-                "music": "Light pizzicato acoustic strings at upbeat playful tempo, gentle dynamics.",
-            }
-        state["backgroundDescriptions"] = bg_descs
+                theme = remake_language.translate(self, state, [theme]).get(theme, theme)
+                state["title"] = f"{code} · {theme[:20]}"
 
         assets: list[dict[str, Any]] = []
 
@@ -858,13 +817,13 @@ class RemakeStore:
                     "category": "character",
                     "title": f"{orig} → {sug}" if sug else f"{orig}（未绑定）",
                     "origName": orig,
-                    "origFrameUrl": frame_url_for(rep_seg),
+                    "origClipUrl": clip_url_for(rep_seg),
                     "actionMode": "replace" if sug else "keep",
                     "boundAssetName": lib_hit["name"] if lib_hit else sug,
                     "boundAssetNote": role_meta["subtitle"] if role_meta else (lib_hit["usage"] if lib_hit else "未绑定则按原样描述"),
                     "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
                     "boundLibraryId": lib_hit["id"] if lib_hit else "",
-                    "promptDesc": role_meta["promptDesc"] if role_meta else str(ch.get("visualDesc") or orig),
+                    "promptDesc": role_meta["promptDesc"] if role_meta else str(ch.get("imagePromptEn") or ch.get("visualDesc") or orig),
                     "noHumanSpeech": bool(role_meta and role_meta.get("noHumanSpeech")),
                     "segments": ch_segs,
                     "isAddedRole": False,
@@ -880,13 +839,13 @@ class RemakeStore:
                     "category": "scene",
                     "title": f"{orig} → {lib_hit['name']}" if lib_hit else f"场景 · {orig}",
                     "origName": orig,
-                    "origFrameUrl": frame_url_for(rep_seg),
+                    "origClipUrl": clip_url_for(rep_seg),
                     "actionMode": "replace" if lib_hit else "keep",
                     "boundAssetName": lib_hit["name"] if lib_hit else "",
                     "boundAssetNote": "项目资产库自动复用" if lib_hit else "可从项目资产库选图或点击生成单图",
                     "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
                     "boundLibraryId": lib_hit["id"] if lib_hit else "",
-                    "promptDesc": str(sc.get("visualDesc") or orig),
+                    "promptDesc": str(sc.get("imagePromptEn") or sc.get("visualDesc") or orig),
                     "segments": sc_segs,
                     "isAddedRole": False,
                 })
@@ -901,90 +860,16 @@ class RemakeStore:
                     "category": "prop",
                     "title": f"道具 · {orig}",
                     "origName": orig,
-                    "origFrameUrl": frame_url_for(rep_seg),
+                    "origClipUrl": clip_url_for(rep_seg),
                     "actionMode": "replace" if lib_hit else "generate",
-                    "boundAssetName": lib_hit["name"] if lib_hit else diff[:24],
+                    "boundAssetName": lib_hit["name"] if lib_hit else str(pr.get("suggestedReplaceName") or orig).strip() or orig,
                     "boundAssetNote": "项目资产库复用" if lib_hit else f"差异化方案：{diff}",
                     "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
                     "boundLibraryId": lib_hit["id"] if lib_hit else "",
-                    "promptDesc": f"{diff} ({pr.get('visualDesc') or orig})",
+                    "promptDesc": pr.get("imagePromptEn") or f"{diff} ({pr.get('visualDesc') or orig})",
                     "segments": pr_segs,
                     "isAddedRole": False,
                 })
-        else:
-            # Fallback when no vision executor is reachable: still attach real extracted frames + real project library images!
-            milo_lib = self._match_library_image(library, ["MILO", "milo"], category="character") if is_puggy else None
-            leo_lib = self._match_library_image(library, ["LEO", "leo"], category="character") if is_puggy else None
-            scene_lib = self._match_library_image(library, [hints.get("sceneNote") or "客厅", "living"], category="scene") if is_puggy else None
-            assets = [
-                {
-                    "id": "asset_char_1",
-                    "category": "character",
-                    "title": "白猫 → LEO" if is_puggy else "原片角色 A",
-                    "origName": "白猫",
-                    "origFrameUrl": frame_url_for(seg_ids[0]),
-                    "actionMode": "replace" if (is_puggy or hints["useLeo"]) else "keep",
-                    "boundAssetName": (leo_lib["name"] if leo_lib else "LEO") if (is_puggy or hints["useLeo"]) else "",
-                    "boundAssetNote": "蓝T花猫 · 无白色头带" if (is_puggy or hints["useLeo"]) else "",
-                    "boundImageUrl": leo_lib["imageUrl"] if leo_lib else "",
-                    "boundLibraryId": leo_lib["id"] if leo_lib else "",
-                    "promptDesc": PUGGY_FIXED_ROLES[1]["promptDesc"] if is_puggy else "Original character A",
-                    "noHumanSpeech": is_puggy,
-                    "segments": seg_ids,
-                    "isAddedRole": False,
-                    "addedActionBySegment": {},
-                },
-                {
-                    "id": "asset_char_2",
-                    "category": "character",
-                    "title": "橘猫 → MILO" if is_puggy else "原片角色 B",
-                    "origName": "橘猫",
-                    "origFrameUrl": frame_url_for(seg_ids[min(1, len(seg_ids) - 1)]),
-                    "actionMode": "replace" if (is_puggy or hints["useMilo"]) else "keep",
-                    "boundAssetName": (milo_lib["name"] if milo_lib else "MILO") if (is_puggy or hints["useMilo"]) else "",
-                    "boundAssetNote": "黄T胖橘猫" if (is_puggy or hints["useMilo"]) else "",
-                    "boundImageUrl": milo_lib["imageUrl"] if milo_lib else "",
-                    "boundLibraryId": milo_lib["id"] if milo_lib else "",
-                    "promptDesc": PUGGY_FIXED_ROLES[0]["promptDesc"] if is_puggy else "Original character B",
-                    "noHumanSpeech": is_puggy,
-                    "segments": seg_ids,
-                    "isAddedRole": False,
-                    "addedActionBySegment": {},
-                },
-                {
-                    "id": "asset_scene_1",
-                    "category": "scene",
-                    "title": f"主场景 → {scene_lib['name']}" if scene_lib else "原片主场景（待选图/生成）",
-                    "origName": "原片主场景",
-                    "origFrameUrl": frame_url_for(seg_ids[0]),
-                    "actionMode": "replace" if scene_lib else "keep",
-                    "boundAssetName": scene_lib["name"] if scene_lib else "",
-                    "boundAssetNote": "项目资产库复用" if scene_lib else "点击下方从资产库选图或生成",
-                    "boundImageUrl": scene_lib["imageUrl"] if scene_lib else "",
-                    "boundLibraryId": scene_lib["id"] if scene_lib else "",
-                    "promptDesc": hints["sceneNote"] or "Original scene background adapted for the project",
-                    "segments": seg_ids,
-                    "isAddedRole": False,
-                },
-            ]
-            prop_notes = hints["propNotes"] or [{"orig": "原片关键道具", "target": "差异化定制单图道具"}]
-            for idx, pn in enumerate(prop_notes, 1):
-                assets.append({
-                    "id": f"asset_prop_{idx}",
-                    "category": "prop",
-                    "title": f"道具 · {pn['orig']}",
-                    "origName": pn["orig"],
-                    "origFrameUrl": frame_url_for(seg_ids[0]),
-                    "actionMode": "generate",
-                    "boundAssetName": pn["target"],
-                    "boundAssetNote": "功能相同、颜色/材质/造型明显差异化单图（点下方生成单图）",
-                    "boundImageUrl": "",
-                    "boundLibraryId": "",
-                    "promptDesc": f"Visually distinct {pn['target']} (different color, material, and silhouette from original video)",
-                    "segments": seg_ids,
-                    "isAddedRole": False,
-                })
-
         if hints["addOwner"]:
             target_segs = hints["ownerSegments"] or seg_ids[:1]
             owner_lib = self._match_library_image(library, ["女主人", "主人", "owner"], category="character")
@@ -1006,6 +891,7 @@ class RemakeStore:
             })
 
         state["assets"] = assets
+        remake_language.localize_display(self,state)
         state["visionRecognized"] = bool(recognized)
         state["step"] = max(state.get("step", 2), 2)
         return self.save(state)
@@ -1034,17 +920,22 @@ class RemakeStore:
             f"Character: {desc}."
         )
 
-    def _run_single_asset_image(self, session_id: str, state_snapshot: dict[str, Any], target: dict[str, Any], custom_prompt: str = "") -> tuple[str, str]:
+    def _run_single_asset_image(self, session_id: str, state_snapshot: dict[str, Any], target: dict[str, Any], custom_prompt: str = "") -> tuple[str, str] | None:
         if not self.wb or not getattr(self.wb, "image_providers_map", None):
             raise Rejected("当前工作台未配置可用的图像通道")
-        provider_key = state_snapshot.get("models", {}).get("imageProvider") or next(iter(self.wb.image_providers_map.keys()))
-        provider = self.wb.image_providers_map.get(provider_key) or next(iter(self.wb.image_providers_map.values()))
+        provider_key = state_snapshot["models"].get("imageProvider")
+        provider = self.wb.image_providers_map.get(provider_key)
+        if not provider:
+            raise Rejected("所选生图通道不可用：" + str(provider_key))
         prompt = self._build_asset_image_prompt(target, custom_prompt)
+        prompt = remake_language.translate(self,state_snapshot,[prompt],english=True).get(prompt,prompt)
         req_id = f"rmk_{session_id}_{target['id']}_{int(time.time() * 1000)}"
-        caps = getattr(provider, "capabilities", None) or {}
+        caps = self.wb._image_capabilities(provider_key)
         avail_sizes = caps.get("sizes") or []
         target_aspect = self._target_aspect(state_snapshot)
-        if target.get("category") == "prop" or target_aspect == "1:1":
+        if target.get("category") != "prop" and provider_key == "gemini-image-api" and target_aspect in ("16:9","9:16"):
+            size = "1536x864" if target_aspect == "16:9" else "864x1536"
+        elif target.get("category") == "prop" or target_aspect == "1:1":
             size = "1024x1024"
         elif target_aspect in ("16:9", "4:3", "3:2", "21:9"):
             size = "1536x1024"
@@ -1053,8 +944,10 @@ class RemakeStore:
         if avail_sizes and size not in avail_sizes:
             size = avail_sizes[0]
         avail_models = caps.get("models") or []
-        model = avail_models[0] if avail_models else "gpt-image-1"
-        outcome = provider.submit({
+        model = state_snapshot["models"].get("imageModel") or caps.get("defaultModel")
+        if (model or avail_models or caps.get("requiresModel")) and model not in avail_models:
+            raise Rejected("请在拉片设置选择该通道的生图型号")
+        req = {
             "local_request_id": req_id,
             "operation": "generate",
             "model": model,
@@ -1062,27 +955,37 @@ class RemakeStore:
             "size": size,
             "quality": "medium",
             "inputs": [],
-        })
+        }
+        if provider_key in ("gemini-image-api","openai-image-api"):
+            from .remake_images import dispatch
+            if provider_key == "gemini-image-api":
+                cfg, _ = provider.selected()
+                req["connectionBinding"] = cfg["binding"]
+            dispatch(self, state_snapshot, target, provider_key, req)
+            return None
+        outcome = provider.submit(req)
         if outcome.state not in ("succeeded", "done") or not getattr(outcome, "data", None):
-            raise Rejected(f"生图失败：{getattr(outcome, 'error', None) or outcome.state}")
-        adir = self._dir(session_id) / "assets"
-        adir.mkdir(exist_ok=True)
-        out_png = adir / f"{target['id']}.png"
-        out_png.write_bytes(outcome.data)
-        url = f"/api/remake/sessions/{session_id}/media/asset?assetId={target['id']}&t={int(time.time())}"
-        # Auto-describe the actual generated PNG in 1 concrete English sentence so EVERY segment referencing this prop uses 100% consistent visual wording (no 'A or B' drift!)
-        visual_caption = self._caption_generated_asset(state_snapshot, target, out_png)
+            raise Rejected(f"生图失败：{outcome.diagnostic or outcome.state}")
+        out_png, url = remake_compare.generated_asset(self,session_id,outcome.data)
+        target.pop("generatedCaption",None)
+        # This English fragment is reused in generation prompts for the same image.
+        try:
+            visual_caption = self._caption_generated_asset(state_snapshot, target, out_png)
+        except Rejected as exc:
+            target["captionError"] = str(exc)
+            visual_caption = ""
+
         if visual_caption:
             target["generatedCaption"] = visual_caption
         return str(out_png), url
 
     def _caption_generated_asset(self, state: dict[str, Any], target: dict[str, Any], image_path: Path) -> str:
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        executor, model_name = self._resolve_vision_executor(state)
         if executor is None or not image_path.is_file():
             return ""
         from .executors.base import ExecRequest
-        workdir = self._dir(state["id"]) / "vision_run"
-        workdir.mkdir(exist_ok=True)
+        workdir = self._dir(state["id"]) / "asset_descriptions" / target["id"]
+        workdir.mkdir(parents=True, exist_ok=True)
         schema = {
             "type": "object",
             "properties": {"caption": {"type": "string"}},
@@ -1090,7 +993,7 @@ class RemakeStore:
             "additionalProperties": False,
         }
         try:
-            outcome = executor.start(ExecRequest(
+            outcome = self._model_call(state, "vision", executor, ExecRequest(
                 run_id=f"rmk_cap_{target['id']}_{uuid.uuid4().hex[:6]}",
                 purpose="create",
                 kind="draft",
@@ -1106,10 +1009,35 @@ class RemakeStore:
                 images=[str(image_path)],
             ))
             if outcome.ok and isinstance(outcome.structured, dict):
-                return str(outcome.structured.get("caption") or "").strip()
-        except Exception:
-            return ""
-        return ""
+                caption = str(outcome.structured.get("caption") or "").strip()
+                if caption:
+                    return caption
+            raise Rejected(outcome.diagnostic or "视觉型号未返回有效图片描述")
+        except Rejected:
+            raise
+        except Exception as exc:
+            raise Rejected(f"图片描述失败：{exc}") from exc
+
+    def caption_asset(self, session_id, asset_id):
+        state = self.load(session_id)
+        target = next((a for a in state["assets"] if a["id"] == asset_id), None)
+        if not target or not target.get("boundImagePath"):
+            raise Rejected("该卡片没有已生成图片")
+        error = ""
+        try:
+            caption = self._caption_generated_asset(state, target, Path(target["boundImagePath"]))
+        except Rejected as exc:
+            caption, error = "", str(exc)
+        with self._get_state_lock():
+            latest = self.load(session_id)
+            item = next((a for a in latest["assets"] if a["id"] == asset_id), None)
+            if item and item.get("boundImageUrl") == target.get("boundImageUrl"):
+                item["captionPending"] = not bool(caption)
+                item["captionError"] = error
+                if caption:
+                    item["promptDesc"] = caption
+                self.save(latest)
+        return latest
 
     def generate_asset_image(self, session_id: str, asset_id: str, custom_prompt: str = "") -> dict[str, Any]:
         """Generate a real single image for a prop/scene/character card using the selected image provider."""
@@ -1117,14 +1045,20 @@ class RemakeStore:
         target = next((a for a in state["assets"] if a["id"] == asset_id), None)
         if not target:
             raise Rejected("未找到该素材卡片")
-        out_png, url = self._run_single_asset_image(session_id, state, target, custom_prompt)
+        result = self._run_single_asset_image(session_id, state, target, custom_prompt)
+        if result is None:
+            return self.load(session_id)
+        out_png, url = result
         # Re-load latest state before saving so concurrent single-card requests never overwrite each other
         latest = self.load(session_id)
         t_latest = next((a for a in latest["assets"] if a["id"] == asset_id), None)
         if t_latest:
             t_latest["actionMode"] = "generate"
+            remake_compare.remember_image(t_latest,url)
             t_latest["boundImagePath"] = out_png
             t_latest["boundImageUrl"] = url
+            t_latest["captionError"] = target.get("captionError","")
+            t_latest["captionPending"] = not bool(target.get("generatedCaption"))
             if target.get("generatedCaption"):
                 t_latest["promptDesc"] = target["generatedCaption"]
             t_latest["boundAssetNote"] = "已生成纯白底单物体实物图" if t_latest.get("category") == "prop" else "已生成差异化单图"
@@ -1150,14 +1084,22 @@ class RemakeStore:
         errors: list[str] = []
 
         def _worker(asset_item: dict[str, Any]):
-            out_png, url = self._run_single_asset_image(session_id, state, asset_item)
+            result = self._run_single_asset_image(session_id, state, asset_item)
+            if result is None:
+                return
+            out_png, url = result
             with save_lock:
                 latest = self.load(session_id)
                 t_latest = next((a for a in latest["assets"] if a["id"] == asset_item["id"]), None)
                 if t_latest:
                     t_latest["actionMode"] = "generate"
+                    remake_compare.remember_image(t_latest,url)
                     t_latest["boundImagePath"] = out_png
                     t_latest["boundImageUrl"] = url
+                    t_latest["captionError"] = asset_item.get("captionError","")
+                    t_latest["captionPending"] = not bool(asset_item.get("generatedCaption"))
+                    if asset_item.get("generatedCaption"):
+                        t_latest["promptDesc"] = asset_item["generatedCaption"]
                     t_latest["boundAssetNote"] = "已生成纯白底单物体实物图" if t_latest.get("category") == "prop" else "已生成差异化单图"
                 self.save(latest)
 
@@ -1231,153 +1173,17 @@ class RemakeStore:
         return self.save(state)
 
     def update_models(self, session_id: str, models: dict[str, str]) -> dict[str, Any]:
-        state = self.load(session_id)
-        state["models"].update({k: v for k, v in models.items() if isinstance(v, str) and v.strip()})
-        return self.save(state)
+        with self._get_state_lock():
+            state = self.load(session_id)
+            for key, value in models.items():
+                if isinstance(value, str) and (value.strip() or key in ("visionEffort", "writingEffort")):
+                    state["models"][key] = value.strip()
+            for role, key in (("vision", "visionModel"), ("writing", "promptModel")):
+                if key in models or role + "Effort" in models:
+                    self._resolve_role(state, role)
+            return self.save(state)
 
     # ---------- Step 3: Build All-Image Ref2VA Prompts (no 9-grid, <= 9 images, strict label isolation) ----------
-    def _extract_segment_keyframes(self, state: dict[str, Any], seg: dict[str, Any]) -> list[tuple[float, Path]]:
-        """Extract 4–6 evenly spaced keyframes inside a segment so the writing model sees the real 2-second visual progression."""
-        sdir = self._dir(state["id"])
-        frames_dir = sdir / "frames"
-        frames_dir.mkdir(exist_ok=True)
-        src_path = Path(state["video"]["path"])
-        dur = max(0.5, float(seg.get("duration") or 1.0))
-        start = float(seg.get("start") or 0.0)
-        count = max(3, min(6, int(math.ceil(dur / 2.5))))
-        out: list[tuple[float, Path]] = []
-        for idx in range(count):
-            rel_t = dur * (idx + 0.5) / count
-            abs_t = start + min(rel_t, max(0.05, dur - 0.08))
-            fpath = frames_dir / f"{seg['id']}_k{idx}.jpg"
-            if not fpath.is_file() and src_path.is_file():
-                try:
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-v", "error", "-y",
-                            "-ss", f"{abs_t:.3f}", "-i", str(src_path),
-                            "-frames:v", "1", "-q:v", "4", str(fpath),
-                        ],
-                        check=True,
-                    )
-                except Exception:
-                    continue
-            if fpath.is_file():
-                out.append((round(rel_t, 2), fpath))
-        if not out:
-            single = frames_dir / f"{seg['id']}.jpg"
-            if single.is_file():
-                out.append((round(dur * 0.45, 2), single))
-        return out
-
-    def _backfill_missing_segment_bindings(self, state: dict[str, Any], target_segment_ids: list[str] | None = None) -> bool:
-        """Ensure segments missing core character/scene bindings are matched against existing assets using MULTIPLE keyframes (start/mid/end) so dust clouds or off-midpoint appearances never get missed."""
-        active_assets = [a for a in state["assets"] if a.get("actionMode") in ("replace", "generate")]
-        if not active_assets:
-            return False
-        active_chars = [a for a in active_assets if a.get("category") == "character"]
-        has_active_chars = bool(active_chars)
-        has_active_scenes = any(a.get("category") == "scene" for a in active_assets)
-
-        candidate_segs = [
-            seg for seg in state["segments"]
-            if (not target_segment_ids or seg["id"] in target_segment_ids)
-        ]
-        missing_segs = []
-        for seg in candidate_segs:
-            sid = seg["id"]
-            seg_assets = [a for a in active_assets if sid in (a.get("segments") or []) and not a.get("isAddedRole")]
-            seg_chars = [a for a in seg_assets if a.get("category") == "character"]
-            has_scene = any(a.get("category") == "scene" for a in seg_assets)
-            # Trigger multi-frame check if segment has no non-added assets, fewer than expected main characters, missing scene,
-            # or if a specific segment was explicitly requested for regeneration
-            if not seg_assets or (has_active_chars and len(seg_chars) < min(2, len(active_chars))) or (has_active_scenes and not has_scene) or target_segment_ids:
-                missing_segs.append(seg)
-        if not missing_segs:
-            return False
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
-        if executor is None:
-            return False
-
-        sdir = self._dir(state["id"])
-        asset_catalog = "\n".join(
-            f"- {a['id']}: [{a['category']}] 原片={a.get('origName', '')} -> 替换目标={a.get('boundAssetName', '')} ({a.get('boundAssetNote', '')})"
-            for a in active_assets if not a.get("isAddedRole")
-        )
-        schema = {
-            "type": "object",
-            "properties": {
-                "assetIds": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["assetIds"],
-            "additionalProperties": False,
-        }
-        from .executors.base import ExecRequest
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        workdir = sdir / "vision_run"
-        workdir.mkdir(exist_ok=True)
-        valid_aids = {a["id"] for a in active_assets if not a.get("isAddedRole")}
-
-        def _match_one_segment(seg: dict[str, Any]) -> tuple[str, list[str]]:
-            sid = seg["id"]
-            kfs = self._extract_segment_keyframes(state, seg)
-            if not kfs:
-                return sid, []
-            # Pick up to 4 evenly distributed keyframes covering start, middle, and end
-            if len(kfs) > 4:
-                idxs = [0, len(kfs) // 3, (2 * len(kfs)) // 3, len(kfs) - 1]
-                kfs = [kfs[i] for i in sorted(set(idxs))]
-            kf_lines = "\n".join(f"Image {i + 1}: segment {sid} at {t:.1f}s" for i, (t, _) in enumerate(kfs))
-            prompt = (
-                f"请仔细查看分段 {sid}（时长 {seg['duration']:.1f}s）按时间顺序抽取的多张关键帧（覆盖开头、中段、结尾），"
-                "对照下方本集已有的素材卡片清单，找出**只要在任意一帧中出现过**的全部对应素材（角色、场景、道具）。\n"
-                f"已有素材清单：\n{asset_catalog}\n\n"
-                f"本段多张关键帧：\n{kf_lines}\n\n"
-                "注意：\n"
-                "1. 只要某角色（如橘猫/白猫）在开头、中段或结尾任意一帧出现过，就必须列入 assetIds，不要因为某一帧被遮挡或烟尘挡住而漏掉！\n"
-                "2. 每个分段必须包含本段出现的全部核心角色、对应主场景以及实际用到的关键道具，总数不超过 9 个。\n"
-                "请严格输出 JSON 对象 {assetIds: [...]}。"
-            )
-            try:
-                outcome = executor.start(ExecRequest(
-                    run_id=f"rmk_bf_{sid}_{uuid.uuid4().hex[:6]}",
-                    purpose="create",
-                    kind="draft",
-                    prompt=prompt,
-                    schema=schema,
-                    session_mode="ephemeral",
-                    workdir=workdir,
-                    model=model_name,
-                    timeout=180,
-                    images=[str(p) for _, p in kfs],
-                ))
-                if outcome.ok and isinstance(outcome.structured, dict):
-                    aids = [aid for aid in (outcome.structured.get("assetIds") or []) if aid in valid_aids][:MAX_REF_IMAGES]
-                    return sid, aids
-            except Exception:
-                pass
-            return sid, []
-
-        changed = False
-        max_workers = min(max(1, len(missing_segs)), 5)
-        results: list[tuple[str, list[str]]] = []
-        if max_workers == 1:
-            results = [_match_one_segment(s) for s in missing_segs]
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = [pool.submit(_match_one_segment, s) for s in missing_segs]
-                for fut in as_completed(futs):
-                    results.append(fut.result())
-
-        for sid, aids in results:
-            for a in state["assets"]:
-                if a["id"] in aids and sid not in (a.get("segments") or []):
-                    a.setdefault("segments", []).append(sid)
-                    a["segments"] = sorted(set(a["segments"]))
-                    changed = True
-        return changed
-
     def _write_segment_prompt_with_model(
         self,
         state: dict[str, Any],
@@ -1385,13 +1191,13 @@ class RemakeStore:
         bindings: list[dict[str, Any]],
         kept_assets: list[dict[str, Any]],
     ) -> str | None:
-        """Invoke user's multimodal/writing executor to author a complete pure-English 6-section H3 Ref2VA prompt from real segment keyframes."""
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        """Invoke user's multimodal/writing executor to author a complete pure-English 6-section H3 Ref2VA prompt from saved segment observations."""
+        executor, model_name = self._resolve_role(state, "writing")
         if executor is None:
             return None
-        keyframes = self._extract_segment_keyframes(state, seg)
-        if not keyframes:
-            return None
+        observation = (state.get("backgroundDescriptions") or {}).get(seg["id"]) or {}
+        if observation.get("source") not in ("segment-mp4", "all-frames"):
+            raise Rejected(f"{seg['id']} 缺少分段 MP4 分析记录")
 
         sid = seg["id"]
         dur = float(seg["duration"])
@@ -1421,10 +1227,7 @@ class RemakeStore:
             f"- {a.get('origName', a['title'])} ({a.get('promptDesc', '')})"
             for a in kept_assets
         ]
-        kf_lines = "\n".join(
-            f"Image {idx + 1}: original clip frame at {rel_t:.1f}s (inside {dur:.1f}s segment {sid})"
-            for idx, (rel_t, _) in enumerate(keyframes)
-        )
+        analysis = "\n".join(observation["lines"]) + "\n" + observation["soundscape"]
 
         cat_rule = (
             "- CRITICAL PUGGY ROOM RULE: Cats (MILO, LEO, or any cat) NEVER speak human words. "
@@ -1434,10 +1237,11 @@ class RemakeStore:
 
         prompt = (
             "You are an expert MiniMax Hailuo H3 (All-Image Ref2VA) video prompt director. "
-            "Study the attached chronological keyframes from the original reference video segment and write a complete, production-ready, **100% PURE ENGLISH** 6-section Ref2VA video prompt that faithfully recreates the segment's visual rhythm, camera framing, and physical action while seamlessly replacing the original subjects/scenes/props with the bound target assets.\n\n"
+            "Use the recorded visual observations from the source segment and write a complete, production-ready, **100% PURE ENGLISH** 6-section Ref2VA video prompt that faithfully recreates the segment's visual rhythm, camera framing, and physical action while seamlessly replacing the original subjects/scenes/props with the bound target assets.\n\n"
             f"Segment: {sid} | Duration: {dur:.1f}s | Target Aspect Ratio: {orient_word} {aspect} (Original: {orig_aspect}){reframe_note}\n"
             f"Director global instructions: {state.get('initialInstructions') or 'None'}\n\n"
-            f"Attached chronological keyframes from the original segment:\n{kf_lines}\n\n"
+            "If the source audio was not analyzed, never attribute dialogue or sounds to the original. Label any designed foley as a production suggestion.\n"
+            f"Observed events and audio evidence for this segment:\n{analysis}\n\n"
             "Bound Reference Images for THIS segment (strictly 1-to-1):\n"
             + ("\n".join(binding_lines) if binding_lines else "- None")
             + "\n\nUnreplaced original elements (describe naturally in English without image bindings):\n"
@@ -1448,7 +1252,7 @@ class RemakeStore:
             "1. **100% PURE ENGLISH ONLY**: Zero Chinese characters anywhere in your output. Translate every Chinese target asset description into crisp, concrete visual English.\n"
             "2. **EXACT 6 SECTIONS**: Output plain text with these exact 6 headers in order: `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`.\n"
             "3. **STRICT LABEL ISOLATION, TARGET FIDELITY & CROSS-SEGMENT PROP CONSISTENCY**: `<Picture N>` may ONLY appear inside `subject_definitions:` (format: `<Subject N>: <concrete English appearance of ONE SINGLE fixed target asset>, defined by <Picture N>.`). **CRITICAL**: (a) Describe ONLY the TARGET replacement asset, NEVER copy the old original video's background or old prop appearance; (b) **NEVER write 'or' / multiple alternative options** (e.g., NEVER write 'blue basin or green basket' or 'green jujubes or golden dates' — commit to ONE single exact color, material, and shape that matches `<Picture N>` so cross-segment appearance stays 100% identical!). In ALL OTHER 5 sections, refer to them EXCLUSIVELY as `<Subject N>` — NEVER write `<Picture N>` outside `subject_definitions`, NEVER write `<Video 1>`, and NEVER call a replaced character/scene/prop by its old original name.\n"
-            "4. **GENUINE 2-SECOND PROGRESSION**: In `detailed_description:`, start with a 1-sentence live-action cinematography/lighting style opener, then `[Shot 1]` (or `[Shot 1]`, `[Shot 2]` if there is a cut inside the keyframes), and write a **distinct, specific, non-repeating** visual action beat for EVERY 2-second slot listed above (total 300–480 words). Describe real camera framing, lens/lighting, subject posture, paw/hand interaction with props, facial expressions, and motion progression seen across the keyframes.\n"
+            "4. **GENUINE 2-SECOND PROGRESSION**: In `detailed_description:`, start with a 1-sentence live-action cinematography/lighting style opener, then `[Shot 1]` (or `[Shot 1]`, `[Shot 2]` if there is a cut inside the segment), and write a **distinct, specific, non-repeating** visual action beat for EVERY 2-second slot listed above (total 300–480 words). Describe real camera framing, lens/lighting, subject posture, paw/hand interaction with props, facial expressions, and motion progression seen in the recorded visual observations.\n"
             "5. **NO ABSTRACT BUZZWORDS**: Describe concrete physical visuals and motions, not vague words like 'viral', 'cinematic masterpiece', or 'high retention'.\n"
             f"{cat_rule}"
             "6. **soundscape & NO BGM**: Write concrete diegetic foley/ambient sounds in `overall_soundscape:`. For `non_diegetic_music:`, ALWAYS write `N/A` (ALL segments MUST have NO background music regardless of the original video — independent BGM is handled separately only if the director chooses).\n"
@@ -1463,10 +1267,10 @@ class RemakeStore:
             "additionalProperties": False,
         }
         from .executors.base import ExecRequest
-        workdir = self._dir(state["id"]) / "prompt_runs"
-        workdir.mkdir(exist_ok=True)
+        workdir = self._dir(state["id"]) / "prompt_runs" / sid
+        workdir.mkdir(parents=True, exist_ok=True)
         try:
-            outcome = executor.start(ExecRequest(
+            outcome = self._model_call(state, "writing", executor, ExecRequest(
                 run_id=f"rmk_pr_{sid}_{uuid.uuid4().hex[:6]}",
                 purpose="create",
                 kind="draft",
@@ -1476,12 +1280,15 @@ class RemakeStore:
                 workdir=workdir,
                 model=model_name,
                 timeout=180,
-                images=[str(p) for _, p in keyframes],
             ))
+            if not outcome.ok:
+                raise Rejected(f"{sid} 提示词：{outcome.diagnostic}")
             if outcome.ok and isinstance(outcome.structured, dict):
                 txt = str(outcome.structured.get("promptText") or "").strip()
                 if txt and "subject_definitions:" in txt and "detailed_description:" in txt:
                     return txt
+        except Rejected:
+            raise
         except Exception:
             return None
         return None
@@ -1489,6 +1296,14 @@ class RemakeStore:
     def _build_single_segment_prompt(self, state: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
         sid = seg["id"]
         bg_descs = state.get("backgroundDescriptions", {})
+        if (bg_descs.get(sid) or {}).get("source") not in ("segment-mp4", "all-frames"):
+            clip = Path(seg.get("clipPath") or "")
+            if not clip.is_file():
+                raise Rejected(f"{sid} 缺少原片分段 MP4")
+            previous = dict(bg_descs)
+            self._recognize_with_model(state, [(sid, clip)])
+            bg_descs = {**previous, **state["backgroundDescriptions"]}
+            state["backgroundDescriptions"] = bg_descs
         bound_assets = [
             a for a in state["assets"]
             if sid in (a.get("segments") or []) and a.get("actionMode") in ("replace", "generate")
@@ -1499,9 +1314,6 @@ class RemakeStore:
         ]
 
         bindings = []
-        def_lines = []
-        ret_lines = []
-        extra_action_notes = []
         for idx, a in enumerate(bound_assets, 1):
             pic_label = f"<Picture {idx}>"
             subj_label = f"<Subject {idx}>"
@@ -1525,39 +1337,11 @@ class RemakeStore:
                 "promptDesc": target_desc,
                 "addedAction": added_act,
             })
-            safe_desc = target_desc
-            if re.search(r"[\u4e00-\u9fff]", safe_desc):
-                safe_desc = f"Reference {a['category']} subject {idx}"
-            def_lines.append(f"{subj_label}: {safe_desc}, defined by {pic_label}.")
-            ret_lines.append(f"{subj_label} (appears in [Shot 1]): fully_preserved - maintain consistent appearance and identity.")
-            if added_act:
-                safe_act = "participating naturally in the foreground interaction" if re.search(r"[\u4e00-\u9fff]", added_act) else added_act
-                extra_action_notes.append(f"In the scene, {subj_label} naturally appears: {safe_act}.")
-
-        # Try real multimodal model authoring first
         ai_prompt_text = self._write_segment_prompt_with_model(state, seg, bindings, kept_assets)
 
-        if ai_prompt_text:
-            prompt_text = ai_prompt_text
-        else:
-            desc = bg_descs.get(sid) or {}
-            style_line = desc.get("style") or "Live-action warm home video, soft natural lighting."
-            lines = list(desc.get("lines") or [f"At 00:00.000-00:{seg['duration']:06.3f}: Main subjects act naturally."])
-            subj_refs = ", ".join(b["subjectLabel"] for b in bindings)
-            kept_note = " Original unreplaced background elements remain naturally described without image binding." if kept_assets else ""
-            added_text = (" " + " ".join(extra_action_notes)) if extra_action_notes else ""
-            detailed = f"{style_line} [Shot 1] " + " ".join(lines) + (f" Featuring {subj_refs}." if subj_refs else "") + f"{added_text}{kept_note}"
-            soundscape = desc.get("soundscape") or "Natural room ambience, physical prop sounds, soft cat meows."
-            target_aspect = self._target_aspect(state)
-            orient_label = "Horizontal" if target_aspect in ("16:9", "4:3", "3:2", "21:9") else ("Square" if target_aspect == "1:1" else "Vertical")
-            prompt_text = (
-                "subject_definitions:\n" + "\n".join(def_lines) + "\n\n"
-                f"summary:\n[reference generation] {orient_label} {target_aspect} live-action video ({seg['duration']:.1f}s) with all-image single references.\n\n"
-                "retention_analysis:\n" + "\n".join(ret_lines) + "\n\n"
-                f"detailed_description:\n{detailed}\n\n"
-                f"overall_soundscape:\n{soundscape}\n\n"
-                "non_diegetic_music:\nN/A"
-            )
+        if not ai_prompt_text:
+            raise Rejected(f"{sid} 写文字型号未返回有效分段提示词，保留原稿")
+        prompt_text = ai_prompt_text
 
         # Director rule: ALL remake segment prompts MUST have NO BGM (non_diegetic_music: N/A)
         from . import officialh3
@@ -1587,38 +1371,55 @@ class RemakeStore:
         }
 
     def build_prompts(self, session_id: str) -> dict[str, Any]:
+        with (self._dir(session_id)/"prompt-build.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Rejected("本集正在生成分段提示词")
+            return self._build_prompts(session_id)
+
+    def _build_prompts(self, session_id: str) -> dict[str, Any]:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         state = self.load(session_id)
-        if self._backfill_missing_segment_bindings(state):
-            self.save(state)
 
         segments = list(state["segments"])
-        prompts: dict[str, Any] = {}
-        max_workers = min(max(1, len(segments)), 5)
-        if max_workers == 1:
-            for seg in segments:
-                prompts[seg["id"]] = self._build_single_segment_prompt(state, seg)
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = {pool.submit(self._build_single_segment_prompt, state, seg): seg["id"] for seg in segments}
-                for fut in as_completed(futs):
-                    sid = futs[fut]
-                    prompts[sid] = fut.result()
-
-        # Preserve segment order
-        ordered = {seg["id"]: prompts[seg["id"]] for seg in segments if seg["id"] in prompts}
-        state["prompts"] = ordered
-        state["step"] = 3
-        return self.save(state)
+        # Resume only unfinished entries after a partial build. An explicit new build after completion rewrites the set.
+        prior = state.get("promptBuild") or {}
+        stamp = hashlib.sha256(canonical([state["segments"],state["assets"],state.get("initialInstructions"),
+                                  state["models"].get("promptModel"),state["models"].get("writingEffort")])).hexdigest()
+        done = set(prior.get("done",[])) if prior.get("stamp")==stamp else set()
+        pending = [seg for seg in segments if seg["id"] not in done]
+        errors = []
+        with ThreadPoolExecutor(max_workers=max(1,min(5,len(pending)))) as pool:
+            jobs = {pool.submit(self._build_single_segment_prompt,dict(state),seg):seg["id"] for seg in pending}
+            for job in as_completed(jobs):
+                sid = jobs[job]
+                try:
+                    prompt = job.result()
+                except Exception as exc:
+                    errors.append(f"{sid}：{exc}")
+                    continue
+                with self._get_state_lock():
+                    latest = self.load(session_id)
+                    latest.setdefault("prompts",{})[sid] = prompt
+                    done.add(sid)
+                    latest["promptBuild"] = dict(stamp=stamp,done=sorted(done))
+                    self.save(latest)
+        if errors:
+            raise Rejected("已保留成功段及原稿。"+"；".join(errors))
+        with self._get_state_lock():
+            latest = self.load(session_id)
+            latest["prompts"] = {seg["id"]:latest["prompts"][seg["id"]] for seg in segments}
+            latest.pop("promptBuild",None)
+            latest["step"] = max(3,latest.get("step",1))
+            return self.save(latest)
 
     def regenerate_segment_prompt(self, session_id: str, segment_id: str) -> dict[str, Any]:
         state = self.load(session_id)
         seg = next((s for s in state["segments"] if s["id"] == segment_id), None)
         if not seg:
             raise Rejected(f"未找到分段 {segment_id}")
-        if self._backfill_missing_segment_bindings(state, target_segment_ids=[segment_id]):
-            self.save(state)
         entry = self._build_single_segment_prompt(state, seg)
         latest = self.load(session_id)
         latest.setdefault("prompts", {})[segment_id] = entry
@@ -1640,6 +1441,7 @@ class RemakeStore:
         state: dict[str, Any],
         segment_id: str,
         instruction: str,
+        explain: bool = False,
     ) -> dict[str, Any] | None:
         from . import officialh3
         from .executors.base import ExecRequest
@@ -1647,7 +1449,7 @@ class RemakeStore:
         entry = (state.get("prompts") or {}).get(segment_id)
         if not entry:
             return None
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        executor, model_name = self._resolve_role(state, "writing")
         if executor is None:
             return None
 
@@ -1681,10 +1483,14 @@ class RemakeStore:
             "required": ["promptText"],
             "additionalProperties": False,
         }
-        workdir = self._dir(state["id"]) / "prompt_runs"
-        workdir.mkdir(exist_ok=True)
+        if explain:
+            prompt += "\nIn changeNote explain in Chinese which original sentence changed, and why."
+            schema["properties"]["changeNote"] = {"type":"string"}
+            schema["required"].append("changeNote")
+        workdir = self._dir(state["id"]) / "prompt_edits" / segment_id
+        workdir.mkdir(parents=True, exist_ok=True)
         try:
-            outcome = executor.start(ExecRequest(
+            outcome = self._model_call(state, "writing", executor, ExecRequest(
                 run_id=f"rmk_ed_{segment_id}_{uuid.uuid4().hex[:6]}",
                 purpose="create",
                 kind="draft",
@@ -1694,6 +1500,7 @@ class RemakeStore:
                 workdir=workdir,
                 model=model_name,
                 timeout=180,
+                follow_background_receipt=explain,
             ))
             if outcome.ok and isinstance(outcome.structured, dict):
                 txt = str(outcome.structured.get("promptText") or "").strip()
@@ -1703,14 +1510,20 @@ class RemakeStore:
                     updated["promptText"] = txt
                     updated["validation"] = validate_ref2va_prompt(txt, len(bindings))
                     updated["aiWritten"] = True
+                    if not updated["validation"]["ok"]:
+                        raise Rejected("；".join(updated["validation"]["errors"]))
+                    if explain:
+                        updated["changeNote"] = str(outcome.structured.get("changeNote") or "").strip()
                     return updated
-        except Exception:
-            return None
-        return None
+            raise Rejected(outcome.diagnostic or "写文字型号未返回有效修改稿")
+        except Rejected:
+            raise
+        except Exception as exc:
+            raise Rejected(f"{segment_id} 修改提示词失败：{exc}") from exc
 
-    def chat_with_assistant(self, session_id: str, message: str, current_segment_id: str | None = None) -> dict[str, Any]:
-        """Conversational AI Director Assistant on Step 3 & Step 4: answers/summarizes or performs local/global prompt edits."""
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+    def chat_with_assistant(self, session_id: str, message: str, current_segment_id: str | None = None,
+                            image_id: str | None = None, turn_id: str = "") -> dict[str, Any]:
+        from concurrent.futures import ThreadPoolExecutor
         from .executors.base import ExecRequest
 
         msg = message.strip()
@@ -1719,56 +1532,62 @@ class RemakeStore:
 
         state = self.load(session_id)
         prompts_map = state.get("prompts") or {}
-        if not prompts_map:
-            raise Rejected("尚未生成提示词，请先完成第 3 步提示词生成后再对话修改")
 
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        segments = {seg["id"]: seg for seg in state.get("segments", [])}
+        image_id, image = remake_compare.assistant_image(self, state, image_id)
+        key = hashlib.sha256(canonical([turn_id, current_segment_id, image_id, msg])).hexdigest() if turn_id else None
+        if key and any(m.get("requestKey") == key for m in state.get("assistantChat", [])):
+            return state
+
+        executor, model_name = self._resolve_role(state, "writing")
         if executor is None:
             raise Rejected("当前工作台未配置可用的对话模型")
 
         history = list(state.get("assistantChat") or [])
         recent_hist = "\n".join(
-            f"{'导演' if h.get('role') == 'user' else 'AI助手'}: {h.get('text', '')[:300]}"
+            f"{'导演' if h.get('role') == 'user' else 'AI助手'}（{h.get('viewedSegments') or h.get('segmentId') or ''}）: {h.get('text', '')[:1800]}"
             for h in history[-6:]
         )
 
-        # Build complete full-episode digest (all segments' bindings + summary + full detailed_description) so AI never misses late-segment beats
         seg_digests = []
         for seg in state.get("segments") or []:
             sid = seg["id"]
             p = prompts_map.get(sid) or {}
             txt = str(p.get("promptText") or "")
             bnames = [f"{b['subjectLabel']}={b['name'][:18]}" for b in (p.get("bindings") or [])]
-            m_sum = re.search(r"summary:\s*\n(.+?)(?:\n\n|\Z)", txt, re.S)
-            m_dd = re.search(r"detailed_description:\s*\n(.+?)(?:\n\noverall_soundscape:|\Z)", txt, re.S)
-            summary_s = " ".join(m_sum.group(1).split()) if m_sum else ""
-            dd_s = " ".join(m_dd.group(1).split()) if m_dd else ""
             seg_digests.append(
                 f"### {sid} ({seg.get('label', sid)}, {seg['duration']:.1f}s)\n"
-                f"绑定: {', '.join(bnames)}\n"
-                f"摘要: {summary_s}\n"
-                f"完整分镜正文: {dd_s}"
+                f"绑定: {', '.join(bnames)}\n提示词: {txt or '尚未生成'}"
             )
-        cur_seg_full = ""
-        if current_segment_id and current_segment_id in prompts_map:
-            cur_seg_full = f"\n\n【导演当前正在查看的分段 {current_segment_id} 完整提示词】:\n{prompts_map[current_segment_id].get('promptText', '')}\n"
 
         router_prompt = (
-            "你是 AI 导演工作台（拉片模式）的专属 AI 导演助手。导演正在第 3 步（提示词）或第 4 步（生成视频）与你对话。\n"
-            "你可以做两件事：\n"
+            "你是 AI 导演工作台（拉片模式）的专属 AI 导演助手。导演正在拉片工作区与你对话。\n"
+            "按本轮要求组织答复、看画面或改词：\n"
             "1. **问答与总结（mode='answer'）**：当导演让你总结剧情、查某角色（如女主人）做了什么、检查跨段道具一致性或提建议时，直接用自然通俗的大白话中文回答，edits 留空数组。\n"
-            "2. **局部或全局修改提示词（mode='edit'）**：当导演明确提出修改意见（改某 1 段、改指定几段、或全局统一修改全部相关段）时，在 `edits` 中精准列出需要修改的每个 `segmentId` 及该段的具体可执行修改指令（英文或中文均可，写清楚具体怎么改），并在 `reply` 中用大白话向导演说明你修改了哪几段、具体改了什么。\n\n"
+            "2. **局部或全局修改提示词（mode='edit'）**：只有导演本轮明确要求执行修改（包括明确采用刚才建议）才可改词；问怎么改、给建议、举例、暂不改都只回答。明确要求改某 1 段、改指定几段、或全局统一修改全部相关段时，在 `edits` 中精准列出需要修改的每个 `segmentId` 及该段的具体可执行修改指令（用中文写清楚具体怎么改），同一段的多处修改合并为一条指令。editQuote 逐字摘录导演本轮要求执行修改的原话，问答时留空。历史对话只帮助理解指代。reply 不预称已修改或已看到画面。\n\n"
             f"当前剧集：{state.get('title')}（{state.get('projectName')}，共 {len(state.get('segments') or [])} 段）\n"
+            "3. 需要看原片画面、核对画面与改编安排或对照结果图时，在 views 逐段填写 segmentId 和本段要核对的 question。"
+            "只问已有文字、直接改词或采用已给的建议时无需再看原片。不能从画面推测原声。"
+            "明确点名的段优先；页面上下文只解释‘这段’，不得限制其他段。全片要求按涉及的各段处理。"
+            "指代不清且从对话和页面无法确定时用 reply 问清楚。查看和改写分别决定，提及某段不等于要修改。"
+            "如需画面才能作答，把问题交给看画面型号，reply 只回答有文字依据的部分。\n"
+            f"页面当前段：{current_segment_id or '全片总览'}；本轮附结果图：{'有' if image else '无'}。\n"
             f"最近对话记录：\n{recent_hist or '无'}\n\n"
-            f"全片分段提示词总览：\n" + "\n\n".join(seg_digests) + cur_seg_full + "\n\n"
+            f"全片分段提示词总览：\n" + "\n\n".join(seg_digests) + "\n\n"
             f"导演最新指令：{msg}\n\n"
-            "请严格返回 JSON：{mode: 'answer'|'edit', reply: '大白话中文回复', edits: [{segmentId, instruction}]}。"
+            "请严格返回 JSON：{mode: 'answer'|'edit', reply: '大白话中文回复', editQuote: '本轮原话或空串', edits: [{segmentId, instruction}], views: [{segmentId, question}]}。"
         )
         schema = {
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["answer", "edit"]},
                 "reply": {"type": "string"},
+                "editQuote": {"type": "string"},
+                "views": {
+                    "type": "array", "items": {"type": "object", "additionalProperties": False,
+                        "properties": {"segmentId": {"type": "string"}, "question": {"type": "string"}},
+                        "required": ["segmentId", "question"]},
+                },
                 "edits": {
                     "type": "array",
                     "items": {
@@ -1782,12 +1601,12 @@ class RemakeStore:
                     },
                 },
             },
-            "required": ["mode", "reply", "edits"],
+            "required": ["mode", "reply", "editQuote", "edits", "views"],
             "additionalProperties": False,
         }
         workdir = self._dir(state["id"]) / "assistant_runs"
-        workdir.mkdir(exist_ok=True)
-        outcome = executor.start(ExecRequest(
+        workdir.mkdir(parents=True, exist_ok=True)
+        outcome = self._model_call(state, "writing", executor, ExecRequest(
             run_id="rmk_chat_" + uuid.uuid4().hex[:8],
             purpose="create",
             kind="draft",
@@ -1799,66 +1618,87 @@ class RemakeStore:
             timeout=120,
         ))
         if not outcome.ok or not isinstance(outcome.structured, dict):
-            raise Rejected(f"AI 助手暂时未能响应：{getattr(outcome, 'error', None) or '请重试'}")
+            raise Rejected(f"AI 助手暂时未能响应：{outcome.diagnostic or '请重试'}")
 
         plan = outcome.structured
         mode = plan.get("mode", "answer")
         reply_text = str(plan.get("reply") or "").strip()
-        raw_edits = plan.get("edits") or []
-        valid_edits = [
-            e for e in raw_edits
-            if str(e.get("segmentId") or "") in prompts_map and str(e.get("instruction") or "").strip()
-        ]
+        edits: dict[str, list[str]] = {}
+        quote = str(plan.get("editQuote") or "").strip()
+        if mode == "edit" and quote and quote in msg:
+            for edit in plan.get("edits") or []:
+                instruction = edit["instruction"].strip()
+                if instruction:
+                    edits.setdefault(edit["segmentId"], []).append(instruction)
 
-        modified_sids: list[str] = []
-        failed_sids: list[str] = []
-        if mode == "edit" and valid_edits:
-            max_workers = min(max(1, len(valid_edits)), 5)
-            results: dict[str, dict[str, Any] | None] = {}
-            if max_workers == 1:
-                sid0 = valid_edits[0]["segmentId"]
-                results[sid0] = self._apply_prompt_edit_with_model(state, sid0, valid_edits[0]["instruction"])
-            else:
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futs = {
-                        pool.submit(self._apply_prompt_edit_with_model, state, e["segmentId"], e["instruction"]): e["segmentId"]
-                        for e in valid_edits
-                    }
-                    for fut in as_completed(futs):
-                        sid = futs[fut]
-                        results[sid] = fut.result()
+        views: dict[str, list[str]] = {}
+        for view in plan.get("views") or []:
+            views.setdefault(view["segmentId"], []).append(view["question"])
+        observations = {}
+        failures = {}
+        for sid, questions in views.items():
+            if sid not in segments:
+                failures[sid] = "本集没有这一段"
+                continue
+            try:
+                observations[sid] = remake_compare.inspect_assistant_segment(
+                    self, state, segments[sid], image, "\n".join(questions), turn_id)
+            except Rejected as exc:
+                failures[sid] = str(exc)
 
+        def write_segment(sid):
+            instruction = "\n".join(edits[sid])
+            if sid in observations:
+                instruction += "\n本段画面观察：" + observations[sid]
+            return self._apply_prompt_edit_with_model(state, sid, instruction)
+
+        for sid in edits:
+            if sid not in prompts_map or sid not in segments:
+                failures[sid] = "该段没有可修改的提示词"
+        targets = [sid for sid in edits if sid not in failures]
+        results = {}
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+                pending = {sid: pool.submit(write_segment, sid) for sid in targets}
+                for sid, future in pending.items():
+                    try:
+                        result = future.result()
+                        if result:
+                            results[sid] = result
+                        else:
+                            failures[sid] = "改词未完成"
+                    except Rejected as exc:
+                        failures[sid] = str(exc)
+
+        with self._get_state_lock():
             latest = self.load(session_id)
-            for e in valid_edits:
-                sid = e["segmentId"]
-                upd = results.get(sid)
-                if upd is not None:
-                    latest["prompts"][sid] = upd
-                    if sid not in modified_sids:
-                        modified_sids.append(sid)
+            chat = latest.setdefault("assistantChat", [])
+            if key and any(m.get("requestKey") == key for m in chat):
+                return latest
+            modified = []
+            for sid, result in results.items():
+                if latest.get("prompts", {}).get(sid) != prompts_map[sid]:
+                    failures[sid] = "提示词已被编辑，请基于最新稿重试"
                 else:
-                    failed_sids.append(sid)
-            state = latest
-            if failed_sids:
-                reply_text += f"\n\n（注：以下分段改写未成功，可再试一次：{', '.join(failed_sids)}）"
-
-        now_ts = _now()
-        chat_list = list(state.get("assistantChat") or [])
-        chat_list.append({
-            "id": "u_" + uuid.uuid4().hex[:6],
-            "role": "user",
-            "text": msg,
-            "createdAt": now_ts,
-        })
-        chat_list.append({
-            "id": "a_" + uuid.uuid4().hex[:6],
-            "role": "assistant",
-            "text": reply_text or ("已按您的要求完成修改。" if modified_sids else "已收到。"),
-            "modifiedSegments": modified_sids,
-            "createdAt": now_ts,
-        })
-        state["assistantChat"] = chat_list[-40:]
-        return self.save(state)
+                    latest["prompts"][sid] = result
+                    modified.append(sid)
+            parts = [reply_text] if reply_text else []
+            parts.extend(f"{segments[sid]['label']}原片：{answer}" for sid, answer in observations.items())
+            parts.extend(f"{segments[sid]['label']}已改词：{'；'.join(edits[sid])}" for sid in modified)
+            parts.extend(f"{sid} 未完成：{error}" for sid, error in failures.items())
+            if mode == "edit" and not edits:
+                parts.append("本轮未修改提示词，请说明要执行的改动。")
+            stamp = _now()
+            image_segment = next(iter(views)) if image and len(views) == 1 else None
+            chat.extend([
+                dict(id="u_"+uuid.uuid4().hex[:8], role="user", text=msg, imageId=image_id,
+                     segmentId=image_segment, createdAt=stamp),
+                dict(id="a_"+uuid.uuid4().hex[:8], role="assistant", text="\n\n".join(parts) or "已收到。",
+                     imageId=image_id, segmentId=image_segment, viewedSegments=list(observations),
+                     requestKey=key, modifiedSegments=modified, createdAt=stamp),
+            ])
+            latest["assistantChat"] = chat[-40:]
+            return self.save(latest)
 
     # ---------- Shared helper: Resolve real image bytes for any bound asset (library blob or generated PNG) ----------
     def _resolve_asset_image_bytes(self, asset: dict[str, Any]) -> tuple[bytes, str, str]:
@@ -2068,15 +1908,26 @@ class RemakeStore:
         import threading
         key = str(account.get("pool") or account.get("name") or "default")
         cap = int(account.get("pool_capacity") or account.get("capacity") or 3)
-        cap = max(1, min(cap, 10))
+        cap = max(1, min(cap, 200))
+        cache_key = f"{key}:{cap}"
         with self._get_state_lock():
-            sem = RemakeStore._account_sems.get(key)
+            sem = RemakeStore._account_sems.get(cache_key)
             if sem is None:
                 sem = threading.BoundedSemaphore(cap)
-                RemakeStore._account_sems[key] = sem
+                RemakeStore._account_sems[cache_key] = sem
             return sem
 
     def _run_h3_segment_worker(self, session_id: str, segment_id: str, version_no: int, account: dict[str, Any], workflow_id: str) -> None:
+        run = remake_compare.run_dir(self, session_id, segment_id, version_no)
+        run.mkdir(parents=True,exist_ok=True)
+        with (run/"worker.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock.fileno(),fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            self._run_h3_segment_locked(session_id,segment_id,version_no,account,workflow_id)
+
+    def _run_h3_segment_locked(self, session_id, segment_id, version_no, account, workflow_id):
         """Background worker matching VideoQueue discipline: concurrency cap, live timing, upload/capacity/download retries, and zero duplicate submission."""
         import secrets
         import httpx
@@ -2112,7 +1963,10 @@ class RemakeStore:
             try:
                 state = self.load(session_id)
                 seg = next((s for s in state["segments"] if s["id"] == segment_id), None)
-                p_entry = (state.get("prompts") or {}).get(segment_id)
+                snapshot_file = run_dir/"input.json"
+                snapshot = remake_compare.read(snapshot_file) if snapshot_file.is_file() else {}
+                p_entry = snapshot.get("prompt") or (state.get("prompts") or {}).get(segment_id)
+                seg = snapshot.get("segment") or seg
                 if not seg or not p_entry:
                     raise ValueError("缺少该分段提示词，请先完成第 3 步")
                 bindings = list(p_entry.get("bindings") or [])
@@ -2125,17 +1979,19 @@ class RemakeStore:
                 refs: list[dict[str, str]] = []
                 for idx, b in enumerate(bindings, 1):
                     src_a = assets_by_id.get(b["assetId"])
+                    if not src_a and b.get("sha256"):
+                        src_a = {"id":b["assetId"]}
                     if not src_a:
                         raise ValueError(f"未找到绑定素材 {b['assetId']}")
+                    if b.get("sha256") and b.get("imagePath"):
+                        src_a = dict(src_a,boundImagePath=b["imagePath"])
                     raw, fname, sha = self._resolve_asset_image_bytes(src_a)
                     aid = f"{src_a['id']}_{idx}"
                     assets_map[aid] = {"id": aid, "name": fname, "kind": "image", "sha256": sha}
                     inputs_bytes[aid] = raw
                     refs.append({"assetId": aid, "label": f"图片{idx}"})
 
-                aspect = state["video"].get("aspect") or "9:16"
-                if aspect not in ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"):
-                    aspect = "9:16"
+                aspect = snapshot.get("targetAspect") or self._target_aspect(state)
                 dur_int = max(5, min(15, int(round(float(seg.get("duration") or 10.0)))))
                 seg_payload = {
                     "id": segment_id,
@@ -2270,8 +2126,8 @@ class RemakeStore:
                             ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", str(pending)]
                         )
                     )
-                    real_dur = float(probe_out.get("format", {}).get("duration") or seg["duration"])
-                    if real_dur <= 0:
+                    real_dur = float(probe_out.get("format", {}).get("duration") or 0)
+                    if not any(t.get("codec_type") == "video" for t in probe_out.get("streams",[])) or not math.isfinite(real_dur) or real_dur <= 0:
                         raise ValueError("下载的视频文件无效")
                     pending.replace(out_mp4)
                     finished_at = time.time()
@@ -2298,7 +2154,7 @@ class RemakeStore:
                     "updatedAt": _now(),
                 })
 
-    def generate_segment_video(self, session_id: str, segment_id: str, *, dry_run: bool = False, resume_same_version: bool = False) -> dict[str, Any]:
+    def generate_segment_video(self, session_id: str, segment_id: str, *, dry_run: bool = False, resume_same_version: bool = False, comparison_version=None, suggested_prompt=None) -> dict[str, Any]:
         import threading
 
         with self._get_state_lock():
@@ -2310,6 +2166,26 @@ class RemakeStore:
             vdir = sdir / "generated_videos"
             vdir.mkdir(exist_ok=True)
             prev = state["videos"].get(segment_id) or {}
+            if resume_same_version and prev.get("status") == "done":
+                return state
+            if comparison_version is not None:
+                choice = f"{segment_id}:{comparison_version}"
+                if choice in state.get("appliedComparisons", {}):
+                    return state
+                comparison_dir = remake_compare.run_dir(self,session_id,segment_id,comparison_version)
+                report_file = comparison_dir/"comparison.json"
+                report = remake_compare.read(report_file) if report_file.is_file() else {}
+                if report.get("status") not in ("ready","kept") or not report.get("suggestion"):
+                    raise Rejected("这一版没有可采用的修改建议")
+                if prev.get("selectedVersion") != comparison_version:
+                    raise Rejected("已切换视频版本，请查看当前版本的建议")
+                snapshot = remake_compare.read(comparison_dir/"input.json")
+                from .officialh3 import set_audio
+                prompt = set_audio((suggested_prompt or report["suggestion"]).strip(), {"bgm":False},False)
+                validation = validate_ref2va_prompt(prompt,len(snapshot["prompt"]["bindings"]))
+                if not validation["ok"]:
+                    raise Rejected("；".join(validation["errors"]))
+                state["prompts"][segment_id] = dict(snapshot["prompt"],promptText=prompt,validation=validation)
             if not resume_same_version and prev.get("status") in ("queued", "uploading", "submitting", "generating", "retrying"):
                 return state
 
@@ -2319,6 +2195,32 @@ class RemakeStore:
             )
             account, workflow_id = (None, "") if dry_run else self._resolve_runninghub_account(state)
 
+            if comparison_version is not None:
+                if account is None:
+                    raise Rejected("未配置视频生成连接，已保留建议稿")
+                state.setdefault("appliedComparisons", {})[choice] = version_no
+            if account is not None:
+                run = remake_compare.run_dir(self,session_id,segment_id,version_no)
+                run.mkdir(parents=True,exist_ok=True)
+                if not (run/"input.json").exists() and not (resume_same_version and (prev.get("taskId") or (run/"trial.json").exists())):
+                    entry = state.get("prompts",{}).get(segment_id)
+                    if not entry:
+                        raise Rejected("该段缺少视频提示词")
+                    # Bind mutable card images once so resuming or accepting advice uses this version's references.
+                    frozen = []
+                    for binding in entry.get("bindings",[]):
+                        card = next((a for a in state["assets"] if a["id"]==binding["assetId"]),{})
+                        raw, name, sha = self._resolve_asset_image_bytes(dict(card,
+                            boundImagePath=binding.get("imagePath") or card.get("boundImagePath",""),
+                            boundImageUrl=binding.get("imageUrl") or card.get("boundImageUrl","")))
+                        ref = sdir/"video_references"/(sha+Path(name).suffix)
+                        if not ref.is_file():
+                            ref.parent.mkdir(exist_ok=True)
+                            write_atomic(ref,raw)
+                        frozen.append(dict(binding,imagePath=str(ref),sha256=sha))
+                    remake_compare.record(run/"input.json",dict(segment=seg,prompt=dict(entry,bindings=frozen),
+                        targetAspect=self._target_aspect(state),
+                        instructions=state.get("initialInstructions","")))
             if account is None:
                 out_path = vdir / f"{segment_id}_R{version_no:02d}.mp4"
                 clip_src = Path(seg.get("clipPath") or state["video"]["path"])
@@ -2660,11 +2562,11 @@ class RemakeStore:
         total_dur = timeline[-1]["t1"]
         is_puggy = "puggy" in (state.get("projectName") or "").lower()
 
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        executor, model_name = self._resolve_role(state, "writing")
         if executor is not None:
             from .executors.base import ExecRequest
             workdir = self._dir(state["id"]) / "caption_run"
-            workdir.mkdir(exist_ok=True)
+            workdir.mkdir(parents=True, exist_ok=True)
             tl_text = "\n".join(
                 f"- {item['label']} ({item['t0']:.1f}s – {item['t1']:.1f}s): {item['summary']}"
                 for item in timeline
@@ -2711,7 +2613,7 @@ class RemakeStore:
                 "5. Pure English only, zero Chinese, zero generic filler like 'A little MILO. Every day.' — every caption MUST react directly to what is happening on screen at that timestamp!"
             )
             try:
-                outcome = executor.start(ExecRequest(
+                outcome = self._model_call(state, "writing", executor, ExecRequest(
                     run_id="rmk_cap_" + uuid.uuid4().hex[:8],
                     purpose="create",
                     kind="draft",
@@ -2722,7 +2624,9 @@ class RemakeStore:
                     model=model_name,
                     timeout=90,
                 ))
-                if outcome.ok and isinstance(outcome.structured, dict):
+                if not outcome.ok:
+                    raise Rejected(outcome.diagnostic or "写文字调用失败")
+                if isinstance(outcome.structured, dict):
                     raw_caps = outcome.structured.get("captions") or []
                     cleaned = []
                     last_end = 0.0
@@ -2743,21 +2647,10 @@ class RemakeStore:
                         last_end = t1
                     if cleaned:
                         return cleaned
-            except Exception:
-                pass
+            except Rejected:
+                raise
 
-        # Deterministic fallback when no executor is available (e.g. offline tests)
-        fallback = []
-        if timeline:
-            first = timeline[0]
-            fallback.append({"t0": 0.4, "t1": round(min(2.6, first["t1"] - 0.2), 2), "text": "Wait. Watch *this*.", "segmentId": first["segmentId"]})
-            if len(timeline) >= 2:
-                mid = timeline[len(timeline) // 2]
-                t0 = round(mid["t0"] + 0.6, 2)
-                t1 = round(min(t0 + 2.2, mid["t1"] - 0.2), 2)
-                if t1 > t0 + 0.5:
-                    fallback.append({"t0": t0, "t1": t1, "text": "Things escalated *fast*.", "segmentId": mid["segmentId"]})
-        return fallback
+        raise Rejected("写文字型号未返回有效字幕，保留上一版")
 
     def generate_auto_captions(self, session_id: str) -> dict[str, Any]:
         state = self.load(session_id)
@@ -2774,10 +2667,18 @@ class RemakeStore:
         include_brand_outro: bool | None = None,
         auto_captions: bool = False,
     ) -> dict[str, Any]:
-        state = self.load(session_id)
-        sdir = self._dir(session_id)
-        fc_dir = sdir / "finecut"
+        state_path = self._state_path(session_id)
+        if not state_path.is_file():
+            raise Rejected("未找到该拉片任务")
+        fc_dir = state_path.parent / "finecut"
+        if fc_dir.resolve() != fc_dir.absolute():
+            raise Rejected("拉片精剪目录位置异常")
         fc_dir.mkdir(exist_ok=True)
+        with media.exclusive(fc_dir, wait=True):
+            return self._render_final_cut(session_id, fc_dir, caption_style, captions, include_brand_outro, auto_captions)
+
+    def _render_final_cut(self, session_id, fc_dir, caption_style, captions, include_brand_outro, auto_captions):
+        state = self.load(session_id)
 
         clip_files = []
         for seg in state["segments"]:
@@ -2787,18 +2688,20 @@ class RemakeStore:
                 raise Rejected(f"分段 {seg['id']} 尚未生成视频")
             clip_files.append(str(p))
 
-        # Concatenate segments into cut_raw.mov
-        concat_txt = fc_dir / "concat.txt"
-        concat_txt.write_text("\n".join(f"file '{c}'" for c in clip_files) + "\n", encoding="utf-8")
-        raw_mov = fc_dir / "cut_raw.mov"
-        subprocess.run(
-            [
-                "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
-                "-i", str(concat_txt),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(raw_mov),
-            ],
-            check=True,
-        )
+        work = remakefinecut.begin(fc_dir)
+        concat_txt = work / "concat.txt"
+        concat = "\n".join(f"file '{clip}'" for clip in clip_files) + "\n"
+        write_atomic(concat_txt, concat.encode("utf-8"))
+        raw_mov = work / "cut_raw.mov"
+        with media.generating(raw_mov, work):
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                    "-i", str(concat_txt),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(raw_mov),
+                ],
+                check=True,
+            )
 
         # Optional story-driven brand large-font captions via packaged milo-leo-finecut engine
         final_src = raw_mov
@@ -2822,34 +2725,37 @@ class RemakeStore:
             class _TL:
                 total = info["duration"]
 
-            burned = workbench_run._burn_optional_captions(
-                fc_dir,
-                {"captionStyle": caption_style, "captions": cap_list},
-                {"captionStyle": caption_style, "captions": cap_list},
-                _TL,
-            )
-            final_src = fc_dir / burned
+            with media.generating(work / "cut_sub.mov", work):
+                burned = workbench_run._burn_optional_captions(
+                    work,
+                    {"captionStyle": caption_style, "captions": cap_list},
+                    {"captionStyle": caption_style, "captions": cap_list},
+                    _TL,
+                )
+            final_src = work / burned
 
         # 1. Optional independent BGM mix (ONLY when director explicitly enabled useInFinecut)
-        main_with_audio = fc_dir / "main_mixed.mp4"
+        main_with_audio = final_src
         bgm = state.get("bgm") or {}
         bgm_path = Path(bgm.get("audioPath") or "") if bgm.get("useInFinecut") else None
+        mix = None
         if bgm_path and bgm_path.is_file():
             gain_db = float(bgm.get("gainDb", -14))
-            subprocess.run(
-                [
-                    "ffmpeg", "-v", "error", "-y",
-                    "-i", str(final_src),
-                    "-stream_loop", "-1", "-i", str(bgm_path),
-                    "-filter_complex", f"[1:a]volume={gain_db}dB[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                    "-map", "0:v:0", "-map", "[aout]",
-                    "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
-                    str(main_with_audio),
-                ],
-                check=True,
-            )
-        else:
-            shutil.copy2(final_src, main_with_audio)
+            main_with_audio = work / "main_mixed.mp4"
+            with media.generating(main_with_audio, work):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-i", str(final_src),
+                        "-stream_loop", "-1", "-i", str(bgm_path),
+                        "-filter_complex", f"[1:a]volume={gain_db}dB[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                        "-map", "0:v:0", "-map", "[aout]",
+                        "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest",
+                        str(main_with_audio),
+                    ],
+                    check=True,
+                )
+            mix = dict(audioPath=str(bgm_path), gainDb=gain_db)
 
         # 2. Append packaged PUGGY ROOM brand outro (2s vertical EndSting / 10s 16:9 EndScreen) when enabled
         use_outro = state["finecut"].get("includeBrandOutro", "puggy" in (state.get("projectName") or "").lower()) if include_brand_outro is None else bool(include_brand_outro)
@@ -2857,6 +2763,7 @@ class RemakeStore:
         if "营销" in (state.get("projectName") or ""):
             use_outro = False
         final_mp4 = fc_dir / f"{state['id']}_成片.mp4"
+        candidate = main_with_audio
         outro_used_path = ""
         if use_outro:
             outro_dir = Path(__file__).resolve().parents[2] / "resources/skills/milo-leo-finecut/品牌片尾/out"
@@ -2874,8 +2781,9 @@ class RemakeStore:
                 cand = next(iter(sorted(outro_dir.glob("PuggyRoom_EndSting_*.mp4"))), Path(""))
             if cand.is_file():
                 outro_used_path = str(cand)
-                subprocess.run(
-                    [
+                candidate = work / "with_outro.mp4"
+                with media.generating(candidate, work):
+                    subprocess.run([
                         "ffmpeg", "-v", "error", "-y",
                         "-i", str(main_with_audio),
                         "-i", str(cand),
@@ -2892,12 +2800,12 @@ class RemakeStore:
                         "-map", "[vout]", "-map", "[aout]",
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2",
                         "-movflags", "+faststart",
-                        str(final_mp4),
-                    ],
-                    check=True,
-                )
-        if not outro_used_path:
-            shutil.copy2(main_with_audio, final_mp4)
+                        str(candidate),
+                    ], check=True)
+
+        verified = probe_video(candidate)
+        if not verified["hasVideo"] or not math.isfinite(verified["duration"]) or verified["duration"] <= 0:
+            raise Rejected("拉片精剪成片无法读取，请重新渲染")
 
         state["finecut"].update({
             "captionStyle": caption_style,
@@ -2906,17 +2814,31 @@ class RemakeStore:
             "brandOutroFile": Path(outro_used_path).name if outro_used_path else "",
             "outputVideo": str(final_mp4),
             "renderedAt": _now(),
+            "renderClips": clip_files,
+            "renderMix": mix,
+            "renderCheck": verified,
         })
 
-        # Automatically generate unified 4-platform publishing copy (identical format to Normal Mode Stage 10)
-        state["publishCopy"] = self._build_publish_copy(state)
         state["step"] = 5
-        return self.save(state)
+        remakefinecut.record_publication(work, candidate, state["finecut"]["renderedAt"])
+        candidate.replace(final_mp4)
+        self.save(state)
+        return self.regenerate_publish_copy(state["id"])
 
     def regenerate_publish_copy(self, session_id: str) -> dict[str, Any]:
         state = self.load(session_id)
-        state["publishCopy"] = self._build_publish_copy(state)
-        return self.save(state)
+        try:
+            copy = self._build_publish_copy(state)
+        except Exception as exc:
+            with self._get_state_lock():
+                latest = self.load(session_id)
+                latest["publishCopyError"] = str(exc)[:600]
+                return self.save(latest)
+        with self._get_state_lock():
+            latest = self.load(session_id)
+            latest["publishCopy"] = copy
+            latest.pop("publishCopyError",None)
+            return self.save(latest)
 
     def _build_publish_copy(self, state: dict[str, Any]) -> dict[str, Any]:
         is_puggy = "puggy" in (state.get("projectName") or "").lower()
@@ -2941,11 +2863,11 @@ class RemakeStore:
             default_chapters[0]["at"] = "00:00"
         story_digest = "\n".join(beat_lines) or f"A {total_dur:.0f}s comedy video featuring the project characters."
 
-        executor, model_name = self._resolve_vision_executor(state, "visionModel")
+        executor, model_name = self._resolve_role(state, "writing")
         if executor is not None and beat_lines:
             from .executors.base import ExecRequest
             workdir = self._dir(state["id"]) / "publish_run"
-            workdir.mkdir(exist_ok=True)
+            workdir.mkdir(parents=True, exist_ok=True)
             brand_guide = (
                 "Brand: PUGGY ROOM (MILO = chubby orange cat in yellow T-shirt; LEO = tabby cat in blue T-shirt; optional caring female owner). "
                 "Official website CTA to include naturally in every description: https://puggyroom.com. "
@@ -3034,7 +2956,7 @@ class RemakeStore:
                 "Pure English only. Zero random file IDs."
             )
             try:
-                outcome = executor.start(ExecRequest(
+                outcome = self._model_call(state, "writing", executor, ExecRequest(
                     run_id="rmk_pub_" + uuid.uuid4().hex[:8],
                     purpose="create",
                     kind="draft",
@@ -3045,8 +2967,17 @@ class RemakeStore:
                     model=model_name,
                     timeout=120,
                 ))
-                if outcome.ok and isinstance(outcome.structured, dict):
+                if not outcome.ok:
+                    raise Rejected(outcome.diagnostic or "写文字调用失败")
+                if isinstance(outcome.structured, dict):
                     res = outcome.structured
+                    from jsonschema import validate, ValidationError
+                    try:
+                        validate(res,schema)
+                    except ValidationError as exc:
+                        raise Rejected("写文字型号返回的发布文案缺少平台字段") from exc
+                    if not all(str(res[k]["description"]).strip() for k in ("youtube","facebook","instagram","tiktok")):
+                        raise Rejected("写文字型号返回了空白平台文案")
                     yt_raw = res.get("youtube") or {}
                     fb_raw = res.get("facebook") or {}
                     ig_raw = res.get("instagram") or {}
@@ -3104,44 +3035,7 @@ class RemakeStore:
                         "aiWritten": True,
                         "updatedAt": _now(),
                     }
-            except Exception:
-                pass
+            except Rejected:
+                raise
 
-        # Fallback when no model executor is available (e.g. offline unit tests)
-        raw_title = state.get("title", "New Video").replace("拉片 · ", "").strip()
-        is_gibberish = bool(re.fullmatch(r"[A-Za-z0-9_\-]{18,}", raw_title))
-        title_base = "MILO & LEO's Backyard Adventure" if (is_gibberish and is_puggy) else ("Playful Story" if is_gibberish else raw_title)
-        if is_puggy:
-            title = f"PUGGY ROOM | MILO & LEO: {title_base}"
-            body = "Watch MILO and LEO turn an ordinary day into pure comedy! Visit https://puggyroom.com for more daily MILO & LEO moments."
-            fixed = ["PUGGY ROOM", "MILO", "LEO"]
-            tags = ["orange cat", "tabby cat", "funny cats", "cute cat video", "cat shorts", "pet comedy", "cat storytelling"]
-            extra = {
-                "public_topics": "PuggyRoom, MiloAndLeo, OrangeCat, TabbyCat, FunnyCats",
-                "facebook_topics": "PuggyRoom, MiloAndLeo, CatLovers, FunnyCats",
-                "instagram_topics": "PuggyRoom, MiloAndLeo, OrangeCat, TabbyCat, FunnyCats",
-                "tiktok_topics": "PuggyRoom, MiloAndLeo, CatsOfTikTok, OrangeCat, FunnyCats",
-            }
-        else:
-            title = f"{state.get('projectName', 'Studio')} | {title_base}"
-            body = f"Watch our latest short story: {title_base}."
-            fixed = [state.get("projectName", "Studio")]
-            tags = ["short film", "storytelling", "video shorts"]
-            extra = {}
-        platforms = publishing.build_unified_platforms(
-            title,
-            body,
-            tags,
-            extra_fields=extra,
-            fixed_tags=fixed,
-            aspect_ratio=target_aspect,
-            chapters=default_chapters if is_long_16_9 else None,
-        )
-        return {
-            "aspectRatio": target_aspect,
-            "hasYouTubeTimestamps": is_long_16_9,
-            "platforms": platforms,
-            "markdown": publishing.format_unified_platforms_markdown(platforms),
-            "aiWritten": False,
-            "updatedAt": _now(),
-        }
+        raise Rejected("写文字型号未返回有效发布文案，保留上一版")

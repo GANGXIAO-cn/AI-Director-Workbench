@@ -71,6 +71,17 @@ CREATE TABLE IF NOT EXISTS api_provider(
   binding TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, probe_seq INTEGER NOT NULL DEFAULT 0,
   models TEXT NOT NULL DEFAULT '[]', labels TEXT NOT NULL DEFAULT '{}',
   checked_at REAL, synced_at REAL, diagnostic TEXT);
+CREATE TABLE IF NOT EXISTS remake_image_job(
+ id TEXT PRIMARY KEY, session TEXT NOT NULL, card TEXT NOT NULL, channel TEXT NOT NULL, spec TEXT NOT NULL,
+ state TEXT NOT NULL, attempts TEXT NOT NULL, due REAL NOT NULL, error TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS remake_image_live ON remake_image_job(session,card) WHERE state='active';
+CREATE INDEX IF NOT EXISTS remake_image_due ON remake_image_job(due) WHERE state='active';
+CREATE TABLE IF NOT EXISTS gemini_price(
+ provider TEXT NOT NULL, model TEXT NOT NULL, policy TEXT NOT NULL, PRIMARY KEY(provider,model));
+CREATE TABLE IF NOT EXISTS gemini_charge(
+ request_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, state TEXT NOT NULL,
+ reserved INTEGER NOT NULL, settled INTEGER, policy TEXT NOT NULL, usage TEXT, created REAL NOT NULL, marker TEXT);
+CREATE INDEX IF NOT EXISTS gemini_account ON gemini_charge(provider,model,state);
 CREATE TABLE IF NOT EXISTS kickoff_check(
  basis TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES project(id), display_code TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'local', token TEXT, provider TEXT, model TEXT,
@@ -568,6 +579,18 @@ def initialize(path: Path):
         _migrate_stage_constraints(db, path)
         _migrate_continuous_states(db)
         db.executescript(SCHEMA)
+        # Before the two modes had separate writers, remake sessions inherited the ordinary writer.
+        db.execute("""INSERT OR IGNORE INTO app_setting(key,value)
+                      VALUES ('remake-default-writer', COALESCE(
+                        (SELECT json_extract(value, '$.create') FROM app_setting WHERE key='executor-defaults'),
+                        ?))""", (dumps(dict(provider="codex", model=None, effort=None)),))
+        if "marker" not in {r[1] for r in db.execute("PRAGMA table_info(gemini_charge)")} :
+            db.execute("ALTER TABLE gemini_charge ADD COLUMN marker TEXT")
+        columns = {r[1] for r in db.execute("PRAGMA table_info(api_provider)")}
+        if "protocol" not in columns:
+            db.execute("ALTER TABLE api_provider ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'")
+        if "proxy" not in columns:
+            db.execute("ALTER TABLE api_provider ADD COLUMN proxy TEXT NOT NULL DEFAULT 'off'")
         if "error_class" not in {r[1] for r in db.execute("PRAGMA table_info(kickoff_check)")}:
             db.execute("ALTER TABLE kickoff_check ADD COLUMN error_class TEXT")
         if "parent_id" not in {r[1] for r in db.execute("PRAGMA table_info(continuous_run)")}:

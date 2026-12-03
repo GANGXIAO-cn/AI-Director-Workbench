@@ -8,6 +8,8 @@ import sys
 
 
 def media_turn(proc, request):
+    if request.get("videos"):
+        raise ValueError("Antigravity ACP 不支持 MP4 附件")
     chunks = []
     events = {}
     denied = 0
@@ -67,7 +69,7 @@ def media_turn(proc, request):
                     stopReason=end.get("stopReason"), deniedPermissions=denied, eventCounts=events)
     if end.get("stopReason") != "end_turn":
         raise ValueError(f"Antigravity ACP stopped: {end.get('stopReason')}")
-    return dict(status="SUCCESS", session_id=sid, response=response)
+    return dict(status="SUCCESS", session_id=sid, response=response, usage=end.get("usage"))
 
 
 if __name__ == "__main__":
