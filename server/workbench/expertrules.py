@@ -202,6 +202,15 @@ def inspect_item(data, item, selection):
             or not answer["reason"].strip()
         ):
             raise MediaCallError("专家兜底判断回复无效，保留当前成果并补正原判断")
+        over_cap = [v for v in group.values() if v["number"] >= 9 and not v.get("released")]
+        if over_cap and answer["action"] == "continue":
+            hit = over_cap[0]
+            answer = dict(
+                answer,
+                action="pause",
+                reason=f"版号已达 R{hit['number']:02d} 暂停线（未经导演放行，系统强制暂停），等待导演放行",
+                **({"target": hit["id"]} if others else {}),
+            )
         targets = (
             list(group) if answer["action"] == "continue" else [answer.get("target") if others else item["id"]]
         )

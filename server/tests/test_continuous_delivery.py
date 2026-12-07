@@ -32,51 +32,62 @@ def test_delivery_repairs_bindings_on_existing_images(tmp_path, monkeypatch, rep
     def issues():
         return {p.get('kind'): p for p in wb.delivery_problems(eid, 'trial', ['G01'])[0]}
 
-    initial = issues()
-    unrelated = wb.grid_bindings(eid, grid)[1]
-    calls = []
-    def expert(cid, kind, obj, instruction, materials, validate, **kw):
-        calls.append(kind)
-        if kind == '交付九宫格格位核对':
-            assert materials['cell'] == 4 and materials['imageIds'] == [grid]
-            assert materials['previousAction'] == b['action']
-            answer = dict(action='bind', shotId='S02', offsetMs=300, reason='原动作现位于第二镜')
-            assert validate(dict(answer, shotId='S03')) and validate(dict(answer, offsetMs=4001))
-        else:
-            assert kind == '交付必用图绑定核对' and materials['driftedShots'] == ['S01']
-            key = materials['reference']
-            op = dict(action='add', to=key, shots=['S01'], purpose='制服', reason='两镜均需原制服')
-            answer = dict(action='revise', reason='按当前镜头核对原图', manuscriptChange=False, referenceOps=[op])
-            if replace_image:
-                other = next(c['key'] for c in materials['candidates'] if c['name']=='开门的参考图')
-                answer['referenceOps'] = [dict(op, action='replace', to=other, **{'from':key})]
-            else:
-                assert validate(dict(answer, referenceOps=[dict(action='remove', shots=['S01'],
-                                       purpose='制服', reason='移除', **{'from': key})]))
-        assert not validate(answer)
-        return answer, 'binding-test'
-    monkeypatch.setattr(wb, '_continuous_bounded_json', expert)
-    for method in ('_continuous_create', '_continuous_images'):
-        monkeypatch.setattr(wb, method, lambda *a, **kw: pytest.fail('单纯换绑不应派写稿或出图'))
-    assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
-    assert wb._continuous_delivery_problem(cid, initial['grid_binding_drift'])
-    cell, other = wb.grid_bindings(eid, grid)
-    assert (cell['shot_id'], cell['plan_version_id'], cell['offset_ms'], cell['revision']) == ('S02', current, 300, 2)
-    assert other == unrelated
-    issue = next(p for p in wb.delivery_problems(eid,'trial',['G01'])[0]
-                 if p.get('kind')=='binding_drift' and p['versionId']==image)
-    assert wb._continuous_delivery_problem(cid, issue)
-    assert wb._continuous_delivery_problem(cid, issue)
-    remaining = issues()
-    assert 'grid_binding_drift' not in remaining
-    assert not any(p.get('kind')=='binding_drift' and p['versionId']==image
-                   for p in wb.delivery_problems(eid,'trial',['G01'])[0])
-    if replace_image:
-        with env.db() as db:
-            refs = wb._plan_review_refs(db, eid, changed)
-        assert refs[image]['shots'] == ['S03'] and set(refs[alternate]['shots']) == {'S01','S02'}
-    assert calls == ['交付九宫格格位核对', '交付必用图绑定核对']
+    before_calls = {k: len(v.calls) for k, v in wb.executors.items()}
+    original_cells = wb.grid_bindings(eid, grid)
+    for _ in range(2):
+        findings = issues()
+        assert 'grid_binding_drift' not in findings and 'binding_drift' not in findings
+        if replace_image:
+            assert findings['required_reference']['versionId'] == alternate
+    assert wb.grid_bindings(eid, grid) == original_cells
     assert env.art(eid, 'plan')['adopted_version_id'] == current
+    assert before_calls == {k: len(v.calls) for k, v in wb.executors.items()}
+
+    # The stored offset becomes invalid; subsequently the shot itself disappears.
+    changed['shots'][0]['duration_ms'] = 50
+    from workbench.db import dumps
+    with env.db() as db:
+        db.execute('UPDATE version SET content=? WHERE id=?', (dumps(changed), current))
+    assert issues()['grid_binding_drift']['cell'] == 4
+    changed['shots'][0]['id'] = 'S04'
+    with env.db() as db:
+        db.execute('UPDATE version SET content=? WHERE id=?', (dumps(changed), current))
+    assert '已不在' in issues()['grid_binding_drift']['problem']
+
+
+def test_historical_product_fingerprint_through_full_export(tmp_path):
+    from workbench.db import dumps
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'G01': [4000]}, deliver=False)
+    wb, eid = env.wb, case['eid']
+    master = env.image(case['pid'], eid, name='商品主图', category='product_reference', rgb=(77,100,40))['versionId']
+    scene = env.image(case['pid'], eid, name='商品摆放图', category='scene', rgb=(60,70,80))['versionId']
+    with env.db() as db:
+        db.execute('INSERT OR REPLACE INTO episode_product_rule VALUES(?,1)', (eid,))
+        db.execute('INSERT INTO episode_product VALUES(?,?,?,?)',
+                   (eid, 'product', master, dumps(dict(code='product', name='商品', sha256=wb.asset_version(master)['sha256']))))
+    wb.save_product_placement(eid, 'product', 'S01', '沿用桌面摆放', scene, '桌面可见', 'placement')
+    wb.mark_image(eid, scene, 'required', ['S01'])
+    content = wb._continuous_version(case['prompts'])
+    content['segments']['G01']['refs'].append(dict(kind='image', assetVersionId=scene, label='图片2', role='桌面商品', shots=['S01']))
+    content['segments']['G01']['txt'] += ' 图片2 为桌面商品。'
+    env.save_adopt(eid, 'prompts', content, 'product-prompt')
+    def placement(db):
+        return dict(db.execute('SELECT * FROM product_placement WHERE episode_id=?', (eid,)).fetchone())
+    with env.db() as db:
+        original = placement(db)
+        db.execute("UPDATE product_placement SET shot_hash='old' WHERE episode_id=?", (eid,))
+        count = db.execute('SELECT count(*) FROM task').fetchone()[0]
+    calls = {k: len(v.calls) for k,v in wb.executors.items()}
+    assert not wb.delivery_problems(eid, 'full')[0]
+    with env.db() as db:
+        assert placement(db) == dict(original, shot_hash='old')
+    pack = wb.deliver(eid, 'full', 'product-export')
+    assert wb.verify_delivery(pack['deliveryId'])['ok']
+    with env.db() as db:
+        assert placement(db) == original
+        assert db.execute('SELECT count(*) FROM task').fetchone()[0] == count
+    assert calls == {k: len(v.calls) for k,v in wb.executors.items()}
 
 
 def test_delivery_dispatches_only_the_identified_plan_segments(tmp_path, monkeypatch):

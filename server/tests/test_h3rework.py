@@ -245,6 +245,52 @@ def test_writer_repairs_missing_sign_on_the_named_shot(tmp_path,monkeypatch):
     assert len(seen)==2 and '第 2 镜缺少' in seen[-1] and 'CAR WASH' in seen[-1]
 
 
+def test_structured_prompt_confirmation_saves_repair_shots_without_scope_call(tmp_path, monkeypatch):
+    from workbench import videoreview
+    from workbench.executors.base import ExecOutcome
+
+    out = tmp_path / "round-1"
+    out.mkdir()
+    prior_submission(tmp_path / "round-0", ORIGINAL)
+    frozen_board(tmp_path, monkeypatch, [dict(id=str(i), segment="A", order=i) for i in (1, 2)])
+    reviewed = ORIGINAL.replace("The door opens.", "The red door opens.").replace(OLD, NEW)
+    calls = []
+
+    def write(req):
+        data = json.JSONDecoder().raw_decode(req.prompt.split("以下为原稿及工作台记录。\n")[1])[0]
+        calls.append("write")
+        if len(calls) == 1:
+            edits = [dict(shot=1, before="The door opens.", after="The red door opens."), EDIT]
+        else:
+            assert data["source"] == reviewed
+            assert data["reviews"][0].startswith("[Shot 2] ")
+            edits = [dict(shot=2, before=NEW, after="The scooter stops cleanly.")]
+        return ExecOutcome(ok=True, structured=dict(edits=edits))
+
+    monkeypatch.setattr(videosegment, "episode_expert", lambda *_: (SimpleNamespace(start=write), {}, {}, None))
+
+    def verdict(data, delivery, role, purpose, folder, prompt, schema):
+        assert purpose != "prompt_scope"
+        if len(calls) == 1:
+            return dict(result=dict(
+                action="退回补修",
+                reason="第1镜已落实，仅继续修正第2镜动作",
+                repairShots=[2],
+                shotEdits=[dict(shot=2, change="停稳动作更干脆")],
+            ))
+        return dict(result=dict(action="确认提交", reason="已落实"))
+
+    monkeypatch.setattr(videoreview, "media_verdict", verdict)
+    args = (tmp_path, "delivery", "A", out, "[Shot 1] [Shot 2] 修正动作", [])
+    with pytest.raises(h3rework.WriterRevisionError):
+        h3rework.confirmed_rework(*args)
+    saved = json.loads((out / "prompt-feedback.json").read_bytes())
+    assert saved["repairShots"] == [2]
+    result = h3rework.confirmed_rework(*args)
+    assert "The red door opens." in result and "The scooter stops cleanly." in result
+    assert calls == ["write", "write"]
+
+
 def test_pause_while_selecting_frame_reuses_expert_choice_on_restart(tmp_path,monkeypatch):
     from workbench import production_steps, videoreview
     from workbench.cloudtask import PollInterrupted
@@ -341,23 +387,23 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
         material = json.JSONDecoder().raw_decode(req.prompt.split("以下为原稿及工作台记录。\n")[1])[0]
         task = material["本轮返工任务"]
         n = task["round"]
-        assert material["source"] == submissions[-1]
+        assert material["source"] == (submissions[-1].replace("Five.", "Five stays still.") if rejected else submissions[-1])
         assert len(material["reviews"]) == 1 and material["reviews"][0].startswith(f"[Shot {[1,3,5][n-1]}]")
         assert all(c not in material["reviews"][0] for c in changes[:n-1])
         # In round three, first try to rewrite a previously approved shot too.
         edits = [dict(shot=1,before="The door opens.",after="The red door opens.")] if n==1 else [
             dict(shot=3,before="Three.",after="Three steps forward.")] if n==2 else [
-            dict(shot=5,before="Five.",after="Five steps back." if rejected else "Five stays still.")]
+            dict(shot=5,before="Five stays still." if rejected else "Five.",after="Five steps back." if rejected else "Five stays still.")]
         if n==3 and not rejected and "上次答复" not in req.prompt:
             edits.append(dict(shot=1,before="red",after="blue"))
         if rejected:
-            assert task["expertFeedback"]=="收尾要后退" and "Five stays still." in task["previousCandidate"]
+            assert task["expertFeedback"]=="收尾要后退" and task["submittedReference"] == submissions[-1]
         events.append(("write",n))
         return ExecOutcome(ok=True, structured=dict(edits=edits))
     def expert(req):
         assert req.purpose=="prompt_confirmation"
         task = json.loads(req.prompt.split("\n",1)[1])
-        assert task["source"]==submissions[-1]
+        assert task["source"]==(submissions[-1].replace("Five.", "Five stays still.") if rejected else submissions[-1])
         assert task["expertReason"] == f"本轮仅修指定窗口 {task['round']}"
         if "Five stays still." in task["candidate"]:
             rejected.append(True)
@@ -410,6 +456,46 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
     before=list(events)
     recovered,_=videosegment.prepare(tmp_path,delivery,segment,[],{},queue.directory(delivery,segment,3),changes)
     assert recovered[0]["prompt"] == final and events==before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_return_uses_reviewed_candidate_and_only_remaining_h3_shot(tmp_path, monkeypatch, legacy):
+    from workbench import videoreview
+    from workbench.executors.base import ExecOutcome
+
+    out = tmp_path / "round-1"
+    out.mkdir()
+    prior_submission(tmp_path / "round-0", ORIGINAL)
+    frozen_board(tmp_path, monkeypatch, [dict(id=str(i), segment="A", order=i) for i in (1, 2)])
+    reviewed = ORIGINAL.replace("The door opens.", "The red door opens.").replace(OLD, NEW)
+    calls = []
+
+    def write(req):
+        data = json.JSONDecoder().raw_decode(req.prompt.split("以下为原稿及工作台记录。\n")[1])[0]
+        calls.append("write")
+        if len(calls) == 1:
+            edits = [dict(shot=1, before="The door opens.", after="The red door opens."), EDIT]
+        else:
+            assert data["source"] == reviewed and data["reviews"] == ["[Shot 1] 仅改门的颜色，保留第二镜。"]
+            edits = [dict(shot=1, before="red door", after="blue door")]
+        return ExecOutcome(ok=True, structured=dict(edits=edits))
+
+    monkeypatch.setattr(videosegment, "episode_expert", lambda *_: (SimpleNamespace(start=write), {}, {}, None))
+    def verdict(data, delivery, role, purpose, folder, prompt, schema):
+        if purpose == "prompt_scope":
+            assert legacy and reviewed in json.loads(prompt.split("\n", 1)[1]).values()
+            calls.append("scope")
+            return dict(result=dict(shots=[1]))
+        if len(calls) == 1:
+            reason = "仅改门的颜色，保留第二镜。"
+            return dict(result=dict(action="退回补修", reason=reason if legacy else "[Shot 1] " + reason))
+        return dict(result=dict(action="确认提交", reason="已落实"))
+    monkeypatch.setattr(videoreview, "media_verdict", verdict)
+    args = (tmp_path, "delivery", "A", out, "[Shot 1] [Shot 2] 修正动作", [])
+    with pytest.raises(h3rework.WriterRevisionError):
+        h3rework.confirmed_rework(*args)
+    assert h3rework.confirmed_rework(*args) == reviewed.replace("red door", "blue door")
+    assert calls == (["write", "scope", "write"] if legacy else ["write", "write"])
 
 
 def test_retake_cannot_use_the_delivery_draft_if_previous_prompt_is_missing(tmp_path, monkeypatch):
@@ -475,3 +561,28 @@ def test_first_binding_attaches_exact_frame_and_h3_slot_on_both_attempts(tmp_pat
     result=h3rework.compile_revision(tmp_path,'d',ORIGINAL,[],[dict(slot=3,imageHash='fixture',note='沿斜坡继续')],
                                      tmp_path,frame_paths={3:frame})
     assert seen==[1,2] and 'ramp in <Picture 3>' in result
+
+
+def test_shot_ranges_and_edits_without_soundscape_or_music():
+    no_tail = ORIGINAL.split("overall_soundscape:")[0].rstrip()
+    music_only = no_tail + "\n\nnon_diegetic_music:\nN/A\n"
+
+    # 1) Missing both soundscape and music -> ends at EOF, local edit & untouched shot preserved
+    r_eof = h3rework.shot_ranges(no_tail)
+    assert sorted(r_eof) == [1, 2]
+    edited_eof = h3rework.apply_shot_edits(no_tail, [EDIT])
+    assert NEW in edited_eof and "The door opens." in edited_eof
+
+    # 2) Missing soundscape but music section present -> stops before non_diegetic_music
+    r_music = h3rework.shot_ranges(music_only)
+    assert sorted(r_music) == [1, 2]
+    assert "non_diegetic_music:" not in music_only[r_music[2][0]:r_music[2][1]]
+    edited_music = h3rework.apply_shot_edits(music_only, [EDIT])
+    assert NEW in edited_music and edited_music.endswith("non_diegetic_music:\nN/A\n")
+
+    # 3) Normal format with soundscape -> stops at overall_soundscape, sound & music preserved
+    r_norm = h3rework.shot_ranges(ORIGINAL)
+    assert sorted(r_norm) == [1, 2]
+    assert "overall_soundscape:" not in ORIGINAL[r_norm[2][0]:r_norm[2][1]]
+    edited_norm = h3rework.apply_shot_edits(ORIGINAL, [EDIT])
+    assert NEW in edited_norm and "overall_soundscape:" in edited_norm

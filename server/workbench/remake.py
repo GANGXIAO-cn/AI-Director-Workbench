@@ -31,6 +31,16 @@ MAX_REF_IMAGES = 9
 MIN_SEG_SEC = 4.0
 MAX_SEG_SEC = 15.0
 DEFAULT_SCENE_THRESHOLD = 0.12
+VISION_TIMEOUT_RETRIES = 2
+
+H3_SOUND_TIMING = (
+    "For a requested sound or spoken line with a specified time, write its audible onset, source, "
+    "and timing into the matching timed beat of detailed_description, alongside the action. "
+    "Reflect it consistently in overall_soundscape. State what is heard in the target video directly. "
+    "Keep other ambient layers subordinate during that cue. Nonverbal screams are sound effects; "
+    "for an actual spoken line use the human speaker ID and <d>[Language] exact words</d>."
+)
+
 
 PUGGY_FIXED_ROLES = [
     {
@@ -343,6 +353,45 @@ class RemakeStore:
                 return item
         return None
 
+    def _match_target_library(
+        self,
+        library: list[dict[str, Any]],
+        *,
+        orig: str,
+        target: str,
+        category: str,
+        state_label: str = "",
+        extra_hints: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Match project library strictly by target prop/scene and state; never revert an adapted target to orig."""
+        if not library:
+            return None
+        clean_orig = (orig or "").strip()
+        clean_target = (target or "").strip()
+        clean_state = (state_label or "").strip()
+        replaced = bool(clean_target and clean_target.casefold() != clean_orig.casefold())
+
+        if replaced or clean_state:
+            primary = clean_target or clean_orig
+            if not primary:
+                return None
+            required = [primary.lower()]
+            if clean_state and clean_state.lower() not in primary.lower():
+                required.append(clean_state.lower())
+            for item in library:
+                if category and item.get("category") != category:
+                    continue
+                hay = f"{item.get('name', '')} {item.get('usage', '')}".lower()
+                if all(term in hay for term in required):
+                    return item
+            for item in library:
+                hay = f"{item.get('name', '')} {item.get('usage', '')}".lower()
+                if all(term in hay for term in required):
+                    return item
+            return None
+
+        return self._match_library_image(library, [clean_orig, *(extra_hints or [])], category=category)
+
     @staticmethod
     def _listed_effort(owner,provider,model,effort):
         if not effort or not hasattr(owner,"_text_catalog"):
@@ -428,9 +477,18 @@ class RemakeStore:
             request = ExecRequest(
                 run_id=run_id, purpose="create", kind="draft", prompt=prompt,
                 schema=schema, session_mode="ephemeral", workdir=work, model=model,
-                images=images, timeout=300)
+                images=images, timeout=300, follow_background_receipt=True)
             old = recover_legacy_batch(self,directory,request,len(images)==len(list((directory/"all-frames").glob("sheet-*.jpg"))),reader)
-            return old if old is not None else self._model_call(state,"vision",executor,request)
+            if old is not None:
+                return old
+            outcome = self._model_call(state, "vision", executor, request)
+            for _ in range(VISION_TIMEOUT_RETRIES):
+                if outcome.ok or outcome.error_class != "timeout":
+                    break
+                outcome = self._model_call(state, "vision", executor, request)
+            if not outcome.ok and outcome.error_class == "timeout":
+                outcome.diagnostic = f"画面分析超时，已自动重试 {VISION_TIMEOUT_RETRIES} 次"
+            return outcome
 
         entity = {"type": "object", "properties": {key: {"type": "string"} for key in
                   ("origName", "visualDesc", "diffDesign", "suggestedReplaceName", "imagePromptEn")}, "required": ["origName", "visualDesc"]}
@@ -446,6 +504,7 @@ class RemakeStore:
                 obj["additionalProperties"] = False
                 obj["required"] = list(obj["properties"])
         combined = {key: {} for key in ("characters", "scenes", "props")}
+        segment_entities = {}
         summaries, observations, errors = {}, {}, []
         theme = ""
         segments = {seg["id"]: seg for seg in state["segments"]}
@@ -461,7 +520,7 @@ class RemakeStore:
             else:
                 source = Path(state["video"]["path"])
                 known = {k: list(items) for k, items in combined.items()}
-                context = f"本段 {sid}。已见实体：{known}。导演要求：{state.get('initialInstructions','')}"
+                context = f"本段 {sid}。已见原片实体：{known}。只客观记录原片内容与前后状态，不编造改编方案。"
                 try:
                     result = analyze_frames(source, seg["start"], seg["duration"], directory, intervals, schema, context, dispatch)
                 except (Rejected, ValidationError, ValueError) as exc:
@@ -484,6 +543,10 @@ class RemakeStore:
                 observations[sid].update({k: result[k] for k in ("frameCount", "sheetCount", "batchCount", "batchUsage")})
                 if state["video"]["hasAudio"]:
                     observations[sid]["soundscape"] = "原片有音轨，本次仅观察画面，未分析声音或对白。"
+            segment_entities[sid] = {
+                kind: [dict(item) for item in result.get(kind, [])]
+                for kind in ("characters", "scenes", "props")
+            }
             for kind, entities in combined.items():
                 for item in result[kind]:
                     key = item["origName"].strip().casefold()
@@ -494,7 +557,8 @@ class RemakeStore:
         if errors:
             raise Rejected(f"{len(observations)}/{len(clips)} 段分析完成。未完成分段：" + "；".join(errors))
         state["backgroundDescriptions"] = observations
-        return dict(storyTheme=theme, segmentBriefs=summaries, **{k: list(v.values()) for k,v in combined.items()})
+        return dict(storyTheme=theme, segmentBriefs=summaries, segmentEntities=segment_entities,
+                    **{k: list(v.values()) for k,v in combined.items()})
 
     def _dir(self, session_id: str) -> Path:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", session_id):
@@ -569,7 +633,28 @@ class RemakeStore:
         write_atomic(self._state_path(state["id"]), canonical(state))
         return state
 
+    @staticmethod
+    def _session_running_info(st: dict[str, Any]) -> tuple[bool, str]:
+        active_video_states = {"queued", "uploading", "submitting", "generating", "retrying"}
+        videos = st.get("videos") or {}
+        if isinstance(videos, dict):
+            active_videos = sum(
+                1 for v in videos.values()
+                if isinstance(v, dict) and v.get("status") in active_video_states
+            )
+            if active_videos > 0:
+                total = len(st.get("segments") or [])
+                return True, f"视频生成 {active_videos}/{total}" if total else "视频生成中"
+        bgm = st.get("bgm") or {}
+        if isinstance(bgm, dict) and bgm.get("status") in {"queued", "submitting", "generating", "retrying"}:
+            return True, "配乐生成中"
+        assets = st.get("assets") or []
+        if any(isinstance(a, dict) and a.get("status") in {"queued", "generating", "running"} for a in assets):
+            return True, "素材生图中"
+        return False, ""
+
     def list_sessions(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        step_labels = {1: "分镜切分", 2: "素材卡片", 3: "提示词", 4: "生成视频", 5: "精剪发布"}
         items = []
         for child in sorted(self.root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             sp = child / "state.json"
@@ -581,16 +666,21 @@ class RemakeStore:
                 continue
             if project_id and st.get("projectId") != project_id:
                 continue
+            running, running_label = self._session_running_info(st)
+            step = st.get("step", 1)
             items.append({
                 "id": st["id"],
                 "mode": "remake",
                 "title": st.get("title", "未命名拉片"),
                 "projectId": st.get("projectId"),
                 "projectName": st.get("projectName", "PUGGY ROOM"),
-                "step": st.get("step", 1),
+                "step": step,
+                "stepLabel": step_labels.get(step, f"第 {step} 步"),
                 "segmentCount": len(st.get("segments", [])),
                 "duration": st.get("video", {}).get("duration", 0),
                 "updatedAt": st.get("updatedAt"),
+                "running": running,
+                "runningLabel": running_label,
             })
         return items
 
@@ -797,10 +887,27 @@ class RemakeStore:
                 theme = remake_language.translate(self, state, [theme]).get(theme, theme)
                 state["title"] = f"{code} · {theme[:20]}"
 
+        from . import remake_plan
+        planned_entities = recognized
+        if remake_plan.needs_plan(recognized):
+            envelope = remake_plan.plan_adaptation(self, state, recognized)
+            plan = envelope["plan"]
+            state["adaptationPlan"] = {
+                "basisHash": envelope["basisHash"],
+                "overallConcept": plan.get("overallConcept", ""),
+                "segmentPlans": plan.get("segmentPlans", {}),
+            }
+            planned_entities = dict(
+                recognized,
+                characters=plan["characters"],
+                scenes=plan["scenes"],
+                props=plan["props"],
+            )
+
         assets: list[dict[str, Any]] = []
 
-        if recognized and (recognized.get("characters") or recognized.get("scenes") or recognized.get("props")):
-            for idx, ch in enumerate(recognized.get("characters") or [], 1):
+        if planned_entities and (planned_entities.get("characters") or planned_entities.get("scenes") or planned_entities.get("props")):
+            for idx, ch in enumerate(planned_entities.get("characters") or [], 1):
                 orig = str(ch.get("origName") or f"原片角色 {idx}").strip()
                 rep_seg = ch.get("representativeSegment") or (ch.get("segments") or seg_ids)[0]
                 ch_segs = [s for s in (ch.get("segments") or seg_ids) if s in seg_ids] or seg_ids
@@ -829,47 +936,63 @@ class RemakeStore:
                     "isAddedRole": False,
                     "addedActionBySegment": {},
                 })
-            for idx, sc in enumerate(recognized.get("scenes") or [], 1):
+            for idx, sc in enumerate(planned_entities.get("scenes") or [], 1):
                 orig = str(sc.get("origName") or f"原片场景 {idx}").strip()
+                sug = str(sc.get("suggestedReplaceName") or "").strip()
+                diff = str(sc.get("diffDesign") or "").strip()
                 rep_seg = sc.get("representativeSegment") or (sc.get("segments") or seg_ids)[0]
                 sc_segs = [s for s in (sc.get("segments") or seg_ids) if s in seg_ids] or seg_ids
-                lib_hit = self._match_library_image(library, [orig, hints.get("sceneNote", "")], category="scene")
+                lib_hit = self._match_target_library(
+                    library, orig=orig, target=sug, category="scene",
+                    extra_hints=[hints.get("sceneNote", "")],
+                )
+                target_name = lib_hit["name"] if lib_hit else (sug if sug and sug != orig else "")
                 assets.append({
                     "id": f"asset_scene_{idx}",
                     "category": "scene",
-                    "title": f"{orig} → {lib_hit['name']}" if lib_hit else f"场景 · {orig}",
+                    "title": f"{orig} → {target_name}" if target_name else f"场景 · {orig}",
                     "origName": orig,
                     "origClipUrl": clip_url_for(rep_seg),
-                    "actionMode": "replace" if lib_hit else "keep",
-                    "boundAssetName": lib_hit["name"] if lib_hit else "",
-                    "boundAssetNote": "项目资产库自动复用" if lib_hit else "可从项目资产库选图或点击生成单图",
+                    "actionMode": "replace" if lib_hit else ("generate" if target_name else "keep"),
+                    "boundAssetName": target_name,
+                    "boundAssetNote": "项目资产库自动复用" if lib_hit else (f"差异化方案：{diff}" if diff else "可从项目资产库选图或点击生成单图"),
                     "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
                     "boundLibraryId": lib_hit["id"] if lib_hit else "",
                     "promptDesc": str(sc.get("imagePromptEn") or sc.get("visualDesc") or orig),
                     "segments": sc_segs,
                     "isAddedRole": False,
                 })
-            for idx, pr in enumerate(recognized.get("props") or [], 1):
+            for idx, pr in enumerate(planned_entities.get("props") or [], 1):
                 orig = str(pr.get("origName") or f"原片道具 {idx}").strip()
+                state_label = str(pr.get("stateLabel") or "").strip()
                 diff = str(pr.get("diffDesign") or f"差异化定制 {orig}").strip()
                 rep_seg = pr.get("representativeSegment") or (pr.get("segments") or seg_ids)[0]
                 pr_segs = [s for s in (pr.get("segments") or seg_ids) if s in seg_ids] or seg_ids
-                lib_hit = self._match_library_image(library, [orig], category="prop")
-                assets.append({
+                sug = str(pr.get("suggestedReplaceName") or "").strip()
+                lib_hit = self._match_target_library(
+                    library, orig=orig, target=sug, category="prop", state_label=state_label,
+                )
+                target_name = lib_hit["name"] if lib_hit else (sug or orig)
+                orig_label = f"{orig}（{state_label}）" if state_label else orig
+                title = f"{orig_label} → {target_name}" if target_name != orig else f"道具 · {orig_label}"
+                card = {
                     "id": f"asset_prop_{idx}",
                     "category": "prop",
-                    "title": f"道具 · {orig}",
+                    "title": title,
                     "origName": orig,
                     "origClipUrl": clip_url_for(rep_seg),
                     "actionMode": "replace" if lib_hit else "generate",
-                    "boundAssetName": lib_hit["name"] if lib_hit else str(pr.get("suggestedReplaceName") or orig).strip() or orig,
+                    "boundAssetName": target_name,
                     "boundAssetNote": "项目资产库复用" if lib_hit else f"差异化方案：{diff}",
                     "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
                     "boundLibraryId": lib_hit["id"] if lib_hit else "",
                     "promptDesc": pr.get("imagePromptEn") or f"{diff} ({pr.get('visualDesc') or orig})",
                     "segments": pr_segs,
                     "isAddedRole": False,
-                })
+                }
+                if state_label:
+                    card["stateLabel"] = state_label
+                assets.append(card)
         if hints["addOwner"]:
             target_segs = hints["ownerSegments"] or seg_ids[:1]
             owner_lib = self._match_library_image(library, ["女主人", "主人", "owner"], category="character")
@@ -895,6 +1018,275 @@ class RemakeStore:
         state["visionRecognized"] = bool(recognized)
         state["step"] = max(state.get("step", 2), 2)
         return self.save(state)
+
+    def _load_saved_observations(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Reconstruct full-episode recognized entities from saved per-segment analysis.json without vision calls."""
+        vdir = self._dir(state["id"]) / "vision_run"
+        combined = {key: {} for key in ("characters", "scenes", "props")}
+        segment_entities: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        summaries: dict[str, str] = {}
+        theme = ""
+        missing: list[str] = []
+        for seg in state.get("segments") or []:
+            sid = seg["id"]
+            clip_path = Path(seg.get("clipPath") or "")
+            candidate = vdir / clip_path.stem / "analysis.json" if clip_path.stem else None
+            if not (candidate and candidate.is_file()):
+                prefix = f"{sid}-{round(float(seg['start']) * 1000)}-{round(float(seg['end']) * 1000)}-"
+                matches = sorted(vdir.glob(f"{prefix}*/analysis.json")) if vdir.is_dir() else []
+                candidate = matches[-1] if matches else None
+            if not (candidate and candidate.is_file()):
+                missing.append(sid)
+                continue
+            result = json.loads(candidate.read_bytes())
+            theme = theme or str(result.get("storyTheme") or "")
+            summaries[sid] = str(result.get("brief") or "")
+            segment_entities[sid] = {
+                kind: [dict(item) for item in result.get(kind, [])]
+                for kind in ("characters", "scenes", "props")
+            }
+            for kind, entities in combined.items():
+                for item in result.get(kind, []):
+                    key = str(item.get("origName") or "").strip().casefold()
+                    if key:
+                        record = entities.setdefault(key, dict(item, segments=[], representativeSegment=sid))
+                        if sid not in record["segments"]:
+                            record["segments"].append(sid)
+        if missing:
+            raise Rejected(f"缺少以下分段已保存的原片画面观察：{'、'.join(missing)}，请先完成第 1 步全帧分析")
+        return dict(
+            storyTheme=theme,
+            segmentBriefs=summaries,
+            segmentEntities=segment_entities,
+            **{k: list(v.values()) for k, v in combined.items()},
+        )
+
+    def reconcile_adaptation_plan(
+        self,
+        session_id: str,
+        *,
+        apply: bool = False,
+        initial_instructions: str | None = None,
+    ) -> dict[str, Any]:
+        """Run unified adaptation planning directly on an existing Step 2+ card wall, reusing saved observations."""
+        from . import remake_plan
+
+        state = self.load(session_id)
+        if state.get("step", 1) < 2:
+            raise Rejected("当前仍在第 1 步，请先确认分段并完成原片分析")
+        working = json.loads(json.dumps(state))
+        if initial_instructions is not None:
+            working["initialInstructions"] = initial_instructions.strip()
+
+        recognized = self._load_saved_observations(working)
+        envelope = remake_plan.plan_adaptation(self, working, recognized)
+        plan = envelope["plan"]
+
+        seg_ids = [s["id"] for s in working.get("segments") or []]
+        library = self.list_project_library(working.get("projectId", ""))
+        is_puggy = "puggy" in (working.get("projectName") or "").lower()
+        existing_assets = list(working.get("assets") or [])
+        used_existing_ids: set[str] = set()
+
+        def clip_url_for(seg_id: str | None) -> str:
+            sid = seg_id if seg_id in seg_ids else (seg_ids[0] if seg_ids else "S01")
+            return f"/api/remake/sessions/{session_id}/media/source-clip?segmentId={sid}"
+
+        def find_existing(category: str, orig: str, state_label: str) -> dict[str, Any] | None:
+            o_key = orig.strip().casefold()
+            s_key = state_label.strip().casefold()
+            for a in existing_assets:
+                if a["id"] in used_existing_ids or a.get("isAddedRole") or a.get("category") != category:
+                    continue
+                if str(a.get("origName") or "").strip().casefold() == o_key and str(a.get("stateLabel") or "").strip().casefold() == s_key:
+                    return a
+            for a in existing_assets:
+                if a["id"] in used_existing_ids or a.get("isAddedRole") or a.get("category") != category:
+                    continue
+                if str(a.get("origName") or "").strip().casefold() == o_key and not str(a.get("stateLabel") or "").strip():
+                    return a
+            return None
+
+        next_prop_num = max(
+            [int(m.group(1)) for a in existing_assets if (m := re.fullmatch(r"asset_prop_(\d+)", str(a.get("id") or "")))]
+            or [0]
+        ) + 1
+        next_scene_num = max(
+            [int(m.group(1)) for a in existing_assets if (m := re.fullmatch(r"asset_scene_(\d+)", str(a.get("id") or "")))]
+            or [0]
+        ) + 1
+        next_char_num = max(
+            [int(m.group(1)) for a in existing_assets if (m := re.fullmatch(r"asset_char_(\d+)", str(a.get("id") or "")))]
+            or [0]
+        ) + 1
+
+        reconciled_assets: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
+        summary = {"reuse": 0, "replaceImage": 0, "addState": 0}
+
+        for kind, category in (("characters", "character"), ("scenes", "scene"), ("props", "prop")):
+            for entry in plan.get(kind) or []:
+                orig = str(entry.get("origName") or "").strip()
+                state_label = str(entry.get("stateLabel") or "").strip() if category == "prop" else ""
+                sug = str(entry.get("suggestedReplaceName") or "").strip()
+                if category == "character" and not sug and is_puggy:
+                    if any(k in orig for k in ("橘", "橙", "orange", "金渐层")):
+                        sug = "MILO"
+                    elif any(k in orig for k in ("白", "花", "white", "tabby", "蓝")):
+                        sug = "LEO"
+                diff = str(entry.get("diffDesign") or f"差异化定制 {orig}").strip()
+                segs = [s for s in (entry.get("segments") or seg_ids) if s in seg_ids] or seg_ids[:1]
+                rep_seg = entry.get("representativeSegment") or segs[0]
+                target_name = sug or (orig if category == "prop" else "")
+                orig_label = f"{orig}（{state_label}）" if state_label else orig
+
+                old = find_existing(category, orig, state_label)
+                if old is not None:
+                    used_existing_ids.add(old["id"])
+                    old_target = str(old.get("boundAssetName") or "").strip()
+                    has_img = bool(old.get("boundImageUrl"))
+                    director_kept_or_removed = old.get("actionMode") in ("keep", "remove")
+                    director_lib_bound = bool(old.get("boundLibraryId"))
+                    same_target = (
+                        not target_name
+                        or old_target.casefold() == target_name.casefold()
+                        or (category == "character" and old_target.casefold() == sug.casefold())
+                    )
+                    if director_kept_or_removed or director_lib_bound or (has_img and same_target):
+                        updated = dict(old)
+                        updated["segments"] = segs
+                        if state_label:
+                            updated["stateLabel"] = state_label
+                        if not director_kept_or_removed and old_target and old_target != orig and category in ("prop", "scene"):
+                            updated["title"] = f"{orig_label} → {old_target}"
+                        reconciled_assets.append(updated)
+                        summary["reuse"] += 1
+                        items.append({
+                            "action": "reuse",
+                            "category": category,
+                            "assetId": old["id"],
+                            "origName": orig,
+                            "stateLabel": state_label,
+                            "previousTarget": old_target,
+                            "plannedTarget": target_name or old_target,
+                            "segments": segs,
+                            "reason": "保留导演设置或已匹配现有成图",
+                        })
+                        continue
+
+                    lib_hit = self._match_target_library(
+                        library, orig=orig, target=target_name, category=category, state_label=state_label
+                    ) if target_name else None
+                    final_target = lib_hit["name"] if lib_hit else (target_name or orig)
+                    title = (
+                        f"{orig_label} → {final_target}"
+                        if final_target and final_target != orig
+                        else (f"道具 · {orig_label}" if category == "prop" else f"场景 · {orig}")
+                    )
+                    updated = dict(old)
+                    updated.update({
+                        "title": title,
+                        "actionMode": "replace" if lib_hit else ("generate" if category == "prop" or final_target else "keep"),
+                        "boundAssetName": final_target,
+                        "boundAssetNote": "项目资产库复用" if lib_hit else f"差异化方案：{diff}",
+                        "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
+                        "boundImagePath": "",
+                        "boundLibraryId": lib_hit["id"] if lib_hit else "",
+                        "promptDesc": entry.get("imagePromptEn") or f"{diff} ({entry.get('visualDesc') or orig})",
+                        "segments": segs,
+                    })
+                    if state_label:
+                        updated["stateLabel"] = state_label
+                    reconciled_assets.append(updated)
+                    summary["replaceImage"] += 1
+                    items.append({
+                        "action": "replace_image",
+                        "category": category,
+                        "assetId": old["id"],
+                        "origName": orig,
+                        "stateLabel": state_label,
+                        "previousTarget": old_target,
+                        "plannedTarget": final_target,
+                        "segments": segs,
+                        "reason": "目标道具变更或尚无成图，需按统一方案重绘" if not lib_hit else "目标已命中项目素材库",
+                    })
+                    continue
+
+                if category == "prop":
+                    new_id = f"asset_prop_{next_prop_num}"
+                    next_prop_num += 1
+                elif category == "scene":
+                    new_id = f"asset_scene_{next_scene_num}"
+                    next_scene_num += 1
+                else:
+                    new_id = f"asset_char_{next_char_num}"
+                    next_char_num += 1
+                lib_hit = self._match_target_library(
+                    library, orig=orig, target=target_name, category=category, state_label=state_label
+                ) if target_name else None
+                final_target = lib_hit["name"] if lib_hit else (target_name or orig)
+                title = (
+                    f"{orig_label} → {final_target}"
+                    if final_target and final_target != orig
+                    else (f"道具 · {orig_label}" if category == "prop" else f"场景 · {orig}")
+                )
+                card = {
+                    "id": new_id,
+                    "category": category,
+                    "title": title,
+                    "origName": orig,
+                    "origClipUrl": clip_url_for(rep_seg),
+                    "actionMode": "replace" if lib_hit else "generate",
+                    "boundAssetName": final_target,
+                    "boundAssetNote": "项目资产库复用" if lib_hit else f"差异化方案：{diff}",
+                    "boundImageUrl": lib_hit["imageUrl"] if lib_hit else "",
+                    "boundLibraryId": lib_hit["id"] if lib_hit else "",
+                    "promptDesc": entry.get("imagePromptEn") or f"{diff} ({entry.get('visualDesc') or orig})",
+                    "segments": segs,
+                    "isAddedRole": False,
+                }
+                if state_label:
+                    card["stateLabel"] = state_label
+                reconciled_assets.append(card)
+                summary["addState"] += 1
+                items.append({
+                    "action": "add_state",
+                    "category": category,
+                    "assetId": new_id,
+                    "origName": orig,
+                    "stateLabel": state_label,
+                    "previousTarget": "",
+                    "plannedTarget": final_target,
+                    "segments": segs,
+                    "reason": "新增阶段状态卡并绑定对应分段",
+                })
+
+        for old in existing_assets:
+            if old["id"] not in used_existing_ids:
+                reconciled_assets.append(old)
+
+        report = {
+            "sessionId": session_id,
+            "applied": bool(apply),
+            "basisHash": envelope["basisHash"],
+            "overallConcept": plan.get("overallConcept", ""),
+            "segmentPlans": plan.get("segmentPlans", {}),
+            "summary": summary,
+            "items": items,
+        }
+        if not apply:
+            return report
+
+        working["adaptationPlan"] = {
+            "basisHash": envelope["basisHash"],
+            "overallConcept": plan.get("overallConcept", ""),
+            "segmentPlans": plan.get("segmentPlans", {}),
+        }
+        working["assets"] = reconciled_assets
+        remake_language.localize_display(self, working)
+        saved = self.save(working)
+        report["state"] = saved
+        return report
 
     def _build_asset_image_prompt(self, target: dict[str, Any], custom_prompt: str = "") -> str:
         if custom_prompt.strip():
@@ -1231,16 +1623,30 @@ class RemakeStore:
 
         cat_rule = (
             "- CRITICAL PUGGY ROOM RULE: Cats (MILO, LEO, or any cat) NEVER speak human words. "
-            "Do NOT use (S1) or <d> dialogue tags. Use only natural soft cat meows, purrs, chirps, and physical body language.\n"
+            "Never assign a cat a human dialogue line. Cats use natural meows, purrs, chirps, and body language.\n"
             if is_puggy else ""
         )
+
+        adaptation = state.get("adaptationPlan") or {}
+        overall_concept = str(adaptation.get("overallConcept") or "").strip()
+        seg_adaptation = str((adaptation.get("segmentPlans") or {}).get(sid) or "").strip()
+        adaptation_block = ""
+        if overall_concept or seg_adaptation:
+            adaptation_block = (
+                "Episode unified adaptation plan (continuity reference only — if any Bound Reference Image below "
+                "was manually changed or replaced by the director, the Bound Reference Images ALWAYS take precedence):\n"
+                + (f"- Overall concept: {overall_concept}\n" if overall_concept else "")
+                + (f"- This segment ({sid}) adaptation: {seg_adaptation}\n" if seg_adaptation else "")
+                + "\n"
+            )
 
         prompt = (
             "You are an expert MiniMax Hailuo H3 (All-Image Ref2VA) video prompt director. "
             "Use the recorded visual observations from the source segment and write a complete, production-ready, **100% PURE ENGLISH** 6-section Ref2VA video prompt that faithfully recreates the segment's visual rhythm, camera framing, and physical action while seamlessly replacing the original subjects/scenes/props with the bound target assets.\n\n"
             f"Segment: {sid} | Duration: {dur:.1f}s | Target Aspect Ratio: {orient_word} {aspect} (Original: {orig_aspect}){reframe_note}\n"
             f"Director global instructions: {state.get('initialInstructions') or 'None'}\n\n"
-            "If the source audio was not analyzed, never attribute dialogue or sounds to the original. Label any designed foley as a production suggestion.\n"
+            + adaptation_block
+            + "If the source audio was not analyzed, never attribute dialogue or sounds to the original. Write designed sounds as target audio directions. Keep source-analysis caveats outside the generation prompt.\n"
             f"Observed events and audio evidence for this segment:\n{analysis}\n\n"
             "Bound Reference Images for THIS segment (strictly 1-to-1):\n"
             + ("\n".join(binding_lines) if binding_lines else "- None")
@@ -1256,6 +1662,7 @@ class RemakeStore:
             "5. **NO ABSTRACT BUZZWORDS**: Describe concrete physical visuals and motions, not vague words like 'viral', 'cinematic masterpiece', or 'high retention'.\n"
             f"{cat_rule}"
             "6. **soundscape & NO BGM**: Write concrete diegetic foley/ambient sounds in `overall_soundscape:`. For `non_diegetic_music:`, ALWAYS write `N/A` (ALL segments MUST have NO background music regardless of the original video — independent BGM is handled separately only if the director chooses).\n"
+            f"{H3_SOUND_TIMING}\n"
             "Return JSON with field `promptText` containing the complete 6-section English prompt."
         )
         schema = {
@@ -1304,10 +1711,17 @@ class RemakeStore:
             self._recognize_with_model(state, [(sid, clip)])
             bg_descs = {**previous, **state["backgroundDescriptions"]}
             state["backgroundDescriptions"] = bg_descs
-        bound_assets = [
+        all_bound_candidates = [
             a for a in state["assets"]
             if sid in (a.get("segments") or []) and a.get("actionMode") in ("replace", "generate")
-        ][:MAX_REF_IMAGES]
+        ]
+        if len(all_bound_candidates) > MAX_REF_IMAGES:
+            from . import remake_plan
+            bound_assets = remake_plan.select_segment_references(
+                self, state, seg, all_bound_candidates, max_images=MAX_REF_IMAGES
+            )
+        else:
+            bound_assets = all_bound_candidates
         kept_assets = [
             a for a in state["assets"]
             if sid in (a.get("segments") or []) and a.get("actionMode") == "keep"
@@ -1387,6 +1801,7 @@ class RemakeStore:
         # Resume only unfinished entries after a partial build. An explicit new build after completion rewrites the set.
         prior = state.get("promptBuild") or {}
         stamp = hashlib.sha256(canonical([state["segments"],state["assets"],state.get("initialInstructions"),
+                                  state.get("adaptationPlan"),
                                   state["models"].get("promptModel"),state["models"].get("writingEffort")])).hexdigest()
         done = set(prior.get("done",[])) if prior.get("stamp")==stamp else set()
         pending = [seg for seg in segments if seg["id"] not in done]
@@ -1475,6 +1890,7 @@ class RemakeStore:
             "4. `non_diegetic_music:` MUST ALWAYS remain `N/A`.\n"
             "5. Never use 'or' / multiple alternative options in `subject_definitions`.\n"
             f"{cat_rule}"
+            f"{H3_SOUND_TIMING}\n"
             "Return JSON with field `promptText` containing the complete revised 6-section English prompt."
         )
         schema = {
@@ -1569,6 +1985,7 @@ class RemakeStore:
             "3. 需要看原片画面、核对画面与改编安排或对照结果图时，在 views 逐段填写 segmentId 和本段要核对的 question。"
             "只问已有文字、直接改词或采用已给的建议时无需再看原片。不能从画面推测原声。"
             "明确点名的段优先；页面上下文只解释‘这段’，不得限制其他段。全片要求按涉及的各段处理。"
+            "判断有时间要求的声音是否已改到位，要核对 detailed_description 中对应时段的正文；只有 overall_soundscape 提到仍需改词。"
             "指代不清且从对话和页面无法确定时用 reply 问清楚。查看和改写分别决定，提及某段不等于要修改。"
             "如需画面才能作答，把问题交给看画面型号，reply 只回答有文字依据的部分。\n"
             f"页面当前段：{current_segment_id or '全片总览'}；本轮附结果图：{'有' if image else '无'}。\n"
@@ -1680,11 +2097,14 @@ class RemakeStore:
                 if latest.get("prompts", {}).get(sid) != prompts_map[sid]:
                     failures[sid] = "提示词已被编辑，请基于最新稿重试"
                 else:
-                    latest["prompts"][sid] = result
-                    modified.append(sid)
+                    if result["promptText"] != prompts_map[sid]["promptText"]:
+                        latest["prompts"][sid] = result
+                        modified.append(sid)
             parts = [reply_text] if reply_text else []
             parts.extend(f"{segments[sid]['label']}原片：{answer}" for sid, answer in observations.items())
             parts.extend(f"{segments[sid]['label']}已改词：{'；'.join(edits[sid])}" for sid in modified)
+            parts.extend(f"{segments[sid]['label']}返回的提示词与保存稿相同，本次没有改动。"
+                         for sid in results if sid not in modified and sid not in failures)
             parts.extend(f"{sid} 未完成：{error}" for sid, error in failures.items())
             if mode == "edit" and not edits:
                 parts.append("本轮未修改提示词，请说明要执行的改动。")
@@ -1886,14 +2306,12 @@ class RemakeStore:
             wf_row = db.execute("SELECT workflow FROM online_workflow WHERE kind='h3'").fetchone()
             workflow_id = wf_row[0] if wf_row else onlineworkflows.DEFAULTS["h3"]
 
-        chosen = None
         if preferred and preferred not in ("h3-ref2va", "default"):
-            chosen = next((a for a in rows if a["name"] == preferred and vq.key(a)), None)
-        if chosen is None:
-            chosen = next((a for a in rows if vq.key(a)), None)
-        if chosen is None:
-            return None, workflow_id
-        return dict(chosen, key=vq.key(chosen)), workflow_id
+            chosen = next((a for a in rows if a["name"] == preferred), None)
+        else:
+            chosen = rows[0] if rows else None
+        key = vq.key(chosen) if chosen else None
+        return (dict(chosen, key=key) if key else None), workflow_id
 
     _state_lock = None
     _account_sems: dict[str, Any] = {}
@@ -2280,6 +2698,37 @@ class RemakeStore:
     def retry_segment_video(self, session_id: str, segment_id: str) -> dict[str, Any]:
         """Safely retry or resume a failed/interrupted segment without double-submitting an existing RunningHub taskId."""
         return self.generate_segment_video(session_id, segment_id, resume_same_version=True)
+
+    def recover_inflight_media(self) -> list[dict[str, str]]:
+        """On server startup, resume polling already-accepted RunningHub video/BGM tasks without resubmitting."""
+        resumed: list[dict[str, str]] = []
+        if not self.root.is_dir():
+            return resumed
+        for state_file in sorted(self.root.glob("*/state.json")):
+            session_id = state_file.parent.name
+            try:
+                state = self.load(session_id)
+            except Exception:
+                continue
+            for sid, v in (state.get("videos") or {}).items():
+                if not isinstance(v, dict):
+                    continue
+                task_id = str(v.get("taskId") or "").strip()
+                if task_id and v.get("status") in ("generating", "queued", "retrying"):
+                    try:
+                        self.retry_segment_video(session_id, sid)
+                        resumed.append({"sessionId": session_id, "kind": "video", "segmentId": sid, "taskId": task_id})
+                    except Exception:
+                        continue
+            bgm = state.get("bgm") or {}
+            bgm_task = str(bgm.get("taskId") or "").strip() if isinstance(bgm, dict) else ""
+            if bgm_task and bgm.get("status") in ("generating", "queued", "retrying"):
+                try:
+                    self.generate_bgm(session_id, resume=True)
+                    resumed.append({"sessionId": session_id, "kind": "bgm", "segmentId": "bgm", "taskId": bgm_task})
+                except Exception:
+                    continue
+        return resumed
 
     def select_segment_video_version(self, session_id: str, segment_id: str, version_no: int) -> dict[str, Any]:
         """Select any historical generated version (R01, R02, ...) as the active clip for preview & Step 5 finecut."""
@@ -2885,46 +3334,7 @@ class RemakeStore:
                 "type": "object",
                 "properties": {
                     "storyTitle": {"type": "string"},
-                    "youtube": {
-                        "type": "object",
-                        "properties": {
-                            "title": {"type": "string"},
-                            "description": {"type": "string"},
-                            "tags": {"type": "string"},
-                        },
-                        "required": ["title", "description", "tags"],
-                        "additionalProperties": False,
-                    },
-                    "facebook": {
-                        "type": "object",
-                        "properties": {
-                            "title": {"type": "string"},
-                            "description": {"type": "string"},
-                            "topics": {"type": "string"},
-                        },
-                        "required": ["title", "description", "topics"],
-                        "additionalProperties": False,
-                    },
-                    "instagram": {
-                        "type": "object",
-                        "properties": {
-                            "description": {"type": "string"},
-                            "topics": {"type": "string"},
-                        },
-                        "required": ["description", "topics"],
-                        "additionalProperties": False,
-                    },
-                    "tiktok": {
-                        "type": "object",
-                        "properties": {
-                            "title": {"type": "string"},
-                            "description": {"type": "string"},
-                            "hashtags": {"type": "string"},
-                            "tags": {"type": "string"},
-                        },
-                        "required": ["title", "description", "hashtags", "tags"],
-                        "additionalProperties": False,
-                    },
+                    **publishing.four_platform_schema()["properties"],
                 },
                 "required": ["storyTitle", "youtube", "facebook", "instagram", "tiktok"],
                 "additionalProperties": False,
@@ -2978,54 +3388,13 @@ class RemakeStore:
                         raise Rejected("写文字型号返回的发布文案缺少平台字段") from exc
                     if not all(str(res[k]["description"]).strip() for k in ("youtube","facebook","instagram","tiktok")):
                         raise Rejected("写文字型号返回了空白平台文案")
-                    yt_raw = res.get("youtube") or {}
-                    fb_raw = res.get("facebook") or {}
-                    ig_raw = res.get("instagram") or {}
-                    tt_raw = res.get("tiktok") or {}
-
-                    yt_title = publishing.sanitize_youtube_text(yt_raw.get("title") or res.get("storyTitle") or "")[:100]
-                    yt_desc = publishing.sanitize_youtube_text(yt_raw.get("description") or "")
-                    if is_long_16_9 and "00:00" not in yt_desc and default_chapters:
-                        yt_desc = yt_desc + "\n\n" + publishing.format_chapters_block(default_chapters)
-                    while len(yt_desc.encode("utf-8")) > 5000:
-                        yt_desc = yt_desc[:-20].rstrip()
-                    yt_tags = publishing.trim_youtube_tags(yt_raw.get("tags") or "", limit=500)
-
-                    fb_topics = publishing.format_plain_topics(fb_raw.get("topics") or "", max_count=5)
-                    ig_topics = publishing.format_plain_topics(ig_raw.get("topics") or "", max_count=5)
-                    ig_budget = max(200, 2200 - len(ig_topics) - 20)
-                    ig_desc = str(ig_raw.get("description") or "").strip()[:ig_budget]
-
-                    platforms = {
-                        "youtube": {
-                            "platform": "YouTube",
-                            "title": yt_title,
-                            "description": yt_desc,
-                            "hashtags": "",
-                            "tags": yt_tags,
-                        },
-                        "facebook": {
-                            "platform": "Facebook",
-                            "title": str(fb_raw.get("title") or res.get("storyTitle") or "").strip()[:255],
-                            "description": str(fb_raw.get("description") or "").strip()[:63000],
-                            "hashtags": fb_topics,
-                            "tags": "",
-                        },
-                        "instagram": {
-                            "platform": "Instagram",
-                            "title": "",
-                            "description": ig_desc,
-                            "hashtags": ig_topics,
-                            "tags": "",
-                        },
-                        "tiktok": {
-                            "platform": "TikTok",
-                            "title": str(tt_raw.get("title") or res.get("storyTitle") or "").strip()[:100],
-                            "description": str(tt_raw.get("description") or "").strip(),
-                            "hashtags": str(tt_raw.get("hashtags") or "").strip(),
-                            "tags": str(tt_raw.get("tags") or "").strip(),
-                        },
-                    }
+                    platforms = publishing.normalize_four_platform_copy(
+                        res,
+                        aspect_ratio=target_aspect,
+                        chapters=default_chapters,
+                        fallback_title=str(res.get("storyTitle") or ""),
+                    )
+                    yt_title = platforms["youtube"]["title"]
                     return {
                         "storyTitle": str(res.get("storyTitle") or yt_title).strip(),
                         "aspectRatio": target_aspect,

@@ -225,6 +225,115 @@ def test_authorized_review_attempt_does_not_revert_to_older_unknown_receipt(tmp_
     assert mediarequests.pending_media(tmp_path) == []
 
 
+def test_restart_interrupted_review_receipt_recovers_only_on_manual_retry(setup, monkeypatch):
+    import time
+    q = setup
+    q.enqueue_batch('d', [body('A'), body('B')])
+    folder = q.directory('d', 'A', 0)
+    work = folder / 'expert/work'
+    work.mkdir(parents=True)
+    video = b'e53 seg05 downloaded video'
+    (folder / 'result.mp4').write_bytes(video)
+    (folder / 'trial.json').write_bytes(canonical(dict(
+        status='downloaded', task='2129528691730239489', sha256=sha256_bytes(video)
+    )))
+    # Exact E53 SEG05 shape: compatible API call received HTTP 200 headers in an earlier
+    # server process and exited before writing transportError or totalMs.
+    boot = getattr(mediarequests, 'PROCESS_STARTED_AT', time.time())
+    prior_started = boot - 3600
+    (work / 'api-dispatch-1.json').write_bytes(canonical(dict(
+        attempt=1,
+        clientRequestId='0b030e5f-bef2-46db-a03b-4909d5326b8c',
+        effort='high',
+        kind='review',
+        model='deepseek-flash',
+        protocol='openai',
+        provider='api:84b70972-7110-4387-b51c-02e1bf349ad5',
+        proxy='off',
+        purpose='video_review',
+        requestId=None,
+        responseHeadersMs=796,
+        runId='video-trial-056e602b952ef17d',
+        startedAt=prior_started,
+        state='submitted',
+        status=200,
+        streaming=False,
+    )))
+    # In-flight call in the CURRENT process and background/responses calls must still NOT be replaced.
+    inflight_dir = folder / 'inflight_check'
+    inflight_dir.mkdir()
+    (inflight_dir / 'api-dispatch-1.json').write_bytes(canonical(dict(
+        attempt=1, provider='api:test', purpose='video_review',
+        startedAt=boot + 10, state='submitted', status=200,
+    )))
+    assert mediarequests.pending_request(inflight_dir, 'video_review') is None
+    for extra in (dict(background=True), dict(api='responses')):
+        bg_dir = folder / ('bg_' + '_'.join(extra))
+        bg_dir.mkdir()
+        (bg_dir / 'api-dispatch-1.json').write_bytes(canonical(dict(
+            attempt=1, provider='api:test', purpose='video_review',
+            startedAt=prior_started, state='submitted', **extra,
+        )))
+        assert mediarequests.pending_request(bg_dir, 'video_review') is None
+
+    with q.db() as db:
+        db.execute("UPDATE job SET state='审片中' WHERE segment='A'")
+        db.execute("UPDATE job SET state='已采用' WHERE segment='B'")
+        job = dict(db.execute("SELECT * FROM job WHERE segment='A'").fetchone())
+
+    submissions = []
+
+    def start(req):
+        marker = req.workdir / f'api-dispatch-{req.attempt}.json'
+        if marker.is_file() and json.loads(marker.read_bytes()).get('state') == 'submitted':
+            return ExecOutcome(False, error_class='submission_unknown')
+        submissions.append(req.attempt)
+        marker.write_bytes(canonical(dict(state='returned', purpose='video_review')))
+        return ExecOutcome(True, structured=dict(
+            decision='采用', reason='usable clip', observations=['ok'],
+            usableStart=0, usableEnd=1, localChange='', stateSecond=0.5,
+        ))
+
+    executor = SimpleNamespace(start=start, reads_images=True)
+    monkeypatch.setattr(videoreview, 'frame_sheets', lambda *_: (
+        dict(format=dict(duration='1'), streams=[dict(codec_type='video')]), [0.0, 0.5], []
+    ))
+    monkeypatch.setattr(videosegment, 'prepare', lambda *_: (({}, {}, {}), []))
+    monkeypatch.setattr(videosegment, 'generate', lambda *a, **k: pytest.fail('must not resubmit video generation'))
+    monkeypatch.setattr(videosegment, 'review', lambda *a: videoreview.visual_review(
+        folder / 'result.mp4', folder / 'expert', executor, dict(model='test'), {}, {},
+        receipt_name='independent-review.json',
+    ))
+
+    preserved = {p: p.read_bytes() for p in (folder / 'result.mp4', folder / 'trial.json', work / 'api-dispatch-1.json')}
+
+    # Automatic execution after restart must stop at 需处理 without submitting a new review call.
+    q.execute(job, None, [], {})
+    assert q.view('d')['jobs'][0]['state'] == '需处理'
+    assert submissions == []
+
+    # Even if startedAt < PROCESS_STARTED_AT, if another worker still holds the purpose lock,
+    # manual retry must refuse to authorize a duplicate attempt (zero resubmissions).
+    with mediarequests.request_lock(work, 'video_review'):
+        with pytest.raises(ValueError, match='处理中'):
+            q.retry('d', 'A')
+    assert mediarequests.attempt(work, 'video_review') == 1
+    assert submissions == []
+    assert q.view('d')['jobs'][0]['state'] == '需处理'
+    assert all(p.read_bytes() == original for p, original in preserved.items())
+
+    # Once no worker holds the lock, manual retry authorizes exactly one new review attempt
+    # and preserves original video + receipt with zero video generation calls.
+    q.retry('d', 'A')
+    assert mediarequests.attempt(work, 'video_review') == 2
+    with q.db() as db:
+        job = dict(db.execute("SELECT * FROM job WHERE segment='A'").fetchone())
+    q.execute(job, None, [], {})
+    assert submissions == [2]
+    assert [j['state'] for j in q.view('d')['jobs']] == ['已采用', '已采用']
+    assert all(p.read_bytes() == original for p, original in preserved.items())
+
+
 def test_manual_resume_cannot_resubmit_unknown_h3_submission(setup):
     q = setup
     q.enqueue_batch('d', [body('A')])

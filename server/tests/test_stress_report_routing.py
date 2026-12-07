@@ -214,3 +214,171 @@ def test_restart_after_committing_one_report(tmp_path,monkeypatch,interrupt_at):
     assert len(env.art(eid,'stress')['versions'])==1
     with env.db() as db:
         assert db.execute("SELECT count(*) FROM ai_decision WHERE continuous_id=? AND stage='stress' AND kind='adopt'",(cid,)).fetchone()[0]==1
+
+
+def test_report_fields_validation_rejects_invalid_paths_and_subfields():
+    from workbench.stressrouting import ruling_errors
+
+    sample = dict(
+        retelling='旧复述',
+        scope='01–05',
+        diagnosis='旧诊断',
+        issues=[
+            dict(id='I1', stage='05', severity='normal', evidence='原引文1', problem='原问题1', sceneIds=['场01']),
+            dict(id='I2', stage='05', severity='blocking', evidence='原引文2', problem='原问题2', sceneIds=['场01']),
+        ],
+        options=[dict(issueId='I2', changesCore=False, proposal='原方案', repairScope='场01')],
+        productionNotes=[dict(id='P01', sceneIds=['场01'], note='原提醒')],
+        notes='',
+    )
+    for valid in (
+        ['retelling', 'issues.I2'],
+        ['retelling', 'issues.I2.problem'],
+        ['options'],  # single option auto-resolved
+        ['options.I2', 'options.I2.proposal'],
+        ['productionNotes'],  # single note auto-resolved
+        ['productionNotes.P01.note'],
+    ):
+        assert ruling_errors(dict(action='revise_report', reason='修正', reportFields=valid), sample) == []
+    # Multi-item field without specific item ID must be rejected; multi-scene retelling requires retellingScenes.
+    assert ruling_errors(dict(action='revise_report', reason='修正', reportFields=['issues']), sample)
+    two_scenes = [dict(id='场01'), dict(id='场02')]
+    assert ruling_errors(dict(action='revise_report', reason='修正', reportFields=['retelling']), sample, script_scenes=two_scenes)
+    assert ruling_errors(dict(action='revise_report', reason='修正', reportFields=['retelling'], retellingScenes=['场01']), sample, script_scenes=two_scenes) == []
+    for invalid in (
+        [],
+        ['synopsis'],
+        ['retelling.summary'],
+        ['issues.I99'],
+        ['issues.I99.problem'],
+        ['issues.I2.nonexistent'],
+        ['issues.I2.id'],
+        ['issues.I2.problem.extra'],
+        ['options.I99.proposal'],
+        ['productionNotes.P99.note'],
+    ):
+        assert ruling_errors(dict(action='revise_report', reason='修正', reportFields=invalid), sample)
+
+
+@pytest.mark.parametrize('named_fields', [
+    ['retelling', 'issues.I2'],
+    ['retelling', 'issues.I2.problem'],
+])
+def test_report_item_and_subfield_scope_preserved_and_resumed(tmp_path, named_fields):
+    env, eid, cid = prepare(tmp_path)
+    wb = env.wb
+    upstream = {a['stage']: a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts'] if a['stage'] != 'stress'}
+    # Create an initial report version with two issues (I1, I2) and a retelling to correct.
+    first_report = dict(
+        scope='01–05',
+        retelling='巡店员检查门锁，但正文未交代主人关系。',
+        diagnosis='钥匙来源',
+        issues=[
+            dict(id='I1', stage='05', severity='normal', evidence='巡店', problem='I1原问题', sceneIds=['场01']),
+            dict(id='I2', stage='05', severity='blocking', evidence='巡店员检查门锁', problem='I2原问题', sceneIds=['场01']),
+        ],
+        options=[
+            dict(issueId='I1', changesCore=False, proposal='I1原方案', repairScope='场01'),
+            dict(issueId='I2', changesCore=False, proposal='I2原方案', repairScope='场01'),
+        ],
+        productionNotes=[dict(id='P01', sceneIds=['场01'], note='保留原提醒')],
+        notes='保留原备注',
+    )
+    stress_art = env.art(eid, 'stress')
+    report_vid = wb.save_manual(stress_art['id'], stress_art['adopted_version_id'], first_report, f'{eid}stress0')['versionId']
+    # Step 1: Capture the exact basisHash by running once with an invalid reply so the receipt
+    # matches a real interrupted/failed run on the same report version.
+    reason_text = '对照 I1 的写法，仅修正复述中主人关系判断，以及 I2 的问题描述。'
+    saved_reply = json.dumps(dict(action='revise_report', reason=reason_text, reportFields=named_fields), ensure_ascii=False)
+    judged_versions = []
+    diag_attempts = []
+    retelling_calls = []
+
+    def fail_then_resume(req):
+        m = wb.run_manifest(req.run_id)['manifest']
+        kind = m.get('judgmentKind')
+        if kind == '采用决定' and m['stage'] == 'stress':
+            mat = json.loads(sections(req.prompt)['judgment_materials'])
+            judged_versions.append(mat['version'])
+            if mat['version'] == report_vid:
+                return discussion(req, dict(action='revise_report', reason=reason_text, reportFields=['issues.I99']))
+            return discussion(req, dict(action='adopt', reason='勘误完成，报告准确'))
+        if kind == '06复述勘误':
+            retelling_calls.append(req.run_id)
+            return discussion(req, dict(before='但正文未交代主人关系。', after='场01已交代主人关系。'))
+        if kind == '06诊断勘误':
+            mat = json.loads(sections(req.prompt)['judgment_materials'])
+            diag_attempts.append(mat)
+            # Only I2 should be sent, even though reason mentions I1.
+            assert [r['id'] for r in mat['report']['issues']] == ['I2']
+            if named_fields == ['retelling', 'issues.I2.problem'] and len(diag_attempts) == 1:
+                # Attempt to also mutate an uncommissioned subfield (evidence); must be rejected.
+                return discussion(req, dict(issues=[dict(id='I2', stage='05', severity='blocking',
+                                                         evidence='越界篡改引文', problem='I2订正后问题', sceneIds=['场01'])]))
+            return discussion(req, dict(issues=[dict(id='I2', stage='05', severity='blocking',
+                                                     evidence='巡店员检查门锁', problem='I2订正后问题', sceneIds=['场01'])]))
+        if kind == '故事审查处理决定':
+            return discussion(req, [dict(issueId='I2', waive=True, reason='放行')])
+        return directed(req, m['provider'])
+
+    for executor in wb.executors.values():
+        executor.script = [fail_then_resume] * 40
+    with transaction(wb.db_path) as db:
+        c = wb._continuous_record(cid)['cursor']
+        c.update(stage='stress', phase='judgment', stressRouting=1, stressReports=1)
+        db.execute("UPDATE continuous_run SET cursor=?, state='running' WHERE id=?", (dumps(c), cid))
+    # Trigger the first failure to record the exact basisHash for report_vid.
+    stopped = wb._advance_continuous(cid)
+    assert stopped['state'] in ('waiting_external', 'failed')
+    # Replace the stored failed attempt's reply with the expert's dotted-path reply and mark failed (exact E50 state).
+    with transaction(wb.db_path) as db:
+        c = wb._continuous_record(cid)['cursor']
+        receipt = c['judgmentReceipts']['采用决定:' + report_vid]
+        receipt['attempts'][-1]['reply'] = saved_reply
+        receipt['attempts'][-1]['problems'] = ['请在 reportFields 点名本报告确需修订的实际字段']
+        db.execute("UPDATE continuous_run SET cursor=?, state='failed', reason='局部判断校验多次未通过' WHERE id=?", (dumps(c), cid))
+
+    # Step 2: Resume without any new '采用决定' request for report_vid!
+    judged_versions.clear()
+    before_reports = wb._continuous_record(cid)['cursor'].get('stressReports', 0)
+    resumed = wb.resume_continuous(cid, 'resume')
+    assert resumed['state'] == 'done', resumed['reason']
+    # Zero new 采用决定 requests for report_vid (saved reply reused); only the new revised report gets judged.
+    assert report_vid not in judged_versions
+    assert len(judged_versions) == 1
+    assert len(retelling_calls) == 1
+    assert len(diag_attempts) == (2 if named_fields == ['retelling', 'issues.I2.problem'] else 1)
+    assert resumed['cursor'].get('stressReports', 0) == before_reports
+    versions = env.art(eid, 'stress')['versions']
+    assert len(versions) == 2
+    old_c, new_c = versions[0]['content'], versions[1]['content']
+    assert new_c['retelling'] == '巡店员检查门锁，场01已交代主人关系。'
+    assert new_c['issues'][0] == old_c['issues'][0]  # I1 untouched
+    assert new_c['issues'][1]['problem'] == 'I2订正后问题'
+    assert new_c['issues'][1]['evidence'] == old_c['issues'][1]['evidence']
+    assert new_c['issues'][1]['severity'] == old_c['issues'][1]['severity']
+    for untouched in ('scope', 'diagnosis', 'options', 'productionNotes', 'notes'):
+        assert new_c[untouched] == old_c[untouched]
+    assert upstream == {a['stage']: a['adopted_version_id'] for a in wb.episode_view(eid)['artifacts'] if a['stage'] != 'stress'}
+
+
+def test_scoped_draft_drops_uncommissioned_empty_decision_notes_and_publish_cues_row():
+    from workbench.publishreview import validate_fixes
+    from workbench.service import _scoped_draft_changes
+
+    # E50 07 intake fix: uncommissioned empty decisionNotes must be stripped before JSON parsing.
+    manifest = dict(manuscriptScope={'assets': ['state-milo-scales-ribbon', 'prop-top-catch-salmon']})
+    changes = [
+        dict(targetId='a1', field='assets', value='[]'),
+        dict(targetId='a1', field='productionNoteResponses', value='[]'),
+        dict(targetId='a1', field='decisionNotes', value=''),
+    ]
+    scoped = _scoped_draft_changes(None, dict(stage='asset_design'), manifest, changes)
+    assert [c['field'] for c in scoped] == ['assets']
+
+    # Stage 10 duplicate quote in cues requires explicit row number at ruling time.
+    pub = dict(cues=[dict(at='00:05', action='低音渐入'), dict(at='00:25', action='低音渐入')])
+    dup_fix = dict(action='revise', reason='改第二条', fixes=[dict(field='cues', quote='低音渐入', instruction='改为鼓点切入')])
+    assert validate_fixes(dup_fix, pub)
+    dup_fix['fixes'][0]['row'] = 2
+    assert validate_fixes(dup_fix, pub) == []

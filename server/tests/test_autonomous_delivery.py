@@ -42,7 +42,7 @@ def test_product_master_binds_without_scene_observation(tmp_path,monkeypatch):
 
 
 
-def test_two_grids_one_visual_call_and_resume(tmp_path,monkeypatch):
+def test_two_grids_review_their_own_shots_and_resume(tmp_path,monkeypatch):
     env,case,cid,_=finishing_fixture(tmp_path);wb=env.wb;eid=case['eid']
     plan=case['plan']
     for seg in plan['segments']:seg['strategy']='grid'
@@ -78,18 +78,16 @@ def test_two_grids_one_visual_call_and_resume(tmp_path,monkeypatch):
     assert all(wb.asset_version(g['versionId'])['sha256']==content_hash[sid] for sid,g in grids.items())
     assert wb._grid_artwork(cid,eid,baseline['plan'])==grids and env.images.sent==before+2
     monkeypatch.setattr(env.images,'submit',submit)
-    def assess(req):
-        ids=[re.search('候选-([a-f0-9-]+)',p.name)[1] for p in req.images if '候选-' in p.name]
-        assert set(ids)=={base_image,*(g['versionId'] for g in grids.values())}
-        return reply([dict(versionId=i,verdict='blocked',defect='整幅缺少轨道主体') if i==base_image else dict(versionId=i,verdict='usable') for i in ids])(req)
-    env.codex.script=[assess]
-    wb._episode_image_review(cid,eid,rows,grids)
-    wb._episode_image_review(cid,eid,rows,grids)
-    replacement=wb.asset_worksheet(eid)['rows'][0]['adopted_version_id']
-    assert replacement!=base_image and wb.asset_version(replacement)['sha256']!=wb.asset_version(base_image)['sha256']
-    assert wb._continuous_record(cid)['cursor']['reviewReplacements'][base_image]==replacement
-    assert env.images.sent==before+3
-    assert len([c for c in env.codex.calls if c.purpose=='image_assess'])==1
+    calls_before=len(env.codex.calls)
+    wb._review_board_grids(cid,eid,baseline['plan'],grids)
+    current=wb._continuous_record(cid)['cursor']['gridArtwork']
+    wb._review_board_grids(cid,eid,baseline['plan'],current)
+    reviewed=[req for req in env.codex.calls[calls_before:] if req.purpose=='image_assess']
+    candidates=[[p.name for p in req.images if '候选-' in p.name] for req in reviewed]
+    assert len(reviewed)==2 and all(len(items)==1 for items in candidates)
+    assert all(any(g['versionId'] in items[0] for items in candidates) for g in grids.values())
+    assert wb.asset_worksheet(eid)['rows'][0]['adopted_version_id']==base_image
+    assert env.images.sent==before+2
 
 
 def test_legacy_stop_migration_preserves_receipts_and_user_pause(tmp_path):

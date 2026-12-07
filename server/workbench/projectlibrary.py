@@ -222,7 +222,7 @@ class ProjectLibraryMixin:
                 for vid in deduped_ids:
                     db.execute("INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)", (need["id"], vid))
                 db.execute(
-                    "UPDATE asset_need SET decision='reuse', decision_reason=?, adopted_version_id=?, "
+                    "UPDATE asset_need SET decision='reuse', decision_reason=?, adopted_version_id=?, adopted_by='director', "
                     "asset_id=?, base_version_id=NULL, generation_requested=0, revision=revision+1, updated_at=? WHERE id=?",
                     ("采用本集上传原图作为商品外观基准", primary["id"], primary["asset_id"], self.clock(), need["id"]),
                 )
@@ -371,13 +371,19 @@ class ProjectLibraryMixin:
             return self._command(db, command_id, "save_product_placement",
                                  [episode_id, code, shot_id, intent, scene_version, observation], run)
 
-    def product_placements(self, episode_id, *, candidate=None, check_prompt_refs=True):
+    def product_placements(self, episode_id, *, candidate=None, check_prompt_refs=True, sync_adopted=False, use_adopted=False):
         from .sourcefiles import production
-        with connect(self.db_path) as db:
+        session = transaction if sync_adopted else connect
+        with session(self.db_path) as db:
             ep = self._episode_in(db, episode_id)
             rule = db.execute("SELECT minimum FROM episode_product_rule WHERE episode_id=?", (episode_id,)).fetchone()
             minimum = rule[0] if rule else production(db, ep["project_id"]).get("minimumProductPlacements", 0)
-            plan = self._adopted_content(db, episode_id, "plan") or {}
+            if sync_adopted or use_adopted:
+                saved = db.execute("SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id "
+                                   "WHERE a.episode_id=? AND a.stage='plan'", (episode_id,)).fetchone()
+                plan = json.loads(saved[0]) if saved else {}
+            else:
+                plan = self._adopted_content(db, episode_id, "plan") or {}
             prompts = candidate if candidate is not None else self._adopted_content(db, episode_id, "prompts") or {}
             products = {p["code"]:json.loads(p["source"]) for p in db.execute("SELECT * FROM episode_product WHERE episode_id=?", (episode_id,))}
             product_versions = dict(db.execute("SELECT code,version_id FROM episode_product WHERE episode_id=?", (episode_id,)))
@@ -392,6 +398,16 @@ class ProjectLibraryMixin:
             hist_cache={}
             for item in records:
                 item['drawingReference']=bool(item['scene_version'] and item['scene_version']!=product_versions[item['code']] and not item['observation'] and self._product_drawing_source(db,episode_id,item['scene_version'],product_versions[item['code']],byshot.get(item['shot_id'],{}).get('segment')))
+                shot = byshot.get(item['shot_id'])
+                if (sync_adopted or use_adopted) and shot and item['scene_version'] and all(
+                    referenceops.permitted(operations, vid, [item['shot_id']])
+                    for vid in (item['scene_version'], product_versions[item['code']])
+                ):
+                    stamp = timeline.V2_SHOT_PREFIX + timeline.shot_fingerprint(shot)
+                    if sync_adopted and item['shot_hash'] != stamp:
+                        db.execute("UPDATE product_placement SET shot_hash=? WHERE episode_id=? AND code=? AND shot_id=?",
+                                   (stamp, episode_id, item['code'], item['shot_id']))
+                    item['shot_hash'] = stamp
                 item['_shotMatches']=shot_hash_matches(db, episode_id, byshot.get(item['shot_id']), item['shot_hash'], hist_cache)
         shots = {shot["id"]:shot for shot in plan.get("shots", [])}
         for item in records:

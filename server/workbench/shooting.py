@@ -75,9 +75,19 @@ def writing_problems(stage, content, script=None):
         if [s['id'] for s in lay['segments']] != ids:
             problems.append('分镜须沿用剧本拍摄段号及顺序，不另按场次重新分段')
         expected = {s['id']: segment_duration_ms(s) for s in segments}
+        declared = {s.get('id'): s.get('duration_ms') for s in content.get('segments', []) if isinstance(s, dict)}
         for s in lay['segments']:
-            if s['duration_ms'] != expected.get(s['id']):
-                problems.append(f"{s['id']} 段内窗口合计须对应剧本拍摄预算")
+            sid = s['id']
+            decl = declared.get(sid)
+            if not timeline.MIN_SEGMENT_MS <= s['duration_ms'] <= timeline.MAX_SEGMENT_MS or s['duration_ms'] % timeline.SEGMENT_STEP_MS:
+                problems.append(f"{sid} 段内窗口合计 {s['duration_ms']}ms 超出 5–15 秒整秒硬上限")
+            elif s['duration_ms'] != expected.get(sid) and not (
+                isinstance(decl, int) and not isinstance(decl, bool)
+                and decl == s['duration_ms']
+                and decl % timeline.SEGMENT_STEP_MS == 0
+                and timeline.MIN_SEGMENT_MS <= decl <= timeline.MAX_SEGMENT_MS
+            ):
+                problems.append(f"{sid} 段内窗口合计须对应剧本拍摄预算")
         for shot in content.get('shots', []):
             if type(shot.get('duration_ms')) is not int or shot['duration_ms'] not in (1000, 2000, 3000):
                 problems.append(f"{shot['id']} 观看窗口须为1–3秒整秒；同镜可平铺延续，不强制切镜")

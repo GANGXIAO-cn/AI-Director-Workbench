@@ -102,7 +102,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         from .local_credentials import LocalCredentials
         self.credentials = self.parent.credentials if hasattr(self, "parent") else LocalCredentials(self.store.root)
         self.clock = clock
-        self._continuous_locks = {}
+        self._continuous_wake_pending = {}
         self._recovery_probe_lock = __import__("threading").Lock()
         self._recovery_identity_cache = {}
         initialize(self.db_path)
@@ -303,22 +303,29 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     def list_projects(self):
         with connect(self.db_path) as db:
-            projects = {r["id"]:dict(r, recent=[], deliveries=[]) for r in db.execute(
+            projects = {r["id"]:dict(r, recent=[], runningEpisodes=[], deliveries=[]) for r in db.execute(
                 "SELECT p.id,p.name,p.summary,p.config_id,COALESCE(pr.visible,1) AS recentVisible,COALESCE(pr.last_opened,p.created_at) AS recentAt,(SELECT count(*) FROM active_episodes e WHERE e.project_id=p.id) AS episodes,"
                 "(SELECT count(*) FROM setting_entry s WHERE s.project_id=p.id AND retired_revision IS NULL) AS settingsCount,"
                 "(SELECT v.sha256 FROM asset a JOIN asset_version v ON v.asset_id=a.id WHERE a.project_id=p.id AND a.kind='image' "
                 "ORDER BY v.grid,v.created_at DESC LIMIT 1) AS cover FROM project p LEFT JOIN project_recent pr ON pr.project_id=p.id WHERE NOT EXISTS(SELECT 1 FROM project_archive a WHERE a.project_id=p.id AND a.archived) ORDER BY p.created_at DESC")}
-            from .completion import episode_progress, episode_status_badge
+            from .completion import episode_progress, episode_running_info, episode_status_badge
             for r in db.execute("SELECT e.id,e.project_id,e.title,e.display_code,e.created_at,e.state,k.id AS kickoff_id FROM active_episodes e JOIN kickoff k "
                                 "ON k.episode_id=e.id ORDER BY e.created_at DESC"):
-                recent = projects[r["project_id"]]["recent"]
-                if len(recent)<5:
-                    prog = episode_progress(self, db, r["id"])
+                proj = projects[r["project_id"]]
+                recent = proj["recent"]
+                prog = episode_progress(self, db, r["id"])
+                running, running_label = episode_running_info(self, db, r["id"], prog)
+                if len(recent) < 5 or running:
                     label, tone = episode_status_badge(db, r["id"], r["kickoff_id"], prog)
-                    recent.append(dict(
+                    entry = dict(
                         r, currentStage=prog["currentStage"], currentStageLabel=prog["currentStageLabel"],
                         label=label, tone=tone, filmCompleted=prog["allCompleted"],
-                    ))
+                        running=running, runningLabel=running_label,
+                    )
+                    if len(recent) < 5:
+                        recent.append(entry)
+                    if running:
+                        proj["runningEpisodes"].append(entry)
             for r in db.execute("SELECT d.id,d.episode_id,d.scope,d.created_at,e.title,e.display_code,e.project_id "
                                 "FROM delivery d JOIN active_episodes e ON e.id=d.episode_id ORDER BY d.created_at DESC"):
                 projects[r["project_id"]]["deliveries"].append(dict(r))
@@ -927,11 +934,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                                (repair_decision,base,stage)).fetchone()
                             if order:
                                 detail = json.loads(order[0])
+                                if stage == 'plan' and detail.get('sceneNoteEdits'):
+                                    extra_header['sceneNoteEdits'] = detail['sceneNoteEdits']
                                 if scope := detail.get('localEdit'):
                                     extra_header['localEdit'] = scope
                                 if stage == 'plan' and (shot_fields := detail.get('shotFields')):
                                     extra_header['planSegments'] = (extra_header.get('planSegments') or detail['segments'])
                                     extra_header['planShotFields'] = shot_fields
+                                if stage == 'plan' and (fields := detail.get('segmentFields')):
+                                    extra_header['planSegments'] = extra_header.get('planSegments') or detail['segments']
+                                    extra_header['planSegmentFields'] = fields
+                                if stage == 'plan' and detail.get('segmentDurations'):
+                                    raise Rejected('专家不得改写已采用段长，请按本场原预算处理')
                     run_id = self._queue_run(db, tid, "revise" if base else "create", base, goal, selection,
                                              message_entries=extra, workspace_revision=workspace_revision, discussion_only=discussion_only, auto_dialogue=auto_dialogue, discussion_id=discussion_id, bounded_judgment=bounded_judgment, extra_header=extra_header)
                 if continuous_report:
@@ -1175,6 +1189,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             else:
                 extra_header=dict(extra_header or {},locateManuscript=True)
         if bounded_judgment is not None:
+            if task["stage"] == 'asset_design' and bounded_judgment['kind'] in ('采用决定', '返修验收', '单条制作提醒核对'):
+                request += ' 07需要等实图才能核验的提醒，登记为 pending，owner 为 asset_design，whereIds 只列待看图的素材卡，reason 写明待验内容。'
+            if task["stage"] == 'plan' and bounded_judgment['kind'] in ('采用决定', '返修验收', '复看后验收'):
+                from . import boardnotes
+                request += ' ' + boardnotes.RULING_INSTRUCTION
             entries = [dict(role="judgment_materials", name="判断材料.json", text=dumps(bounded_judgment["materials"])),
                        dict(role="judgment_instruction", name="判断任务", text=request)]
             if isinstance(bounded_judgment['materials'], dict) and bounded_judgment['materials'].get('imageIds'):
@@ -1465,6 +1484,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if run_id not in retryable_attempts(attempts, include_unknown=bool(resubmission)):
                     raise Conflict("本次请求已有后续执行，请刷新后查看最新结果")
                 header, entries = self._snapshot_parts(old)
+                if header.get('stage')=='plan' and header.get('repairDecision') and 'planSegmentFields' not in header:
+                    from .planwriting import order_segment_fields
+                    fields = order_segment_fields(db,header['repairDecision'],old['base_version_id'])
+                    if fields:
+                        header['planSegmentFields'] = fields
                 if self._superseded_first_draft(db, old, header):
                     raise Conflict('本阶段首稿已完成，旧首稿任务已结束')
                 if header.get('localEdit') and localrevision.recover_reply(self,db,old):
@@ -1493,6 +1517,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     elif command_id and ":segment-repair:" in command_id:
                         header["segmentRepair"]["role"] = "review" if old["purpose"] == "review" else "create"
                 format_retry = bool(command_id and ":format-switch:" in command_id)
+                if (old['purpose'] == 'create' and header['stage'] == 'publish' and not old['base_version_id']
+                        and not header.get('stageDialogue') and old['reason'] in ('schema', '回包两次不符合契约')):
+                    # Manual resumption of a failed publication draft needs its latest actual reply too.
+                    format_retry = True
                 if not format_retry and not segmented and not header.get('localEdit') and header.get('methodPack',{}).get('id')==workflow.METHOD_REF and ((old['purpose'] in ('create','revise','parallel') and header.get('stage') in ('asset_design','acting','plan','prompts')) or old['purpose'] in ('cold_read','comparison')) and not header.get('contextProfile')=='bounded_judgment':
                     # A retry is a new frozen run, never edit the old receipt.
                     pack,profile=self._episode_method(db,header['episodeId'])
@@ -1796,15 +1824,36 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             inputs = {e["role"]: e for e in entries if e["role"] in ("publish_settings", "publish_basis")}
             if len(inputs) == 2:
                 cfg = publishing.settings(json.loads(inputs["publish_settings"]["text"]))
-                if cfg.get("copy_format") == "instrumental_v1":
-                    publish_schema = publishing.instrumental_draft_schema(cfg)
-                    publish_config = cfg
-                    entries = [e for e in entries if e["role"] != "stage_contract" or e["name"] != "publish.txt"]
-                    trailer = ("按输出格式直接交发布文案。title 写英文标题，body 只写正文第一行。"
-                               + publishing.tag_instruction(cfg)
-                               + "tempoBpm 选择适合本集的整数速度，suno_style 写拍号、乐器和情绪变化，suno_exclude 排除 vocals。"
-                               "music 指后期独立配乐，通常填 enabled；只有导演明确要求后期也不加音乐时填 backup。"
-                               "原片无原生配乐不等于关闭后期配乐。cues 按发布依据的全片时窗写各段的配乐动作。")
+                basis = json.loads(inputs["publish_basis"]["text"])
+                aspect_ratio = str(basis.get("aspectRatio") or "9:16").strip() or "9:16"
+                chapters = publishing.chapters_from_basis(basis)
+                publish_schema = publishing.unified_draft_schema(cfg)
+                publish_config = {**cfg, "_aspectRatio": aspect_ratio, "_chapters": chapters}
+                # The frozen publishing basis already has the synopsis, actions, sound flags and timeline.
+                # Keep older snapshots usable if their basis does not include the segment breakdown.
+                entries = [e for e in entries
+                           if not (e["role"] == "stage_contract" and e["name"] == "publish.txt")
+                           and not (e["role"] == "adopted_prompts" and basis.get("segments"))]
+                music_hint = (
+                    "tempoBpm 选择适合本集的整数速度，suno_style 写拍号、乐器和情绪变化，suno_exclude 排除 vocals。"
+                    "suno_style 与 suno_exclude 直接放在顶层。"
+                    if "tempoBpm" in publish_schema["properties"] else ""
+                )
+                trailer = (
+                    "只返回一个符合输出契约的 JSON 对象。直接填写顶层字段 "
+                    + "、".join(publish_schema["required"]) + "。\n"
+                    f"本集画幅比例：{aspect_ratio}。\n"
+                    + publishing.four_platform_prompt_rules(
+                        aspect_ratio=aspect_ratio,
+                        website=cfg.get("website"),
+                        is_tiktok_shop=(cfg.get("platform") == "tiktok_shop"),
+                    ) + "\n"
+                    + music_hint
+                    + "music 指后期独立配乐，通常填 enabled；只有导演明确要求后期也不加音乐时填 backup。"
+                    "cues 中每行填写 segment、at、action。段号和时间窗照录发布依据，action 写该段配乐动作。"
+                )
+                if any(e["role"] == "format_repair_source" for e in entries):
+                    trailer += publishing.DRAFT_REPAIR_INSTRUCTION
         if cold_retelling:
             trailer += ("\n第一步只依据剧本正文的冷读复述已完成（见 cold_read_retelling）。"
                         "请原样保留该冷读复述填入 retelling，不得在看过开工要求后倒推改写冷读；"
@@ -2098,10 +2147,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if not manifest.get("formatRepairOnly"):
             load_images()
         local_review = manifest.get("judgmentKind") == "返修独审复看"
-        def request_for_selection():
+        def request_for_selection(*, replace_publish_source=False):
             slot = self._current_run_slot(run, task, manifest) or {}
             prompt, schema, document, clarify, publish_schema, publish_config, trailer = self._reply_contract_parts(
-                run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling)
+                run, task, manifest,
+                [e for e in entries if e["role"] != "format_repair_source"] if replace_publish_source else entries,
+                slot, prompt_index, review_pass, cold_retelling)
             request = ExecRequest(run_id=run_id, purpose=run["purpose"], kind=kind, prompt=prompt,
                                   schema=schema,
                                   session_mode="ephemeral" if local_review else run["session_mode"], independent_review=local_review,
@@ -2111,7 +2162,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
         request, slot, document, clarify, publish_schema, publish_config, _trailer = request_for_selection()
         shot_patch = (manifest.get('localEdit') or {}).get('field') == 'shots'
-        if manifest.get("formatRepairOnly"):
+        if manifest.get("formatRepairOnly") and not publish_schema:
             prev_text, prev_errors = formatrepair.extract_repair_source(entries)
             if prev_text is not None:
                 notes = []
@@ -2164,7 +2215,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
         def prepare_repair(problems, envelope_only, phase='precheck'):
             nonlocal request, slot, document, clarify, publish_schema, publish_config
-            request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection()
+            request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection(
+                replace_publish_source=bool(publish_schema))
+            if publish_schema and previous_reply:
+                from . import publishing
+                request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems)
+                request.prompt += "\n" + publishing.DRAFT_REPAIR_INSTRUCTION
+                # This request includes the frozen basis so the writer can supply missing musical choices.
+                return False
             format_ok = _is_format_only(envelope_only, phase)
             if format_ok and envelope_only and previous_reply and document and dialogue and request.images and (slot or run)["provider"] == "antigravity":
                 # The image turn already produced the manuscript. Use print mode's native
@@ -2237,7 +2295,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if publish_schema:
                 try:
                     from . import publishing
-                    fields = publishing.instrumental_draft_fields(outcome.structured, publish_schema, publish_config)
+                    fields = publishing.unified_draft_fields(
+                        outcome.structured,
+                        publish_schema,
+                        publish_config,
+                        aspect_ratio=(publish_config or {}).get("_aspectRatio", "9:16"),
+                        chapters=(publish_config or {}).get("_chapters"),
+                    )
                     outcome.structured = document_to_internal(run, task, {"fields":fields})
                 except (ValueError, Rejected) as exc:
                     problems = [str(exc)]
@@ -2423,6 +2487,22 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         base = self._version_of(db, run["base_version_id"], task["artifact_id"]) if run["base_version_id"] else None
         content = json.loads(base["content"]) if base else {}
         manifest, _ = self.store.load_manifest(run["manifest_relpath"]) if base else ({}, None)
+        edits = manifest.get("sceneNoteEdits") if task["stage"] == "plan" else None
+        if edits and (manifest.get("localEdit") or {}).get("field") == localrevision.NOTES:
+            if merge_base:
+                content = json.loads(merge_base["content"])
+            localrevision.verify_material(self, db, task, manifest, content)
+            revised = content
+        else:
+            revised = self._draft_fields(db, task, run, changes, base, content, manifest, merge_base, removed)
+        if edits:
+            from . import boardnotes, productionnotes
+            original = json.loads((merge_base or base)["content"])
+            previous = boardnotes.with_saved_parts(db, (merge_base or base)["id"], original.get(boardnotes.FIELD, []))
+            return boardnotes.apply_edits(previous, revised, edits, productionnotes.context(db, task["episode_id"]))
+        return revised
+
+    def _draft_fields(self, db, task, run, changes, base, content, manifest, merge_base, removed):
         changes = _scoped_draft_changes(self, task, manifest, changes)
         if task["stage"] == "stress" and base:
             fields = manifest.get("reportFields")
@@ -2431,12 +2511,35 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if set(fields) != {c["field"] for c in changes}:
                     raise ValueError("须提交专家点名的报告字段：" + "、".join(fields))
         updates = {c["field"]: normalize(task["stage"], c["field"], c["value"]) for c in changes}
-        if task["stage"] == "plan" and (shot_fields := manifest.get("planShotFields")):
+        if task["stage"] == "plan" and base and (manifest.get("planShotFields") or manifest.get("planSegmentFields") or manifest.get("planSegmentDurations")):
+            from .planwriting import duration_repair_scope, patch_segment_fields, patch_shot_fields, shooting_segments
+            segment_fields = manifest.get("planSegmentFields", {})
+            segment_durations = manifest.get("planSegmentDurations") or {}
+            specs = shooting_segments(self._adopted_content(db,task["episode_id"],"script")) if segment_fields else []
+            if segment_fields and not specs:
+                from .timeline import layout
+                specs = layout(content)["segments"]
+            durations,shot_fields = duration_repair_scope(content,segment_fields,manifest.get("planShotFields"),specs)
             shot_segments = {shot["segment"] for shot in content["shots"] if shot["id"] in shot_fields}
-            if shot_segments == set(manifest["planSegments"]):
-                from .planwriting import patch_shot_fields
-
-                return dict(content, shots=patch_shot_fields(content["shots"], updates.get("shots"), shot_fields))
+            if shot_segments | segment_fields.keys() | segment_durations.keys() == set(manifest["planSegments"]):
+                revised = dict(content)
+                if segment_fields or segment_durations:
+                    revised["segments"] = []
+                    for segment in content["segments"]:
+                        sid = segment["id"]
+                        fields = [f for f in segment_fields.get(sid, []) if f != "duration_ms"]
+                        if fields:
+                            segment = patch_segment_fields(segment, updates.get("segments"), fields)
+                        if sid in durations:
+                            segment = dict(segment, duration_ms=durations[sid])
+                        if sid in segment_durations:
+                            segment = dict(segment, duration_ms=segment_durations[sid])
+                        revised["segments"].append(segment)
+                if shot_fields:
+                    revised["shots"] = patch_shot_fields(content["shots"],updates.get("shots"),shot_fields)
+                if revised == content:
+                    raise ValueError("本次分镜返修未产生实际改动，请交回本场专家重新确认修改范围")
+                return revised
         if base:
             located=self.store.run_dir(run['id'])/'scope'/'result.json'
             if located.is_file():
@@ -2625,9 +2728,17 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
                     if art["revision"] == dialogue["revision"]:
                         self._change_edit_state(db, art["id"], True, art["revision"])
+                parent_doc = json.loads(self._version_of(db, parent, task["artifact_id"])["content"]) if parent else {}
+                duration_registration = (parent and task["stage"]=="plan" and manifest.get("planSegmentFields")
+                                         and all(fields == ["duration_ms"] for fields in manifest["planSegmentFields"].values())
+                                         and set(manifest["planSegmentFields"]) == set(manifest.get("planSegments", []))
+                                         and {c["field"] for c in result["changes"]} == {"segments"}
+                                         and not manifest.get("localEdit")
+                                         and content.get("shots") == parent_doc.get("shots")
+                                         and content.get("segments") != parent_doc.get("segments"))
                 vid = self._new_version(db, task["artifact_id"], parent, "ai", content, run_id,
                                         note=localrevision.VERSION_NOTE if merge_base and not scoped_rebase else "",
-                                        same_edition=bool(merge_base and task["stage"]=="plan" and
+                                        same_edition=bool(duration_registration or merge_base and task["stage"]=="plan" and
                                             (manifest.get("localEdit") or {}).get("field")==localrevision.NOTES))
                 thread = db.execute("SELECT id FROM thread WHERE task_id=?", (task["id"],)).fetchone()[0]
                 self._message(db, thread, "assistant", f"已生成草稿 R{self._display_no(db, vid):02d}", None, None, run_id,
@@ -2954,7 +3065,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 try:
                     if binding_matrix is None:binding_matrix=self._cast_matrix(db,episode_id)
                     packet=shotrefs.segment_packet(self,db,episode_id,plan,binding_matrix,sid,entry)
-                    shotrefs.check_binding_structure(packet['files'].__getitem__,packet['manifest'])
+                    shotrefs.check_binding_structure(packet['files'].__getitem__, packet['manifest'], require_role_summary=False)
                 except (ValueError,KeyError,TypeError) as exc:
                     errors.append(f"{sid}：{exc}")
             if reference_cache is not None:
@@ -3676,6 +3787,10 @@ def _scoped_draft_changes(wb, task, manifest, changes):
     from .replyformat import scoped_changes
 
     stage = task["stage"]
+    if manifest.get("manuscriptScope"):
+        from .manuscriptscope import NON_BODY_REGISTRATION_KEYS
+        scope_keys = set(manifest["manuscriptScope"])
+        changes = [c for c in changes if not (c.get("field") in NON_BODY_REGISTRATION_KEYS and c.get("field") not in scope_keys)]
     if stage == "script" and manifest.get("repairSceneIds"):
         return scoped_changes(changes, {"scenes", "shootingSegments"})
     if stage == "prompts" and manifest.get("promptNotesOnly"):
@@ -3728,14 +3843,16 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
             # _draft_content copies the frozen base verbatim for this one-field edit.
             # The normal adoption and delivery gates still check the complete version.
             return [], False
+        scoped_inputs = _scoped_draft_changes(wb, task, manifest, result["changes"])
+        fields = [c["field"] for c in scoped_inputs]
         if len(set(fields)) != len(fields):
             return ["同一字段重复修改"], True
-        bad = [f"{c['targetId']}.{c['field']}" for c in result["changes"]
+        bad = [f"{c['targetId']}.{c['field']}" for c in scoped_inputs
                if c["targetId"] != task["artifact_id"] or c["field"] not in WRITABLE[task["stage"]]]
         if bad:
             return [f"越界修改：{', '.join(bad)}"], True
         try:
-            for change in result["changes"]:
+            for change in scoped_inputs:
                 normalized = normalize(task["stage"], change["field"], change["value"])
                 if task["stage"] == "stress" and change["field"] == "issues" and (
                     not isinstance(normalized, list) or any(not isinstance(i, dict) or i.get("severity") not in ("blocking", "normal") for i in normalized)
@@ -3746,7 +3863,7 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
         with connect(wb.db_path) as db:
             art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
             try:
-                content = wb._draft_content(db, task, run, result["changes"],removed=removed)
+                content = wb._draft_content(db, task, run, scoped_inputs,removed=removed)
                 continuous_owned = wb._continuous_owns_run(db, art['episode_id'], run['id'])
                 errors = wb._content_gate(db, art, content, check_supplement_conflicts=not continuous_owned)["formatErrors"]
                 if task["stage"] == "stress":

@@ -14,13 +14,15 @@ from .storage import canonical, sha256_bytes, write_atomic
 def shot_ranges(text):
     official = text.startswith("subject_definitions:")
     if official:
-        start, end = "detailed_description:", "overall_soundscape:"
+        start, ends = "detailed_description:", ("overall_soundscape:", "non_diegetic_music:")
         marker = r"^\[Shot (\d+)\]"
     else:
         start, end = ("【镜头与动作】", "【声音与文字】") if "【镜头与动作】" in text else ("镜头描述：", "运镜边界：")
+        ends = (end,)
         marker = "^" + WINDOW.pattern
     left = text.index(start) + len(start)
-    right = text.index(end, left)
+    positions = [pos for marker_end in ends if (pos := text.find(marker_end, left)) != -1]
+    right = min(positions) if positions else len(text)
     marks = list(re.finditer(marker, text[left:right], re.M))
     if not marks:
         raise ValueError("原稿没有可对应的镜头")
@@ -132,7 +134,7 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
         if re.findall(r"\b\d\d:\d\d(?:\.\d+)?\b", text[a+span[0]:a+span[1]]) != re.findall(
             r"\b\d\d:\d\d(?:\.\d+)?\b", new
         ):
-            raise ValueError("局部返工不能改变既有镜头时间码")
+            raise ValueError(f"第 {edit['shot']} 镜局部返工不能改变既有镜头时间码。after 逐字保留 before 中的时间码，原句没有就不要新增。")
         replacements.append((a + span[0], a + span[1], new))
     for slot in slots:
         if not any(f"<Picture {slot}>" in edit["after"] for edit in edits):
@@ -230,6 +232,7 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         "每处只返回 shot 镜号、before 原镜头内逐字引用的短句、after 可直接拍摄的新句，沿用原稿语言。英文稿写英文。"
         "镜号仅填在 shot 字段。after 为单段镜头正文，跨镜承接直接描述本镜可见的起始位置和动作，不在正文中引用 [Shot N]。"
         "不要翻译、附加或转述评语，不写修改过程。保留其余剧情、机位、时间码、对白与引用。首版新绑定的参考图需写清图号和实际状态。返工时沿用已有承接，只改本轮点名镜头，同镜未点名窗口保留。"
+        "before 和 after 的数字时间码须逐字相同。意见中的秒数只用来定位，不往没有时间码的句子里加时间码。"
         "每镜须逐字保留的对白和画面文字见下表。改到包含它们的句子时，在同镜保留原文、引号和出现次数。\n"
         + json.dumps(protected, ensure_ascii=False) + "\n以下为原稿及工作台记录。\n" + canonical(materials).decode()
     )
@@ -286,6 +289,32 @@ def submitted_prompt(receipt):
     return texts[0]
 
 
+def feedback_shots(data, delivery, out, last, allowed):
+    """Read the expert's H3 shot numbers. Older receipts sometimes contain only prose."""
+    from .videoreview import MediaCallError, media_verdict
+
+    prefix = review_prefix.match(last["reason"])
+    if prefix:
+        shots = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", prefix[0])))
+        if set(shots) <= set(allowed):
+            return shots
+    if len(allowed) == 1:
+        return allowed
+    schema = dict(type="object", additionalProperties=False, required=["shots"],
+                  properties=dict(shots=dict(type="array", minItems=1,
+                                             items=dict(type="integer", enum=allowed))))
+    prompt = ("只将这条已作出的退回意见中仍需改写的镜头登记为 H3 提示词镜号。"
+              "已认可、要求保留或仅作对照的镜头不列入。沿用现有意见，不重新审稿。\n"
+              + json.dumps(dict(allowedShots=allowed, feedback=last["reason"],
+                                reviewedPrompt=last["candidate"]), ensure_ascii=False))
+    folder = out / "rework-confirmation" / f"feedback-{last['attempt']}"
+    try:
+        result = media_verdict(data, delivery, "expert", "prompt_scope", folder, prompt, schema)
+    except ValueError as exc:
+        raise MediaCallError("补修镜头定位回包无效：" + str(exc)) from exc
+    return list(dict.fromkeys(result["result"]["shots"]))
+
+
 def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_paths=None):
     from .videosegment import frozen_delivery
     from .videoreview import decision_schema, media_verdict, MediaCallError
@@ -329,10 +358,19 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
     basis = sha256_bytes(canonical([work, source, instructions, bindings]))
     feedback_path = out / "prompt-feedback.json"
     last = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
+    allowed = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", review_prefix.match(instructions[0])[0])))
     attempt = 1
     if last.get("basis") == basis:
         attempt = last["attempt"] + 1
-        work.update(previousCandidate=last["candidate"], expertFeedback=last["reason"])
+        if "repairShots" not in last:
+            last["repairShots"] = feedback_shots(data, delivery, out, last, last.get("allowedShots", allowed))
+            write_atomic(feedback_path, canonical(last))
+        allowed = last["repairShots"]
+        work = dict(segment=segment, round=number, board=windows, submittedReference=source,
+                    expertFeedback=last["reason"])
+        source = last["candidate"]
+        reason = review_prefix.sub("", last["reason"], count=1).strip()
+        instructions = [" ".join(f"[Shot {n}]" for n in allowed) + " " + reason]
     work["attempt"] = attempt
     candidate = compile_revision(data, delivery, source, instructions, bindings, out.parent, assignment=work, frame_paths=frame_paths)
     from . import expertrules
@@ -349,21 +387,67 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
         else:
             choices.append("按版号暂停")
             version_note += "先按随附规则判断是否需要暂停。需要时选按版号暂停，并说明对象、依据和恢复条件。"
-    prompt = ("你是本集专家。提交 H3 前，对照上一版实际提交稿、本轮点名窗口和你的返工决定，"
+    review_base = "上一版实际提交稿" if attempt == 1 else "你上次退回的词稿"
+    prompt = (f"你是本集专家。提交 H3 前，对照{review_base}、本轮点名窗口和你的返工决定，"
               "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。按本次提供的选项裁决；"
-              "退回时给出本轮范围内具体补修意见。\n" +
-              json.dumps(dict(segment=segment, round=number, board=windows, instruction=instructions[0],
-                              expertReason=decision.get("reason",""), lastFeedback=work.get("expertFeedback"),
+              "选退回补修时，必须在 repairShots 从本轮允许镜头中勾选仍需补修的镜号，并在 shotEdits 逐镜写清要改的动作或窗口；"
+              "选确认提交或按版号暂停时无需填写 repairShots 与 shotEdits。\n" +
+              json.dumps(dict(segment=segment, round=number, board=windows, allowedShots=allowed,
+                              instruction=instructions[0], expertReason=decision.get("reason",""),
+                              lastFeedback=work.get("expertFeedback"),
                               source=source, candidate=candidate), ensure_ascii=False))
     prompt = version_note + prompt
+    confirm_schema = dict(
+        type="object",
+        properties=dict(
+            action={"enum": choices},
+            reason={"type": "string", "minLength": 1},
+            repairShots={"type": "array", "items": {"type": "integer", "enum": allowed}},
+            shotEdits={"type": "array", "items": dict(
+                type="object",
+                properties=dict(shot={"type": "integer", "enum": allowed}, change={"type": "string", "minLength": 1}),
+                required=["shot", "change"],
+                additionalProperties=False,
+            )},
+        ),
+        required=["action", "reason"],
+        additionalProperties=False,
+    )
     try:
         verdict = media_verdict(data, delivery, "expert", "prompt_confirmation", out/"prompt-checks"/str(attempt),
-                                prompt, decision_schema(choices))["result"]
+                                prompt, confirm_schema)["result"]
     except ValueError as exc:
         raise MediaCallError("专家确认回包无效，将自动重试：" + str(exc)) from exc
     if item:
         expertrules.record_media_decision(data, delivery, item, verdict, prompt)
     if verdict["action"] == "退回补修":
-        write_atomic(feedback_path, canonical(dict(basis=basis, attempt=attempt, reason=verdict["reason"], candidate=candidate)))
-        raise WriterRevisionError("专家退回本轮提示词，写稿 AI 将自动补修：" + verdict["reason"])
+        shot_edits = verdict.get("shotEdits") or []
+        raw_shots = verdict.get("repairShots") or [e["shot"] for e in shot_edits]
+        if raw_shots:
+            repair_shots = list(dict.fromkeys(int(n) for n in raw_shots))
+            if not (set(repair_shots) <= set(allowed)):
+                raise MediaCallError("专家退回补修的镜号超出本轮允许范围")
+        else:
+            prefix = review_prefix.match(verdict["reason"])
+            if prefix:
+                repair_shots = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", prefix[0])))
+                if not (set(repair_shots) <= set(allowed)):
+                    raise MediaCallError("专家退回补修的镜号超出本轮允许范围")
+            elif len(allowed) == 1:
+                repair_shots = list(allowed)
+            else:
+                repair_shots = None
+        feedback_reason = verdict["reason"]
+        if shot_edits:
+            detail_text = "；".join(f"第{e['shot']}镜：{e['change']}" for e in shot_edits)
+            if detail_text not in feedback_reason:
+                feedback_reason = f"{feedback_reason}（{detail_text}）"
+        record = dict(
+            basis=basis, attempt=attempt, reason=feedback_reason, candidate=candidate,
+            allowedShots=allowed,
+            **({"repairShots": repair_shots} if repair_shots else {}),
+            **({"shotEdits": shot_edits} if shot_edits else {}),
+        )
+        write_atomic(feedback_path, canonical(record))
+        raise WriterRevisionError("专家退回本轮提示词，写稿 AI 将自动补修：" + feedback_reason)
     return candidate

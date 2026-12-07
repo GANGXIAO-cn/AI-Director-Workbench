@@ -30,6 +30,77 @@ def stop(wb,cid,blocks):
     with pytest.raises(Halt):wb._continuous_problem(cid,'等待恢复',blocks=blocks)
 
 
+@pytest.mark.parametrize('pause_after_wake',[False,True])
+def test_wake_during_worker_exit_is_consumed_once(tmp_path,monkeypatch,pause_after_wake):
+    from threading import Event
+    env,eid,_=fixture(tmp_path);wb=env.wb;cid=run_record(env,eid)
+    finishing=Event();release=Event();calls=[]
+    def advance(run_id):
+        calls.append(run_id)
+        if len(calls)==1:
+            stop(wb,cid,[wb._recovery_block('need:fork','transient',role='expert')])
+            finishing.set()
+            assert release.wait(5)
+        return wb._continuous_record(cid)
+    monkeypatch.setattr(wb,'_run_continuous',advance)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old=pool.submit(wb._advance_continuous,cid)
+        try:
+            assert finishing.wait(5)
+            assert wb.changed_continuous_runs(wb.clock()+61)==[cid]
+            for _ in range(2):
+                assert wb._advance_continuous(cid)['state']=='running'
+            if pause_after_wake:
+                wb._continuous_update(cid,state='paused')
+        finally:
+            release.set()
+        old.result(5)
+    assert calls==[cid]*(1 if pause_after_wake else 2)
+
+
+def test_one_image_rule_timeout_resumes_candidate_without_blocking_other_images(tmp_path,monkeypatch):
+    from workbench import expertrules
+    from workbench.videoreview import MediaCallError
+    env,eid,_=fixture(tmp_path);wb=env.wb
+    items=[dict(id=k,kind='prop',title=k,description=k,imagePrompt=k,evidenceStatus='planned')
+           for k in ('fork','tray')]
+    env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=items),'two-props')
+    original=expertrules.inspect_item
+    def inspect(data,item,selection):
+        if item['subject']=='fork':
+            raise MediaCallError('专家调用超时')
+        return original(data,item,selection)
+    cid=run_record(env,eid)
+    with monkeypatch.context() as patch:
+        patch.setattr(expertrules,'inspect_item',inspect)
+        with pytest.raises(Halt):
+            wb._continuous_images(cid)
+    assert wb._need(eid,'tray')['adopted_version_id']
+    pending=wb._need(eid,'fork')
+    assert not pending['adopted_version_id'] and len(pending['candidates'])==1
+    wb._continuous_cursor(cid,progress=dict(current=0,total=2))
+    assert wb.continuous_view(eid)['run']['cursor']['progress']==dict(current=1,total=2)
+    assert wb.changed_continuous_runs(wb.clock()+61)==[cid]
+    assert wb._continuous_images(cid)
+    assert wb._need(eid,'fork')['adopted_version_id']==pending['candidates'][0]
+    assert len(wb.episode_batches(eid))==2
+
+
+def test_ninth_image_still_holds_episode_before_adoption(tmp_path):
+    from workbench import expertrules
+    env,eid,_=fixture(tmp_path);wb=env.wb;cid=run_record(env,eid)
+    with transaction(wb.db_path) as db:
+        expertrules.register(db,eid,'assets','bell','previous','门铃',number=8)
+    env.codex.rule_verdict=lambda req:dict(action='pause',reason='门铃已到第九版')
+    with pytest.raises(Halt):
+        wb._continuous_images(cid)
+    current=wb._continuous_record(cid)
+    assert current['state']=='paused' and 'R09' in current['reason']
+    need=wb._need(eid,'bell')
+    assert len(need['candidates'])==1 and not need['adopted_version_id']
+    assert wb.changed_continuous_runs(wb.clock()+61)==[]
+
+
 def auth_failure(req):
     return ExecOutcome(False,error_class='authentication',diagnostic='authentication required')
 
@@ -603,3 +674,91 @@ def test_parse_resets_and_fresh_quota_resets_at_spacing(tmp_path):
     stop(wb,cid,[wb._recovery_block('run:story:create','quota',provider='codex',role='create',resetsAt=10280)])
     assert wb.changed_continuous_runs(10279)==[]
     assert wb.changed_continuous_runs(10280)==[cid]
+
+
+@pytest.mark.parametrize('recovery', ['manual', 'disconnect', 'episode'])
+def test_image_retry_resolves_channel_and_model_at_dispatch(tmp_path, recovery):
+    from workbench.images import FakeImageProvider
+
+    env, eid, cid, bid = recoverable_direct_batch(tmp_path)
+    wb = env.wb
+    old = wb.batch_view(bid)['requests'][0]
+    new = FakeImageProvider("alternate", script=["disconnect"])
+    new.capabilities["models"] = ["first", "latest"]
+    wb.image_providers_map[new.name] = new
+    if recovery == 'disconnect':
+        assert wb.changed_continuous_runs(old['ended_at'] + 31) == [cid]
+    else:
+        wb.reconcile_request(old['id'], 'not_executed')
+        wb.resubmit_request(old['id'], 'manual-retry')
+    wb.save_system_image_channel(new.name, "first")
+    if recovery == 'episode':
+        wb.save_episode_image_channel(eid, new.name, "first")
+    wb.save_system_image_channel(new.name, "latest")
+    sent = []
+    submit = new.submit
+    def capture(req):
+        sent.append(req["model"])
+        return submit(req)
+    new.submit = capture
+    wb.execute_batch(bid)
+    original, retry = wb.batch_view(bid)['requests']
+    assert sent == ["first" if recovery == "episode" else "latest"]
+    assert original["id"] == old["id"] and original["provider"] == env.images.name
+    assert retry["replaces_id"] == old["id"] and retry["provider"] == new.name
+    assert retry["model"] == sent[0] and retry["state"] == "unknown"
+    wb.save_system_image_channel(env.images.name)
+    new.inspect = lambda rid: ImageOutcome("succeeded", new.completed[rid])
+    wb.settle_unknown_requests([bid])
+    assert wb.batch_view(bid)["state"] == "completed"
+    assert new.sent == 1
+
+
+def test_repair_of_adopted_image_after_default_model_is_replaced(tmp_path, monkeypatch):
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid)
+    channel = env.images
+    channel.capabilities['models'] = ['old']
+    wb.save_system_image_channel(channel.name, 'old')
+    assert wb._image_need_round(cid, wb._need(eid, 'bell')) is None
+    original = wb._need(eid, 'bell')['adopted_version_id']
+    channel.capabilities['models'] = ['new']
+    wb.save_system_image_channel(channel.name, 'new')
+    monkeypatch.setattr(wb, '_reviewed_image_prompt', lambda *args: '修正门铃表面')
+    review = dict(selected={'bell': original}, actionProtocol=1, decisions={original: dict(action='repair')})
+    wb._repair_review_image(cid, eid, review, ('bell', [dict(where='表面', text='修正印迹')]))
+    fixed = wb._need(eid, 'bell')['adopted_version_id']
+    assert fixed and fixed != original
+    batches = wb.episode_batches(eid)
+    assert [(b['operation'], b['requests'][0]['model']) for b in batches] == [('generate', 'old'), ('edit', 'new')]
+    assert batches[-1]['spec']['items'][0]['inputs'][0] == original
+
+
+def test_reminder_repair_keeps_visual_references_and_allows_another_expert_repair(tmp_path, monkeypatch):
+    from workbench.images import png_bytes
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid)
+    assert wb._image_need_round(cid, wb._need(eid, 'bell')) is None
+    original = wb._need(eid, 'bell')['adopted_version_id']
+    with env.db() as db:
+        project = db.execute('SELECT project_id FROM episode WHERE id=?',(eid,)).fetchone()[0]
+    cat, kitchen = [wb.register_asset(project,name,png_bytes(16,16,(n,0,0)),'prop',episode_id=eid)['versionId']
+                    for name,n in [('猫',10),('厨房',20)]]
+    monkeypatch.setattr(wb,'_reviewed_image_prompt',lambda *_:'按实图修比例')
+    cards = dict(cat=cat,kitchen=kitchen,bell=original)
+    review = dict(selected={'bell':original}, referenceCards=cards, actionProtocol=1, noteCheck='note',
+                  decisions={original:dict(action='repair')})
+    wb._repair_review_image(cid,eid,review,('bell',[dict(where='画面',text='修比例')]))
+    item = wb.episode_batches(eid)[-1]['spec']['items'][0]
+    assert item['inputs'][:3] == [original,cat,kitchen]
+    assert 'kitchen 为第3张' in item['prompt']
+    need = wb._need(eid,'bell')
+    fixed = need['adopted_version_id']
+    assert fixed != original and not wb._director_adopted(eid,'bell',fixed)
+    with env.db() as db:
+        db.execute("UPDATE asset_need SET adopted_by=NULL WHERE id=?",(need['id'],))
+    assert not wb._director_adopted(eid,'bell',fixed)  # Existing production receipt on upgrade.
+    wb.adopt_asset_needs(eid,{'bell':dict(versionId=fixed,revision=need['revision'])},'director-select')
+    assert wb._director_adopted(eid,'bell',fixed)  # Director later selects the same version personally.

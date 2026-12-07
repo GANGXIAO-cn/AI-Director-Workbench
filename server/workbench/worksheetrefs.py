@@ -4,7 +4,58 @@ import json
 
 from . import imagechoices, referenceops, timeline
 from .db import connect
-from .worksheet import CATEGORIES
+from .worksheet import CATEGORIES, board_source_rows, locked_board_scenes
+
+
+SELECTION = '采用素材逐段选图'
+
+
+def legacy_selection_matches(wb, cid, eid, receipt, inputs):
+    """Verify an old receipt, whose hash included the rule text but no image versions."""
+    from .continuous_judgments import fingerprint
+
+    versions = inputs['materials'].get('candidateVersions')
+    run_id = receipt.get('runId')
+    if not run_id and receipt.get('decisionSource') == 'local_fallback' and receipt.get('attempts'):
+        attempt = receipt['attempts'][0]
+        run_id = attempt.get('actualRunId') or attempt.get('runId')
+    if not versions or not run_id:
+        return False
+    with connect(wb.db_path) as db:
+        run = db.execute(
+            "SELECT r.manifest_relpath,r.created_at FROM run r JOIN task t ON t.id=r.task_id "
+            "WHERE r.id=? AND t.episode_id=? AND r.status='succeeded'", (run_id, eid)
+        ).fetchone()
+        if not run:
+            return False
+        needs = {r['need_key']: r for r in db.execute(
+            'SELECT need_key,adopted_version_id,updated_at FROM asset_need WHERE episode_id=? AND removed=0', (eid,)
+        )}
+        locks = locked_board_scenes(db, eid)
+        for key, vid in versions.items():
+            need = needs.get(key)
+            if need and need['adopted_version_id'] == vid and need['updated_at'] <= run['created_at']:
+                continue
+            # A legacy 08 repair may have overwritten the card since selection.
+            # Confirm the locked 07 source had already been adopted at that time.
+            if locks.get(key) != vid or not db.execute(
+                "SELECT 1 FROM command WHERE command_id=? AND kind='adopt_asset_needs' AND created_at<=?",
+                (f'{cid}:repair-adopt:{key}:{vid}', run['created_at'])
+            ).fetchone():
+                return False
+    try:
+        manifest, _ = wb.store.load_manifest(run['manifest_relpath'])
+        if manifest.get('judgmentKind') != SELECTION:
+            return False
+        old_rules = next((e for e in manifest['inputs'] if e['role'] == 'expert_rules'), None)
+        facts = inputs['expertRules']
+        if old_rules:
+            saved = json.loads(wb.store.read_blob(old_rules['sha256']))
+            facts = {**facts, 'rule': saved['rule'], 'ruleRevision': saved['ruleRevision']}
+        material = {k: v for k, v in inputs['materials'].items() if k != 'candidateVersions'}
+        return fingerprint(dict(inputs, expertRules=facts, materials=material)) == receipt['basisHash']
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def fallback_shots(candidates, shots):
@@ -94,7 +145,11 @@ def retained_selection(wb, cid, eid, plan_id, current):
             "WHERE c.kind='create_task' AND c.command_id LIKE ? AND r.status='succeeded' ORDER BY r.created_at DESC",
             (prefix + '%',),
         ).fetchall()
-        adopted_keys = dict(db.execute('SELECT adopted_version_id,need_key FROM asset_need WHERE episode_id=? AND removed=0 AND adopted_version_id IS NOT NULL', (eid,)))
+        adopted = dict(db.execute('SELECT need_key,adopted_version_id FROM asset_need WHERE episode_id=? AND removed=0 AND adopted_version_id IS NOT NULL', (eid,)))
+        adopted_keys = {vid: k for k, vid in adopted.items()}
+        current_versions = current.get('candidateVersions')
+        if current_versions is None:
+            current_versions = {**adopted, **locked_board_scenes(db, eid)}
     for run in history:
         prior = _selection_material(wb, run['manifest_relpath'])
         if not prior:
@@ -135,6 +190,9 @@ def retained_selection(wb, cid, eid, plan_id, current):
                 sid = seg['segment']
                 before = old_segments[sid]
                 remaining = {c['key'] for c in seg['candidates']}
+                old_versions = prior.get('candidateVersions', {})
+                if old_versions and any(old_versions.get(k) != current_versions.get(k) for k in remaining):
+                    break
                 removed = {c['key'] for c in before['candidates']} - remaining
                 if (not removed <= covered.keys() or before['limit'] - seg['limit'] != len(removed) or
                         dict(before, limit=seg['limit'], candidates=[c for c in before['candidates'] if c['key'] in remaining]) != seg):
@@ -166,7 +224,7 @@ def select(wb, cid, eid, plan_id, plan, matrix, *, selected_segments=None):
     from .continuous_judgments import compact_shots, fingerprint
 
     shots = compact_shots(plan)
-    needs = [n for n in wb.asset_worksheet(eid)['rows']
+    needs = [n for n in board_source_rows(wb,eid)
              if n.get('adopted_version_id') and n['decision'] != 'text_only'
              and CATEGORIES.get(n['kind']) in ('scene', 'prop', 'state', 'costume')]
     with connect(wb.db_path) as db:
@@ -263,13 +321,15 @@ def select(wb, cid, eid, plan_id, plan, matrix, *, selected_segments=None):
         instruction = ('按定稿分镜选本段实际需要的参考图。优先维持主场景、角色装束、关键道具及其正确状态。'
                        '同一物件的不同状态只选对应镜头。通用道具可不选；不必凑数。flex 用于视频，grid 用于画九宫格。'
                        '只读条目与分镜，无须评图。reply {"segments":{"段号":[{"key":"素材编号","shots":["镜号"]}]}}。')
-        material = dict(segments=segments, referenceDecisions=operations, staleReferenceDecisions=stale)
+        versions = {c['key']: by_key[c['key']]['adopted_version_id'] for s in segments for c in s['candidates']}
+        material = dict(segments=segments, referenceDecisions=operations, staleReferenceDecisions=stale,
+                        candidateVersions=versions)
         prior = retained_selection(wb, cid, eid, plan_id, material)
         if prior:
             answer, source_run = prior
             basis = fingerprint([plan_id, source_run, material])
         else:
-            answer, basis = wb._continuous_bounded_json(cid, '采用素材逐段选图', plan_id, instruction,
+            answer, basis = wb._continuous_bounded_json(cid, SELECTION, plan_id, instruction,
                                                          material, validate, fallback=lambda:exact_selection(segments))
         for seg in segments:
             for pick in answer['segments'][seg['segment']]:

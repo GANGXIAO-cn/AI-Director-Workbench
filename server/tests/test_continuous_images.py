@@ -347,8 +347,53 @@ def test_independent_needs_land_without_visual_review_in_07(tmp_path):
     assert {'bell','lamp'}<=set(images) and all(images[k]['attempts'] for k in ('bell','lamp'))
 
 
-def test_continuous_follows_latest_channel_chosen_by_director(tmp_path):
-    """实测 139：导演在备图工作单换了出图通道后，连续制作接下来跟着用新通道，不被之前的选择锁死。"""
+def test_twenty_planned_images_use_twenty_api_slots_and_release_dependents(tmp_path):
+    import threading
+    from test_image_api import provider, image_response
+    from test_continuous_wake import run_record
+    from workbench.db import transaction
+
+    env,eid,vid=fixture(tmp_path)
+    wb=env.wb
+    items=[dict(id=f'p{i}',kind='prop',title=f'道具{i}',description=f'道具{i}',
+                imagePrompt=f'道具{i}出图',evidenceStatus='planned',sceneIds=['场01']) for i in range(21)]
+    items[-1]['dependsOn']=['p0']
+    env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=items),'planned')
+    with transaction(wb.db_path) as db:
+        pid=wb._episode_in(db,eid)['project_id']
+        db.execute("INSERT INTO library_entry(id,project_id,asset_version_id,usage,status,created_at) VALUES(?,?,?,?,'approved',?)",
+                   ('other-prop',pid,vid,'门铃',wb.clock()))
+    first_wave=threading.Barrier(20,timeout=30)
+    dependent=threading.Event()
+    counts=[]
+    def handle(req):
+        counts.append(channel.settings()['activeRequests'])
+        if req.url.path.endswith('/edits'):
+            assert wb._need(eid,'p0')['adopted_version_id']
+            assert not wb._need(eid,'p19')['adopted_version_id']
+            dependent.set()
+        else:
+            first_wave.wait()
+            if '道具19出图' in json.loads(req.content)['prompt']:
+                assert dependent.wait(30)
+        return image_response()
+    channel=provider(tmp_path,handle)
+    channel.capabilities=dict(channel.capabilities,sizes=['64x64'])
+    wb.image_providers_map[channel.name]=channel
+    official=wb.save_provider('OpenAI','https://api.openai.com/v1','bearer')['id']
+    binding=next(p['binding'] for p in wb.api_providers() if p['id']==official)
+    model='gpt-image-2.5-flare'
+    wb.set_role_model_enabled('api:'+official,model,True,binding)
+    wb.save_episode_image_channel(eid,channel.name,model)
+    wb.save_image_provider_settings(channel.name,20)
+    cid=run_record(env,eid)
+    assert wb._continuous_images(cid)
+    assert max(counts)==20 and len(counts)==21 and dependent.is_set()
+    assert all(r['adopted_version_id'] for r in wb.asset_worksheet(eid)['rows'])
+    assert not any('从项目图库中挑出' in r.prompt for r in env.codex.calls)
+
+
+def test_continuous_uses_current_default_or_explicit_choice_after_previous_batches(tmp_path):
     from workbench.images import FakeImageProvider
     env,eid,_=fixture(tmp_path);env.wb.image_providers_map['other-image']=FakeImageProvider('other-image')
     need=env.wb.asset_worksheet(eid)['rows'][0]
@@ -359,8 +404,13 @@ def test_continuous_follows_latest_channel_chosen_by_director(tmp_path):
     env.wb.cancel_batch(first['batchId'],'manual-cancel')
     need=env.wb.asset_worksheet(eid)['rows'][0]
     env.wb.prepare_asset_batch(eid,{need['need_key']:need['revision']},provider='other-image',size='1024x1024',command_id='manual-2')
+    assert env.wb._image_channel('probe',eid)['provider']=='fake-image'  # explicit kickoff
+    record['cursor']['imageOptions'] = {}
+    assert env.wb._image_channel('probe',eid)['provider']=='fake-image'  # system default
+    env.wb.save_system_image_channel('other-image')
     assert env.wb._image_channel('probe',eid)['provider']=='other-image'
-    assert first['batchId']
+    env.wb.save_episode_image_channel(eid,'fake-image')
+    assert env.wb._image_channel('probe',eid)['provider']=='fake-image'
 
 
 def test_system_image_channel_used_by_new_episode_and_expert(tmp_path):
@@ -532,3 +582,74 @@ def test_resume_corrects_legacy_empty_image_prompt_once(tmp_path, monkeypatch):
     assert wb._reviewed_image_prompt(*arguments) == source
     assert wb._reviewed_image_prompt(*arguments) == source
     assert len(env.codex.calls) == before + 1
+
+
+def test_worksheet_uses_latest_model_for_each_unsent_item(tmp_path):
+    from helpers import Env
+    env = Env(tmp_path)
+    _, eid = env.new_episode()
+    env.adopt_story(eid)
+    script = env.script(eid)
+    env.drain(env.wb.submit_review(script, 'review')['runId'])
+    assets = [dict(id=key, kind='prop', title=title, description=title, imagePrompt=title, sceneIds=['场01'])
+              for key, title in [('bell', '门铃'), ('lamp', '台灯')]]
+    env.save_adopt(eid, 'asset_design', dict(strategy='lightweight', assets=assets), 'design')
+    wb = env.wb
+    channel = env.images
+    channel.capabilities['models'] = ['old-model', 'new-model']
+    wb.save_system_image_channel(channel.name, 'old-model')
+    needs = {row['need_key']: row['revision'] for row in wb.asset_worksheet(eid)['rows']
+             if row['need_key'] in ('lamp', 'bell')}
+    assert len(needs) == 2
+    batch = wb.prepare_asset_batch(eid, needs, None, '64x64', 'worksheet')
+    wb.authorize_batch(batch['batchId'], batch['summaryHash'], 'approve')
+    submit = channel.submit
+    models = []
+    def capture(req):
+        models.append(req['model'])
+        if len(models) == 1:
+            wb.save_system_image_channel(channel.name, 'new-model')
+        return submit(req)
+    channel.submit = capture
+    finished = wb.execute_batch(batch['batchId'])
+    assert finished['state'] == 'completed' and models == ['old-model', 'new-model']
+    assert [r['model'] for r in finished['requests']] == models
+
+@pytest.mark.parametrize('wrong_color', [False, True])
+def test_dimensions_and_visible_ribbon_only_repair_named_image(tmp_path, wrong_color):
+    from workbench.executors.fake import directed
+    from workbench.stressrepairs import adopted
+
+    env, eid, _ = fixture(tmp_path)
+    cards = [dict(id=key, kind='prop', title=title, description=title,
+                  imagePrompt=title, sceneIds=['场01'])
+             for key, title in [('ribbon', '明确要求红缎带'), ('box', '木箱，尺寸未知')]]
+    env.save_adopt(eid, 'asset_design', dict(strategy='lightweight', assets=cards), 'ribbon-design')
+    wb = env.wb
+    run = wb.start_continuous(eid, target_stage='delivery', command_id='start')
+    rows = wb.asset_worksheet(eid)['rows']
+    originals = {row['need_key']: row['adopted_version_id'] for row in rows}
+    def handle(req):
+        if req.purpose == 'image_assess':
+            items = [dict(versionId=vid, verdict='usable', observation='尺寸未知，不能判断能否装下')
+                     for vid in originals.values()]
+            if wrong_color:
+                next(item for item in items if item['versionId'] == originals['ribbon']).update(
+                    verdict='blocked', defect='缎带清楚是蓝色，要求红色')
+            return reply(items)(req)
+        if 'image_prompt_revision' in wb.run_manifest(req.run_id)['manifest'].get('judgmentKind',''):
+            return reply(dict(prompt='一条清晰的红色缎带。'))(req)
+        return directed(req,'codex')
+    env.codex.script = [handle]*8
+    version, _ = env.save_adopt(eid, 'plan', env.plan86({'G01':[8000]}), 'plan-for-review')
+    wb._continuous_internal_version(run['id'], version)
+    with env.db() as db:
+        base = adopted(db,eid)
+    wb._continuous_cursor(run['id'], base=base)
+    before = env.images.sent
+    wb._episode_image_review(run['id'], eid, rows)
+    assert wb._continuous_record(run['id'])['cursor']['episodeImageReview']['done']
+    assert env.images.sent - before == int(wrong_color)
+    changed = {row['need_key'] for row in wb.asset_worksheet(eid)['rows']
+               if row['adopted_version_id'] != originals[row['need_key']]}
+    assert changed == ({'ribbon'} if wrong_color else set())

@@ -830,12 +830,12 @@ def test_row7_swap_shots_and_mid_segment_insertion_reference_drifts(tmp_path, mo
         rev_payload, _ = revisionreview.plan_changes(wb, db, eid, base_plan, inserted, ["seg-03"], first_review["runId"], None)
         assert rev_payload.get("referenceDrifts")
 
-    # Even though seg-03_S02 still exists in inserted plan, downstream checks block until rebound!
+    # Candidate review records drift; delivery inherits the accepted existing shot.
     wb.adopt(env.art(eid, "plan")["id"], p_v2, p_v1, "adopt-inserted")
     assert wb.product_placements(eid)["records"][0]["issue"] == "关联镜头已变动，须复核入景位置"
     problems, _ = wb.delivery_problems(eid, "trial", ["seg-03"])
     prob_kinds = {p.get("kind") for p in problems}
-    assert {"binding_drift", "grid_binding_drift"} <= prob_kinds
+    assert not {"binding_drift", "grid_binding_drift"} & prob_kinds
 
     # Rebind all drifted references to seg-03_S03 and update intra-plan refs + prompts + publish
     rebound = copy.deepcopy(inserted)

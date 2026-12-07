@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -25,13 +26,90 @@ GUIDANCE = ("精剪咨询、询问进度、讨论可能性时 edits 返回空数
             "导演指出成片缺陷就是修改意见。对白被截断时用 restore_dialogue，段号取自本集，value=0；保护整段连续原声，无需猜台词秒数。支持专家重排时，导演要求保留对白并切换已有镜头，或反馈涉及剧情、画面穿帮、物件状态、局部构图和镜头连续性，都用 replan，由成片画面复核导演原话；其他段内剪点问题也用 replan，segment 填问题所在段、value=0，系统会将原反馈和采用剧本交给精剪师。仅执行当前能力支持的改动，超出能力要明确说明。回复描述拟调整内容，执行状态由工作台显示。")
 
 
-def replan_targets(data,delivery,folder,text,segments):
-    import re
+# Timecodes in review notes refer to the rendered movie, including beat-adjusted cuts.
+_TIME = r"(?:\d{1,3}:){0,2}\d+(?:\.\d+)?"
+_SEC_UNIT = r"(?:秒|s(?![A-Za-z0-9_]))"
+_TIME_RANGE = re.compile(rf"(?<![\d.:])({_TIME})\s*({_SEC_UNIT})?\s*(?:至|到|[-~～–—])\s*({_TIME})\s*({_SEC_UNIT})?", re.I)
+_TIME_POINT = re.compile(rf"(?<![\d.:])({_TIME})\s*({_SEC_UNIT})|(?<![\d.:])(\d+(?::\d{{2}}){{1,2}}(?:\.\d+)?)", re.I)
+
+
+def feedback_windows(text):
+    def seconds(value):
+        total = 0
+        for part in value.split(':'):
+            total = total * 60 + float(part)
+        return total
+    windows = []
+    for match in _TIME_RANGE.finditer(text):
+        first, first_unit, last, unit = match.groups()
+        after = text[match.end():]
+        is_decimal_range = (
+            '.' in first and '.' in last
+            and not re.match(r'\s*(?:[A-Za-z0-9_]|倍|分贝|dB)', after, re.I)
+            and not re.search(r'-$', text[:match.start()])
+        )
+        if first_unit or unit or ':' in first or ':' in last or is_decimal_range:
+            start, end = seconds(first), seconds(last)
+            if end < start:
+                raise ValueError('精剪返修的结束时间早于开始时间')
+            windows.append((start, end))
+    remainder = _TIME_RANGE.sub(' ', text)
+    for match in _TIME_POINT.finditer(remainder):
+        point = seconds(match[1] or match[3])
+        windows.append((point, point))
+    return windows
+
+
+def resolve_structured_revisions(revisions, segments, spans):
+    """Map structured expert finecut revisions (time windows and/or explicit segments) onto reviewed spans."""
+    ids = list(segments)
+    valid_ids = set(ids)
+    explicit = set()
+    for item in revisions:
+        if not isinstance(item, dict):
+            raise ValueError('精剪返修项格式无效')
+        seg = item.get('segment')
+        if seg is not None:
+            if not isinstance(seg, str) or seg not in valid_ids:
+                raise ValueError(f'精剪返修段号 {seg!r} 不属于当前候选分段')
+            explicit.add(seg)
+        start, end = item.get('start'), item.get('end')
+        if start is not None or end is not None:
+            if start is None:
+                start = end
+            if end is None:
+                end = start
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end < start:
+                raise ValueError('精剪返修的结束时间早于开始时间')
+            if start == end:
+                hits = [sid for sid, left, right in spans if left <= start <= right]
+            else:
+                hits = [sid for sid, left, right in spans if left < end and start < right]
+            if not hits:
+                raise ValueError(f'返修时间 {start:g}–{end:g} 秒未落在本版成片的剪辑表内')
+            explicit.update(hits)
+    if not explicit:
+        raise ValueError('精剪返修意见缺少有效时间点或段号')
+    return [sid for sid in ids if sid in explicit]
+
+
+def replan_targets(data,delivery,folder,text,segments,*,spans=None):
     ids=list(segments)
     explicit={sid for sid in ids if re.search(r'(?<![A-Za-z0-9_-])'+re.escape(sid)+r'(?![A-Za-z0-9_-])',text)}
     for word in re.findall(r'第([0-9]+|[一二三四五六七八九十])段',text):
         n=int(word) if word.isdecimal() else '一二三四五六七八九十'.index(word)+1
         if 1<=n<=len(ids):explicit.add(ids[n-1])
+    windows = feedback_windows(text)
+    if windows and spans is not None:
+        explicit = set()
+        for start, end in windows:
+            if start == end:
+                hits = [sid for sid, left, right in spans if left <= start <= right]
+            else:
+                hits = [sid for sid, left, right in spans if left < end and start < right]
+            if not hits:
+                raise ValueError(f'返修时间 {start:g}–{end:g} 秒未落在本版成片的剪辑表内')
+            explicit.update(hits)
     if explicit:return [sid for sid in ids if sid in explicit]
     from .videoreview import media_verdict
     schema=dict(type='object',properties=dict(segments=dict(type='array',items=dict(type='string',enum=ids))),
@@ -131,6 +209,21 @@ def timeline(inputs, changes):
 
 def probe(path):
     return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(path)],timeout=30))
+
+
+def movie_spans(data, inputs, changes, dialogue):
+    clips, _ = timeline(inputs, changes)
+    elapsed = 0
+    spans = []
+    for clip in clips:
+        if clip['segment'] in dialogue or clip.get('restore_dialogue'):
+            video = next(s for s in probe(data/clip['video'])['streams'] if s['codec_type'] == 'video')
+            duration = float(video['duration'])
+        else:
+            duration = (clip['end'] - clip['start']) / clip['speed']
+        spans.append((clip['segment'], elapsed, elapsed + duration))
+        elapsed += duration
+    return spans
 
 
 def render(data, inputs, changes, output, dialogue=(), *, copy_picture=None):
@@ -385,7 +478,14 @@ def _advance_delivery(wb, queue, delivery, source):
                     retry=context.get('上版具体修改意见')
                     if retry:
                         inherited=context['上版剪辑表']
-                        repair_ids.update(replan_targets(queue.data,delivery,folder,retry,ids))
+                        retry = retry.partition('；独审：')[0]
+                        context['上版具体修改意见'] = retry
+                        previous_changes = [dict(edits=inherited['edits']), *changes]
+                        spans = movie_spans(queue.data, inputs, previous_changes, dialogue)
+                        if context.get('revisions'):
+                            repair_ids = set(resolve_structured_revisions(context['revisions'], ids, spans))
+                        else:
+                            repair_ids = set(replan_targets(queue.data,delivery,folder,retry,ids,spans=spans))
                     if inherited and repair_ids:
                         context.update(clips=[c for c in inputs['clips'] if c['segment'] in repair_ids],
                                        script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in repair_ids]},
@@ -417,15 +517,8 @@ def _advance_delivery(wb, queue, delivery, source):
                             write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                             break
                         if inherited:
-                            spans={}
-                            elapsed=0
-                            clips,_=timeline(inputs,[dict(text=answer["reply"],edits=edits),*changes])
-                            for clip in clips:
-                                if clip['segment'] in dialogue or clip.get('restore_dialogue'):
-                                    duration=float(probe(queue.data/clip['video'])['format']['duration'])
-                                else:duration=(clip['end']-clip['start'])/clip['speed']
-                                spans[clip['segment']]=dict(start=elapsed,end=elapsed+duration)
-                                elapsed+=duration
+                            spans = {sid:dict(start=start,end=end) for sid,start,end in
+                                     movie_spans(queue.data, inputs, [dict(edits=edits), *changes], dialogue)}
                             affected=repair_ids|{op['segment'] for change in pending_changes for op in change['edits'] if op['segment']}
                             context.update(inheritedFrom=last,reviewWindows=[spans[s] for s in spans if s in affected],
                                            directorChanges=pending_changes,clips=[c for c in inputs['clips'] if c['segment'] in affected],
@@ -443,14 +536,13 @@ def _advance_delivery(wb, queue, delivery, source):
                         )
                         write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                         break
-                    except (FeedbackMismatch, ValueError) as exc:
+                    except FeedbackMismatch as exc:
                         feedback = {"上版具体修改意见": str(exc), "上版剪辑表": answer}
-                        if isinstance(exc, FeedbackMismatch):
-                            write_atomic(feedback_path, canonical(dict(revision=revision, feedback=feedback)))
-                            if attempt:
-                                raise FinecutRevisionPending(str(exc)) from exc
-                        elif attempt:
-                            raise
+                        if exc.revisions:
+                            feedback["revisions"] = exc.revisions
+                        write_atomic(feedback_path, canonical(dict(revision=revision, feedback=feedback)))
+                        if attempt:
+                            raise FinecutRevisionPending(str(exc)) from exc
                         context.update(feedback)
             queue.check_dispatch(delivery)
             review = {"finalReview":finding} if isinstance(finding,dict) else {"feedbackReview":finding} if finding else {}

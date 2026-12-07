@@ -10,6 +10,35 @@ CATEGORIES = {"character":"identity", "identity":"identity", "scene":"scene", "l
               "prop":"prop", "product":"product", "state":"state", "costume":"costume"}
 
 
+def locked_board_scenes(db, eid):
+    """Recover the 07 source of a scene overwritten by a legacy 08 batch repair.
+    A later director adoption and unrelated image edits take precedence.
+    """
+    rows=db.execute("""
+        SELECT n.need_key, picked.value AS source
+        FROM asset_need n
+        JOIN continuous_run c ON c.episode_id=n.episode_id
+        JOIN command a ON a.command_id=c.id||':repair-adopt:'||n.need_key||':'||n.adopted_version_id
+        JOIN json_each(c.cursor,'$.episodeImageReview.selected') picked ON picked.key=n.need_key
+        JOIN json_each(c.cursor,'$.reviewReplacements') changed
+          ON changed.key=picked.value AND changed.value=n.adopted_version_id
+        JOIN run r ON r.id=json_extract(c.cursor,
+            '$.judgmentReceipts."选图决定:'||json_extract(c.cursor,'$.episodeImageReview.runId')||'".runId')
+        JOIN task t ON t.id=r.task_id AND t.stage='plan'
+        WHERE n.episode_id=? AND n.kind IN ('scene','location') AND n.removed=0
+          AND n.adopted_by='workbench' AND a.kind='adopt_asset_needs'
+        """,(eid,))
+    return {r['need_key']:r['source'] for r in rows}
+
+
+def board_source_rows(wb,eid):
+    rows=wb.asset_worksheet(eid)['rows']
+    with connect(wb.db_path) as db:
+        locked=locked_board_scenes(db,eid)
+    if not locked:return rows
+    return [dict(r,adopted_version_id=locked[r['need_key']]) if r['need_key'] in locked else r for r in rows]
+
+
 def asset_product_code(asset):
     # Prose is not a catalog identity. Legacy associations are resolved by the expert.
     return asset.get('productCode') or None
@@ -146,7 +175,7 @@ class WorksheetMixin:
                     prior_sources, _ = self._asset_library_sources(db, episode_id, [previous[key]] if key in previous else [])
                     prior = prior_sources.get(key)
                     if not prior or prior['id'] != source['id']:
-                        db.execute("""UPDATE asset_need SET decision='pending',adopted_version_id=NULL,
+                        db.execute("""UPDATE asset_need SET decision='pending',adopted_version_id=NULL,adopted_by=NULL,
                             base_version_id=NULL,generation_requested=0 WHERE id=?""",(old['id'],))
                 continue
             fixed = None
@@ -300,6 +329,8 @@ class WorksheetMixin:
                         changes.update(image_prompt=prompt,prompt_changed=0)
                 else:
                     raise Rejected("未知的备图操作")
+                if 'adopted_version_id' in changes:
+                    changes['adopted_by'] = ('workbench' if continuous_id else 'director') if changes['adopted_version_id'] else None
                 assignments = ",".join(k+"=?" for k in changes)
                 db.execute(f"UPDATE asset_need SET {assignments},revision=revision+1,updated_at=? WHERE id=?",
                            (*changes.values(),self.clock(),need["id"]))
@@ -351,7 +382,12 @@ class WorksheetMixin:
                                   roles=[r["role_id"]] if r["role_id"] else [])
                     items.append(dict(prompt=r["image_prompt"], inputs=inputs, target=target, needRevision=revision,
                                       needVersion=r["source_version_id"],segments=[]))
-                result = self._create_image_batch(db,episode_id,provider,"generate",items,size,model,quality,budget_cents,None)
+                options = dict(provider=provider, model=model, size=size, quality=quality)
+                if provider is None:
+                    selected = self.episode_image_channel(episode_id)
+                    options = self._image_options(episode_id, dict(selected, size=size, quality=quality))
+                result = self._create_image_batch(db, episode_id, operation="generate", items=items,
+                                                  budget_cents=budget_cents, command_id=None, follow_episode_channel=provider is None, **options)
                 for request in db.execute("SELECT id,ordinal FROM image_request WHERE batch_id=?", (result["batchId"],)):
                     need = rows[items[request["ordinal"]-1]["target"]["needKey"]]
                     db.execute("INSERT INTO asset_need_request VALUES(?,?)", (request["id"],need["id"]))
@@ -379,7 +415,7 @@ class WorksheetMixin:
                     if v["category"] != CATEGORIES.get(need["kind"], need["kind"]):
                         raise Rejected("候选图类别与本项不一致，请重新生图")
                     self._adopt_episode_image(db,episode_id,vid,v,self._image_references(db,v))
-                    db.execute("""UPDATE asset_need SET adopted_version_id=?,asset_id=?,generation_requested=0,base_version_id=NULL,
-                        revision=revision+1,updated_at=? WHERE id=?""",(vid,v["asset_id"],self.clock(),need["id"]))
+                    db.execute("""UPDATE asset_need SET adopted_version_id=?,adopted_by=?,asset_id=?,generation_requested=0,base_version_id=NULL,
+                        revision=revision+1,updated_at=? WHERE id=?""",(vid,"workbench" if continuous_id else "director",v["asset_id"],self.clock(),need["id"]))
                 return dict(adopted=list(selections))
             return self._command(db,command_id,"adopt_asset_needs",[episode_id,selections,bulk],apply)

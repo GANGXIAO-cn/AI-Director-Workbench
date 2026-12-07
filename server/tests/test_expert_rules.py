@@ -81,6 +81,17 @@ def test_stop_restart_release_and_next_edition(tmp_path, monkeypatch):
     assert calls[-1]["releasedEditions"][0]["ref"] == "b"
 
 
+def test_r09_hard_enforces_pause_even_if_model_returns_continue(tmp_path):
+    env, eid = make_expert(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid)
+    env.codex.rule_verdict = lambda req: dict(action="continue", reason="模型误判继续")
+    with pytest.raises(Halt):
+        wb._expert_rule_result(cid, "stress", "report", "v9", "06 报告", number=9)
+    stopped = wb._continuous_record(cid)
+    assert stopped["state"] == "paused" and "R09" in stopped["reason"]
+
+
 def test_same_edition_and_independent_delivery_ranges(tmp_path):
     env, eid = make_expert(tmp_path)
     wb = env.wb
@@ -127,7 +138,11 @@ def test_prompt_ninth_candidate_uses_original_confirmation_and_budget(tmp_path, 
 
     def start(req):
         if req.purpose == "revise":
-            return ExecOutcome(ok=True, structured=dict(edits=[EDIT]))
+            # Each actual edition edits the preceding candidate; technical retries keep their edition.
+            n = min(len(seen), 8)
+            old = EDIT["before"] if n == 0 else EDIT["after"] + f" Pass {n}."
+            new = EDIT["after"] + f" Pass {n+1}."
+            return ExecOutcome(ok=True, structured=dict(edits=[dict(EDIT, before=old, after=new)]))
         assert req.purpose == "prompt_confirmation"
         seen.append(req.prompt)
         if len(seen) <= 8:
@@ -149,7 +164,7 @@ def test_prompt_ninth_candidate_uses_original_confirmation_and_budget(tmp_path, 
     assert status["budget"] == before and status["editions"]["film:G01:round-1:prompt"] == "R09"
     assert len(seen) == 9 and expertrules.SECTION in seen[-1] and "R09" in seen[-1]
     queue.pause("film", False, status["expertRuleHold"]["id"])
-    assert h3rework.confirmed_rework(*args) == ORIGINAL.replace(EDIT["before"], EDIT["after"])
+    assert h3rework.confirmed_rework(*args) == ORIGINAL.replace(EDIT["before"], EDIT["after"] + " Pass 9.")
     assert "导演已明确放行当前这版" in seen[-1]
     assert queue.view("film")["budget"] == before and not (out / "trial.json").exists()
 

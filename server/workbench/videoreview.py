@@ -440,6 +440,22 @@ def decision_schema(options):
     return dict(type="object",properties=fields,required=list(fields),additionalProperties=False)
 
 
+def finecut_decision_schema(options, segments=None):
+    item_props = dict(
+        change={"type": "string", "minLength": 1},
+        segment={"type": ["string", "null"], **({"enum": [*segments, None]} if segments else {})},
+        start={"type": ["number", "null"]},
+        end={"type": ["number", "null"]},
+    )
+    revision_item = dict(type="object", properties=item_props, required=["change"], additionalProperties=False)
+    fields = dict(
+        action={"enum": options},
+        reason={"type": "string", "minLength": 1},
+        revisions={"type": "array", "items": revision_item},
+    )
+    return dict(type="object", properties=fields, required=["action", "reason"], additionalProperties=False)
+
+
 def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
@@ -477,18 +493,26 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     from .videosegment import episode_expert
     expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
     expert_images = [folder/p for p in frames["images"]] if supports_images(expert_exec, expert_slot.get("model")) else []
+    seg_ids = list(dict.fromkeys(
+        c["segment"] for c in (context.get("cuts") or context.get("clips") or [])
+        if isinstance(c, dict) and isinstance(c.get("segment"), str)
+    ))
     decision = media_verdict(data, delivery, "expert", "finecut_decision", folder,
         "你是本集精剪交片的最终拍板专家。请结合剧本、独立评审意见"
         + ("与附带的成片采样画面" if expert_images else "")
         + "，独立评定采用交片（adopt）或返修剪辑（revise）。独立评审仅作参考，不得盲目全盘接受："
         "你有权直接否定独立评审的返修建议，只要核心剧情因果、动作次序、对白完整度和整体节奏成立，独审挑出的属于次要瑕疵、受对白保护无法裁切的段落或剪辑层面难以进一步改善的细节，应拒绝返修选 adopt 并说明理由；"
-        "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见。"
+        "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见，并在 revisions 数组逐项填成片时间（start/end 秒）或明确段号（segment）及改法（change），不混入未采纳的独审意见。"
         + dialogue_note
         + json.dumps([material,reviewer["result"]],ensure_ascii=False),
-        decision_schema(["adopt","revise"]), expert_images)
+        finecut_decision_schema(["adopt","revise"], seg_ids or None), expert_images)
     if decision["result"]["action"] == "revise":
         from .bundledfinecut import FeedbackMismatch
-        raise FeedbackMismatch(decision["result"]["reason"]+"；独审："+reviewer["result"]["reason"])
+        raise FeedbackMismatch(
+            decision["result"]["reason"],
+            revisions=decision["result"].get("revisions"),
+            independent_review=reviewer["result"],
+        )
     return dict(video=digest,review=reviewer["result"],decision=decision["result"],audio="未试听音频")
 
 

@@ -22,7 +22,7 @@ class ExecRequest:
     independent_review: bool = False  # scoped review using the discussion reply format
     product_query: Optional[dict] = None  # official lookup only
     videos: list = field(default_factory=list)
-    follow_background_receipt: bool = False  # unattended comparison jobs can keep querying an accepted response
+    follow_background_receipt: bool = False  # unattended visual analysis can keep querying an accepted response
 
 
 @dataclass

@@ -76,9 +76,9 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
     def _continuous_version(self,vid):
         with connect(self.db_path) as db:return json.loads(row(db,'SELECT content FROM version WHERE id=?',vid)['content'])
 
-    def _continuous_products(self,cid):
+    def _continuous_products(self,cid, *, adopted_handoff=False):
         eid=self._continuous_record(cid)['episode_id']
-        placement_state=self.product_placements(eid,check_prompt_refs=False)
+        placement_state=self.product_placements(eid,check_prompt_refs=False,sync_adopted=adopted_handoff)
         if not placement_state['minimum']:return
         plan_art=self._continuous_art(eid,'plan');plan_id=plan_art['adopted_version_id']
         plan=self._continuous_version(plan_id);shots=compact_shots(plan)
@@ -107,6 +107,79 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             if any(s['strategy']=='grid' and s['id'] in direct for s in plan['segments']):
                 self._product_flex(cid,plan_art,plan_id,plan,direct)
             return
+        byshot_plan = {s['id']: s for s in shots}
+        stale_records = [
+            r for r in placement_state['records']
+            if r.get('issue') == '关联镜头已变动，须复核入景位置'
+            and r['shot_id'] in byshot_plan
+            and referenceops.permitted(reference_decisions, product_ids.get(r['code']), [r['shot_id']])
+        ]
+        if not pending and not outdated and stale_records and (placement_state['verified'] + len(stale_records) >= placement_state['minimum']):
+            stale_ids = {r['shot_id'] for r in stale_records}
+            stale_shots = [
+                dict(id=s['id'], segment=s['segment'], scene=(s.get('origin') or {}).get('scene'),
+                     action=s.get('action', ''), visibleRoles=s.get('visibleRoles', []), propStates=s.get('propStates', {}))
+                for s in shots if s['id'] in stale_ids
+            ]
+            stale_pairs = {(r['code'], r['shot_id']) for r in stale_records}
+            stale_materials = dict(
+                stalePlacements=[
+                    dict(code=r['code'], name=(r.get('product') or {}).get('name', r['code']),
+                         shotId=r['shot_id'], previousIntent=r.get('intent', ''))
+                    for r in stale_records
+                ],
+                shots=stale_shots,
+            )
+            def valid_stale(a):
+                entries = a.get('placements') if isinstance(a, dict) else None
+                if not isinstance(entries, list) or len(entries) != len(stale_pairs):
+                    return ['须逐条回复全部待复核的商品镜头']
+                seen = set()
+                for v in entries:
+                    if not isinstance(v, dict) or (v.get('code'), v.get('shotId')) not in stale_pairs:
+                        return ['仅复核指定的待复核商品与镜号']
+                    if not isinstance(v.get('keep'), bool):
+                        return ['keep 须为布尔值']
+                    if v['keep'] and (not isinstance(v.get('intent'), str) or not v['intent'].strip()):
+                        return ['保留该镜落点时须填写摆放或使用安排 intent']
+                    seen.add((v['code'], v['shotId']))
+                return [] if seen == stale_pairs else ['待复核商品镜头不完整']
+            check_ans, check_basis = self._continuous_bounded_json(
+                cid, '商品镜头复核', plan_id,
+                '仅复核已变动镜头的商品落点是否仍成立。若该镜仍可自然承载该商品，keep 填 true 并更新 intent；若该镜已不再适合，keep 填 false。'
+                'reply {"placements":[{"code":"目录编号","shotId":"镜号","keep":true,"intent":"摆放或使用安排"}]}。',
+                stale_materials, valid_stale,
+            )
+            if all(v['keep'] for v in check_ans['placements']):
+                by_pair = {(r['code'], r['shot_id']): r for r in stale_records}
+                refreshed_scopes = {}
+                for v in check_ans['placements']:
+                    rec = by_pair[(v['code'], v['shotId'])]
+                    master_vid = self.use_project_product(eid, v['code'], f"{cid}:product-ref:{v['code']}")['versionId']
+                    keep_vid = rec.get('scene_version') or master_vid
+                    keep_obs = (rec.get('observation') or '') if keep_vid != master_vid else ''
+                    self.save_product_placement(
+                        eid, v['code'], v['shotId'], v['intent'], keep_vid, keep_obs,
+                        f"{cid}:product-placement:{plan_id}:{v['code']}:{v['shotId']}:{check_basis}",
+                    )
+                    refreshed_scopes.setdefault((v['code'], keep_vid), []).append(v['shotId'])
+                for r in placement_state['records']:
+                    if not r['issue']:
+                        refreshed_scopes.setdefault((r['code'], r['scene_version']), []).append(r['shot_id'])
+                for (code, vid), shot_ids in refreshed_scopes.items():
+                    deduped = list(dict.fromkeys(shot_ids))
+                    rule = self._continuous_image_rule(eid, vid)
+                    if not set(deduped) <= set((rule or {}).get('shotIds', [])):
+                        self._continuous_bind(cid, vid, deduped, plan_id, 'product:' + code, check_basis, '沿用已登记商品镜头', rule)
+                direct = {
+                    byshot_plan[sid]['segment']
+                    for (code, vid), sids in refreshed_scopes.items()
+                    if vid == product_ids.get(code)
+                    for sid in sids if sid in byshot_plan
+                }
+                if any(s['strategy'] == 'grid' and s['id'] in direct for s in plan['segments']):
+                    self._product_flex(cid, plan_art, plan_id, plan, direct)
+                return
         with connect(self.db_path) as db:
             pid=self._episode_in(db,eid)['project_id']
             products=[dict(r) for r in db.execute('SELECT code,version_id,source FROM episode_product WHERE episode_id=? ORDER BY code',(eid,))]
@@ -221,9 +294,15 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         import re
         # A parser diagnostic can mention the batch that produced the reply. That
         # identifies the original request, not a content defect in those shots.
-        parser_error = (r"回复不是可解析的\s*JSON|JSONDecodeError|JSON\s*(?:格式|解析)(?:有误|错误|失败)"
+        parser_error = (r"回复不是可解析的\s*JSON|JSONDecodeError|JSON\s*(?:格式|解析)(?:有误|错误|失败)|回包两次不符合契约|字段格式错误"
                         r"|(?:^|[：:\s])(?:Expecting (?:value|property name|[',:\s]+delimiter)|Unterminated string)(?:$|[：:,，\s])")
         if re.search(parser_error, reason, re.IGNORECASE):
+            return set()
+        if (
+            '商品入景覆盖不足' in reason
+            and '采用提示词的对应段未引用该商品参考' not in reason
+            and '提示词未引用已登记商品参考' not in reason
+        ):
             return set()
         eid=self._continuous_record(cid)['episode_id']
         with connect(self.db_path) as db:plan=self._adopted_content(db,eid,'plan')
@@ -239,6 +318,23 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             return [] if isinstance(items,list) and all(isinstance(s,str) and s in ids for s in items) else ['请给出现有受影响段号']
         answer,_=self._continuous_bounded_json(cid,'定位提示词问题',vid,'仅定位有具体内容依据的问题段。无法归属、系统或回包问题返回空数组，不猜段号、不重审。reply {"segments":["受影响段号"]}。',material,validate,stage='prompts')
         return set(answer['segments'])
+
+    def _verify_prompt_product_placements(self, cid, eid, candidate):
+        placements = self.product_placements(eid, candidate=candidate, sync_adopted=True)
+        failing = [r for r in placements['records'] if r.get('issue')]
+        missing_ref = [r for r in failing
+                       if r['issue'] == '采用提示词的对应段未引用该商品参考' and r.get('segment')]
+        if not missing_ref and placements['verified'] >= placements['minimum']:
+            return None, []
+        missing_segments = sorted({r['segment'] for r in missing_ref})
+        parts = []
+        for r in failing:
+            if r.get('issue') == '采用提示词的对应段未引用该商品参考' and r.get('segment'):
+                parts.append(f"{r['segment']}/{r['shot_id']}（商品 {r['code']}）：{r['issue']}")
+            else:
+                parts.append(f"镜号 {r['shot_id']}（商品 {r['code']}）：{r['issue']}")
+        details = '；'.join(parts) if parts else '尚未登记满足最低数量的商品落点'
+        return details, missing_segments
 
     def _continuous_prompt_checks(self,cid,vid):
         """Writing includes the content check; fix concrete assembly errors locally.
@@ -257,6 +353,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         eid=self._continuous_record(cid)['episode_id']
         from .continuous import production_position, PROGRESS
         cursor=self._continuous_record(cid)['cursor']
+        if production_position(cursor) < PROGRESS.index('plan') and not (self._continuous_art(eid,'plan') or {}).get('adopted_version_id'):
+            self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'])
         plan_art=self._continuous_art(eid,'plan')
         accepted=plan_art and plan_art['adopted_version_id'] and self.adoption_gate(plan_art['adopted_version_id']).get('revisionAcceptance')
         if production_position(cursor)<PROGRESS.index('prompts') and not accepted:
@@ -274,7 +372,7 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                 promptbindings.repair_known_targets(self,cid,eid,self._continuous_art(eid,'plan')['adopted_version_id'])
             self._continuous_required_bindings(cid)
             self._continuous_empty_scene_bindings(cid)
-            self._continuous_products(cid)
+            self._continuous_products(cid, adopted_handoff=True)
             cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
             receipt=cursor.get('finishingReceipt')
             if receipt and art and receipt==dict(worksheetRefs=1,plan=self._continuous_art(eid,'plan')['adopted_version_id'],prompts=art['adopted_version_id']):
@@ -296,10 +394,12 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                 version=next(v for v in plan_art['versions'] if v['id']==plan_id)
                 self._stage_ruling(cid,'plan',version,gate)
             grids=self._grid_artwork(cid,eid,plan_id)
-            self._episode_image_review(cid,eid,self.asset_worksheet(eid)['rows'],grids)
+            self._review_board_grids(cid,eid,plan_id,grids)
             placements=self.product_placements(eid,check_prompt_refs=False)
             if placements['verified']<placements['minimum']:
                 self._continuous_problem(cid,'镜头交接的商品落点未完成：对应镜头缺少商品参考绑定。')
+        if production_position(cursor) <= PROGRESS.index('prompts') and cursor.get('stage') != 'prompts':
+            self._continuous_cursor(cid,stage='prompts',phase='draft',judgmentKind=None)
         cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
         # Only a newer candidate can supersede an adopted draft, even if an old cursor lost its receipt.
         adopted_prompts=art['adopted_version_id'] if art else None
@@ -330,12 +430,16 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         vid=self._continuous_prepare_supplements(cid,'prompts',vid)
         self._set_prompt_candidate(cid,vid)
         vid=self._repair_prompt_notes(cid,vid)
-        # Only this stage's expression records may be repaired here.
-        errors=self._continuous_note_errors(eid,'prompts',self._continuous_version(vid))
-        if errors:self._continuous_problem(cid,'提示词记录待修正：'+'；'.join(errors))
-        placements=self.product_placements(eid,candidate=self._continuous_version(vid))
-        if placements['verified']<placements['minimum']:
-            self._continuous_problem(cid,'提示词未引用已登记商品参考，请修正对应段引用；不在此重写素材或镜头。')
+        prod_detail, prod_segments = self._verify_prompt_product_placements(cid, eid, self._continuous_version(vid))
+        if prod_detail is not None:
+            if prod_segments:
+                self._continuous_problem(
+                    cid,
+                    f'提示词未引用已登记商品参考（{prod_detail}），请仅修正对应段引用；不在此重写素材或镜头。',
+                    repair_base=vid,
+                    segments=prod_segments,
+                )
+            self._continuous_problem(cid, f'商品入景覆盖不足（{prod_detail}）：须同时有当前镜头记录、必用标记和候选提示词引用')
         vid=self._continuous_shot_observations(cid,vid)
         vid=self._continuous_prompt_checks(cid,vid)
         if vid!=adopted_prompts:

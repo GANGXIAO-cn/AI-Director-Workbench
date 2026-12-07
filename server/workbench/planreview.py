@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from . import contracts, formatrepair, planscenes, prompts
+from . import boardnotes, contracts, formatrepair, planscenes, prompts
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .storage import canonical, sha256_bytes
@@ -121,25 +121,7 @@ def _scoped_review_entries(
             if not isinstance(record, dict):
                 continue
             if field == "productionNoteResponses":
-                raw_locs = record.get("whereIds") or record.get("where") or []
-                if isinstance(raw_locs, str):
-                    raw_locs = [raw_locs]
-                kept_locs = [i for i in raw_locs if isinstance(i, str) and i in location_ids]
-                raw_ev = record.get("evidence")
-                kept_ev = [
-                    ev for ev in (raw_ev if isinstance(raw_ev, list) else [])
-                    if isinstance(ev, dict) and isinstance(ev.get("whereId"), str) and ev["whereId"] in location_ids
-                ]
-                if not kept_locs and not kept_ev:
-                    continue
-                trimmed = dict(record)
-                if "whereIds" in trimmed:
-                    trimmed["whereIds"] = kept_locs
-                elif "where" in trimmed:
-                    trimmed["where"] = kept_locs
-                if isinstance(raw_ev, list):
-                    trimmed["evidence"] = kept_ev
-                records.append(trimmed)
+                records.extend(boardnotes.project([record], location_ids))
             else:
                 # decisionNotes: keep only entries targeting this scene and trim cross-scene additionalEvidence
                 where_val = record.get("where")
@@ -358,6 +340,9 @@ def review_plan_segments(wb, run, task, manifest, entries):
     if not reviewed_entry:
         return None
     plan = json.loads(reviewed_entry["text"])
+    if plan.get(boardnotes.FIELD):
+        with connect(wb.db_path) as db:
+            plan[boardnotes.FIELD] = boardnotes.with_saved_parts(db, vid, plan[boardnotes.FIELD])
     script_entry = next((e for e in entries if e.get("role") == "adopted_script" and e.get("text")), None)
     script = json.loads(script_entry["text"]) if script_entry else None
 
@@ -435,9 +420,14 @@ def review_plan_segments(wb, run, task, manifest, entries):
             packet.update(
                 reviewScene=scene_id,
                 reviewedSegments=batch_ids,
-                otherChanges=plan.get('otherChanges', {}),
+                otherChanges={k: v for k, v in plan.get('otherChanges', {}).items() if k != boardnotes.FIELD},
                 referenceDrifts=[d for d in plan.get('referenceDrifts', []) if d.get('segment') in batch_ids],
             )
+            if boardnotes.FIELD in plan.get("otherChanges", {}):
+                with connect(wb.db_path) as db:
+                    doc = json.loads(db.execute("SELECT content FROM version WHERE id=?", (vid,)).fetchone()[0])
+                    notes = boardnotes.with_saved_parts(db, vid, doc.get(boardnotes.FIELD, []))
+                packet[boardnotes.FIELD] = boardnotes.project(notes, set(batch_ids) | set(scene_unit["shotIds"]))
             used = {hashes[v] for v in packet['imageIds'] if v in hashes}
             seen_hashes: set[str] = set()
             scoped = []
@@ -473,7 +463,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
         trailer += (
             f"\n本次按分场独立独审 08 分镜（第 {batch_num}/{len(scene_units)} 场：{scene_id}），"
             f"覆盖本场全部拍摄段：{'、'.join(batch_ids)}。"
-            "\n只审核本场提供的剧本、本场全部拍摄段和镜头及本场实际用图；同场内跨拍摄段动作可连起来判断。"
+            "\n只审核本场提供的剧本、本场全部拍摄段和镜头及本场实际用图；同场内跨拍摄段动作可连起来判断。沿用已定场景布局，空间或表演冲突只在点名镜头调整机位、动作或引用。"
             "\n严禁跨分场推测或要求其他场内容，不要因为其他场未在本场展开而判“材料截断”。"
             "\nobservations 与 issues 的 objectId 填本场实际段号、镜号或场号；版本号等系统字段由工作台统一核验填充。"
             "\n必须直接返回符合 JSON Schema 的单个 JSON 对象，不要输出 Markdown 标题或普通散文报告。"

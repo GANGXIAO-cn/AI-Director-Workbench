@@ -56,13 +56,35 @@ def media_suffix(kind, name, data):
 
 def publish_snapshot(publish):
     strict = publish["settings"].get("copy_format") == "instrumental_v1"
+    unified = bool(publish.get("isUnifiedFourPlatform") and publish.get("unifiedPlatforms"))
     fields = []
-    for key, value in publish["fields"].items():
-        heading = publish["fieldLabels"][key]
-        if strict and not (key == "tags" and publish["settings"].get("tag_policy") == "platform_v1"):
-            heading = publishing.COPY_HEADINGS.get(key, heading)
-        label = MUSIC_LABELS.get(key, "复制"+heading) if strict else "复制"+heading
-        fields.append((key.replace("_","-") if key in MUSIC_LABELS else key, heading, label, value))
+    if unified:
+        plats = publish["unifiedPlatforms"]
+        specs = [
+            ("youtube", "YouTube", [("title", "标题"), ("description", "描述"), ("tags", "后台标签 Tags")]),
+            ("facebook", "Facebook", [("title", "标题（仅普通视频用）"), ("description", "描述"), ("hashtags", "话题标签（不带 #）")]),
+            ("instagram", "Instagram", [("description", "文案 Caption"), ("hashtags", "话题标签（不带 #）")]),
+            ("tiktok", "TikTok", [("title", "标题"), ("description", "简介"), ("hashtags", "话题 Hashtags"), ("tags", "关键词 Tags")]),
+        ]
+        for pk, pname, cols in specs:
+            pdata = plats.get(pk) or {}
+            for col, clabel in cols:
+                val = str(pdata.get(col) or "").strip()
+                if val:
+                    heading = f"{pname} · {clabel}"
+                    fields.append((f"{pk}-{col}", heading, f"复制 {heading}", val))
+        for key, heading in publishing.MUSIC_FIELDS:
+            val = str(publish["fields"].get(key) or "").strip()
+            if val:
+                label = MUSIC_LABELS.get(key, "复制" + heading) if strict else "复制" + heading
+                fields.append((key.replace("_", "-"), heading, label, val))
+    else:
+        for key, value in publish["fields"].items():
+            heading = publish["fieldLabels"][key]
+            if strict and not (key == "tags" and publish["settings"].get("tag_policy") == "platform_v1"):
+                heading = publishing.COPY_HEADINGS.get(key, heading)
+            label = MUSIC_LABELS.get(key, "复制"+heading) if strict else "复制"+heading
+            fields.append((key.replace("_","-") if key in MUSIC_LABELS else key, heading, label, value))
     notes = ["本集音乐使用状态：" + publish["music"] + "。"]
     if strict:
         notes.append("Instrumental：开；Lyrics：留空。")
@@ -71,27 +93,32 @@ def publish_snapshot(publish):
         table.append([str(cue.get("segment") or cue.get("scene") or "全片"), str(cue.get("at", "")), str(cue.get("action", ""))])
     if len(table) == 1:
         table.append(["全片", "未指定", "未登记剪辑对位"])
-    pack = dict(fields=fields, notes=notes, table=table, strict=strict)
-    site = publish.get("website")
-    if isinstance(site, str) and site.startswith(("https://", "http://")) and site in publish["fields"]["body"]:
-        pack["website"] = site
+    pack = dict(fields=fields, notes=notes, table=table, strict=strict, unifiedFourPlatform=unified)
+    if not unified:
+        site = publish.get("website")
+        if isinstance(site, str) and site.startswith(("https://", "http://")) and site in publish["fields"]["body"]:
+            pack["website"] = site
     return pack
 
 
 def publish_markdown(title, pack):
     parts = ["# "+title]
     fields = pack["fields"]
-    if any(key == "instagram_topics" for key, *_ in fields):
+    if pack.get("unifiedFourPlatform"):
+        music_keys = {"suno-style", "suno-exclude"}
+        music_start = sum(f[0] not in music_keys for f in fields)
+    elif any(key == "instagram_topics" for key, *_ in fields):
         # Keep each platform's copy above the separate soundtrack section.
         copy_keys = {"title", "body", "tags", "public_topics", "facebook_topics", "instagram_topics"}
         fields = sorted(fields, key=lambda f: f[0] not in copy_keys)
         music_start = sum(f[0] in copy_keys for f in fields)
     else:
         music_start = 3
+    use_codeblock = pack["strict"] or pack.get("unifiedFourPlatform")
     for index, (_, heading, _, value) in enumerate(fields):
         if index == music_start:
             parts.extend(["## Suno BGM" if pack["strict"] else "## 音乐", *pack["notes"]])
-        block = "```text\n"+value+"\n```" if pack["strict"] else value
+        block = "```text\n"+value+"\n```" if use_codeblock else value
         parts.append(("## " if index < music_start else "### ")+heading+"\n\n"+block)
     if len(fields) <= music_start:
         parts.extend(["## 音乐", *pack["notes"]])

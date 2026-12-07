@@ -11,9 +11,8 @@ from .storage import canonical, sha256_bytes
 
 
 PLAN_THRESHOLD = (
-    "只为影响成片或下游执行的硬伤退回：关键动作或因果看不懂、明显穿帮、违反锁定要求、"
-    "错绑参考或自然表演确实装不进时窗。微小支点差异、零点几秒语速估算或锦上添花只作备注。"
-    "对白确实放不下时先调动作和停顿，仍不足则延长，保留原词和自然语速。"
+    "仅在必拍动作或锁定台词漏写、给错角色、指定参考图错绑或与适用锁定规则直接矛盾时，点名本场具体段镜返修。"
+    "文字估时、空间几何猜测、辅助备注措辞差异与审美偏好均放行。不得据此扩时。复验只查原硬伤。"
 )
 
 
@@ -376,6 +375,15 @@ def prepare(wb, cid, stage, vid):
         base, order, detail, first, manifest = order_info
         old, new = json.loads(base["content"]), json.loads(version["content"])
         requested = detail.get("segments") or manifest.get("planSegments") or []
+        scene_edits = detail.get("sceneNoteEdits") if stage == "plan" else None
+        if scene_edits:
+            requested = list(requested)
+            segs = {s["id"]: s["segment"] for s in new["shots"]}
+            for edit in scene_edits:
+                for loc in [*edit["expectedResponse"].get("whereIds", []), *edit.get("obsoleteWhereIds", [])]:
+                    sid = segs.get(loc, loc)
+                    if sid not in requested:
+                        requested.append(sid)
         if stage == "plan" and not requested:
             from .planwriting import mentioned_plan_segments
 
@@ -391,6 +399,8 @@ def prepare(wb, cid, stage, vid):
                 first["run_id"],
                 (detail.get("acceptance") or {}).get("sourceBasis"),
             )
+            if scene_edits:
+                payload.update(sceneNoteEdits=scene_edits, sceneReasons=detail["sceneReasons"])
         else:
             changes = changed_fields(old, new)
             anchors = detail.get("anchors") or []

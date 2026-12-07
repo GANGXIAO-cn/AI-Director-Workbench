@@ -58,7 +58,7 @@ def test_shared_limit_paused_dependency_and_resume(setup, monkeypatch):
     gate.set()
     for t in q.running.values():
         t.join(2)
-    assert set(seen) == {("A", "first", "874532"), ("C", "second", "874532")}
+    assert set(seen) == {("A", "first", "874532"), ("C", "first", "874532")}
     assert [j["segment"] for j in q.view("d")["jobs"] if j["state"] == "生成中"] == [
         "A",
         "C",
@@ -123,7 +123,7 @@ def test_unknown_submission_reserves_slot(setup, monkeypatch):
     assert not q.running
 
 
-def test_different_key_limits_allow_three_concurrent_jobs(setup, monkeypatch):
+def test_full_default_key_leaves_extra_jobs_queued(setup, monkeypatch):
     q = setup
     account(q, "single", 1)
     account(q, "double", 2)
@@ -132,11 +132,84 @@ def test_different_key_limits_allow_three_concurrent_jobs(setup, monkeypatch):
     monkeypatch.setattr(q, "execute", lambda *_: gate.wait(2))
     q.dispatch()
     jobs = q.view("d")["jobs"]
-    assert sum(j["account"] == "single" for j in jobs) == 1
+    assert sum(j["account"] == "single" for j in jobs) == 0
+    assert sum(j["state"] == "排队中" for j in jobs) == 3
     assert sum(j["account"] == "double" for j in jobs) == 2
     gate.set()
     for t in q.running.values():
         t.join(2)
+
+
+@pytest.mark.parametrize("unavailable", ["cooldown", "disconnected"])
+def test_unavailable_default_does_not_use_another_key(setup, monkeypatch, unavailable):
+    import time
+    q = setup
+    account(q, "personal", 3)
+    account(q, "enterprise", 10)
+    q.set_default_account("enterprise")
+    q.enqueue_batch("d", [body("A")])
+    if unavailable == "cooldown":
+        with q.db() as db:
+            db.execute("INSERT INTO cooldown VALUES(?,?)", ("enterprise", time.time() + 100))
+    else:
+        key = q.key
+        monkeypatch.setattr(q, "key", lambda a: "" if a["name"] == "enterprise" else key(a))
+    q.dispatch()
+    assert not q.running
+    assert q.view("d")["jobs"][0]["state"] == "排队中"
+
+
+def test_rejected_segment_retries_on_default_and_receives_existing_jobs_on_original(setup, monkeypatch):
+    from workbench.storage import canonical, sha256_bytes
+
+    q = setup
+    for name in ("personal", "enterprise"):
+        account(q, name, 3)
+    q.set_default_account("enterprise")
+    q.enqueue_batch("d", [body(s) for s in "ABC"])
+    out = q.directory("d", "A", 0)
+    out.mkdir(parents=True)
+    seg = dict(prompt="scene", params=dict(seed=42, instanceType="plus"))
+    assets = {"ref": dict(name="image.png", path="ref.png")}
+    binding = dict(delivery="d", segment="A", site="https://www.runninghub.ai", workflow="original-workflow",
+                   keyFingerprint=sha256_bytes(b"sample-personal")[:16], inputHash=sha256_bytes(canonical([seg, assets])))
+    rejection = dict(binding=binding, task=None, status="rejected", code=821, seed=42, files={"ref": "personal-upload"})
+    (out / "trial.json").write_text(json.dumps(rejection))
+    with q.db() as db:
+        db.execute("UPDATE job SET state='需处理',account='personal' WHERE segment='A'")
+        db.execute("UPDATE job SET state='生成中',account='personal' WHERE segment='B'")
+    q.retry("d", "A")
+    selected = {}
+    monkeypatch.setattr(q, "execute", lambda job, acct, *_: selected.update({job["segment"]: acct}))
+    q.dispatch()
+    for worker in q.running.values():
+        worker.join()
+    assert {s: a["name"] for s, a in selected.items()} == {"A": "enterprise", "B": "personal", "C": "enterprise"}
+
+    calls = []
+    class Hub:
+        def __init__(self, client, site, key):
+            assert key == "sample-enterprise"
+        def graph(self, workflow):
+            assert workflow == "original-workflow"
+            return {}
+        def upload(self, name, data):
+            calls.append(("upload", data))
+            return "enterprise-upload"
+        def submit(self, workflow, nodes, instance):
+            calls.append(("submit", nodes[0]["fieldValue"]))
+            return {"code": 0, "data": {"taskId": "accepted"}}
+
+    monkeypatch.setattr(videosegment, "RunningHub", Hub)
+    monkeypatch.setattr(videosegment, "overrides", lambda graph, seg, assets, files, seed, **kw: [dict(fieldValue=files["ref"])])
+    monkeypatch.setattr(videosegment, "_receive_submitted", lambda *_: None)
+    videosegment.generate(q.data, "d", "A", out, selected["A"], workflow="new-workflow",
+                          prepared=(seg, assets, {"ref.png": b"reference"}))
+    assert calls == [("upload", b"reference"), ("submit", "enterprise-upload")]
+    assert json.loads((out / "failed-submission.json").read_text()) == rejection
+    receipt = json.loads((out / "trial.json").read_text())
+    assert receipt["task"] == "accepted" and receipt["seed"] == 42
+    assert receipt["binding"]["keyFingerprint"] == selected["A"]["fingerprint"]
 
 
 def test_adoption_adds_missed_binding_only_to_unsent_automatic_targets(setup):
@@ -204,7 +277,9 @@ def test_publish_then_parallel_music_and_video_then_one_finecut(tmp_path, monkey
     monkeypatch.setattr(
         videoplan, "material", lambda *_: ({"A": [], "B": []}, lambda _: ep)
     )
+    account(q, "personal", 3)
     account(q, "both", 2)
+    q.set_default_account("both")
     ep["workbench"]["adopted"]["publish"] = None
     with pytest.raises(ValueError, match="发布文案"):
         q.enqueue_batch("d", [body("A"), body("B")], whole_episode=True)

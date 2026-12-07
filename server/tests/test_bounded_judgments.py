@@ -13,6 +13,33 @@ def valid_answer(value):
     return [] if isinstance(value,dict) and value.get('value')==1 else ['value 必须为 1']
 
 
+def test_worksheet_selection_survives_rule_edit_but_checks_actual_candidate(tmp_path, monkeypatch):
+    from workbench import expertrules, worksheetrefs
+
+    env, case, cid, _ = finishing_fixture(tmp_path)
+    wb = env.wb
+    wb.save_episode_expert(case['eid'], 'codex')
+    segment = dict(segment='G01', limit=1, candidates=[dict(key='boat', shots=['S01'])])
+    material = dict(segments=[segment], candidateVersions={'boat': 'first'})
+    selected = dict(segments={'G01': [dict(key='boat', shots=['S01'])]})
+    env.codex.script = [reply(selected), reply(dict(segments={'G01': []}))]
+
+    def select():
+        return wb._continuous_bounded_json(
+            cid, worksheetrefs.SELECTION, 'plan', '按镜头选图', material,
+            lambda answer: worksheetrefs.selection_problems([segment], answer))
+
+    saved = select()
+    calls = len(env.codex.calls)
+    rules = expertrules.rule_text()
+    monkeypatch.setattr(expertrules, 'rule_text', lambda: rules + '\n规则文档文字更新')
+    assert select() == saved and len(env.codex.calls) == calls
+    material['candidateVersions']['boat'] = 'second'
+    answer, stamp = select()
+    assert answer == dict(segments={'G01': []}) and stamp != saved[1]
+    assert len(env.codex.calls) == calls + 1
+
+
 @pytest.mark.parametrize('provider',['codex','antigravity'])
 def test_bounded_prompt_protocol_cache_and_no_version(tmp_path,provider):
     env,case,cid,_=finishing_fixture(tmp_path);wb=env.wb;eid=case['eid']
@@ -297,3 +324,347 @@ def test_releasing_optional_art_preserves_other_shot_bindings(tmp_path):
     assert rule['shotIds'] == ['S01'] and rule['targetSegments'] == ['G01']
     assert {k for k,v in rule['autoBindings'].items() if not v.get('inactive')} == {'scene'}
     assert rule['autoBindings']['worksheet']['inactive']
+
+
+@pytest.mark.parametrize('resume_stopped', [False, True], ids=['accepted-handoff', 'paused-R09'])
+def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, monkeypatch, resume_stopped):
+    """An accepted placement survives a changed shot fingerprint and a stopped legacy review."""
+    from test_continuous_wake import run_record
+    from workbench import promptdraft, revisionreview
+    from workbench.continuous import UserChange
+    from workbench.db import transaction
+
+    segments = {f'SEG0{i}': [4000] for i in range(1, 10)}
+    env = Env(tmp_path)
+    wb = env.wb
+    case = env.full_episode(segments=segments, deliver=False)
+    pid, eid = case['pid'], case['eid']
+    wb.save_episode_expert(eid, 'codex')
+
+    # Register uploaded tote-bag product and minimum=1 rule purely inside isolated DB.
+    prod_img = env.image(pid, eid, name='Tote Bag', category='product_reference', rgb=(180, 140, 90))
+    prod_vid = prod_img['versionId']
+    prod_meta = dict(
+        code='tote-01',
+        name='Canvas Tote Bag',
+        origin='episode_upload',
+        sha256=wb.asset_version(prod_vid)['sha256'],
+        allVersionIds=[prod_vid],
+    )
+    with transaction(wb.db_path) as db:
+        db.execute("INSERT OR REPLACE INTO episode_product_rule VALUES(?,1)", (eid,))
+        db.execute("INSERT INTO episode_product VALUES(?,?,?,?)", (eid, 'tote-01', prod_vid, dumps(prod_meta)))
+
+    plan_r01_id = env.art(eid, 'plan')['adopted_version_id']
+    plan_r01 = wb._continuous_version(plan_r01_id)
+    first_shot = next(s['id'] for s in plan_r01['shots'] if s['segment'] == 'SEG01')
+    third_shot = next(s['id'] for s in plan_r01['shots'] if s['segment'] == 'SEG03')
+
+    # 17:54: Tote bag registered on SEG01 first_shot against R01 and marked required; initial 09 candidate drafted.
+    wb.save_product_placement(eid, 'tote-01', first_shot, '女主人肩背托特包入场', prod_vid, '', 'p-r01')
+    wb.mark_image(eid, prod_vid, 'required', [first_shot], command_id='req-r01')
+    prompts_doc = promptdraft.draft(wb, eid)
+    assert any(r.get('assetVersionId') == prod_vid for r in prompts_doc['segments']['SEG01']['refs'])
+
+    # 19:02: 08 local revision lowers camera angle on first_shot and adopts R02 with revisionAcceptance.
+    plan_r02 = json.loads(json.dumps(plan_r01))
+    for shot in plan_r02['shots']:
+        if shot['id'] == first_shot:
+            shot['camera'] = '压低机位向内收构图'
+            shot['action'] = shot.get('action', '') + '，机位压低'
+    plan_r02_id, _ = env.save_adopt(eid, 'plan', plan_r02, 'plan-r02')
+    cid = run_record(env, eid, stage='plan', progressStage='plan')
+    wb._continuous_bind(cid, prod_vid, [first_shot], plan_r02_id, 'product:tote-01', 'b-r02', '沿用商品镜头', wb._continuous_image_rule(eid, prod_vid))
+    with transaction(wb.db_path) as db:
+        db.execute(
+            "INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,0)",
+            ('rev-acc-r02', cid, eid, 'plan', 'expert_judgment', plan_r02_id, '局部验收通过',
+             dumps(dict(decision='adopt', acceptance=dict(checked=['SEG01']))), ),
+        )
+    assert wb.adoption_gate(plan_r02_id).get('revisionAcceptance') is not None
+
+    # Confirm precondition: product_placement is now stale on first_shot!
+    pre = wb.product_placements(eid, check_prompt_refs=False)
+    assert pre['verified'] == 0 and pre['records'][0]['issue'] == '关联镜头已变动，须复核入景位置'
+
+    if resume_stopped:
+        # Build the actual ninth candidate, preserving the adopted base and image bindings.
+        for number in range(2, 9):
+            prior = wb.save_manual(env.art(eid, 'prompts')['id'], case['prompts'],
+                                   dict(prompts_doc, notes=f'第 {number} 版'), f'prior-{number}')['versionId']
+            wb._continuous_internal_version(cid, prior)
+    cand_vid = wb.save_manual(env.art(eid, 'prompts')['id'], case['prompts'], prompts_doc, 'cand-09')['versionId']
+    env.review_segments(cand_vid, list(segments), cid='cand-rev')
+
+    wb._continuous_internal_version(cid, cand_vid)
+    wb._set_prompt_candidate(cid, cand_vid)
+
+    # The original R09 hold had already been released before the separate manual pause.
+    if resume_stopped:
+        from workbench.continuous import Halt
+        from workbench.stressrepairs import adopted
+        with transaction(wb.db_path) as db:
+            db.execute("UPDATE artifact SET adopted_version_id=NULL WHERE episode_id=? AND stage IN ('prompts','publish')", (eid,))
+            base = adopted(db, eid)
+        wb._continuous_cursor(cid, base=base)
+        with pytest.raises(Halt):
+            wb._continuous_checkpoint(cid)
+        hold = wb._continuous_record(cid)['cursor']['expertRuleHold']
+        with transaction(wb.db_path) as db:
+            wb._claim_resume(db, cid, expected_hold=hold)
+    wb._continuous_checkpoint(cid)
+    if resume_stopped:
+        job = wb.create_task(eid, 'plan', '仅复核已变动镜头的商品落点是否仍成立。',
+                             discussion_only=True, creation_role='expert',
+                             bounded_judgment=dict(kind='商品镜头复核', materials={}),
+                             workspace_revision=env.art(eid, 'plan')['revision'])
+        stopped = job['runId']
+        with transaction(wb.db_path) as db:
+            assert db.execute('SELECT display_no FROM version WHERE id=?', (cand_vid,)).fetchone()[0] == 9
+            wb._finish(stopped, 'stopped', reason='沿用已完成步骤，本轮不再派发', db=db)
+            db.execute("UPDATE continuous_run SET state='paused', pause_requested=1 WHERE id=?", (cid,))
+        wb._continuous_cursor(cid, stage='plan', progressStage='prompts', phase='judgment',
+                              judgmentKind='商品镜头复核', queue=[stopped], runId=stopped,
+                              judgmentReceipts={'商品镜头复核:' + plan_r02_id: dict(attempts=[dict(runId=stopped)])})
+
+    def placement():
+        with env.db() as db:
+            return dict(db.execute('SELECT * FROM product_placement WHERE episode_id=?', (eid,)).fetchone())
+
+    old_placement = placement()
+    before_versions = len(env.art(eid, 'prompts')['versions'])
+    with env.db() as db:
+        before_prompt_tasks = db.execute("SELECT count(*) FROM run r JOIN task t ON t.id=r.task_id WHERE t.stage='prompts'").fetchone()[0]
+        before_tasks = db.execute('SELECT count(*) FROM task').fetchone()[0]
+    before_calls = {provider: len(ex.calls) for provider, ex in wb.executors.items()}
+    if resume_stopped:
+        class PromptAccepted(BaseException):
+            pass
+
+        finish = wb._continuous_finish_stages
+        def finish_through_adoption(run):
+            cursor = wb._continuous_record(run)['cursor']
+            assert cursor['stage'] == 'prompts' and not cursor.get('judgmentKind')
+            assert stopped not in cursor['queue']
+            assert finish(run) is True
+            raise PromptAccepted()
+
+        monkeypatch.setattr(wb, '_continuous_finish_stages', finish_through_adoption)
+        with pytest.raises(PromptAccepted):
+            wb.resume_continuous(cid, 'resume-e50')
+        assert wb._continuous_record(cid)['cursor']['stage'] == 'prompts'
+        with env.db() as db:
+            assert db.execute('SELECT status FROM run WHERE id=?', (stopped,)).fetchone()[0] == 'stopped'
+    else:
+        assert wb._continuous_finish_stages(cid) is True
+
+    from workbench import timeline
+    new_hash = timeline.V2_SHOT_PREFIX + timeline.shot_fingerprint(next(s for s in plan_r02['shots'] if s['id'] == first_shot))
+    assert old_placement['shot_hash'] != new_hash
+    assert placement() == dict(old_placement, shot_hash=new_hash)
+    assert before_calls == {provider: len(ex.calls) for provider, ex in wb.executors.items()}
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM task').fetchone()[0] == before_tasks
+    # Verify: ZERO prompt-writing tasks dispatched and ZERO new prompt versions created!
+    with transaction(wb.db_path) as db:
+        after_prompt_tasks = db.execute(
+            "SELECT count(*) FROM run r JOIN task t ON t.id=r.task_id WHERE t.stage='prompts'"
+        ).fetchone()[0]
+    assert after_prompt_tasks == before_prompt_tasks
+    assert len(env.art(eid, 'prompts')['versions']) == before_versions
+    assert env.art(eid, 'prompts')['adopted_version_id'] == cand_vid
+    assert wb.product_placements(eid)['verified'] == 1
+
+    if resume_stopped:
+        return
+
+    # Part 2: Genuine missing product reference in SEG03 -> ONLY SEG03 may be targeted for prompt repair!
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE episode_product_rule SET minimum=2 WHERE episode_id=?", (eid,))
+    prod2 = env.image(pid, eid, name='Cat Mug', category='product_reference', rgb=(90, 140, 180))
+    prod2_vid = prod2['versionId']
+    prod2_meta = dict(
+        code='mug-02',
+        name='Cat Ceramic Mug',
+        origin='episode_upload',
+        sha256=wb.asset_version(prod2_vid)['sha256'],
+        allVersionIds=[prod2_vid],
+    )
+    with transaction(wb.db_path) as db:
+        db.execute("INSERT INTO episode_product VALUES(?,?,?,?)", (eid, 'mug-02', prod2_vid, dumps(prod2_meta)))
+    wb.save_product_placement(eid, 'mug-02', third_shot, '桌上摆放猫马克杯', prod2_vid, '', 'p-mug')
+    wb.mark_image(eid, prod2_vid, 'required', [third_shot], command_id='req-mug')
+
+    # Candidate prompts omit prod2_vid from SEG03.
+    cand2_doc = json.loads(json.dumps(prompts_doc))
+    cand2_doc['notes'] = 'test missing mug in SEG03'
+    cand2_vid = wb.save_manual(env.art(eid, 'prompts')['id'], cand_vid, cand2_doc, 'cand2-09')['versionId']
+    wb._continuous_internal_version(cid, cand2_vid)
+    wb._continuous_cursor(cid, finishingReceipt=None, promptCandidate=cand2_vid)
+
+    # 2a) Direct adopt gate sets nextRepair.segments to ONLY ['SEG03'] with zero segment-guessing calls.
+    codex_before_part2 = len(env.codex.calls)
+    with pytest.raises(UserChange):
+        wb._continuous_adopt(cid, 'prompts', cand2_vid)
+    repair = wb._continuous_record(cid)['cursor']['nextRepair']
+    assert repair['stage'] == 'prompts'
+    assert repair['segments'] == ['SEG03']
+    assert [c for c in env.codex.calls[codex_before_part2:] if c.purpose != 'expert_rule'] == []
+
+    # 2b) Full _continuous_finish_stages revises ONLY SEG03 (other 8 segments untouched and zero dispatches).
+    wb._continuous_cursor(cid, nextRepair=None, finishingReceipt=None, promptCandidate=cand2_vid)
+    before_all_runs = {c.run_id for a in wb.executors.values() for c in a.calls}
+    assert wb._continuous_finish_stages(cid) is True
+    writer_calls = [
+        c for a in wb.executors.values() for c in a.calls
+        if c.run_id not in before_all_runs and c.purpose in ('create', 'revise')
+    ]
+    assert len(writer_calls) == 1
+    w_manifest = wb.run_manifest(writer_calls[0].run_id)['manifest']
+    assert w_manifest.get('promptSegments') == ['SEG03']
+    final_prompts = wb._continuous_version(env.art(eid, 'prompts')['adopted_version_id'])
+    for other_sid in segments:
+        if other_sid != 'SEG03':
+            assert final_prompts['segments'][other_sid] == cand2_doc['segments'][other_sid]
+    assert wb.product_placements(eid)['verified'] == 2
+
+
+@pytest.mark.parametrize('scenario', ['damaged-registration', 'assigned-with-false-quote'])
+def test_prompt_registration_only_preserves_prose_and_adopts(tmp_path, scenario):
+    from workbench.stressrepairs import adopted
+    env, case, cid, vid = finishing_fixture(tmp_path, True)
+    wb, eid = env.wb, case['eid']
+    content = wb._continuous_version(vid)
+    if scenario == 'damaged-registration':
+        content['productionNoteResponses'] = '旧版错误结构'
+    else:
+        note = dict(id='P01', note='提示词须交代门厅位置', sceneIds=[])
+        # Persist a real 06 report and a 07 assignment in this isolated episode.
+        with env.db() as db:
+            stress = db.execute("SELECT id FROM artifact WHERE episode_id=? AND stage='stress'", (eid,)).fetchone()[0]
+            report = wb._new_version(db, stress, None, 'manual', dict(productionNotes=[note]))
+            db.execute("UPDATE artifact SET adopted_version_id=? WHERE id=?", (report, stress))
+            design = db.execute("SELECT id,adopted_version_id FROM artifact WHERE episode_id=? AND stage='asset_design'", (eid,)).fetchone()
+            doc = json.loads(db.execute("SELECT content FROM version WHERE id=?", (design[1],)).fetchone()[0])
+            doc['productionNoteResponses'] = [dict(id='P01', owner='prompts', status='assigned',
+                                                   reason=note['note'], reportVersionId=report)]
+            enriched = wb._new_version(db, design[0], design[1], 'manual', doc)
+            db.execute("UPDATE artifact SET adopted_version_id=? WHERE id=?", (enriched, design[0]))
+            basis = productionnotes.context(db,eid)
+            assert basis['reportVersionId'] == report
+            assert productionnotes.coverage_status('prompts',content,basis)['missing'] == ['P01']
+        env.codex.script = [reply(dict(segments=['G01'])), reply(dict(resolutions=[
+            dict(id='P01', mode='record_only', whereIds=['G01'], reason='声称完成',
+                 evidence=[dict(segmentId='G01', quote='这是正文中不存在的引文')])]))]
+    version = wb.save_manual(env.art(eid,'prompts')['id'], vid, content, 'candidate-registration')['versionId']
+    with env.db() as db:
+        base = adopted(db,eid)
+        stamp = wb._continuous_user_stamp(db,eid,[])
+        start = db.execute('SELECT max(rowid) FROM run').fetchone()[0]
+    wb._continuous_cursor(cid, base=base, userStamp=stamp, pendingUserChange=False, stage='prompts',
+                          progressStage='prompts', userDrafts={'prompts':version}, promptCandidate=version)
+    assert wb._repair_prompt_notes(cid,version) == version
+    wb._continuous_stage(cid,'prompts')
+    assert wb._continuous_finish_stages(cid)
+    assert env.art(eid,'prompts')['adopted_version_id'] == version
+    assert wb._continuous_record(cid)['state'] == 'running'
+    result = wb._continuous_version(version)
+    assert result['segments'] == content['segments']
+    assert result.get('productionNoteResponses') == content.get('productionNoteResponses')
+    with env.db() as db:
+        runs = db.execute("SELECT r.id FROM run r JOIN task t ON t.id=r.task_id "
+                          "WHERE t.episode_id=? AND t.stage='prompts' AND r.rowid>? "
+                          "AND r.purpose IN ('create','revise') ORDER BY r.rowid", (eid,start)).fetchall()
+    packets = [wb.run_manifest(r[0])['manifest'] for r in runs]
+    assert all(p.get('contextProfile') == 'bounded_judgment' for p in packets), packets
+    expected = [] if scenario == 'damaged-registration' else ['提醒定位提示词段','制作提醒核对']
+    assert [p['judgmentKind'] for p in packets] == expected
+
+
+def test_e51_failed_ruling_reuses_saved_second_reply_and_orders_exact_scope(tmp_path):
+    from test_note_protocol import _e51_fixture
+    from workbench.continuous import Halt, UserChange
+    from workbench.db import transaction
+
+    env, wb, _, cid, vid, _, _ = _e51_fixture(tmp_path)
+    # Verbatim second reply from the failed E51 adoption decision.
+    raw = '{"action":"revise","reason":"前次返修未全部落实：neighbor_identity.keyVisual 仍为 false，与 notes 明示的 keyVisual 三项不一致；P02/P05/P09 仍登记为 applied，且 P05/P09 的 reason 未改为待实图核验，P09 的 whereIds 仍包含已核验的 milo_identity、leo_identity 和已提供的 product_coaster_07。请局部修正：1）neighbor_identity.keyVisual 改为 true；2）P02 保持 owner=asset_design，status=pending，whereIds 仅 main_bird_identity，reason 写待实图核验主鸟黑顶黑喉、白颊、灰背、浅黄腹、左翅小白斑及与背景鸟区分；3）P05 owner=asset_design，status=pending，whereIds 仅 woman_costume_c01、neighbor_identity，reason 写待实图核验女主人C01灰绿长袖蓝牛仔裤和邻居同一中年男性外观，S02英语短句与猫无对白已在正文补充，不作待验图；4）P09 owner=asset_design，status=pending，whereIds 仅 scene_bird_window、prop_feeder、prop_tray、prop_mat、neighbor_identity、main_bird_identity，reason 写待实图核验无中文或仅英文，已核验的 milo_identity、leo_identity 与已提供的 product_coaster_07 不列入。除上述外不改素材卡正文及其他登记。","assetIds":["neighbor_identity"],"localEdit":{"field":"assets","id":"neighbor_identity"},"reminderEdits":[{"id":"P02","expectedResponse":{"id":"P02","owner":"asset_design","status":"pending","whereIds":["main_bird_identity"],"reason":"待实图核验主鸟黑顶黑喉、白颊、灰背、浅黄腹、左翅小白斑及与背景鸟区分。"}},{"id":"P05","expectedResponse":{"id":"P05","owner":"asset_design","status":"pending","whereIds":["woman_costume_c01","neighbor_identity"],"reason":"待实图核验女主人C01灰绿长袖蓝牛仔裤和邻居同一中年男性外观；S02英语短句与猫无对白已在正文补充，不作待验图。"}},{"id":"P09","expectedResponse":{"id":"P09","owner":"asset_design","status":"pending","whereIds":["scene_bird_window","prop_feeder","prop_tray","prop_mat","neighbor_identity","main_bird_identity"],"reason":"待实图核验无中文或仅英文；已核验的 milo_identity、leo_identity 与已提供的 product_coaster_07 不列入。"}}]}'
+    # Build the isolated candidate's real receipt and its two prior run IDs.
+    for executor in wb.executors.values():
+        executor.script = [reply(dict(action='revise', reason='缺少明确返修对象'))] * 2
+    with pytest.raises(Halt):
+        wb._continuous_adopt(cid, 'asset_design', vid)
+    receipts = wb._continuous_record(cid)['cursor']['judgmentReceipts']
+    key = '采用决定:' + vid
+    attempts = receipts[key]['attempts']
+    assert len(attempts) == 2
+    attempts[1].update(reply=raw, problems=['批量制作提醒修改中每项须指定 productionNoteResponses'])
+    wb._continuous_cursor(cid, judgmentReceipts=receipts)
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE continuous_run SET state='failed' WHERE id=?", (cid,))
+    before = sum(len(executor.calls) for executor in wb.executors.values())
+    with env.db() as db:
+        tasks_before = db.execute('SELECT count(*) FROM task').fetchone()[0]
+    # Use the same failed-run claim as manual resume, stopping at its persisted order.
+    with transaction(wb.db_path) as db:
+        wb._claim_resume(db, cid)
+    with pytest.raises(UserChange):
+        wb._continuous_adopt(cid, 'asset_design', vid)
+    cursor = wb._continuous_record(cid)['cursor']
+    receipt = cursor['judgmentReceipts'][key]
+    assert receipt['runId'] == attempts[1]['actualRunId']
+    assert receipt['attempts'] == attempts
+    assert sum(len(executor.calls) for executor in wb.executors.values()) == before
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM task').fetchone()[0] == tasks_before
+    order = cursor['nextRepair']
+    assert order['assetIds'] == ['neighbor_identity']
+    assert order['localEdit'] == dict(field='assets', id='neighbor_identity')
+    assert not order.get('pendingReminder')
+    expected = json.loads(raw)['reminderEdits']
+    assert [item['id'] for item in order['pendingReminders']] == ['P02', 'P05', 'P09']
+    assert order['pendingReminders'] == [dict(item, field='productionNoteResponses') for item in expected]
+
+
+def test_stopped_upstream_judgment_is_detached_once_across_two_advances(tmp_path, monkeypatch):
+    from test_continuous_wake import run_record
+    from workbench.db import transaction
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'G01': [4000]}, deliver=False)
+    wb, eid = env.wb, case['eid']
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE artifact SET adopted_version_id=NULL WHERE episode_id=? AND stage='publish'", (eid,))
+    cid = run_record(env, eid, stage='prompts', progressStage='prompts')
+    kind = '空镜场景选图'
+    job = wb.create_task(eid, 'plan', kind, discussion_only=True, creation_role='expert',
+                         bounded_judgment=dict(kind=kind, materials={}),
+                         workspace_revision=env.art(eid, 'plan')['revision'])
+    rid = job['runId']
+    with transaction(wb.db_path) as db:
+        wb._finish(rid, 'stopped', reason='沿用已完成步骤，本轮不再派发', db=db)
+        tasks = db.execute('SELECT count(*) FROM task').fetchone()[0]
+    wb._continuous_cursor(cid, queue=[rid], runId=rid, judgmentReceipts={
+        kind + ':old': dict(attempts=[dict(runId=rid)])})
+    # Stop each advance at the next legitimate stage boundary.
+    visits = []
+    def at_prompts(run):
+        cursor = wb._continuous_record(run)['cursor']
+        assert cursor['stage'] == 'prompts' and not cursor['queue']
+        visits.append(run)
+        return False
+    monkeypatch.setattr(wb, '_continuous_finish_stages', at_prompts)
+    original_execute = wb._continuous_execute
+    queues = []
+    def execute(run, requested=None):
+        queues.append((requested, tuple(wb._continuous_record(run)['cursor']['queue'])))
+        return original_execute(run, requested)
+    monkeypatch.setattr(wb, '_continuous_execute', execute)
+    before = {k: len(v.calls) for k,v in wb.executors.items()}
+    for _ in range(2):
+        assert wb._advance_continuous(cid)['state'] == 'running'
+    assert visits == [cid, cid]
+    assert queues == [(None, (rid,)), (None, ())]
+    assert before == {k: len(v.calls) for k,v in wb.executors.items()}
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM task').fetchone()[0] == tasks
+        assert db.execute('SELECT status FROM run WHERE id=?',(rid,)).fetchone()[0] == 'stopped'

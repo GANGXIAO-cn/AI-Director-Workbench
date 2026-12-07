@@ -387,7 +387,7 @@ CREATE TABLE IF NOT EXISTS asset_need(
   decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','reuse','generate','text_only')),
   decision_reason TEXT NOT NULL DEFAULT '', asset_id TEXT REFERENCES asset(id),
   adopted_version_id TEXT REFERENCES asset_version(id), base_version_id TEXT REFERENCES asset_version(id),
-  generation_requested INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+  adopted_by TEXT, generation_requested INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, sort INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(episode_id,need_key));
 CREATE TABLE IF NOT EXISTS asset_need_candidate(
   need_id TEXT NOT NULL REFERENCES asset_need(id), version_id TEXT NOT NULL REFERENCES asset_version(id),
@@ -417,7 +417,7 @@ CREATE TABLE IF NOT EXISTS image_batch(
 CREATE TABLE IF NOT EXISTS image_request(
   id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES image_batch(id), ordinal INTEGER NOT NULL,
   local_request_id TEXT NOT NULL UNIQUE, provider_request_id TEXT, state TEXT NOT NULL,
-  asset_version_id TEXT, sha256 TEXT, error TEXT, replaces_id TEXT, submitted_at REAL, ended_at REAL,
+  asset_version_id TEXT, sha256 TEXT, error TEXT, replaces_id TEXT, submitted_at REAL, ended_at REAL, route TEXT,
   UNIQUE(batch_id, ordinal));
 CREATE TABLE IF NOT EXISTS space_item(
   id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episode(id), label TEXT NOT NULL,
@@ -584,8 +584,12 @@ def initialize(path: Path):
                       VALUES ('remake-default-writer', COALESCE(
                         (SELECT json_extract(value, '$.create') FROM app_setting WHERE key='executor-defaults'),
                         ?))""", (dumps(dict(provider="codex", model=None, effort=None)),))
+        if "adopted_by" not in {r[1] for r in db.execute("PRAGMA table_info(asset_need)")}:
+            db.execute("ALTER TABLE asset_need ADD COLUMN adopted_by TEXT")
         if "marker" not in {r[1] for r in db.execute("PRAGMA table_info(gemini_charge)")} :
             db.execute("ALTER TABLE gemini_charge ADD COLUMN marker TEXT")
+        if "route" not in {r[1] for r in db.execute("PRAGMA table_info(image_request)")}:
+            db.execute("ALTER TABLE image_request ADD COLUMN route TEXT")
         columns = {r[1] for r in db.execute("PRAGMA table_info(api_provider)")}
         if "protocol" not in columns:
             db.execute("ALTER TABLE api_provider ADD COLUMN protocol TEXT NOT NULL DEFAULT 'openai'")

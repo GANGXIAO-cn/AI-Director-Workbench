@@ -212,6 +212,9 @@ def test_image_channel_switch_and_server_credentials(tmp_path, monkeypatch):
     wb.credentials.set("OPENAI_API_KEY","fixture")
     assert api.settings()["keyConfigured"]
     model=api.capabilities["models"][1]
+    pid = wb.save_provider("OpenAI", "https://api.openai.com/v1", "bearer")["id"]
+    binding = next(p["binding"] for p in wb.api_providers() if p["id"] == pid)
+    wb.set_role_model_enabled("api:"+pid, model, True, binding)
     wb.save_episode_image_channel(eid,api.name,model)
     state=dict(episode_id=eid,cursor={})
     with env.db() as db:

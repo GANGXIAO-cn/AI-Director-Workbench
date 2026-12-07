@@ -17,6 +17,16 @@ def identity_context(db,eid,vid):
 
 def material_context(db,eid,refs):
     result=[]
+    from . import productionnotes
+    has_notes=refs and db.execute("""SELECT 1 FROM ai_decision WHERE episode_id=? AND kind='fill_observation'
+        AND json_extract(detail,'$.recordKind') IN ('verified_image_note','image_note_disposition')
+        AND reverted_at IS NULL LIMIT 1""",(eid,)).fetchone()
+    checks=productionnotes.context(db,eid)['imageChecks'] if has_notes else []
+    conclusions={}
+    for check in checks:
+        if check['resolved']:
+            for item in check['material']['cards']:
+                conclusions.setdefault(item['versionId'],[]).append(dict(noteId=check['id'],reason=check['resolved']))
     for ref in refs:
         vid=ref['assetVersionId']
         assessment=db.execute('SELECT id,body FROM image_assessment WHERE episode_id=? AND version_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1',(eid,vid)).fetchone()
@@ -28,7 +38,7 @@ def material_context(db,eid,refs):
         if source:
             proof=source.get('conversion',{})
             source=dict(source,verification='目录原文件已校验；工作图解码后尺寸和像素一致，跨格式文件指纹不同是正常现象。来源核验不代替商品图案与用途判断。' if proof.get('pixelsEqual') else '当前没有已完成的格式转换核验证据')
-        result.append(dict(adoptedUses=adopted,assetVersionId=vid,reference={k:v for k,v in ref.items() if k!='visualReviewId'},
+        result.append(dict(**({'imageNoteConclusions':conclusions[vid]} if vid in conclusions else {}),adoptedUses=adopted,assetVersionId=vid,reference={k:v for k,v in ref.items() if k!='visualReviewId'},
                            productSource=source,
                            marks=marks,binding=binding_context(ref,json.loads(assessment['body']) if assessment else None),identity=identity_context(db,eid,vid),assessmentId=assessment['id'] if assessment else None,assessment=json.loads(assessment['body']) if assessment else {}))
     return result

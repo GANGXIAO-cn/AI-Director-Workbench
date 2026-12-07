@@ -324,7 +324,8 @@ def test_p1_1_first_review_strips_other_scene_director_decisions_and_note_quotes
     assert seen == ["SC01", "SC02"]
 
 
-def test_p1_2_expert_ruling_strictly_per_scene_with_zero_cross_scene_final_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fill_durations", [False, True])
+def test_p1_2_expert_ruling_strictly_per_scene_with_zero_cross_scene_final_call(tmp_path, monkeypatch, fill_durations):
     """P1-2: Two scenes with separate issues get 2 isolated expert rulings and 0 cross-scene combined calls."""
     from test_continuous_wake import run_record
     from test_revision_review import discussion
@@ -356,6 +357,8 @@ def test_p1_2_expert_ruling_strictly_per_scene_with_zero_cross_scene_final_call(
     cid = run_record(env, eid, stage="plan")
     expert_calls = []
     allowed = {"SC01-S01_S01": ["continuity"], "SC02-S01_S01": ["action"]}
+    if fill_durations:
+        allowed.pop("SC02-S01_S01")
 
     def expert_resp(req):
         m = wb.run_manifest(req.run_id)["manifest"]
@@ -366,11 +369,15 @@ def test_p1_2_expert_ruling_strictly_per_scene_with_zero_cross_scene_final_call(
             assert "MARKER_ISSUE_SC02_ONLY" not in req.prompt
             assert "MARKER_SC02_" not in req.prompt
             return discussion(req, action="revise", segments=["SC01-S01"], reason="只修SC01-S01首镜的衔接",
-                              anchors=["SC01-S01_S01"], shotFields={"SC01-S01_S01": ["continuity"]})
+                              anchors=["SC01-S01_S01"], shotFields={"SC01-S01_S01": ["continuity"]},
+                              **({"segmentFields":{"SC01-S01":["duration_ms"]}} if fill_durations else {}))
         if "分场 SC02" in req.prompt:
             assert "MARKER_ISSUE_SC02_ONLY" in req.prompt
             assert "MARKER_ISSUE_SC01_ONLY" not in req.prompt
             assert "MARKER_SC01_" not in req.prompt
+            if fill_durations:
+                return discussion(req, action="revise", segments=["SC02-S01"], reason="本段只补段总时长",
+                                  anchors=["SC02-S01"], segmentFields={"SC02-S01":["duration_ms"]})
             return discussion(req, action="revise", segments=["SC02-S01"], reason="只修SC02-S01首镜的动作",
                               anchors=["SC02-S01_S01"], shotFields={"SC02-S01_S01": ["action"]})
         raise AssertionError("Unexpected cross-scene expert call: " + req.prompt[:400])
@@ -406,13 +413,74 @@ def test_p1_2_expert_ruling_strictly_per_scene_with_zero_cross_scene_final_call(
     accepted = []
     monkeypatch.setattr(wb, "_continuous_adopt", lambda _, stage, vid: accepted.append((stage, vid)))
     wb._expert_repair_step(cid)
-    assert dispatched == ["SC01-S01", "SC02-S01"]
+    assert dispatched == (["SC01-S01"] if fill_durations else ["SC01-S01", "SC02-S01"])
     stage, vid = accepted[0]
     assert stage == "plan"
     changes = {"SC01-S01_S01": {"continuity": "接上前镜的手部动作"}, "SC02-S01_S01": {"action": "补清拿球动作"}}
-    assert wb._continuous_version(vid) == dict(
-        ver["content"], shots=[dict(s, **changes.get(s["id"], {})) for s in ver["content"]["shots"]]
-    )
+    expected = dict(ver["content"], shots=[dict(s, **(changes.get(s["id"], {}) if s["id"] in allowed else {}))
+                                         for s in ver["content"]["shots"]])
+    if fill_durations:
+        assert order["segmentFields"] == {"SC01-S01":["duration_ms"],"SC02-S01":["duration_ms"]}
+        expected["segments"] = [dict(s,duration_ms=sum(shot["duration_ms"] for shot in expected["shots"] if shot["segment"]==s["id"]))
+                                if s["id"] in order["segmentFields"] else s for s in expected["segments"]]
+    assert wb._continuous_version(vid) == expected
+
+
+def test_duration_only_order_keeps_the_shots_and_edition_without_a_writer(tmp_path):
+    from test_continuous_wake import run_record
+
+    env, _, eid, vid, _, _, _ = _make_two_scene_episode(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid, stage="plan")
+    sid = "SC01-S01"
+    current = wb._continuous_version(vid)
+    decision = wb._continuous_log(cid, "plan", "expert_judgment", vid, "仅补段长",
+                                  dict(segments=[sid], segmentFields={sid:["duration_ms"]},
+                                       shotFields={sid+"_S01":["duration_ms"]}))
+    job = wb.create_task(eid,"plan","补当前段长",base_version_id=vid,plan_segments=[sid],repair_decision=decision)
+    before = len(env.codex.calls)
+    wb.execute_run(job["runId"])
+    assert len(env.codex.calls) == before
+    version = env.art(eid,"plan")["versions"][-1]
+    assert version["source_run_id"] == job["runId"] and version["display_no"] == 1
+    assert version["content"] == dict(current, segments=[
+        dict(s,duration_ms=6000) if s["id"] == sid else s for s in current["segments"]])
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_segment_prose_order_preserves_other_fields_and_neighbours(tmp_path, mixed):
+    from workbench.executors.fake import draft
+    from test_continuous_wake import run_record
+
+    env, _, eid, vid, _, _, _ = _make_two_scene_episode(tmp_path)
+    wb = env.wb
+    cid = run_record(env, eid, stage="plan")
+    sid = "SC01-S01"
+    shot = sid + "_S01"
+    current = wb._continuous_version(vid)
+    scope = dict(segments=[sid], segmentFields={sid: ["referenceUse"]})
+    if mixed:
+        scope["segmentFields"][sid].append("duration_ms")
+        scope["shotFields"] = {shot: ["action"]}
+    decision = wb._continuous_log(cid, "plan", "expert_judgment", vid, "仅使用已绑定参考", scope)
+    job = wb.create_task(eid, "plan", "按专家要求返修", base_version_id=vid, plan_segments=[sid], repair_decision=decision)
+
+    def write(req):
+        return draft(req, segments=json.dumps([dict(id=sid, referenceUse="仅使用已绑定参考", order=99, duration_ms=1)]),
+                     shots=json.dumps([dict(id=shot, action="推盘", camera="越界")]), notes="越界")
+
+    env.codex.script = [write]
+    count = len(env.codex.calls)
+    wb.execute_run(job["runId"])
+    version = env.art(eid, "plan")["versions"][-1]
+    assert version["source_run_id"] == job["runId"] and version["display_no"] == 2
+    assert len(env.codex.calls) == count + 1
+    patch = dict(referenceUse="仅使用已绑定参考")
+    if mixed:
+        patch["duration_ms"] = 6000
+    assert version["content"] == dict(current,
+        segments=[dict(s, **patch) if s["id"] == sid else s for s in current["segments"]],
+        shots=[dict(s, action="推盘") if mixed and s["id"] == shot else s for s in current["shots"]])
 
 
 def test_p1_3_reference_recheck_merges_three_segments_in_same_scene(tmp_path):
@@ -691,3 +759,188 @@ def test_segment_start_end_state_and_shot_quote_satisfy_segment_evidence():
         "plan",
     )
     assert merged2["productionNoteResponses"][0]["status"] == "applied"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("replace_segment", [False, True])
+def test_scene_registration_retains_other_scene_and_resumes(tmp_path, monkeypatch, mixed, replace_segment):
+    from test_continuous_wake import run_record
+    from test_revision_review import discussion
+    from workbench.executors.fake import draft
+
+    env, _, eid, _, _, _, plan = _make_two_scene_episode(tmp_path)
+    wb = env.wb
+    report, _ = env.save_adopt(eid, "stress", dict(retelling="复述", scope="本集", diagnosis="成立",
+        issues=[], options=[], productionNotes=[dict(id="P07", note="保持两猫体型", sceneIds=["SC01", "SC02"])]), "scene-report")
+    first, second = "SC01-S01_S01", "SC02-S01_S01"
+    previous_second = "SC02-S01" if replace_segment else second
+    parts = [dict(whereIds=[first], reason="第一场抱毯"), dict(whereIds=[previous_second], reason="第二场推球")]
+    note = dict(id="P07", status="applied", owner="plan", reportVersionId=report, whereIds=[first, previous_second],
+                reason="第一场抱毯\n第二场推球", reasonParts=parts,
+                evidence=[dict(whereId=first, quote="SC01首镜"), dict(whereId=second, quote="SC02首镜")])
+    art = env.art(eid, "plan")
+    vid = wb.save_manual(art["id"], art["adopted_version_id"], dict(plan, productionNoteResponses=[note]), "scene-draft")["versionId"]
+    requests = []
+
+    def review(req):
+        scene = "SC01" if "分镜-SC01.json" in req.prompt else "SC02"
+        requests.append(scene)
+        assert ("第一场抱毯" if scene == "SC01" else "第二场推球") in req.prompt
+        assert ("第二场推球" if scene == "SC01" else "第一场抱毯") not in req.prompt
+        shot = first if scene == "SC01" else second
+        return dict(decision="return", observations=[dict(objectId=shot, unit="shot", anchor=shot, evidence="镜头")],
+                    issues=[dict(location=dict(objectId=shot, versionId=vid, unit="shot", anchor=shot, evidence="镜头"),
+                                 category="clarity", settingId=None, decision="return", reason="核对本镜")])
+    env.codex.script = [review, review]
+    env.drain(wb.submit_review(vid, "scene-note-review")["runId"])
+    assert requests == ["SC01", "SC02"]
+    cid = run_record(env, eid, stage="plan")
+    calls = []
+    def expert(req):
+        if "分场 SC01" in req.prompt:
+            calls.append("SC01")
+            if mixed:
+                return discussion(req, action="revise", reason="只改第一镜动作", segments=["SC01-S01"],
+                                  shotFields={first:["action"]})
+            return discussion(req, action="adopt", reason="第一场保持")
+        assert "分场 SC02" in req.prompt and "第一场抱毯" not in req.prompt
+        calls.append("SC02")
+        if replace_segment:
+            assert "owner=prompts" in req.prompt and "status=reassign" in req.prompt
+            packet_text = req.prompt.replace(" ", "")
+            assert '"owner":"plan"' in packet_text and '"status":"applied"' in packet_text
+            targets = [second, "SC02-S01_S02"]
+            return discussion(req, action="revise", reason="段级登记收窄到本场两镜", segments=[], manuscriptChange=False,
+                              obsoleteWhereIds=[dict(id="P07", whereIds=[previous_second], reason="以两镜为准")],
+                              localEdit=dict(field="productionNoteResponses", id="P07", whereIds=targets,
+                                             expectedResponse=dict(id="P07", owner="保持原登记", status="保持原登记",
+                                                                   whereIds=targets, reason="窝外推球，窝内伏低")))
+        return discussion(req, action="revise", reason="只改登记", segments=[], manuscriptChange=False,
+                          localEdit=dict(field="productionNoteResponses", id="P07", whereIds=[second],
+                                         expectedResponse=dict(id="P07", status="applied", owner="保持原负责人",
+                                                               whereIds=[second], reason="窝外推球，窝内伏低")))
+    env.codex.script = [expert, expert]
+    ver = next(v for v in env.art(eid, "plan")["versions"] if v["id"] == vid)
+    from workbench.continuous import UserChange
+    with pytest.raises(UserChange):
+        wb._stage_ruling(cid, "plan", ver, wb.adoption_gate(vid))
+    assert calls == ["SC01", "SC02"]
+    repair = wb._continuous_record(cid)["cursor"]["nextRepair"]
+    assert (repair.get("segments") or []) == (["SC01-S01"] if mixed else [])
+    written = []
+    def write(req):
+        written.append("SC01-S01")
+        return draft(req, shots=json.dumps([dict(id=first, action="轻轻抬爪")]))
+    env.codex.script = [write] if mixed else []
+    finished = []
+    monkeypatch.setattr(wb, "_continuous_adopt", lambda c, s, v: finished.append(v))
+    # Resume the same persisted expert order from its original pre-write cursor.
+    wb._expert_repair_step(cid)
+    before_replay = len(env.codex.calls)
+    wb._continuous_cursor(cid, nextRepair=repair)
+    wb._expert_repair_step(cid)
+    assert len(env.codex.calls) == before_replay and finished[0] == finished[1]
+    assert written == (["SC01-S01"] if mixed else [])
+    result = wb._continuous_version(finished[0])
+    assert result["shots"] == [dict(s, action="轻轻抬爪") if mixed and s["id"]==first else s for s in plan["shots"]]
+    assert result["segments"] == plan["segments"]
+    amended, = result["productionNoteResponses"]
+    expected_locations = [first, second, "SC02-S01_S02"] if replace_segment else [first, second]
+    assert amended["owner"] == "plan" and amended["status"] == "applied"
+    assert amended["whereIds"] == expected_locations
+    assert amended["reason"] == "第一场抱毯\n窝外推球，窝内伏低" and note["evidence"][0] in amended["evidence"]
+    current = next(v for v in env.art(eid,"plan")["versions"] if v["id"]==finished[0])
+    assert current["display_no"] == ver["display_no"] + int(mixed)
+
+
+def test_board_note_handoff_and_retired_locations():
+    from workbench import boardnotes
+
+    old = dict(id="P07", owner="plan", status="applied", whereIds=["seg-07"], reason="原段级说明")
+    current = dict(shots=[dict(id="S03", segment="seg-07", action="拉门")], segments=[dict(id="seg-07")])
+    basis = dict(notes=[dict(id="P07")], stages={}, reportVersionId="report")
+    def edit(**assignment):
+        return dict(id="P07", whereIds=["S03"], expectedResponse=dict(
+            id="P07", whereIds=["S03"], reason="09 负责画面文字拼写", **assignment))
+    allowed = {"seg-07", "S03"}
+    transfer = edit(owner="prompts", status="reassign")
+    transfer["obsoleteWhereIds"] = ["seg-07"]
+    assert boardnotes.prepare_scene_edit(transfer, [], old, allowed) == []
+    saved, = boardnotes.apply_edits([old], current, [transfer], basis)[boardnotes.FIELD]
+    assert (saved["owner"], saved["status"], saved["whereIds"]) == ("prompts", "reassign", ["S03"])
+
+    unchanged = edit()
+    assert boardnotes.prepare_scene_edit(unchanged, ["seg-07"], old, allowed) == []
+    assert unchanged["expectedResponse"]["owner"] == "plan" and unchanged["expectedResponse"]["status"] == "applied"
+    assert unchanged["obsoleteWhereIds"] == ["seg-07"]
+    errors = boardnotes.prepare_scene_edit(edit(owner="storyboard_design", status="pending"), [], old, allowed)
+    assert "plan/applied" in errors[0] and "reassign" in errors[0]
+    for obsolete in ([dict(id="P08", whereIds=["seg-07"])], ["seg-06"], ["S03"]):
+        assert boardnotes.prepare_scene_edit(edit(), obsolete, old, allowed)
+    assert boardnotes.prepare_scene_edit(edit(), ["seg-06"], dict(old, whereIds=["seg-06", "seg-07"]), allowed)
+
+
+def test_legacy_registration_reads_only_matching_draft_batches():
+    import sqlite3
+    from workbench import boardnotes
+    from workbench.productionnotes import merge_segment_responses
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        create table version(id,base_id,source_run_id);
+        create table run(id,task_id);
+        create table prompt_segment_progress(run_id,basis);
+        create table prompt_segment_result(task_id,basis,fields);
+        insert into version values('current','first',null),('first',null,'run');
+        insert into run values('run','draft');
+        insert into prompt_segment_progress values('run','selected');
+    """)
+    parts = [dict(id="P07", owner="plan", status="applied", whereIds=[sid], reason=reason, reportVersionId="report")
+             for sid, reason in (("s1","抱毯"),("s2","推球"))]
+    for i, entry in enumerate(parts):
+        db.execute("insert into prompt_segment_result values(?,?,?)", ("draft","selected", json.dumps(dict(
+            segment=dict(order=i), meta=dict(productionNoteResponses=[entry])))))
+    rows = merge_segment_responses(parts)
+    scoped = boardnotes.with_saved_parts(db, "current", rows)
+    assert boardnotes.project(scoped, {"s2"})[0]["reason"] == "推球"
+    newer = [dict(rows[0], reason="导演已改写整条")]
+    assert boardnotes.with_saved_parts(db, "current", newer) == newer
+    assert "reason" not in boardnotes.project(newer, {"s2"})[0]
+
+
+def test_expert_rechecks_only_citations_proven_to_belong_to_another_scene():
+    from copy import deepcopy
+    from workbench.boardsegments import _filter_scene_issues
+    notes = [dict(id="P09", owner="plan", status="applied", whereIds=["a","b","c"], reasonParts=[
+        dict(whereIds=["a"], reason="举杯，平视对方"),
+        dict(whereIds=["b"], reason="接住杯子，坐回椅子"),
+        dict(whereIds=["c"], reason="站在门边")])]
+    def issue(anchor):
+        return dict(loc=dumps(dict(objectId="a", unit="shot", anchor=anchor, evidence="保存的独审原文")),
+                    reason="独审决定", blocking=True)
+    issues = [issue('P09 reason：“接住杯子……坐回椅子”'), issue('镜头的站位'), issue('P09 reason：“举杯”'),
+              issue('P09 reason：“站在门边”'), issue('P09 reason：“无法查证的旧文字”')]
+    original = deepcopy(issues)
+    local = {"a":"SC1","b":"SC2","c":"SC1"}
+    result = _filter_scene_issues(issues, {"a"}, notes, "SC1", local)
+    updated = json.loads(result[0]["loc"])
+    assert updated["evidence"] == "P09：举杯，平视对方" and result[0]["blocking"] and updated["objectId"]=="a"
+    assert result[1:] == original[1:] and issues == original
+    # An unknown origin or a fragment also attested in this scene cannot invalidate the review.
+    assert _filter_scene_issues(issues, {"a"}, notes, "SC1", {"a":"SC1"}) == original
+    notes[0]["reasonParts"][0]["reason"] = notes[0]["reasonParts"][1]["reason"]
+    assert _filter_scene_issues(issues[:1], {"a"}, notes, "SC1", local) == original[:1]
+
+
+def test_scene_reference_projects_only_the_delivery_copy():
+    from copy import deepcopy
+    from workbench.boardsegments import _scene_reference
+    original = dict(assetVersionId="ref", binding=dict(shots=["X"], observation="蓝色上衣。身份基准：不能证明 SC02 举杯，SC03 拍桌。正面无图案。"),
+                    adoptedUses=[dict(scene_ids=["SC02","SC03"], description="同一身份"),
+                                 dict(scene_ids=["SC02"], description="举杯专用")],
+                    reference=dict(shots=["X"], usage="人物身份"))
+    before = deepcopy(original)
+    row = _scene_reference(original, "SC03", ["SC02","SC03"])
+    text = row["binding"]["observation"]
+    assert "举杯" not in str(row) and all(s in text for s in ["蓝色上衣","身份基准","正面无图案"])
+    assert row["adoptedUses"] == [dict(scene_ids=["SC03"], description="同一身份")]
+    assert row["reference"] == original["reference"] and original == before

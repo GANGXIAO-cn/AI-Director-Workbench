@@ -115,7 +115,7 @@ def requirements(db,eid,plan,raw):
     return [r for vid,r in rules.items() if vid in effective or vid not in touched]
 
 
-def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segment_ids=None):
+def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segment_ids=None, check_grid_content=True):
     """Detect drifted image_choice, grid_cell_binding, product_placement, and intra-plan shot refs."""
     from . import imagechoices, projectlibrary, timeline
     if not new_plan:
@@ -235,8 +235,8 @@ def plan_reference_drifts(db, eid, old_plan, new_plan, *, old_plan_id=None, segm
                     newAction="", movedToShotId=moved,
                     reason=f"九宫格 {name} 第 {cell} 格绑定的镜头 {sid} 已不在当前方案中" + (f"（原动作现位于 {moved}）" if moved else ""),
                 ))
-            elif (bound_sh and timeline.canonical_shot(bound_sh) != timeline.canonical_shot(new_sh)) or (
-                offset_ms is not None and offset_ms > (new_sh.get("duration_ms") or 0)
+            elif (check_grid_content and bound_sh and timeline.canonical_shot(bound_sh) != timeline.canonical_shot(new_sh)) or (
+                offset_ms is not None and not 0 <= offset_ms <= (new_sh.get("duration_ms") or 0)
             ):
                 drifts.append(dict(
                     kind="grid_cell_binding", versionId=vid, name=name, cell=cell, revision=r[6],
@@ -283,6 +283,22 @@ def material(wb,db,eid,plan,shot_ids,*,only_bound=False):
                     if not json.loads(r['scene_ids']) or scenes.intersection(json.loads(r['scene_ids'])))
         vids.update(r[0] for r in db.execute("SELECT asset_version_id FROM image_choice WHERE episode_id=? AND mark='adopted'",(eid,)))
         vids.update(r[0] for r in db.execute('SELECT version_id FROM episode_product WHERE episode_id=?',(eid,)))
+        from .worksheet import locked_board_scenes
+        locked=locked_board_scenes(db,eid)
+        # Keep bound versions visible for scoped corrections, but do not offer obsolete layouts as alternatives.
+        layouts=db.execute("""SELECT n.need_key,n.adopted_version_id,n.scene_ids,v.id FROM asset_need n
+            JOIN asset_version v ON v.asset_id=n.asset_id WHERE n.episode_id=? AND n.removed=0
+            AND n.kind IN ('scene','location') AND n.adopted_version_id IS NOT NULL""",(eid,))
+        obsolete=set()
+        current=set()
+        for item in layouts:
+            source=locked.get(item['need_key'],item['adopted_version_id'])
+            current.add(source)
+            if item['id']!=source:obsolete.add(item['id'])
+            if item['need_key'] in locked and item['id']==source:
+                locations=json.loads(item['scene_ids'])
+                if not locations or scenes.intersection(locations):vids.add(source)
+        vids.difference_update(obsolete-current-refs.keys())
     candidates={f'I{i}':vid for i,vid in enumerate(sorted(vids),1)}
     images=[dict(key=k,**wb.asset_version(v,db)) for k,v in candidates.items()]
     active,stale=decisions(db,eid,plan)

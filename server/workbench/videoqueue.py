@@ -595,7 +595,7 @@ class VideoQueue:
                 if not value:
                     raise ValueError("本集制作已结束，无法继续派发")
                 return
-            if not value and ctrl and ctrl['paused']:
+            if not value:
                 for job in db.execute('SELECT * FROM job WHERE delivery=?', (delivery,)).fetchall():
                     if job['state'] not in ('需处理', '待核对', '审片中'):
                         continue
@@ -837,24 +837,15 @@ class VideoQueue:
                     continue
                 account = None
                 if job["state"] == "排队中":
-                    free = [
-                        a
-                        for a in accounts
-                        if self.key(a)
-                        and a["name"] not in cooldown
-                        and (not job["account"] or job["account"] == a["name"])
-                        and active[a["name"]] < a["capacity"]
-                        and (
-                            not a["pool"]
-                            or sum(
-                                active[b["name"]]
-                                for b in accounts
-                                if b["pool"] == a["pool"]
-                            )
-                            < a["pool_capacity"]
-                        )
-                    ]
-                    if not free:
+                    # Same ordering as the settings page, including legacy accounts without an explicit default.
+                    if not accounts:
+                        continue
+                    account = accounts[0]
+                    name = account["name"]
+                    if not self.key(account) or name in cooldown or active[name] >= account["capacity"]:
+                        continue
+                    if account["pool"] and sum(active[a["name"]] for a in accounts
+                                               if a["pool"] == account["pool"]) >= account["pool_capacity"]:
                         continue
                     if job["segment"] is not None:
                         reason = videobudget.reserve(
@@ -863,7 +854,6 @@ class VideoQueue:
                         if reason:
                             launches.append((ident,dict(job,limitReason=reason),None,[],{}))
                             continue
-                    account = min(free, key=lambda a: active[a["name"]] / a["capacity"])
                     job.update(state="生成中", account=account["name"])
                     if job["segment"] is None:
                         db.execute(

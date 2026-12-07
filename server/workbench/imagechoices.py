@@ -62,7 +62,7 @@ def strategy_finding(rule,sid):
                 problem=f"{sid} 的必用图与本段参考策略不匹配，请核对目标段或制作方案")
 
 
-def check_scope(rules, plan, scope, selected, used):
+def check_scope(rules, plan, scope, selected, used, *, review_shot_changes=False):
     selected = set(selected)
     by_shot = {s["id"]: s for s in plan["shots"]}
     shots = {sid: s["segment"] for sid, s in by_shot.items()}
@@ -80,7 +80,7 @@ def check_scope(rules, plan, scope, selected, used):
                                  affectedSegments=sorted(expected), missingSegments=sorted(targets-segments),
                                  shotIds=sorted(set(rule["shotIds"])-shots.keys()), segment=None,
                                  file=rule["name"], problem="必用图的目标段或镜号已不在已采用方案中"))
-        drifted = drifted_shots(rule, by_shot, selected)
+        drifted = drifted_shots(rule, by_shot, selected) if review_shot_changes else []
         if drifted:
             segs = sorted({by_shot[s]["segment"] for s in drifted})
             problems.append(dict(stage="assets", kind="binding_drift", affectedSegments=segs,

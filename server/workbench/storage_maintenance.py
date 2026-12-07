@@ -208,7 +208,7 @@ def plan(wb, db, now):
             file_candidate(wb, db, out, wb.store.blob_path(a['sha256']), 'unused_image', a['id'],
                            max(done[a['episode_id']], a['created_at'])+RETENTION, min(x['created_at'] for x in assets if x['sha256']==a['sha256']), now, a['sha256'])
 
-    for r in db.execute("SELECT r.*,b.provider,b.episode_id,b.created_at FROM image_request r JOIN image_batch b ON b.id=r.batch_id WHERE r.state='succeeded' AND b.provider='openai-image-api'"):
+    for r in db.execute("SELECT r.*,b.episode_id,b.created_at FROM image_request r JOIN image_batch b ON b.id=r.batch_id WHERE r.state='succeeded' AND COALESCE(json_extract(r.route,'$.provider'),b.provider)='openai-image-api'"):
         if r['episode_id'] in active_episodes: continue
         source = wb.store.blob_path(r['sha256'])
         if not source.is_file() or file_sha256(source) != r['sha256']: continue

@@ -63,8 +63,9 @@ def localize_display(store, state):
             texts.append(note.removeprefix("差异化方案："))
         if not asset.get("boundLibraryId"):
             name = asset.get("boundAssetName","")
-            # Older cards used the first 24 characters of a design instruction as the name.
-            if name and note.startswith("差异化方案：") and name == note.removeprefix("差异化方案：")[:24]:
+            # Older cards used the first 24 characters of a long design instruction as the name.
+            design_body = note.removeprefix("差异化方案：") if note.startswith("差异化方案：") else ""
+            if name and len(design_body) > 24 and name == design_body[:24]:
                 names[asset["id"]] = orig
             elif name:
                 texts.append(name)

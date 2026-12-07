@@ -14,13 +14,13 @@ WRITABLE = {
     "script": ("scenes", "notes"),
     "plan": ("shots", "segments", "notes", "rhythmTable"),
     "prompts": ("segments", "notes"),
-    "publish": ("title", "body", "tags", "suno_style", "suno_exclude", "music", "cues", "extraFields"),
+    "publish": ("title", "body", "tags", "platforms", "suno_style", "suno_exclude", "music", "cues", "extraFields"),
 }
 WRITABLE.update({s: (*WRITABLE[s], "decisionNotes") for s in workflow.ORDER if "decisionNotes" not in WRITABLE[s]})
 WRITABLE.update({s: (*WRITABLE[s], "supplements") for s in supplements.STAGES})
 WRITABLE["script"] += ("breakdown", "shootingSegments")
 JSON_FIELDS = {(s,"supplements") for s in supplements.STAGES} | {("script","breakdown"), ("script","shootingSegments")} | {(s,"decisionNotes") for s in workflow.ORDER} | {("script", "scenes"), ("plan", "shots"), ("plan", "segments"), ("prompts", "segments"),
-               ("story", "adaptation"), ("publish", "tags"), ("publish","extraFields"), ("publish", "cues")} | workflow.JSON_FIELDS
+               ("story", "adaptation"), ("publish", "tags"), ("publish", "platforms"), ("publish","extraFields"), ("publish", "cues")} | workflow.JSON_FIELDS
 NEXT = workflow.NEXT
 TIME_RE = re.compile(r"(\d{2}):(\d{2})(?:\.(\d{3}))?\s*[-–—~]\s*(\d{2}):(\d{2})(?:\.(\d{3}))?")
 LABEL_RE = re.compile(r"(?:图片|视频|音频)\d+")
@@ -181,7 +181,18 @@ def check_content(stage: str, content: dict, plan: dict | None = None) -> list[s
                 errors.append(str(exc))
         return errors
     if stage == "publish":
-        errors = [f"{label}不能为空" for key,label in (("title","发布标题"),("body","正文")) if not isinstance(content.get(key),str) or not content[key].strip()]
+        errors = []
+        plats = content.get("platforms")
+        if isinstance(plats, dict) and plats:
+            for pk in ("youtube", "facebook", "instagram", "tiktok"):
+                item = plats.get(pk)
+                if not isinstance(item, dict) or not isinstance(item.get("description"), str) or not item["description"].strip():
+                    errors.append(f"{pk} 平台描述不能为空")
+            yt = plats.get("youtube") if isinstance(plats.get("youtube"), dict) else {}
+            if not isinstance(yt.get("title"), str) or not yt["title"].strip():
+                errors.append("YouTube 标题不能为空")
+        else:
+            errors.extend(f"{label}不能为空" for key,label in (("title","发布标题"),("body","正文")) if not isinstance(content.get(key),str) or not content[key].strip())
         if not isinstance(content.get("tags",[]),list) or not all(isinstance(t,str) and t.strip() for t in content.get("tags",[])):
             errors.append("话题标签须为文本数组")
         cues = content.get("cues",[])

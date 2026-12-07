@@ -63,8 +63,7 @@ def _dispatch(store,state,role,executor,request):
         result = executor.start(request)
     info = json.loads(log.read_bytes()) if log.exists() else dict(role=role, attempt=attempt)
     receipt = json.loads(marker.read_bytes()) if marker.exists() else {}
-    # A comparison runs without a director at the keyboard. After the initial wait,
-    # keep retrieving the same accepted response; never call executor.start again.
+    # Unattended visual analysis keeps retrieving the same accepted response after the initial wait.
     if (request.follow_background_receipt and not result.ok and receipt.get("api") == "responses"
             and receipt.get("state") == "submitted" and receipt.get("responseId")
             and result.error_class in ("pending", "submission_unknown")
@@ -78,7 +77,7 @@ def _dispatch(store,state,role,executor,request):
             sleep(min(15, max(0, deadline - monotonic())))
     if request.follow_background_receipt and result.error_class == "pending" and receipt.get("responseId"):
         waited = int(max(0, time() - receipt.get("startedAt", time())))
-        result.diagnostic = f"服务端尚未返回结果（已等 {waited} 秒）。点“重试对比”会按原任务编号继续查询。"
+        result.diagnostic = f"服务端处理中，已等 {waited} 秒。重试会按原任务编号继续查询。"
     info.update(finished=result.ok, reportedModel=result.reported_model or receipt.get("reportedModel"),
                 usage=receipt.get("usage") or getattr(result, "usage", None), error=result.diagnostic)
     result.usage = info["usage"]

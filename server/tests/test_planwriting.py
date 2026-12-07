@@ -589,7 +589,194 @@ def test_plan_ruling_requires_an_explicit_scope_for_each_repair_segment():
     assert ruling_scope_errors(plan, dict(segments=["A", "B"], shotFields={"S01": ["continuity"]}))
     assert ruling_scope_errors(plan, dict(segments=["A"], shotFields={"S01": ["order"]}))
     assert ruling_scope_errors(plan, dict(segments=["A"], shotFields={"S02": ["continuity"]}))
+    assert ruling_scope_errors(plan, dict(segments=["A"], segmentFields={"B":["duration_ms"]}))
+    assert ruling_scope_errors(plan, dict(segments=["A"], segmentFields={"A":["action"]}))
+    assert not ruling_scope_errors(plan, dict(segments=["A"], segmentFields={"A":["duration_ms"]}))
     assert not ruling_scope_errors(plan, dict(segments=["A", "B"], shotFields={"S01": ["continuity"]}, wholeSegments=["B"]))
+
+
+def test_duration_order_guard_multishot_retime_and_no_silent_drop():
+    from workbench.planwriting import duration_repair_scope, patch_shot_fields, ruling_scope_errors
+
+    specs = [{"id": "seg-04", "duration_ms": 6000}]
+    shots = [
+        {"id": "seg-04_S01", "segment": "seg-04", "duration_ms": 2000, "action": "进门"},
+        {"id": "seg-04_S02", "segment": "seg-04", "duration_ms": 2000, "action": "两猫炸毛"},
+        {"id": "seg-04_S03", "segment": "seg-04", "duration_ms": 2000, "action": "压低身体"},
+    ]
+    plan_ok = {"segments": [{"id": "seg-04", "duration_ms": 6000}], "shots": shots}
+    plan_missing = {"segments": [{"id": "seg-04"}], "shots": shots}
+
+    # Segment total already matches 6000ms -> reject segmentFields duration backfill & lone shot retime
+    assert ruling_scope_errors(plan_ok, dict(segments=["seg-04"], segmentFields={"seg-04": ["duration_ms"]}), specs=specs)
+    assert ruling_scope_errors(plan_ok, dict(segments=["seg-04"], shotFields={"seg-04_S01": ["duration_ms"]}), specs=specs)
+    with pytest.raises(ValueError, match="无需补段总时长"):
+        duration_repair_scope(plan_ok, {"seg-04": ["duration_ms"]}, {"seg-04_S01": ["duration_ms"]}, specs)
+
+    # Genuine missing segment total -> still allowed and backfilled
+    assert not ruling_scope_errors(plan_missing, dict(segments=["seg-04"], segmentFields={"seg-04": ["duration_ms"]}), specs=specs)
+
+    # Multi-shot retime (2+2+2 -> 3+1+2) is allowed even though S03 keeps 2000ms
+    scope = {"seg-04_S01": ["duration_ms"], "seg-04_S02": ["duration_ms"], "seg-04_S03": ["duration_ms"]}
+    assert not ruling_scope_errors(plan_ok, dict(segments=["seg-04"], shotFields=scope), specs=specs)
+    updated = patch_shot_fields(shots, [
+        {"id": "seg-04_S01", "duration_ms": 3000},
+        {"id": "seg-04_S02", "duration_ms": 1000},
+        {"id": "seg-04_S03", "duration_ms": 2000},
+    ], scope)
+    assert [s["duration_ms"] for s in updated] == [3000, 1000, 2000]
+
+    # Non-integer 1500ms and zero-change retimes are still rejected
+    with pytest.raises(ValueError, match="duration_ms 格式无效"):
+        patch_shot_fields(shots, [
+            {"id": "seg-04_S01", "duration_ms": 3000},
+            {"id": "seg-04_S02", "duration_ms": 1500},
+            {"id": "seg-04_S03", "duration_ms": 1500},
+        ], scope)
+    with pytest.raises(ValueError, match="未收到点名镜头的实际修改"):
+        patch_shot_fields(shots, [
+            {"id": "seg-04_S01", "duration_ms": 2000},
+            {"id": "seg-04_S02", "duration_ms": 2000},
+            {"id": "seg-04_S03", "duration_ms": 2000},
+        ], scope)
+    # Ordinary text edits still require every named shot to change
+    with pytest.raises(ValueError, match="未收到点名镜头的实际修改"):
+        patch_shot_fields(shots, [
+            {"id": "seg-04_S01", "action": "缓慢进门"},
+            {"id": "seg-04_S02", "action": "两猫炸毛"},
+        ], {"seg-04_S01": ["action"], "seg-04_S02": ["action"]})
+
+
+def test_dialogue_duration_extension_blocked_before_writer_dispatch(tmp_path):
+    from workbench import shooting
+    from workbench.planwriting import ruling_scope_errors
+
+    specs = [
+        dict(id="SEG04", order=1, sceneId="SC04", duration_ms=6000, action="女主人完整说出两句英文台词"),
+        dict(id="SEG05", order=2, sceneId="SC04", duration_ms=5000, action="两猫转头看门口"),
+    ]
+    env, _, eid = make_shooting_episode(tmp_path, specs)
+    wb = env.wb
+    init_job = wb.create_task(eid, "plan", "起草分镜", command_id="plan-init-dlg")
+    wb.execute_run(init_job["runId"])
+    plan_doc = env.art(eid, "plan")["versions"][-1]["content"]
+    # Normalize SEG04 to three 2000ms shots (6000ms total) with spoken dialogue on shot 1,
+    # and keep SEG05 untouched at 5000ms (3000 + 2000).
+    base_shot04 = next(s for s in plan_doc["shots"] if s["segment"] == "SEG04")
+    base_shot05 = next(s for s in plan_doc["shots"] if s["segment"] == "SEG05")
+    shots = [
+        dict(base_shot04, id="SEG04_S01", order=1, duration_ms=2000,
+             dialogueCues=[dict(speaker="woman", text="Wait right there, Milo! Don't touch that bowl!", mode="reading", read_ms=2600)]),
+        dict(base_shot04, id="SEG04_S02", order=2, duration_ms=2000, action="MILO愣住", dialogueCues=[]),
+        dict(base_shot04, id="SEG04_S03", order=3, duration_ms=2000, action="LEO退后", dialogueCues=[]),
+        dict(base_shot05, id="SEG05_S01", order=4, duration_ms=3000, action="两猫转头", dialogueCues=[]),
+        dict(base_shot05, id="SEG05_S02", order=5, duration_ms=2000, action="门口静默", dialogueCues=[]),
+    ]
+    seg04 = dict(next(s for s in plan_doc["segments"] if s["id"] == "SEG04"), duration_ms=6000)
+    seg05 = dict(next(s for s in plan_doc["segments"] if s["id"] == "SEG05"), duration_ms=5000)
+    plan_doc = dict(plan_doc, segments=[seg04, seg05], shots=shots)
+    plan_vid, _ = env.save_adopt(eid, "plan", plan_doc, "plan-6s-5s")
+    shot1_id = "SEG04_S01"
+
+    # 1) Exceeding 15000ms hard cap MUST be rejected at ruling validation!
+    over_cap = dict(
+        segments=["SEG04"],
+        segmentDurations={"SEG04": 16000},
+        shotFields={shot1_id: ["duration_ms"]},
+    )
+    over_errs = ruling_scope_errors(plan_doc, over_cap, specs=specs)
+    assert over_errs and any("15000" in e for e in over_errs)
+
+    extension = dict(segments=["SEG04"], reason="估计两秒说不完",
+                     segmentDurations={"SEG04":7000}, shotFields={shot1_id:["duration_ms"]})
+    assert ruling_scope_errors(plan_doc, extension, specs=specs)
+    from test_continuous_wake import run_record
+    from workbench.db import dumps, new_id, transaction
+    from workbench.errors import Rejected
+    cid = run_record(env, eid, stage="plan")
+    decision = new_id()
+    with transaction(wb.db_path) as db:
+        db.execute("INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+                   (decision,cid,eid,"plan","expert_judgment",plan_vid,extension["reason"],
+                    dumps(dict(decision="revise", **extension)),1.0))
+    with env.db() as db:
+        def dispatched():
+            return db.execute("SELECT count(*) FROM run r JOIN task t ON t.id=r.task_id "
+                              "WHERE t.episode_id=? AND t.stage='plan' AND r.purpose='revise'",(eid,)).fetchone()[0]
+        before = dispatched()
+        with pytest.raises(Rejected,match="已采用段长"):
+            wb.create_task(eid,"plan",extension["reason"],base_version_id=plan_vid,
+                           command_id="stale-duration-order",repair_decision=decision)
+        assert dispatched() == before
+    revised = wb._continuous_version(plan_vid)
+    from workbench import unifiedmethods, revisionreview
+    pack = unifiedmethods.load()
+    for stage in ("acting", "plan", "plan_review"):
+        materials = [pack["texts"][key] for key in pack["stages"][stage]]
+        assert "仍不足就延长" not in "".join(materials) + revisionreview.PLAN_THRESHOLD
+
+    # 3) Over-cap board (16000ms) must still be caught by shooting.writing_problems!
+    bad_board = json.loads(json.dumps(revised))
+    bad_board["segments"][0]["duration_ms"] = 16000
+    bad_board["shots"].extend([
+        dict(bad_board["shots"][0], id=f"SEG04_S{i}", order=10 + i, duration_ms=3000)
+        for i in range(4, 7)
+    ])
+    assert shooting.writing_problems("plan", bad_board, {"shootingSegments": specs})
+
+
+def test_resume_hands_unexecutable_duration_order_back_to_expert(tmp_path):
+    from workbench.continuous import UserChange
+    from workbench.db import dumps, new_id, transaction
+    from workbench.stressrepairs import adopted
+
+    specs = [dict(id="SEG04", order=1, sceneId="SC04", duration_ms=6000, action="进门放袋")]
+    env, _, eid = make_shooting_episode(tmp_path, specs)
+    wb = env.wb
+    job = wb.create_task(eid, "plan", "起草分镜", command_id="plan-init-unexec")
+    wb.execute_run(job["runId"])
+    plan_vid = env.art(eid, "plan")["versions"][-1]["id"]
+    with transaction(wb.db_path) as db:
+        doc = json.loads(db.execute("SELECT content FROM version WHERE id=?", (plan_vid,)).fetchone()[0])
+        doc["segments"][0]["duration_ms"] = 6000
+        db.execute("UPDATE version SET content=? WHERE id=?", (dumps(doc), plan_vid))
+
+    # Create a queued/paused old revise task via a real persisted repair_decision with unexecutable duration scope
+    cid = new_id()
+    dec_id = new_id()
+    with transaction(wb.db_path) as db:
+        cursor = dict(
+            base=adopted(db, eid), ownedRuns=[], queue=[], attempts={}, rounds={},
+            stressReports=0, stage="plan", progressStage="plan",
+        )
+        db.execute(
+            "INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,pause_requested,created_at,updated_at,mode,scope) "
+            "VALUES(?,?,?,?,?,?,0,1,1,'full','[]')",
+            (cid, eid, "delivery", "running", dumps(cursor), ""),
+        )
+        db.execute(
+            "INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+            (dec_id, cid, eid, "plan", "expert_judgment", plan_vid, "旧不可执行时长单",
+             dumps(dict(decision="revise", segments=["SEG04"],
+                        segmentFields={"SEG04": ["duration_ms"]},
+                        shotFields={"SEG04_S01": ["duration_ms"]})), 1.0),
+        )
+    rev = wb.create_task(
+        eid, "plan", "旧不可执行时长单", base_version_id=plan_vid, command_id="plan-rev-unexec",
+        plan_segments=["SEG04"], repair_decision=dec_id,
+    )
+    rid = rev["runId"]
+    wb._continuous_cursor(cid, ownedRuns=[rid], queue=[rid])
+
+    before_calls = len(env.codex.calls)
+    before_versions = len(env.art(eid, "plan")["versions"])
+    with pytest.raises(UserChange):
+        wb._continuous_execute(cid)
+    # 0 writer dispatches, 0 duplicate versions, queued unexecutable run stopped, cursor hands back to scene expert!
+    assert len(env.codex.calls) == before_calls
+    assert len(env.art(eid, "plan")["versions"]) == before_versions
+    rec = wb._continuous_record(cid)
+    assert rec["cursor"]["queue"] == [] and rec["cursor"]["resumePlanBase"] == plan_vid
 
 
 def test_required_bindings_runs_in_batches_of_six(tmp_path):

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, MessageSquare, Package, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { remakeApi, videoApi } from "./api";
 import { Modal, useQuery } from "./ui";
+import { FourPlatformCopyPanel } from "./FourPlatformCopyPanel";
 
 type RemakeSegment = {
   id: string;
@@ -183,6 +184,21 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   const dragCutRef = useRef<{ idx: number; startX: number; origTime: number; minT: number; maxT: number; currentSegs: RemakeSegment[] } | null>(null);
   const [assetFilter, setAssetFilter] = useState<string>("all");
   const [showAddRole, setShowAddRole] = useState<boolean>(false);
+  const [reconcileReport, setReconcileReport] = useState<{
+    overallConcept: string;
+    summary: { reuse: number; replaceImage: number; addState: number };
+    items: Array<{
+      action: "reuse" | "replace_image" | "add_state";
+      category: string;
+      assetId: string;
+      origName: string;
+      stateLabel?: string;
+      previousTarget?: string;
+      plannedTarget?: string;
+      segments: string[];
+      reason?: string;
+    }>;
+  } | null>(null);
   const [newRoleName, setNewRoleName] = useState<string>("女主人");
   const [newRoleImageUrl, setNewRoleImageUrl] = useState<string>("");
   const [newRoleSegs, setNewRoleSegs] = useState<string[]>([]);
@@ -192,8 +208,6 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   const [pickerSearch, setPickerSearch] = useState<string>("");
   const [generatingAssets, setGeneratingAssets] = useState<Record<string, boolean>>({});
   const [selectedPromptSeg, setSelectedPromptSeg] = useState<string>("S01");
-  const [activePlatform, setActivePlatform] = useState<"all" | "tiktok" | "facebook" | "instagram" | "youtube">("all");
-  const [copiedMsg, setCopiedMsg] = useState<string>("");
   const modelCatalog = useQuery<any>("model_catalog", {video_only:true});
   const writingCatalog = useQuery<any>("model_catalog");
   const imageProviders = useQuery<any>("image_providers");
@@ -913,6 +927,27 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     ⚡ 一键并发生成全部缺图 ({state.assets.filter(a => a.actionMode === "generate" && !a.boundImageUrl).length})
                   </button>
                 )}
+                <button
+                  className="btn"
+                  disabled={!!busy}
+                  onClick={async () => {
+                    setBusy("正在生成全片统一改编对照");
+                    setError("");
+                    try {
+                      const report: any = await apiJson(`/api/remake/sessions/${state.id}/adaptation/reconcile`, {
+                        method: "POST",
+                        body: JSON.stringify({ apply: false }),
+                      });
+                      setReconcileReport(report);
+                    } catch (e: any) {
+                      setError(e.message || "生成统一改编对照失败");
+                    } finally {
+                      setBusy("");
+                    }
+                  }}
+                >
+                  统一改编对照
+                </button>
                 <button className="btn" disabled={!!busy} onClick={() => runAction("补齐缺少的分段分析", () => apiJson(`/api/remake/sessions/${state.id}/segments/confirm`, { method: "POST" }))}>
                   补齐分段分析
                 </button>
@@ -921,6 +956,70 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 </button>
               </div>
             </div>
+
+            {reconcileReport && (
+              <div style={{ padding: 14, borderRadius: 10, background: "#162033", border: "1px solid #4c7dfc", display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  <div>
+                    <strong>全片统一改编对照（只读预览，尚未改动卡片）</strong>
+                    <div style={{ fontSize: 12, color: "#9eb3d6", marginTop: 4 }}>
+                      可沿用 {reconcileReport.summary.reuse} · 需换图 {reconcileReport.summary.replaceImage} · 需补状态卡 {reconcileReport.summary.addState}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="btn primary"
+                      disabled={!!busy}
+                      onClick={async () => {
+                        const updated = await runAction("应用全片统一改编方案", async () => {
+                          const res: any = await apiJson(`/api/remake/sessions/${state.id}/adaptation/reconcile`, {
+                            method: "POST",
+                            body: JSON.stringify({ apply: true }),
+                          });
+                          return res.state as RemakeState;
+                        });
+                        if (updated) setReconcileReport(null);
+                      }}
+                    >
+                      应用到卡片墙（保留可沿用成图）
+                    </button>
+                    <button className="btn" onClick={() => setReconcileReport(null)}>关闭</button>
+                  </div>
+                </div>
+                {reconcileReport.overallConcept && (
+                  <div style={{ fontSize: 13, lineHeight: 1.5, padding: "8px 10px", borderRadius: 8, background: "#101725", border: "1px solid #263451" }}>
+                    <strong>统一方案：</strong>{reconcileReport.overallConcept}
+                  </div>
+                )}
+                <div style={{ maxHeight: 320, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+                  {[...reconcileReport.items]
+                    .sort((a, b) => {
+                      const rank = (act: string) => act === "replace_image" ? 0 : act === "add_state" ? 1 : 2;
+                      return rank(a.action) - rank(b.action);
+                    })
+                    .map((it, idx) => {
+                      const badge = it.action === "replace_image"
+                        ? { text: "需换图", bg: "#5a2b2b", color: "#ffb4b4" }
+                        : it.action === "add_state"
+                          ? { text: "需补状态卡", bg: "#294263", color: "#9fd0ff" }
+                          : { text: "可沿用", bg: "#1f3d2c", color: "#93e5b4" };
+                      return (
+                        <div key={`${it.assetId}-${idx}`} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 10px", borderRadius: 6, background: "#10141d", fontSize: 12, flexWrap: "wrap" }}>
+                          <span style={{ padding: "2px 6px", borderRadius: 4, background: badge.bg, color: badge.color, fontWeight: 600 }}>{badge.text}</span>
+                          <strong>{it.origName}{it.stateLabel ? `（${it.stateLabel}）` : ""}</strong>
+                          <span style={{ color: "#9eb3d6" }}>
+                            {it.previousTarget && it.previousTarget !== it.plannedTarget
+                              ? `${it.previousTarget} → ${it.plannedTarget || "保持原样"}`
+                              : `→ ${it.plannedTarget || it.previousTarget || "保持原样"}`}
+                          </span>
+                          <span style={{ color: "#7f8ba3" }}>分段：{it.segments.join("、")}</span>
+                          {it.reason && <span style={{ color: "#7f8ba3", marginLeft: "auto" }}>{it.reason}</span>}
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
 
             {showAddRole && (
               <div style={{ padding: 14, borderRadius: 10, background: "#19253f", border: "1px solid #4c7dfc", display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1321,10 +1420,14 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                   ? (isRunning && v.startedAt ? Math.max(0, nowSec - Math.floor(v.startedAt)) : (v.elapsedSec ?? 0))
                   : 0;
                 const badgeColor = isDone ? "#2ec785" : v?.status === "retrying" ? "#f59e0b" : isRunning ? "#60a5fa" : isError ? "#ef4444" : "#9ea4b2";
+                const genVerLabel = v?.versionLabel || (v?.version ? `R${String(v.version).padStart(2, "0")}` : "");
+                const adoptedLabel = activeVerObj ? `R${String(activeVer).padStart(2, "0")}` : "";
                 const badgeText = isDone
                   ? `✓ 采用 R${String(activeVer || v.version).padStart(2, "0")}${liveElapsed > 0 ? ` · ${fmtElapsed(liveElapsed)}` : ""}`
                   : isRunning
-                    ? `⏱ ${fmtElapsed(liveElapsed)}`
+                    ? (adoptedLabel && genVerLabel && adoptedLabel !== genVerLabel
+                        ? `采用 ${adoptedLabel} · 正在生成 ${genVerLabel} · ${fmtElapsed(liveElapsed)}`
+                        : `正在生成 ${genVerLabel || ""} · ${fmtElapsed(liveElapsed)}`)
                     : isError
                       ? `✗ 失败${liveElapsed > 0 ? ` · ${fmtElapsed(liveElapsed)}` : ""}`
                       : "待生成";
@@ -1376,6 +1479,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     ) : (
                       <div className="rm-video-placeholder">点击下方提交 H3 生成</div>
                     )}
+
+                    {isDone && activeVerObj && <VersionPrompt key={activeVer} session={id} segment={seg.id} version={activeVerObj.version} />}
 
                     {comp && activeVerObj && (
                       <div className={`rm-comp-bar${comparisonActive(comp) ? " is-comparing" : ""}`}>
@@ -1636,158 +1741,13 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 <button className="btn" disabled={!!busy} onClick={()=>runAction("补写发布文案",()=>remakeApi("POST",`sessions/${id}/publish-copy/regenerate`))}>只补写文案</button>
               </div>}
               {state.publishCopy && (
-                <div style={{ background: "#15171c", border: "1px solid #252830", borderRadius: 12, padding: 16, display: "flex", flexDirection: "column", gap: 14, minWidth: 0, overflow: "hidden" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 14 }}>四平台发布文案（标题 / 简介 / 话题 / Tag 分列）</strong>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      {copiedMsg && <span style={{ fontSize: 12, color: "#2ec785" }}>{copiedMsg}</span>}
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!!busy}
-                        onClick={() => runAction("按实际剧情重写四平台发布文案", () => apiJson(`/api/remake/sessions/${state.id}/publish-copy/regenerate`, { method: "POST" }))}
-                      >
-                        ↻ 按本片剧情重写文案
-                      </button>
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => { navigator.clipboard?.writeText(state.publishCopy!.markdown); setCopiedMsg("已复制全部 4 平台 ✓"); setTimeout(() => setCopiedMsg(""), 2000); }}
-                      >
-                        复制全部 4 平台
-                      </button>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", borderBottom: "1px solid #252830", paddingBottom: 10 }}>
-                    {([
-                      ["all", "全部 4 平台同屏"],
-                      ["youtube", "YouTube"],
-                      ["facebook", "Facebook"],
-                      ["instagram", "Instagram"],
-                      ["tiktok", "TikTok"],
-                    ] as const).map(([pk, lbl]) => (
-                      <button
-                        type="button"
-                        key={pk}
-                        className={activePlatform === pk ? "btn primary" : "btn"}
-                        style={{ padding: "6px 12px" }}
-                        onClick={() => setActivePlatform(pk)}
-                      >
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-                  {(() => {
-                    const keys: Array<"youtube" | "facebook" | "instagram" | "tiktok"> =
-                      activePlatform === "all" ? ["youtube", "facebook", "instagram", "tiktok"] : [activePlatform];
-                    const copyField = (platform: string, label: string, val: string) => {
-                      navigator.clipboard?.writeText(val);
-                      setCopiedMsg(`已复制 ${platform} ${label} ✓`);
-                      setTimeout(() => setCopiedMsg(""), 1800);
-                    };
-                    const fieldBoxStyle: React.CSSProperties = {
-                      background: "#15171c", border: "1px solid #252830", borderRadius: 8,
-                      padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, minWidth: 0,
-                    };
-                    const targetAr = state.models.targetAspect || state.models.imageAspect || state.video.aspect;
-                    return (
-                      <div style={{
-                        display: "grid",
-                        gridTemplateColumns: activePlatform === "all" ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)",
-                        gap: 14,
-                        minWidth: 0,
-                      }}>
-                        {keys.map(pk => {
-                          const p = state.publishCopy!.platforms[pk];
-                          if (!p) return null;
-                          const fullParts = [p.title, p.description, p.hashtags, p.tags ? `Tags: ${p.tags}` : ""].filter(Boolean);
-                          const fullOne = fullParts.join("\n\n");
-                          const topicCount = p.hashtags ? p.hashtags.trim().split(/\s+/).filter(Boolean).length : 0;
-                          return (
-                            <div key={pk} style={{ background: "#0e1014", border: "1px solid #2a2f3b", borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                  <strong style={{ fontSize: 13, color: "#93c5fd" }}>{p.platform}</strong>
-                                  {pk === "youtube" && targetAr === "16:9" && (
-                                    <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 4, background: "#2e1f4d", color: "#c4b5fd" }}>16:9 长视频 · 含时间戳</span>
-                                  )}
-                                  {pk === "instagram" && (
-                                    <span style={{ fontSize: 10, color: "#9ea4b2" }}>无独立标题 · 话题 ≤5</span>
-                                  )}
-                                  {pk === "facebook" && (
-                                    <span style={{ fontSize: 10, color: "#9ea4b2" }}>Reels 无标题 · 话题 3–5</span>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  style={{ fontSize: 11, padding: "3px 8px", flexShrink: 0 }}
-                                  onClick={() => copyField(p.platform, "完整文案", fullOne)}
-                                >
-                                  复制本平台
-                                </button>
-                              </div>
-
-                              {p.title && (
-                                <div style={fieldBoxStyle}>
-                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                    <span style={{ fontSize: 11, color: "#93c5fd", fontWeight: 700 }}>
-                                      {pk === "facebook" ? `标题（仅普通视频用，Reels 忽略 · ${p.title.length}/255）` : pk === "youtube" ? `标题（${p.title.length}/100）` : "视频标题（Title）"}
-                                    </span>
-                                    <button type="button" className="btn" style={{ fontSize: 11, padding: "2px 8px", flexShrink: 0 }} onClick={() => copyField(p.platform, "标题", p.title)}>复制</button>
-                                  </div>
-                                  <div style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.5, color: "#f8fafc", overflowWrap: "anywhere" }}>{p.title}</div>
-                                </div>
-                              )}
-
-                              {p.description && (
-                                <div style={fieldBoxStyle}>
-                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                    <span style={{ fontSize: 11, color: "#93c5fd", fontWeight: 700 }}>
-                                      {pk === "instagram"
-                                        ? `文案 Caption（${p.description.length}/2200）`
-                                        : pk === "youtube"
-                                          ? `描述（已含文末 # 话题${targetAr === "16:9" ? "与章节时间戳" : ""}）`
-                                          : "描述（纯文案，不含 #）"}
-                                    </span>
-                                    <button type="button" className="btn" style={{ fontSize: 11, padding: "2px 8px", flexShrink: 0 }} onClick={() => copyField(p.platform, "描述", p.description)}>复制</button>
-                                  </div>
-                                  <div style={{ fontSize: 12.5, lineHeight: 1.65, color: "#e2e8f0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{p.description}</div>
-                                </div>
-                              )}
-
-                              {p.hashtags && (
-                                <div style={fieldBoxStyle}>
-                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                    <span style={{ fontSize: 11, color: "#93c5fd", fontWeight: 700 }}>
-                                      {pk === "facebook" || pk === "instagram"
-                                        ? `话题标签（不带 #，直接粘进 SocialPublisher · ${topicCount} 个）`
-                                        : `话题 Hashtags（${topicCount} 个）`}
-                                    </span>
-                                    <button type="button" className="btn" style={{ fontSize: 11, padding: "2px 8px", flexShrink: 0 }} onClick={() => copyField(p.platform, "话题标签", p.hashtags)}>复制</button>
-                                  </div>
-                                  <div style={{ fontSize: 12, lineHeight: 1.6, color: "#bfdbfe", overflowWrap: "anywhere" }}>{p.hashtags}</div>
-                                </div>
-                              )}
-
-                              {p.tags && (
-                                <div style={fieldBoxStyle}>
-                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                    <span style={{ fontSize: 11, color: "#2ec785", fontWeight: 700 }}>
-                                      {pk === "youtube" ? `后台标签 Tags（≤500 字符 · 逗号分隔）` : "关键词 Tags（逗号分隔）"}
-                                    </span>
-                                    <button type="button" className="btn" style={{ fontSize: 11, padding: "2px 8px", flexShrink: 0 }} onClick={() => copyField(p.platform, "Tags", p.tags)}>复制</button>
-                                  </div>
-                                  <div style={{ fontSize: 12, lineHeight: 1.65, color: "#86efac", overflowWrap: "anywhere" }}>{p.tags}</div>
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })()}
-                </div>
+                <FourPlatformCopyPanel
+                  platforms={state.publishCopy.platforms}
+                  markdown={state.publishCopy.markdown}
+                  aspectRatio={state.models.targetAspect || state.models.imageAspect || state.video.aspect}
+                  busy={!!busy}
+                  onRegenerate={() => runAction("按实际剧情重写四平台发布文案", () => apiJson(`/api/remake/sessions/${state.id}/publish-copy/regenerate`, { method: "POST" }))}
+                />
               )}
             </div>
           </div>
@@ -1967,6 +1927,26 @@ function ComparisonStatus({comparison:c,now}:{comparison:Comparison;now:number})
   return <span className={`rm-pill rm-comp-indicator ${tone}`}>{active && <span className="rm-comp-spinner" aria-hidden="true"/>}{label}
     {seconds !== null && <span role="timer" aria-label="对比用时">{Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")}</span>}
   </span>;
+}
+
+function VersionPrompt({session,segment,version}:{session:string;segment:string;version:number}) {
+  const [prompt,setPrompt] = useState("");
+  const [error,setError] = useState("");
+  const [loading,setLoading] = useState(false);
+  return <details className="set-details" onToggle={async e => {
+    if (!e.currentTarget.open || prompt || loading) return;
+    setLoading(true);
+    setError("");
+    try {
+      const data = await remakeApi<{promptText:string}>("GET", `sessions/${session}/videos/${segment}/versions/${version}/prompt`);
+      setPrompt(data.promptText);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "读取生成用词失败");
+    } finally { setLoading(false); }
+  }}>
+    <summary>查看 R{String(version).padStart(2,"0")} 生成用词</summary>
+    {prompt ? <pre className="rm-comp-pre">{prompt}</pre> : <span role="status">{error || "读取中…"}</span>}
+  </details>;
 }
 
 function VideoComparison({title,comparison:c,now,sourceUrl,generatedUrl,busy,onAction,onClose}:{title:string;comparison:Comparison;now:number;sourceUrl:string;generatedUrl?:string;busy:boolean;onAction:(action:string,prompt?:string)=>unknown;onClose:()=>void}) {

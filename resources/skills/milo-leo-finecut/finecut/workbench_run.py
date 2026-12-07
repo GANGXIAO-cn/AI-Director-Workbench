@@ -146,6 +146,7 @@ def finish(work, request, plan):
     grid = read(work / "bgm_beats.json")
     limits, edl, fixes, by_id = [], [], [], {}
     source_map = {c["segment"]:s for c,s in zip(request["clips"], segments, strict=True)}
+    locked = {sid:iter(rows) for sid,rows in plan.get("lockedClips", {}).items()}
     for clip in plan["clips"]:
         source = source_map[clip["segment"]]
         start, end, offset = clip["start"], clip["end"], source["rough_t0"]
@@ -172,6 +173,9 @@ def finish(work, request, plan):
         cutaways = cutaway_frames(clip, source_map, plan.get("cutaways", []))
         if cutaways:
             fx = dict(fx or {}, cutaways=cutaways)
+        if clip["segment"] in locked:
+            original = next(locked[clip["segment"]])
+            a, b, fx = original["src0"], original["src1"], original["fx"]
         edl.append((a, b, fx, clip["note"]))
         limits.append(dict(t0=a-.001, t1=b+.001))
         by_id[clip["segment"]] = offset
@@ -179,7 +183,7 @@ def finish(work, request, plan):
             fixes.append((a, b, clip["source_db"]))
     tl = Timeline(edl, limits)
     # A director's explicitly revised cut retains its exact in/out times.
-    skipped = [i for i,c in enumerate(plan["clips"]) if c["segment"] in plan["timingEdits"] or (tl.clips[i]["fx"] or {}).get("cutaways")]
+    skipped = [i for i,c in enumerate(plan["clips"]) if c["segment"] in locked or c["segment"] in plan["timingEdits"] or (tl.clips[i]["fx"] or {}).get("cutaways")]
     duration = grid["duration"]
     def beats_at(t):
         base = math.floor(t / duration) * duration

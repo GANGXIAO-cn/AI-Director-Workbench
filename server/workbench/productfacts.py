@@ -227,7 +227,7 @@ def evidence_stamp(db, eid):
     return sha256_bytes(canonical([[tuple(r) for r in db.execute(q,(eid,))] for q in queries]))
 
 
-def ruling(wb, cid, eid, stage, version, kind, instruction, material, validate, actions):
+def ruling(wb, cid, eid, stage, version, kind, instruction, material, validate, actions, *, object_id=None):
     """Extend the existing expert decision only for a marketing episode."""
     from .continuous import Halt, UserChange
     from .db import connect, transaction, new_id
@@ -281,14 +281,14 @@ def ruling(wb, cid, eid, stage, version, kind, instruction, material, validate, 
             (answer.get(k) or {}).get('field') == 'productionNoteResponses' for k in ('localEdit','reminderEdit')
         ):
             target = (answer.get('reminderStatus'), answer.get('reminderOwner'))
-            if target not in (('applied','asset_design'),('assigned','plan'),('assigned','prompts')):
-                return ['请明确可执行的提醒登记。落实填 applied/asset_design，转交填 assigned 和实际接收的后续阶段']
+            if target not in (('pending','asset_design'),('applied','asset_design'),('assigned','plan'),('assigned','prompts')):
+                return ['请明确可执行的提醒登记。待看实图填 pending/asset_design，已落实填 applied/asset_design，转交填 assigned 和实际接收的后续阶段']
         return []
 
     if stage == 'asset_design':
-        instruction += '改制作提醒登记时填写 reminderStatus、reminderOwner。已落实用 applied/asset_design；转交用 assigned/plan 或 assigned/prompts。'
+        instruction += '改制作提醒登记时填写 reminderStatus、reminderOwner。待看实图用 pending/asset_design；已落实用 applied/asset_design；转交用 assigned/plan 或 assigned/prompts。'
     while True:
-        answer, basis = wb._continuous_bounded_json(cid, kind, vid, instruction, material, check, stage=stage)
+        answer, basis = wb._continuous_bounded_json(cid, kind, object_id or vid, instruction, material, check, stage=stage)
         if answer['action'] != 'lookup_product':
             break
         query = answer['query']

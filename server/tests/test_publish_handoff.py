@@ -193,3 +193,123 @@ def test_puggy_episode_tags_website_and_titleless_delivery(tmp_path):
     env.save_adopt(episode["eid"], "publish", dict(content, cues=[cue]), "release-with-site")
     delivery = wb.deliver(episode["eid"], "full", "verify-website")
     assert wb.verify_delivery(delivery["deliveryId"])["ok"]
+
+
+def test_publish_format_retry_preserves_draft_and_validates_all_music_fields(tmp_path):
+    from workbench.executors.base import ExecOutcome
+
+    env = Env(tmp_path)
+    wb = env.wb
+    case = env.full_episode(segments={"G01": [8000]}, through_plan=True)
+    eid = case["eid"]
+    vid, _ = env.save_adopt(eid, "prompts", env.prompts_for(case["plan"], case["img"]["versionId"]))
+    env.review_segments(vid, ["G01"])
+    wb.set_publish_settings(case["pid"], dict(copy_format="instrumental_v1", hook_emoji="🐱"))
+    writer = env.role_executor(eid, "create", stage="publish")
+    writer.strict_schema = False
+    title = "A Pawprint on the Counter"
+    body = "One pawprint gives away the night visitor."
+    partial = dict(title=title, body=body, tags=["pawprint"], additionalFields={"suno_style": "quiet strings"})
+
+    def markdown(req):
+        assert '===== adopted_prompts' not in req.prompt
+        assert '===== publish_basis' in req.prompt and 'tempoBpm' in req.schema["required"]
+        (req.workdir.parent / "raw-response-1.txt").write_text("### Title\n" + title)
+        return ExecOutcome(False, error_class="schema", diagnostic="回复不是 JSON")
+
+    def incomplete(req):
+        assert title in req.prompt and 'tempoBpm' in req.prompt and 'G01' in req.prompt
+        return partial
+
+    writer.script = [markdown, incomplete]
+    rid = wb.create_task(eid, "publish", "起草发布文案")["runId"]
+    wb.execute_run(rid)
+    with env.db() as db:
+        failure = db.execute("SELECT status, diagnostic FROM run WHERE id=?", (rid,)).fetchone()
+    assert failure["status"] == "failed"
+    assert all(key in failure["diagnostic"] for key in ["tempoBpm", "cues", "music", "suno_style"])
+
+    def corrected(req):
+        assert body in req.prompt and 'G01' in req.prompt and 'additionalFields' in req.prompt
+        assert '===== adopted_prompts' not in req.prompt
+        return dict(
+            platforms=dict(
+                youtube=dict(title=title, description=f"{body}\n\n#Pawprint #NightVisitor", tags="pawprint, night cat"),
+                facebook=dict(title=title, description=body, topics="Pawprint NightVisitor CatStory"),
+                instagram=dict(description=body, topics="Pawprint NightVisitor CatStory"),
+                tiktok=dict(title=title, description=body, hashtags="#Pawprint #CatStory", tags="pawprint, night cat"),
+            ),
+            tempoBpm=94,
+            music="enabled",
+            suno_style="quiet strings",
+            suno_exclude="vocals",
+            cues=[dict(segment="G01", at="00:00.000–00:08.000", action="轻声进入")],
+        )
+
+    writer.script = [corrected]
+    retried = wb.retry_run(rid, command_id="director-resume")["runId"]
+    wb.execute_run(retried)
+    with env.db() as db:
+        run = db.execute("SELECT status, diagnostic FROM run WHERE id=?", (retried,)).fetchone()
+        assert run["status"] == "succeeded", run["diagnostic"]
+        saved = json.loads(db.execute("SELECT content FROM version WHERE source_run_id=?", (retried,)).fetchone()[0])
+    assert saved["title"] == title and saved["body"] == body
+    assert saved["suno_style"] == "94 BPM, quiet strings"
+
+
+def test_publish_review_rejects_youtube_chapter_revision_for_vertical_but_allows_16_9(tmp_path):
+    from workbench import publishreview
+    from workbench.db import connect
+
+    env = Env(tmp_path)
+    wb = env.wb
+    case = env.full_episode(segments={"G01": [8000]}, deliver=False)
+    eid = case["eid"]
+    art = env.art(eid, "publish")
+    vid = art["adopted_version_id"]
+    content = dict(
+        art["versions"][-1]["content"],
+        platforms=dict(
+            youtube=dict(title="Night Shift", description="Afu takes his first night shift.\n\n#Cat #NightShift", tags="cat, night shift"),
+            facebook=dict(title="Night Shift", description="Afu takes his first night shift.", topics="Cat NightShift"),
+            instagram=dict(description="Afu takes his first night shift.", topics="Cat NightShift"),
+            tiktok=dict(title="Night Shift", description="Afu takes his first night shift.", hashtags="#Cat #NightShift", tags="cat"),
+        ),
+    )
+    vid = wb.save_manual(art["id"], vid, content, "four-platforms")["versionId"]
+
+    # Default episode is 9:16 vertical: material must explicitly expose aspectRatio and requiresYoutubeChapters=False.
+    with connect(wb.db_path) as db:
+        ver = dict(id=vid, content=content)
+        mat_916 = publishreview.material(wb, db, "cid-1", eid, ver, {})
+    assert mat_916["adoptedContext"]["aspectRatio"] == "9:16"
+    assert mat_916["adoptedContext"]["requiresYoutubeChapters"] is False
+
+    chapter_ruling = dict(
+        action="revise",
+        reason="YouTube 描述缺少 00:00 章节时间戳",
+        fixes=[dict(
+            field="platforms",
+            quote="Afu takes his first night shift.",
+            instruction="在 YouTube 描述中补充 00:00 章节时间戳",
+        )],
+    )
+    # Same chapter-missing ruling must be REJECTED for 9:16 (no revision dispatched)...
+    errs_916 = publishreview.validate_fixes(chapter_ruling, content, aspect_ratio="9:16")
+    assert errs_916 and any("16:9" in e for e in errs_916)
+
+    # ...and ACCEPTED for 16:9 widescreen long-form video, targeting YouTube description only.
+    errs_169 = publishreview.validate_fixes(chapter_ruling, content, aspect_ratio="16:9")
+    assert errs_169 == []
+    assert "YouTube" in publishreview.repair_reason(chapter_ruling)
+
+    # Verify 16:9 episode exposes requiresYoutubeChapters=True in review material.
+    with env.db() as db:
+        spec = json.loads(db.execute("SELECT spec FROM kickoff WHERE episode_id=?", (eid,)).fetchone()[0])
+        spec["aspectRatio"] = "16:9"
+        db.execute("UPDATE kickoff SET spec=? WHERE episode_id=?", (json.dumps(spec, ensure_ascii=False), eid))
+        db.commit()
+    with connect(wb.db_path) as db:
+        mat_169 = publishreview.material(wb, db, "cid-1", eid, ver, {})
+    assert mat_169["adoptedContext"]["aspectRatio"] == "16:9"
+    assert mat_169["adoptedContext"]["requiresYoutubeChapters"] is True

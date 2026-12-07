@@ -76,6 +76,95 @@ def _queue_has_delivery(root, deliveries):
     return False
 
 
+def _active_queue_status(root, deliveries):
+    """Return a concise Chinese label if any unpaused, unended video/music queue job is active."""
+    path = root / "video-production/queue.sqlite"
+    if not deliveries or not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as queue:
+            tables = {r[0] for r in queue.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            active_deliveries = list(deliveries)
+            if "episode_control" in tables:
+                blocked = {
+                    r[0]
+                    for r in queue.execute(
+                        "SELECT delivery FROM episode_control WHERE paused=1 OR ended=1"
+                    )
+                }
+                active_deliveries = [d for d in active_deliveries if d not in blocked]
+            if not active_deliveries:
+                return None
+            marks = ",".join("?" * len(active_deliveries))
+            if "job" in tables:
+                states = {
+                    r[0]
+                    for r in queue.execute(
+                        f"SELECT DISTINCT state FROM job WHERE delivery IN ({marks}) "
+                        "AND state IN ('排队中','生成中','审片中','待核对')",
+                        active_deliveries,
+                    )
+                }
+                if "审片中" in states:
+                    return "影音审片中"
+                if "生成中" in states:
+                    return "影音生成中"
+                if states:
+                    return "影音排队中"
+            if "soundtrack" in tables:
+                has_bgm = queue.execute(
+                    f"SELECT 1 FROM soundtrack WHERE delivery IN ({marks}) "
+                    "AND state IN ('排队中','生成中','待核对') LIMIT 1",
+                    active_deliveries,
+                ).fetchone()
+                if has_bgm:
+                    return "配乐生成中"
+    except sqlite3.Error:
+        return None
+    return None
+
+
+def _short_stage_action(stage_label):
+    text = (stage_label or "").strip()
+    if len(text) > 3 and text[:2].isdigit() and text[2] == " ":
+        text = text[3:].strip()
+    return f"{text}中" if text and not text.endswith("中") else (text or "运行中")
+
+
+def episode_running_info(wb, db, eid, prog):
+    """Return (is_running, concise_label) for live sidebar and navigation status."""
+    q_label = _active_queue_status(wb.store.root, prog.get("currentDeliveries") or ())
+    if q_label:
+        return True, q_label
+    img_active = db.execute(
+        "SELECT 1 FROM image_request r JOIN image_batch b ON b.id=r.batch_id "
+        "WHERE b.episode_id=? AND r.state IN ('queued','running','submitted') LIMIT 1",
+        (eid,),
+    ).fetchone()
+    if img_active:
+        return True, "出图中"
+    run_row = db.execute(
+        "SELECT t.stage, r.purpose FROM run r JOIN task t ON t.id=r.task_id "
+        "WHERE t.episode_id=? AND r.status IN ('queued','running') "
+        "ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1",
+        (eid,),
+    ).fetchone()
+    if run_row:
+        purpose = run_row["purpose"] or ""
+        if purpose == "review":
+            return True, "独审中"
+        if purpose == "expert":
+            return True, "专家裁决中"
+        stage_label = STAGE_LABELS.get(run_row["stage"], "")
+        return True, _short_stage_action(stage_label) if stage_label else "执行中"
+    if prog.get("runState") == "running":
+        stage_label = prog.get("currentStageLabel") or ""
+        if stage_label and stage_label not in ("已成片", "尚未开工"):
+            return True, _short_stage_action(stage_label)
+        return True, "自动制作中"
+    return False, ""
+
+
 def film_progress(wb, db, eid, deliveries):
     from .filmedit import progress
     start = db.execute("SELECT state, delivery, publish FROM film_start WHERE episode_id=?", (eid,)).fetchone()

@@ -257,8 +257,8 @@ def review(
         "只要本版主因果成立、观众能看懂，且独审挑出的主要是次要道具动作、分镜允许省略的过程、AI 生成难以同时完美兑现的微观物理细节，或精剪可以通过剪点与下段承接化解的问题，"
         "就应果断拒绝返工，选「采用」或「采用并附剪点」，将瑕疵写成给精剪的备注（cutAdvice），并在 usableStart / usableEnd 填你认定的实际可用时段（保留全段可填 0 和原片总时长）。"
         "只有当画面会导致观众看错核心事件、主转折缺失或跨段承接彻底无法剪接，且整段重抽的收益明显大于抽坏已有好镜头的风险时，才判「局部返工」；"
-        "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄），在 localChange 写仅针对这些镜头的具体改法（剪点字段可省略）。"
-        "若决定采用或采用并附剪点，affectedShots 与 localChange 可省略；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间可省略或填 null。"
+        "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄）或设 useIndependentShots=true 沿用独审范围，在 localChange 写仅针对这些镜头的具体改法（剪点字段可省略）。"
+        "若决定采用或采用并附剪点，affectedShots、useIndependentShots 与 localChange 可省略；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间可省略或填 null。"
         + json.dumps(decision_payload, ensure_ascii=False)
     )
     video_decision_schema = dict(
@@ -267,6 +267,7 @@ def review(
             action={"enum": options},
             reason={"type": "string", "minLength": 1},
             affectedShots={"type": "array", "items": {"type": "integer"}},
+            useIndependentShots={"type": ["boolean", "null"]},
             localChange={"type": "string"},
             usableStart={"type": ["number", "null"]},
             usableEnd={"type": ["number", "null"]},
@@ -309,8 +310,10 @@ def review(
             chosen_shots = list(dict.fromkeys(raw_shots))
             if any(not (1 <= n <= shots_n) for n in chosen_shots):
                 raise ValueError(f"专家指定的返工镜号超出范围（本段共 {shots_n} 镜）")
-        else:
+        elif v.get("useIndependentShots") is True:
             chosen_shots = list(opinion.get("affectedShots") or [])
+        else:
+            raise ValueError("专家决定局部返工时须在 affectedShots 明确指定返工镜号，或设置 useIndependentShots=true 沿用独审范围")
         if not chosen_shots:
             raise ValueError("专家决定局部返工时缺少返工镜号")
         expert_change = (v.get("localChange") or "").strip()
@@ -404,15 +407,20 @@ def generate(
         if saved is not None
         else dict(binding=binding, files={}, seed=seg["params"]["seed"])
     )
-    if saved and not saved.get("task") and saved.get("status") in ("retry_ready", "capacity"):
-        # A declined cloud request may have used the old prompt compiler. Keep
-        # the account, workflow, references and generation settings pinned.
+    if saved and not saved.get("task") and saved.get("status") in ("retry_ready", "capacity", "uploading"):
+        old_binding = dict(saved["binding"])
         old_text = next((n["fieldValue"] for n in saved.get("nodeInfoList", [])
                          if n["nodeId"] == "263" and n["fieldName"] == "text"), None)
-        if old_text is not None:
+        if old_text is not None and saved["status"] in ("retry_ready", "capacity"):
             old_hash = sha256_bytes(canonical([dict(seg, prompt=old_text), assets]))
-            if saved["binding"] == dict(binding, inputHash=old_hash):
-                state["binding"] = binding
+            if old_binding["inputHash"] == old_hash:
+                old_binding["inputHash"] = binding["inputHash"]
+        # Only a known unsent/declined request can move accounts. Upload handles belong to the old key.
+        changed_key = (old_binding["site"], old_binding["keyFingerprint"]) != (site, binding["keyFingerprint"])
+        if changed_key:
+            old_binding.update(site=site, keyFingerprint=binding["keyFingerprint"])
+        if old_binding == binding:
+            state = dict(binding=binding, files={}, seed=saved["seed"]) if changed_key else dict(saved, binding=binding)
     if state["binding"] != binding:
         raise ValueError("本次配置或采用稿与已有试片不同，请先核对原任务")
 

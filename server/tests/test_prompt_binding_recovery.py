@@ -67,6 +67,19 @@ def expert(calls, image):
 def test_existing_prompt_resumes_with_only_shot_binding_patched(tmp_path,monkeypatch,removed):
     env,eid,cid,_,vid,pv,image=episode(tmp_path,removed=removed)
     wb=env.wb
+    if not removed:
+        wb._continuous_cursor(cid,stage='prompts')
+        old = wb._continuous_version(pv)
+        calls = {k:len(v.calls) for k,v in wb.executors.items()}
+        with env.db() as db:
+            tasks = db.execute('SELECT count(*) FROM task').fetchone()[0]
+        for _ in range(2):
+            assert wb.draft_prompts(eid)['segments']['G02']['refs'][0]['shots'] == ['S02']
+            assert wb._continuous_reference_gaps(eid,old,cid=cid) == {}
+        with env.db() as db:
+            assert db.execute('SELECT count(*) FROM task').fetchone()[0] == tasks
+        assert calls == {k:len(v.calls) for k,v in wb.executors.items()}
+        return
     with pytest.raises(PromptBindingRequired) as manual:
         wb.draft_prompts(eid)
     assert manual.value.plan_version==vid and manual.value.detail[0]['versionId']==image
@@ -100,7 +113,7 @@ def test_pending_writer_retries_original_segment_after_binding_acceptance(tmp_pa
     job=wb._continuous_create(cid,'prompts','只改第二段声音',base=pv,prompt_segments=['G02'])
     manifest=wb.run_manifest(job['runId'])['manifest']
     assert sent==[job['runId']] and manifest['promptSegments']==['G02']
-    assert not wb.adoption_gate(vid)['bindingPending'] and len(calls)==2
+    assert not wb.adoption_gate(vid)['bindingPending'] and calls==[]
 
 
 def test_pending_board_uses_its_own_scope_without_adopting_it(tmp_path,monkeypatch):
@@ -175,14 +188,20 @@ def test_required_image_check_normalizes_the_experts_reply(tmp_path,monkeypatch,
     assert env.art(eid,'plan')['adopted_version_id']==base
 
 
-@pytest.mark.parametrize('pause_at',['提示词必用图绑定核对','当前段引用验收'])
+@pytest.mark.parametrize('pause_at',['未匹配必用图裁决','当前段引用验收'])
 def test_pause_during_binding_recovery_resumes_original_prompt_order(tmp_path,monkeypatch,pause_at):
     from workbench.continuous import Halt, RunWait
     from workbench.db import transaction
-    env,eid,cid,_,vid,pv,image=episode(tmp_path)
+    env,eid,cid,_,vid,pv,image=episode(tmp_path,removed=True)
     wb=env.wb
     order=dict(stage='prompts',reason='只改第二段声音',method='patch',segments=['G02'],baseVersionId=pv)
     wb._continuous_cursor(cid,nextRepair=order)
+    def tasks():
+        with env.db() as db:
+            return {r['id']: (r['stage'], r['goal']) for r in db.execute('SELECT id,stage,goal FROM task WHERE episode_id=?',(eid,))}
+    before = tasks()
+    # The old S02 belonged to G02. A G01-only request must stay usable immediately.
+    assert set(promptdraft.draft(wb,eid,bindings_only=True,segments=['G01'])['segments']) == {'G01'}
     calls=[]
     answer=expert(calls,image)
     def pause(run,kind,*args,**kw):
@@ -193,6 +212,7 @@ def test_pause_during_binding_recovery_resumes_original_prompt_order(tmp_path,mo
     monkeypatch.setattr(wb,'_continuous_bounded_json',pause)
     with pytest.raises(Halt):
         wb._expert_repair_step(cid)
+    assert tasks() == before
     stopped=wb._continuous_record(cid)
     assert stopped['state']=='paused' and stopped['cursor']['nextRepair']==order
     assert stopped['cursor']['promptBindingRecovery']['order']==order
@@ -208,11 +228,15 @@ def test_pause_during_binding_recovery_resumes_original_prompt_order(tmp_path,mo
     assert len(sent)==1 and sent[0]['promptSegments']==['G02'] and sent[0]['baseVersionId']==pv
     assert not wb.adoption_gate(vid)['bindingPending']
     assert wb._continuous_record(cid)['cursor']['nextRepair'] is None
-    assert calls==['提示词必用图绑定核对','当前段引用验收']
+    new_tasks = [task for key,task in tasks().items() if key not in before]
+    assert len(new_tasks) == 1
+    assert new_tasks[0][0] == 'prompts' and new_tasks[0][1].startswith(order['reason'])
+    assert env.art(eid,'plan')['adopted_version_id'] == vid
+    assert calls==['未匹配必用图裁决','当前段引用验收']
 
 
 def test_finishing_adopts_corrected_binding_without_writer(tmp_path,monkeypatch):
-    env,eid,cid,_,plan,pv,image=episode(tmp_path)
+    env,eid,cid,_,plan,pv,image=episode(tmp_path,removed=True)
     wb=env.wb
     calls=[]
     monkeypatch.setattr(wb,'_continuous_bounded_json',expert(calls,image))
@@ -253,7 +277,7 @@ def test_director_required_grid_conflict_keeps_original_prompt_order(tmp_path,mo
 def test_legacy_message_recovers_only_a_current_binding_failure(tmp_path,monkeypatch):
     from workbench.errors import Rejected
     from workbench.continuous import UserChange
-    env,eid,cid,_,plan,pv,image=episode(tmp_path)
+    env,eid,cid,_,plan,pv,image=episode(tmp_path,removed=True)
     wb=env.wb
     def old_error(*args):
         raise Rejected('请在素材页确认必用图的目标段：开门参考')

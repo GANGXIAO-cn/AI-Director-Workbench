@@ -194,13 +194,13 @@ def check_shot_references(read_text, data):
             'scope': '核对分镜登记、引用范围及看图记录；画面内容由实际看图确认'}
 
 
-def check_binding_structure(read_text, data):
+def check_binding_structure(read_text, data, *, require_role_summary=True):
     """Verify inherited references mechanically, without approving image contents."""
     board = read_board(read_text, data)
     assets = {a['id']: a for a in data['assets']}
     for segment in data['segments']:
         sid = segment['id']; shots = board[sid]
-        if set().union(*(shot.roles for shot in shots.values())) != set(segment['on_screen_roles']):
+        if require_role_summary and set().union(*(shot.roles for shot in shots.values())) != set(segment['on_screen_roles']):
             raise ValueError(sid+'：逐镜角色与本段出镜登记不一致')
         seen = set()
         for ref in segment['references']:
@@ -378,6 +378,7 @@ def evidence_page(episode, packets):
 
 
 def export_packets(root, manifest, put, *, packets=None):
+    current_inputs = packets is not None and manifest["workbench"].get("shotBindingPolicy") == "actual-inputs-v1"
     if packets is None:  # historical packages retain their original review evidence
         plans = json.loads((root / manifest["prompt_review"]["plan"]).read_bytes())
         packets = {p["segment"]["id"]:p["shotReferences"] for entry in plans if entry["role"]=="plan_segment"
@@ -389,7 +390,7 @@ def export_packets(root, manifest, put, *, packets=None):
             raise ValueError(sid+" 缺少当前分镜的逐镜引用记录")
         packet = packets[sid]
         source = packet["manifest"]
-        check_binding_structure(packet["files"].__getitem__, source)
+        check_binding_structure(packet["files"].__getitem__, source, require_role_summary=not current_inputs)
         folder = f"逐镜引用/{ordinal:03d}"
         for name,text in packet["files"].items():
             put(folder+"/"+name,text.encode())
@@ -422,7 +423,7 @@ def verify_export(read, episode, sid, packet):
         if raw != packet["files"][name]:
             raise ValueError(sid+" 联合表或看图观察与实际送审记录不一致")
         return raw
-    check_binding_structure(text,data)
+    check_binding_structure(text, data, require_role_summary=episode["workbench"].get("shotBindingPolicy") != "actual-inputs-v1")
     assets = {a["id"]:a for a in episode["assets"]}
     refs = next(s["references"] for s in episode["segments"] if s["id"]==sid)
     audited = data["segments"][0]["references"]

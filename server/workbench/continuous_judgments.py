@@ -2,9 +2,9 @@
 import json
 from .db import connect, dumps
 from .storage import canonical, sha256_bytes
-from . import imagechoices, referenceops, productfacts
+from . import imagechoices, referenceops, productfacts, worksheetrefs
 from .productionnotes import contains_quote
-from .worksheet import CATEGORIES
+from .worksheet import CATEGORIES, board_source_rows
 
 
 def fingerprint(value):
@@ -41,6 +41,11 @@ class ContinuousJudgments:
         pos=production_position(value['cursor'])
         if value.get('mode')!='fix' and kind in ('选图决定','旧修图操作补齐','素材商品关联') and pos==PROGRESS.index('plan'):
             stage='plan'
+        if (value.get('mode') != 'fix' and pos >= PROGRESS.index('prompts')
+                and stage == 'plan' and kind in ('空镜场景选图', '素材用途匹配', '商品镜头复核',
+                                                 '商品镜头安排', worksheetrefs.SELECTION)):
+            from .errors import Rejected
+            raise Rejected('采用分镜的上游判断已结束：' + kind, system=True)
         if stage=='delivery':
             from . import deliveryrepair
             schema=dict(type='object',properties=dict(reply=dict(type='string')),required=['reply'],additionalProperties=False)
@@ -56,34 +61,47 @@ class ContinuousJudgments:
                 if expertrules.delegated(db,eid):
                     ref = materials.get('version') if isinstance(materials,dict) else None
                     facts = expertrules.context(db,eid,stage,ref=ref if isinstance(ref,str) else None)
-        basis = fingerprint(dict(protocol=1, expertRules=facts, kind=kind, instruction=instruction, materials=materials, stage=stage))
+        if kind == worksheetrefs.SELECTION and facts is not None:
+            facts = {k: v for k, v in facts.items() if k not in ('rule', 'ruleRevision')}
+        inputs = dict(protocol=1, expertRules=facts, kind=kind, instruction=instruction, materials=materials, stage=stage)
+        basis = fingerprint(inputs)
         key = kind + ':' + object_id
         receipts = value['cursor'].get('judgmentReceipts', {})
         receipt = receipts.get(key, {})
-        if receipt.get('basisHash') != basis:
-            receipt = dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0))
-        if receipt.get('decisionSource')=='local_fallback' and (fallback is None or fallback()!=receipt.get('result')):
-            receipt=dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0)+1)
-        if 'result' in receipt:
-            try:cached_problems=validate(receipt['result'])
-            except (ValueError,TypeError,KeyError,AttributeError) as exc:cached_problems=['缓存业务对象无效：'+str(exc)]
-            if not cached_problems:return receipt['result'], basis
-            # A result accepted by an older validator is not a current success.
-            # Keep attempts/evidence and use the same bounded retry allowance.
-            receipt={k:v for k,v in receipt.items() if k!='result'}
-
         def save_receipt():
             latest = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
             latest[key] = receipt
             self._continuous_cursor(cid, judgmentReceipts=latest)
 
-        if normalize is not None and receipt['attempts']:
-            last = receipt['attempts'][-1]
+        if receipt.get('basisHash') != basis:
+            if (kind == worksheetrefs.SELECTION and 'result' in receipt and 'bindingBasis' not in receipt
+                    and worksheetrefs.legacy_selection_matches(self, cid, eid, receipt, inputs)):
+                # Keep the original binding stamp so resuming does not rewrite the shot bindings.
+                receipt = dict(receipt, bindingBasis=receipt['basisHash'], basisHash=basis)
+                save_receipt()
+            else:
+                receipt = dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0))
+        if receipt.get('decisionSource')=='local_fallback' and (fallback is None or fallback()!=receipt.get('result')):
+            receipt=dict(basisHash=basis, attempts=[], round=value['cursor'].get('formatRound',0)+1)
+        if 'result' in receipt:
+            try:cached_problems=validate(receipt['result'])
+            except (ValueError,TypeError,KeyError,AttributeError) as exc:cached_problems=['缓存业务对象无效：'+str(exc)]
+            if not cached_problems:return receipt['result'], receipt.get('bindingBasis', basis)
+            # A result accepted by an older validator is not a current success.
+            # Keep attempts/evidence and use the same bounded retry allowance.
+            receipt={k:v for k,v in receipt.items() if k not in ('result','bindingBasis')}
+
+        # The same expert response may become usable after a validator correction.
+        if stage in ('plan', 'asset_design', 'stress') and kind in ('返修验收', '采用决定'):
+            saved_attempts = reversed(receipt['attempts'])
+        else:
+            saved_attempts = receipt['attempts'][-1:] if normalize is not None else []
+        for last in saved_attempts:
             if last.get('problems') and last.get('reply'):
                 answer, problems = read_answer(last['reply'])
                 if not problems:
                     receipt.update(result=answer, runId=last.get('actualRunId') or last['runId'],
-                                   decisionSource='normalized_reply')
+                                   decisionSource='normalized_reply' if normalize is not None else 'expert_reply')
                     save_receipt()
                     return answer, basis
 
@@ -92,7 +110,7 @@ class ContinuousJudgments:
             len(receipt['attempts']) >= 2
             and receipt['attempts'][-1].get('problems')
             and receipt['attempts'][-1].get('problems') == receipt['attempts'][-2].get('problems')
-            and bool(value['cursor'].get('wakeCounts'))
+            and any(value['cursor'].get('wakeCounts', {}).values())
         )
         if 'result' not in receipt and len(receipt['attempts'])==2 and receipt['attempts'][-1].get('problems') and current_round>receipt.get('round',0) and not repeated_same_error:
             receipt=dict(basisHash=basis,attempts=[],round=current_round,
@@ -186,7 +204,7 @@ class ContinuousJudgments:
         eid=self._continuous_record(cid)['episode_id'];art=self._continuous_art(eid,'plan')
         plan=self._continuous_version(art['adopted_version_id']);shots={s['id']:s for s in plan['shots']}
         matrix=self.cast_matrix(eid);cast={r['segment']:r['cells'] for r in matrix['rows']}
-        needs=[n for n in self.asset_worksheet(eid)['rows'] if n.get('kind')=='scene' and n.get('adopted_version_id')]
+        needs=[n for n in board_source_rows(self,eid) if CATEGORIES.get(n.get('kind'))=='scene' and n.get('adopted_version_id')]
         with connect(self.db_path) as db:
             rules=imagechoices.requirements(db,eid)
             operations,_=referenceops.decisions(db,eid,plan)
@@ -236,7 +254,7 @@ class ContinuousJudgments:
         matrix = self.cast_matrix(eid)
         identities = {v['assetVersionId'] for v in matrix['roster'].values() if v.get('assetVersionId')}
         identities.update(b.get('assetVersionId') for r in matrix['rows'] for b in r['cells'].values() if b.get('status') == 'ok')
-        needs = {r.get('adopted_version_id'): r for r in self.asset_worksheet(eid)['rows'] if r.get('adopted_version_id')}
+        needs = {r.get('adopted_version_id'): r for r in board_source_rows(self,eid) if r.get('adopted_version_id')}
         with connect(self.db_path) as db:
             rules = imagechoices.requirements(db, eid)
             operations,stale=referenceops.decisions(db,eid,plan)
@@ -339,7 +357,7 @@ class ContinuousJudgments:
                 saved[item['versionId']]=dict(basisHash=next(p['basisHash'] for p in chunk if p['versionId']==item['versionId']),result=item)
             self._continuous_cursor(cid,materialJudgments=saved)
             self._continuous_checkpoint(cid)
-            current_needs={n['need_key']:n.get('adopted_version_id') for n in self.asset_worksheet(eid)['rows']}
+            current_needs={n['need_key']:n.get('adopted_version_id') for n in board_source_rows(self,eid)}
             if any(p['needKey'] in current_needs and current_needs[p['needKey']]!=p['versionId'] for p in chunk):
                 from .continuous import UserChange
                 raise UserChange()
@@ -494,7 +512,7 @@ class ContinuousJudgments:
             from .errors import PromptBindingRequired
             shots={s['id']:s for s in plan['shots']}
             segments={s['id'] for s in plan['segments']}
-            if any(imagechoices.drifted_shots(r,shots,segments) or set(r['shotIds'])-shots.keys()
+            if any(set(r['shotIds'])-shots.keys()
                    or set(r['targetSegments'])-segments or not (r['shotIds'] or r['targetSegments']) for r in rules):
                 try:
                     promptdraft.draft(self,eid,bindings_only=True)

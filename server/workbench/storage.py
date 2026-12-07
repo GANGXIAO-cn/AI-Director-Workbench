@@ -121,8 +121,11 @@ def image_result_files(store, db):
     """Registered local provider receipts that resolve their result through the shared store."""
     folders = {"openai-image-api": "image-api", "codex-native": "codex-images",
                "antigravity-native": "antigravity-images"}
+    # Portable project snapshots can predate per-request routing.
+    columns = {r[1] for r in db.execute("PRAGMA table_info(image_request)")}
+    provider_sql = "COALESCE(json_extract(i.route,'$.provider'),b.provider)" if "route" in columns else "b.provider"
     for provider, request in db.execute(
-            "SELECT b.provider,i.local_request_id FROM image_request i JOIN image_batch b ON b.id=i.batch_id"):
+            f"SELECT {provider_sql},i.local_request_id FROM image_request i JOIN image_batch b ON b.id=i.batch_id"):
         if provider not in folders or Path(request).name != request or request in ("", ".", ".."):
             continue
         job = store.root / folders[provider] / request

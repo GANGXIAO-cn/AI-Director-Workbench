@@ -80,90 +80,68 @@ class PromptRepairs:
         self._continuous_internal_version(cid,result)
         return result
 
-    def _repair_prompt_notes(self,cid,vid,allow_revision=True):
+    def _repair_prompt_notes(self,cid,vid):
         eid=self._continuous_record(cid)['episode_id']
-        for attempt in range(2):
-            self._set_prompt_candidate(cid,vid)
+        self._set_prompt_candidate(cid,vid)
+        content=self._continuous_version(vid)
+        responses=content.get('productionNoteResponses', [])
+        if not isinstance(responses,list) or any(not isinstance(row,dict) or not isinstance(row.get('id'),str)
+                or not isinstance(row.get('reportVersionId',''),str) for row in responses):
+            return vid
+        with connect(self.db_path) as db:
+            basis=pn.context(db,eid)
+        merged=pn.merge_segment_responses(responses)
+        if merged!=responses:
+            vid=self._patch_prompt_notes(cid,vid,merged,basis)
             content=self._continuous_version(vid)
-            with connect(self.db_path) as db:basis=pn.context(db,eid)
-            responses = content.get('productionNoteResponses', [])
-            merged = pn.merge_segment_responses(responses) if isinstance(responses, list) else responses
-            if merged != responses:
-                vid = self._patch_prompt_notes(cid, vid, merged, basis)
-                content = self._continuous_version(vid)
-            state=pn.coverage_status('prompts',content,basis,coverage=False)
-            proof=note_proof(content,basis)
-            if not state['problems']:return vid
-            if attempt:self._continuous_problem(cid,'；'.join(p['message'] for p in state['problems']))
-            keys={p['id'] for p in state['problems'] if p['id']}
-            keys.update(state['missing'])
-            if not keys and not state['problems']:return vid
-            if not keys:self._continuous_problem(cid,'制作提醒记录结构无效，须修正 productionNoteResponses')
-            notes=[n for n in basis['notes'] if n['id'] in keys]
-            segments=content['segments'];valid=set(segments)
-            plan=basis['stages'].get('plan') or {}
-            rows=[r for source in [content,*basis['stages'].values()] for r in source.get('productionNoteResponses',[])
-                  if isinstance(r,dict) and r.get('id') in keys]
-            locations={k for r in rows for k in (r.get('whereIds') or [])}
-            scenes={scene for n in notes for scene in (n.get('sceneIds') or [])}
-            selected=(valid & locations) | {s['segment'] for s in plan.get('shots',[])
-                       if s['id'] in locations or (s.get('origin') or {}).get('scene') in scenes}
-            if not selected and len(valid)==1:selected=valid
-            if not selected:
-                catalog={s['id']:s.get('purpose','') for s in plan.get('segments',[]) if s['id'] in valid}
-                located,_=self._continuous_bounded_json(cid,'提醒定位提示词段',vid,'仅定位这些提醒实际涉及的段号，返回 {"segments":["段号"]}。',
-                    dict(notes=notes,segments=catalog or sorted(valid)),lambda r:[] if isinstance(r,dict) and isinstance(r.get('segments'),list)
-                    and r['segments'] and all(isinstance(i,str) and i in valid for i in r['segments']) else ['请点名当前提示词段号'],stage='prompts')
-                selected=set(located['segments'])
-            valid=selected & valid
-            material=dict(candidateVersion=vid,reportVersionId=basis['reportVersionId'],notes=notes,
-                          responses=[r for r in responses if r.get('id') in keys],segments={sid:segments[sid].get('txt','') for sid in sorted(valid)},validIds=sorted(valid))
-            instruction=('核对制作提醒在当前提示词文字层是否落实，不把未来视频验收当作本阶段未完成。'
-                'reply 业务对象 {"resolutions":[{"id":"提醒编号","mode":"record_only|revise_segments",'
-                '"whereIds":["段号"],"evidence":[{"segmentId":"段号","quote":"当前正文准确原句"}],'
-                '"reason":"落实或缺失依据","missingSegments":[],"revisionInstruction":"", "owner":"prompts"}]}。'
-                '每条提醒一个结果。record_only 必须根据正文证据确认内容成立，不仅确认编号存在；每个 whereIds 段提供准确引文。'
-                '对照上游采用标准，当前提示词需要修改时用 revise_segments 指明本段具体改法。')
-            def validate(answer):
-                values=answer.get('resolutions') if isinstance(answer,dict) else None
-                if not isinstance(values,list) or any(not isinstance(v,dict) for v in values):return ['resolutions 须为对象数组']
-                if sorted(v.get('id','') for v in values)!=sorted(keys):return ['提醒须逐一对应，不得遗漏或重复']
-                errors=[]
-                for v in values:
-                    key=v['id'];mode=v.get('mode')
-                    if mode not in ('record_only','revise_segments'):errors.append(key+' mode 无效');continue
-                    if not isinstance(v.get('reason'),str) or not v['reason'].strip():errors.append(key+' 缺少具体依据')
-                    if mode=='record_only':
-                        try:ids=pn.normalize_where_ids(v)
-                        except ValueError as exc:errors.append(key+' '+str(exc));continue
-                        if set(ids)-valid:errors.append(key+' whereIds 不属于候选稿')
-                        evidence=v.get('evidence')
-                        if not isinstance(evidence,list) or any(not isinstance(e,dict) for e in evidence):errors.append(key+' 缺少正文证据');continue
-                        cited=set()
-                        for e in evidence:
-                            sid=e.get('segmentId');quote=e.get('quote')
-                            if sid not in ids or not isinstance(quote,str) or not quote.strip() or not pn.contains_quote(segments.get(sid,{}).get('txt',''),quote):errors.append(key+' 引文不属于对应段正文')
-                            else:cited.add(sid)
-                        if cited!=set(ids):errors.append(key+' 每个落实段须提供正文证据')
-                    elif mode=='revise_segments':
-                        ids=v.get('missingSegments')
-                        if not isinstance(ids,list) or not ids or any(not isinstance(s,str) or s not in valid for s in ids):errors.append(key+' missingSegments 无效')
-                        if not isinstance(v.get('revisionInstruction'),str) or not v['revisionInstruction'].strip():errors.append(key+' 缺修订指令')
-                return errors
-            answer,_=self._continuous_bounded_json(cid,'制作提醒核对',vid,instruction,material,validate,stage='prompts')
-            patches=[];affected=set();instructions=[]
-            for v in answer['resolutions']:
-                if v['mode']=='record_only':patches.append(dict(id=v['id'],reportVersionId=basis['reportVersionId'],owner='prompts',status='applied',whereIds=pn.normalize_where_ids(v),reason=v['reason'],evidence=v['evidence']))
-                elif v['mode']=='revise_segments':affected.update(v['missingSegments']);instructions.append(v['id']+'：'+v['revisionInstruction'])
-            if patches:vid=self._patch_prompt_notes(cid,vid,patches,basis)
-            if affected:
-                if not allow_revision:self._continuous_problem(cid,'制作提醒正文返修后仍未落实：'+'；'.join(instructions))
-                vid=self._continuous_prompt_revision(cid,vid,affected,'；'.join(instructions))
-                # A second bounded check sees the NEW prose; no pre-emptive applied.
-                return self._repair_prompt_notes(cid,vid,allow_revision=False)
-            updated=self._continuous_version(vid)
-            if not pn.check('prompts',updated,basis,coverage=True):
-                self._continuous_cursor(cid,promptNoteVerification=note_proof(updated,basis))
-                return vid
-        return vid
-
+        state=pn.coverage_status('prompts',content,basis)
+        keys={p['id'] for p in state['problems'] if p['code']=='missing_response'}
+        if not keys:
+            return vid
+        notes=[n for n in basis['notes'] if n['id'] in keys]
+        segments=content['segments']
+        scenes={scene for n in notes for scene in n.get('sceneIds',[])}
+        plan=basis['stages'].get('plan',{})
+        selected={s['segment'] for s in plan.get('shots',[]) if (s.get('origin') or {}).get('scene') in scenes}
+        selected.intersection_update(segments)
+        if not selected and len(segments)==1:
+            selected=set(segments)
+        if not selected:
+            catalog={sid:entry.get('purpose','') for sid,entry in segments.items()}
+            located,_=self._continuous_bounded_json(cid,'提醒定位提示词段',vid,
+                '从现有提示词定位提醒对应段。无法确定时返回 {"segments":[]}。',
+                dict(notes=notes,segments=catalog),
+                lambda r: [] if isinstance(r,dict) and isinstance(r.get('segments'),list)
+                and all(isinstance(s,str) and s in segments for s in r['segments']) else ['段号无效'],
+                stage='prompts',fallback=lambda:dict(segments=[]))
+            selected=set(located['segments'])
+        if not selected:
+            return vid
+        material=dict(notes=notes,segments={sid:segments[sid].get('txt','') for sid in sorted(selected)})
+        instruction=('只整理登记。能逐字引用现有正文时，返回 resolutions 数组，每项含 id、mode=record_only、'
+                     'whereIds、reason、evidence（每段的 segmentId 和 quote）。找不到证据就省略该项。')
+        answer,_=self._continuous_bounded_json(cid,'制作提醒核对',vid,instruction,material,
+            lambda r: [] if isinstance(r,dict) and isinstance(r.get('resolutions'),list) else ['须返回 resolutions 数组'],
+            stage='prompts',fallback=lambda:dict(resolutions=[]))
+        patches={}
+        for item in answer['resolutions']:
+            if not isinstance(item,dict) or item.get('mode')!='record_only':
+                continue
+            key=item.get('id')
+            if not isinstance(key,str) or key not in keys or not isinstance(item.get('reason'),str) or not item['reason'].strip():
+                continue
+            try:
+                ids=pn.normalize_where_ids(item)
+            except ValueError:
+                continue
+            evidence=item.get('evidence')
+            if not ids or not set(ids)<=selected or not isinstance(evidence,list):
+                continue
+            if not all(isinstance(e,dict) and isinstance(e.get('segmentId'),str) and e['segmentId'] in ids
+                       and isinstance(e.get('quote'),str) and e['quote'].strip()
+                       and pn.contains_quote(material['segments'][e['segmentId']],e['quote']) for e in evidence):
+                continue
+            if {e['segmentId'] for e in evidence}==set(ids):
+                patches[key]=dict(id=key,reportVersionId=basis['reportVersionId'],owner='prompts',status='applied',
+                                  whereIds=ids,reason=item['reason'],evidence=evidence)
+        return self._patch_prompt_notes(cid,vid,list(patches.values()),basis) if patches else vid

@@ -51,6 +51,7 @@ from . import unifiedmethods
 from .methodpack import method_entries
 
 CONTRACT='''审核范围仅为当前指定用途：身份图不证明姿态；环境图不证明动作、运行或声音；外观图不证明开场或接触。
+07 只看画面上影响用途的明显穿帮；原图未提供尺寸时，尺寸未知不构成缺陷，不据此退回或补图。
 07 道具外观基准不承担最终镜头的精确读数：细刻度、指针角度、微小文字和装饰差异写 minor，直接 limited/usable，不升级为关键因果问题，不要求为这些小差异修图。不能因剧情未来有特写就把外观基准升级为最终特写成片。
 轻微背景差异默认保留使用，写 minor；limited 是可用结论，不要求升级为完美。遮挡或看不清不等于结构错误，动态未测单列而不据此 blocked。
 只有明确身份错配、明确畸形或实质破坏当前用途的结构错误才列 critical，并写明可见位置及实际影响。props 仅记录观察，不是必须绑定的剧情道具清单。
@@ -60,7 +61,9 @@ critical 每项含 type（identity/anatomy/usage）、where、text；minor 每�
 props 是道具 ID 到实际可见状态的对象，ID 只用小写字母开头的字母、数字、下划线或连字符。不能确认的内容如实写明，不用提示词代替所见。输入的用户已接受问题仍保留原观察，不伪称修复。'''
 
 
-COARSE = """按每张图声明的用途和时刻核对：开场图看开场，过程图与九宫格看对应镜头时刻；只看每张图是否是需要的东西、本身是否有明显缺陷（如有角色对照图，核对是否是对应角色，不核对细节完全一致）。单图只看大体主体与机位，除明确承担人物站位的大场景外，不核空间细节。九宫格整图看关键过程，不逐格扣细节。不要对照剧本、不要排名、不检查商品是否在空景。每个版本一项 JSON 数组：versionId、verdict（usable 或 blocked）；只有 blocked 须写 defect（明显缺陷的位置和影响）；usable 时可附简短 observation（画面观察）和 minor（不影响当前用途、可交给后续沿用的轻微差异数组，每项含 where 和 text）。"""
+COARSE = """07 原图没有尺寸时记录无法确认，专家按现有素材取舍，禁止据此退回、估算尺寸或要求证明图。按每张图声明的用途和时刻核对：开场图看开场，过程图与九宫格看对应镜头时刻；只看每张图是否是需要的东西、本身是否有明显缺陷（如有角色对照图，核对是否是对应角色，不核对细节完全一致）。单图只看大体主体与机位，除明确承担人物站位的大场景外，不核空间细节。九宫格整图看关键过程，不逐格扣细节。不要对照剧本、不要排名、不检查商品是否在空景。"""
+COARSE_REPLY = "每个版本一项 JSON 数组：versionId（填短代号如 I1）、verdict（usable 或 blocked）；只有 blocked 须写 defect（明显缺陷的位置和影响）；usable 时可附简短 observation（画面观察）和 minor（不影响当前用途、可交给后续沿用的轻微差异数组，每项含 where 和 text）。"
+COARSE += COARSE_REPLY
 
 
 def _normalize_assessed_items(items, ids, code_to_id=None):
@@ -142,7 +145,9 @@ class ImageAssessmentMixin:
         if not isinstance(version_ids,list) or not version_ids or (not episode_review and len(version_ids)>4) or len(set(version_ids))!=len(version_ids):raise Rejected('每次评估须有 1–4 张不同候选图')
         with transaction(self.db_path) as db:
             def create():
-                ep=self._episode_in(db,episode_id);art=row(db,"SELECT * FROM artifact WHERE episode_id=? AND stage='asset_design'",episode_id)
+                board=(context or {}).get('boardShots')
+                stage='plan' if board else 'asset_design'
+                ep=self._episode_in(db,episode_id);art=row(db,'SELECT * FROM artifact WHERE episode_id=? AND stage=?',episode_id,stage)
                 need=dict(row(db,'SELECT * FROM asset_need WHERE episode_id=? AND need_key=? AND removed=0',episode_id,need_key)) if need_key else None
                 if need:
                     info={k:need.get(k) for k in ('title','kind','description','image_prompt','role_id','state_id')}
@@ -166,20 +171,26 @@ class ImageAssessmentMixin:
                     for p in purposes:
                         cd=choice_details.get(p['versionId'],{})
                         if cd.get('depictsMoment') and not p.get('moment'):p['moment']=cd['depictsMoment']
-                        if cd.get('shotIds'):p['shotIds']=cd['shotIds']
+                        if cd.get('shotIds') and not board:p['shotIds']=cd['shotIds']
                         if not p.get('moment'):
                             cat=CATEGORIES.get(p.get('kind'),p.get('kind'))
                             p['moment']='对应段镜头过程' if cat=='grid' else '开场基准/对应声明用途'
                     info={'purposes':purposes}
                 contract=COARSE if episode_review else CONTRACT
+                if board:
+                    contract='08 只核对以下镜头和对应的格子。既定场景布局沿用参考，修订限于这些镜头。'+dumps(board)+COARSE_REPLY
                 if episode_review and (context or {}).get("correction"):
                     contract+="\n前轮结果无法读取，请按本契约补交完整结果："+context["correction"]
                 if not episode_review and (context or {}).get("formatRetry"):
                     contract+="\n前轮回包格式不合格（"+str(context["formatRetry"])+"）。请保留已有观察内容，只返回符合上述契约的 JSON 数组，不要用自然语言替代 JSON 数组。"
                     if (context or {}).get("previousReply"):
                         contract+="\n上一轮原回复：\n"+str(context["previousReply"])[:3000]
+                if episode_review and (context or {}).get('visualReminder'):
+                    contract += '\n请只指出所附原图上影响用途的明显穿帮。没有尺寸或看不清时记录观察限制，禁止把估算当成实测、要求核算尺寸或为证明关系补图。以下是原提醒：' + dumps(context['visualReminder'])
+                from .shortcodes import build_map
+                code_to_id, id_to_code = build_map(version_ids, prefix='I')
                 if episode_review:
-                    purpose_rows=[{k:v for k,v in dict(versionId=p['versionId'],title=p['title'],kind=p.get('kind'),description=p.get('description',''),roleId=p.get('roleId'),stateId=p.get('stateId'),moment=p.get('moment'),shotIds=p.get('shotIds')).items() if v not in (None,'',[])} for p in purposes]
+                    purpose_rows=[{k:v for k,v in dict(code=id_to_code[p['versionId']],versionId=p['versionId'],title=p['title'],kind=p.get('kind'),description=p.get('description',''),roleId=p.get('roleId'),stateId=p.get('stateId'),moment=p.get('moment'),shotIds=p.get('shotIds')).items() if v not in (None,'',[])} for p in purposes]
                     entries=[dict(role='request',name='基础用途',text=dumps(purpose_rows)),dict(role='request',name='整集一次评图',text=contract)]
                 else:
                     script=self._adopted_content(db,episode_id,'script') or {}
@@ -190,6 +201,10 @@ class ImageAssessmentMixin:
                     asset=self.asset_version(vid,db)
                     if asset['project_id']!=ep['project_id'] or asset['kind']!='image':raise Rejected('只能评估本项目候选图片')
                     entries.append(assessment_entry(self.store, asset, '候选-'+vid))
+                if board:
+                    for vid in board['sourceIds']:
+                        asset=self.asset_version(vid,db)
+                        entries.append(assessment_entry(self.store,asset,'当前镜头的既定参考-'+vid,'reference_image'))
                 from .materialcontext import material_context
                 entries.append(dict(role='material_sources',name='图片来源与已确认用途.json',text=dumps(
                     material_context(db,episode_id,[dict(assetVersionId=v,shots=[],role='本批声明用途') for v in version_ids]))))
@@ -205,22 +220,29 @@ class ImageAssessmentMixin:
                     baselines={k:v for k,v in matrix['roster'].items() if v.get('assetVersionId') and v['assetVersionId'] not in version_ids and (has_grid or not review_roles or k in review_roles)}
                 else:
                     baselines={} if faceless else {k:v for k,v in matrix['roster'].items() if (not role or k==role) and v.get('assetVersionId')}
+                if board:
+                    visible={role for shot in board['shots'] for role in shot.get('visibleRoles',[])}
+                    baselines={k:v for k,v in baselines.items() if k in visible}
                 entries.append(dict(role='role_baselines',name='固定角色外观与身份基准.json',text=dumps(baselines)))
                 for key,baseline in baselines.items():
                     asset=self.asset_version(baseline['assetVersionId'],db)
                     entries.append(assessment_entry(self.store, asset, '角色对照-'+key, 'cast_baseline_image'))
                 slot = self.episode_expert(episode_id)
                 if episode_review:
-                    selections={**self._kickoff(db,episode_id)['executor_plan'],**self._stage_executors(db,episode_id,'asset_design')}
+                    selections={**self._kickoff(db,episode_id)['executor_plan'],**self._stage_executors(db,episode_id,stage)}
                     slot=self.active_selection(selections['review'], 'review')
                 provider = slot['provider']
+                if (context or {}).get('visualReminder'):
+                    from .executors.base import supports_images
+                    if not supports_images(self.executors[provider], slot.get('model')):
+                        raise Rejected('素材提醒实图核验需要可看图的专家或独立评审')
                 plan = dict(create=slot, review=slot)
-                tid,_=self._draft_thread(db,ep['project_id'],episode_id,art['id'],'asset_design',contract,plan)
+                tid,_=self._draft_thread(db,ep['project_id'],episode_id,art['id'],stage,contract,plan)
                 # Freeze the approved method even for a project whose earlier pack predates H.
                 pack,profile=self._episode_method(db,episode_id)
                 if not episode_review and not method_entries(pack,'image_assess',profile):
                     entries=method_entries(unifiedmethods.load(),'image_assess')+entries
-                rid=self._queue_run(db,tid,'image_assess',None,contract,provider=provider,entries=entries,discussion_only=True,workspace_revision=art['revision'],extra_header=dict(imageAssessment=dict(coarse=episode_review,observationOnly=bool((context or {}).get('observationOnly')),needId=need['id'] if need else None,versionIds=version_ids,purposes=purposes)))
+                rid=self._queue_run(db,tid,'image_assess',None,contract,provider=provider,entries=entries,discussion_only=True,workspace_revision=art['revision'],extra_header=dict(imageAssessment=dict(coarse=episode_review,observationOnly=bool((context or {}).get('observationOnly')),needId=need['id'] if need else None,versionIds=version_ids,codeMap=code_to_id,purposes=purposes)))
                 return dict(runId=rid,taskId=tid)
             return self._command(db,command_id,'prepare_image_assess',[episode_id,version_ids,need_key,context],create)
 
@@ -276,7 +298,7 @@ class ImageAssessmentMixin:
             else:
                 raise Rejected('图片评估 reply 须为 JSON 数组') from exc
         else:
-            values=(coarse_results if spec.get("coarse") else validate_assessments)(parsed,spec["versionIds"])
+            values=(coarse_results if spec.get("coarse") else validate_assessments)(parsed,spec["versionIds"],spec.get("codeMap"))
         record_kind = 'observation' if spec.get('observationOnly') else 'independent_review' if spec.get('coarse') else None
         if record_kind:
             values = [dict(item, recordKind=record_kind) for item in values]

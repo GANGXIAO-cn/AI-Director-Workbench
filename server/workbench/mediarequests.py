@@ -7,6 +7,8 @@ import time
 
 from .storage import canonical, write_atomic
 
+PROCESS_STARTED_AT = time.time()
+
 
 @contextmanager
 def request_lock(folder, purpose, *, wait=False):
@@ -134,12 +136,21 @@ def pending_request(folder, purpose):
             receipt = json.loads(path.read_bytes())
         except (OSError, ValueError):
             continue
-        # Only compatible calls whose local transport has already failed qualify.
+        started_at = receipt.get("startedAt")
+        ended_in_prior_process = (
+            isinstance(started_at, (int, float))
+            and not isinstance(started_at, bool)
+            and started_at < PROCESS_STARTED_AT
+        )
+        ended_locally = "totalMs" in receipt and bool(
+            receipt.get("transportError") or receipt.get("parseError") or receipt.get("status") == 202
+        )
+        # Only compatible calls whose local request has already ended (either finalized
+        # locally or orphaned by an earlier server process exit) qualify.
         # Background responses must retain their original retrieval path.
         if (
             receipt.get("state") != "submitted"
-            or not receipt.get("transportError")
-            or "totalMs" not in receipt
+            or not (ended_locally or ended_in_prior_process)
             or receipt.get("background")
             or receipt.get("api") == "responses"
             or (_infer_purpose(path, receipt) or purpose) != purpose

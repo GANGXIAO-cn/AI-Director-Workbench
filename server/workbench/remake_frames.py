@@ -79,8 +79,8 @@ def analyze_frames(source, start, duration, directory, intervals, schema, contex
                       "action 用简体中文记录可见动作与跳变。短暂动作注明格内位置、起止时间；不要把跨格重复的同一物体数成多个。"
                       "每个带编号的格是不同时间的一帧，格线和时间标签不是场景内容。物体位置按格内坐标判断。"
                       "直接查看消息中附上的组合图并返回 JSON；不要调用工具、执行脚本或另行读取文件。"
-                      "只提供了图像，sound 和 dialogue 留空。列出真实角色、场景和交互道具，"
-                      "给导演看的原片名称 origName、外观描述 visualDesc、差异设计 diffDesign、段摘要 brief 和故事主题 storyTheme 全部使用简体中文。原片名称用简短名词；同一对象跨段同名。suggestedReplaceName 是简短中文名称（保留 MILO、LEO 等专名），没有建议就留空。只有用于生图的 imagePromptEn 写英文，具体描述目标外观。"+context)
+                      "只提供了图像，sound 和 dialogue 留空。只客观记录原片中真实出现的角色、场景、交互道具及其在本段的前后外观状态，"
+                      "给导演看的原片名称 origName、外观描述 visualDesc、段摘要 brief 和故事主题 storyTheme 全部使用简体中文。原片名称用简短名词；同一对象跨段同名。本步不做改编策划，diffDesign、suggestedReplaceName、imagePromptEn 均可留空。"+context)
             work = folder / f"batch-{first+1}-{end}" / "work"
             outcome = dispatch(prompt, sheets, work)
             if not outcome.ok:

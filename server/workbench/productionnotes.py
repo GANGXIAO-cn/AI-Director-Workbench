@@ -1,6 +1,8 @@
 """Version-bound production-note assignments for continuous 07–09 adoption."""
 import json
 
+from .storage import canonical, sha256_bytes
+
 STAGES=('asset_design','acting','plan','prompts')
 
 MODEL_BOUNDARY = (
@@ -81,7 +83,39 @@ def handoff_value(value):
 
 def same_handoff(before,after):
     return all(handoff_value(before.get(k))==handoff_value(after.get(k)) for k in ('productionNotes','supplements'))
-CONTRACT='''productionNoteResponses 为数组。每项填写提醒编号 id、owner 和 status。报告版本由工作台关联。07必须覆盖全部提醒：本阶段落实时 owner=asset_design,status=applied,whereIds=本稿条目编号数组；交给后续阶段则 status=assigned,owner=plan/prompts,reason=非空理由。后续阶段只回应本阶段负责的提醒：落实用 applied 和本稿场次/镜头/段号数组 whereIds，reason 写具体落实说明；不能落实用 reassign，owner只能为更后阶段并写 reason。prompts 仅负责文字表达、素材标签与组装要求，不能接收素材质量、空间制作或动作可行性事项。负责人依实际职责确定，不能为消除缺项不断向后转交。prompts 不可再转交。不得借制作提醒改动已采用剧情。'''
+CONTRACT='''productionNoteResponses 为数组。每项填写提醒编号 id、owner 和 status。报告版本由工作台关联。07必须覆盖全部提醒：本阶段落实时 owner=asset_design,status=applied,whereIds=本稿条目编号数组；清单已写明但须看实图才能判定时 owner=asset_design,status=pending，whereIds 列需要对照的素材卡，reason 写明待验关系。只核对明显可见的穿帮；没有尺寸或画面无法证实的关系由专家根据现有素材作取舍，不要求补图证明；交给后续阶段则 status=assigned,owner=plan/prompts,reason=非空理由。后续阶段只回应本阶段负责的提醒：落实用 applied 和本稿场次/镜头/段号数组 whereIds，reason 写具体落实说明；不能落实用 reassign，owner只能为更后阶段并写 reason。prompts 仅负责文字表达、素材标签与组装要求，不能接收素材质量、空间制作或动作可行性事项。负责人依实际职责确定，不能为消除缺项不断向后转交。prompts 不可再转交。不得借制作提醒改动已采用剧情。'''
+
+
+def image_checks(db, eid, design, notes, report_ids):
+    """Bind a visual reminder to its exact requirement, cards and currently selected images."""
+    pending = [r for r in design.get('productionNoteResponses', []) if r.get('status') == 'pending'
+               and r.get('owner') == 'asset_design' and r.get('reportVersionId') in report_ids.get(r.get('id'), [])]
+    if not pending:
+        return []
+    images = {r['need_key']: r['adopted_version_id'] for r in db.execute(
+        'SELECT need_key,adopted_version_id FROM asset_need WHERE episode_id=? AND removed=0', (eid,))}
+    from .worksheet import locked_board_scenes
+    images.update(locked_board_scenes(db,eid))
+    cards = {a['id']: a for a in design['assets']}
+    sources = {n['id']: n for n in notes}
+    checks = []
+    for record in pending:
+        key = record['id']
+        try:
+            locations = normalize_where_ids(record)
+        except ValueError:
+            continue  # Invalid historical records must still reach the normal coverage validator.
+        if not set(locations) <= cards.keys():
+            continue
+        material = dict(note=sources[key], requirement=record.get('reason', ''),
+                        cards=[dict(card=cards[k], versionId=images.get(k)) for k in locations])
+        signature = sha256_bytes(canonical(material))
+        decision = db.execute("SELECT reason,json_extract(detail,'$.recordKind') FROM ai_decision WHERE episode_id=? AND kind='fill_observation' AND json_extract(detail,'$.recordKind') IN ('verified_image_note','image_note_disposition') "
+                              "AND ref=? AND reverted_at IS NULL ORDER BY rowid DESC LIMIT 1",
+                              (eid, signature)).fetchone()
+        checks.append(dict(id=key, signature=signature, material=material, resolved=decision[0] if decision else None,
+                           verified=decision[0] if decision and decision[1]=='verified_image_note' else None))
+    return checks
 
 
 def context(db,eid):
@@ -102,7 +136,14 @@ def context(db,eid):
             for note in prior if isinstance(prior,list) else ():
                 if isinstance(note,dict) and note.get('id') in current and current[note['id']]==note:
                     per_note[note['id']].append(r['id'])
-    return dict(reportVersionId=report['id'] if report else None,reportVersionIds=equivalent,
+    checks = image_checks(db, eid, stages['asset_design'], notes, per_note)
+    confirmed = {check['id']: check['resolved'] for check in checks if check['resolved']}
+    if confirmed:
+        design = stages['asset_design']
+        stages['asset_design'] = dict(design, productionNoteResponses=[
+            dict(r, status='applied', reason=confirmed[r['id']]) if r.get('status') == 'pending' and r['id'] in confirmed else r
+            for r in design['productionNoteResponses']])
+    return dict(imageChecks=checks, reportVersionId=report['id'] if report else None,reportVersionIds=equivalent,
                 equivalentNoteReports=per_note,notes=notes,stages=stages)
 
 
@@ -220,6 +261,23 @@ def coverage_status(stage,content,basis,coverage=False):
             try:locations(item,stage,content)
             except ValueError as exc:error(key,'location','制作提醒 '+key+' 的 '+str(exc));valid=False
             if valid:applied.add(key)
+        elif status == 'pending' and stage == owner == 'asset_design':
+            try:
+                keys = normalize_where_ids(item)
+                if not set(keys) <= identifiers(stage, content):
+                    raise ValueError('待验位置须为本版实际素材卡')
+                if not isinstance(item.get('reason'), str) or not item['reason'].strip():
+                    raise ValueError('请写明出图后要核验的具体关系')
+                for check in basis.get('imageChecks', []):
+                    if check['id'] != key or not check['resolved']:
+                        continue
+                    evidence = check['material']
+                    cards = {card['id']: card for card in content['assets']}
+                    if (evidence['requirement'] == item['reason']
+                            and [row['card'] for row in evidence['cards']] == [cards[k] for k in keys]):
+                        applied.add(key)
+            except ValueError as exc:
+                error(key, 'location', '制作提醒 '+key+' '+str(exc))
         elif status==('assigned' if stage=='asset_design' else 'reassign'):
             if STAGES.index(owner)<=STAGES.index(stage) or not isinstance(item.get('reason'),str) or not item['reason'].strip():
                 error(key,'assignment','制作提醒 '+key+' 转交须指定更后阶段及非空理由')

@@ -24,7 +24,8 @@ def _make_sample_video(path: Path) -> Path:
     return path
 
 
-def test_all_frames_uses_source_and_resumes_only_missing_batch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error_class", [None, "timeout"])
+def test_all_frames_uses_source_and_resumes_only_missing_batch(tmp_path, monkeypatch, error_class):
     from workbench import remake_frames
     from workbench.errors import Rejected
     from workbench.executors.base import ExecOutcome
@@ -39,11 +40,11 @@ def test_all_frames_uses_source_and_resumes_only_missing_batch(tmp_path, monkeyp
         reads_images = True
 
         def start(self, request):
-            assert not request.videos
+            assert not request.videos and request.follow_background_receipt
             assert all(path.is_file() for path in request.images)
             calls.append(len(request.images))
             if len(calls) == 2:
-                return ExecOutcome(False, diagnostic="Temporary error")
+                return ExecOutcome(False, error_class=error_class, diagnostic="Temporary error")
             return ExecOutcome(True, structured=dict(storyTheme="色块", brief="Test pattern.",
                 beats=[dict(action="The pattern changes.", sound="", dialogue="")],
                 characters=[], scenes=[], props=[]))
@@ -54,9 +55,11 @@ def test_all_frames_uses_source_and_resumes_only_missing_batch(tmp_path, monkeyp
     state = dict(id="film_test", models={}, video=dict(path=str(source), hasAudio=True),
                  segments=[dict(id="S01", start=0.5, end=2.5, duration=2.0)])
     clips = [("S01", tmp_path / "cut-revision.mp4")]
-    with pytest.raises(Rejected, match="Temporary error"):
-        store._recognize_with_model(state, clips)
+    if error_class is None:
+        with pytest.raises(Rejected, match="Temporary error"):
+            store._recognize_with_model(state, clips)
     store._recognize_with_model(state, clips)
+    assert calls == [3, 1, 1]
     store._recognize_with_model(state, clips)
     assert calls == [3, 1, 1]
     observed = state["backgroundDescriptions"]["S01"]
@@ -69,6 +72,9 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
     from workbench.executors.base import ExecOutcome
     from workbench.remake import RemakeStore
 
+    first_segment_times_out = True
+    reads = []
+
     class VideoReader:
         reads_images = True
         def supports_video(self, model):
@@ -77,6 +83,10 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
         def start(self, request):
             assert not request.videos and len(request.images) == 3
             assert all(Path(p).is_file() for p in request.images)
+            segment = "S01" if "本段 S01。" in request.prompt else "S02"
+            reads.append((segment, request.attempt))
+            if segment == "S01" and first_segment_times_out:
+                return ExecOutcome(False, error_class="timeout", diagnostic="timeout")
             return ExecOutcome(True, structured=dict(storyTheme="两段换色", brief="画面切换颜色。",
                 beats=[dict(action="背景呈纯色。", sound="A tone.", dialogue="") for _ in range(3)],
                 characters=[dict(origName="白猫", visualDesc="White cat", suggestedReplaceName="LEO")],
@@ -130,8 +140,17 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
         ]
     })
     assert res_up.status_code == 200
+    failed = client.post(f"/api/remake/sessions/{sid}/segments/confirm")
+    assert failed.status_code == 400
+    assert "1/2 段分析完成" in failed.json()["detail"]
+    assert "S01" in failed.json()["detail"] and "已自动重试 2 次" in failed.json()["detail"]
+    assert client.get(f"/api/remake/sessions/{sid}").json()["step"] == 1
+    assert reads == [("S01", 1), ("S01", 2), ("S01", 3), ("S02", 1)]
+
+    first_segment_times_out = False
     res_conf = client.post(f"/api/remake/sessions/{sid}/segments/confirm")
     assert res_conf.status_code == 200, res_conf.text
+    assert reads[-1] == ("S01", 4) and len(reads) == 5
     st2 = res_conf.json()
     assert st2["step"] == 2
     assert len(list((tmp_path / "remake_sessions" / sid).rglob("sheet-*.jpg"))) == 6
@@ -393,7 +412,7 @@ def test_compare_versions_and_adopt_only_once(tmp_path, monkeypatch):
     message = "修改第一段的前面2秒提示词，背景中应该有人群惊慌尖叫的声音，第三段提示词应该有女主人喊MILO的名字"
     for context in (None, segment):
         updated = store.chat_with_assistant(session, message, context, turn_id=f"multiple-{context}")
-        assert updated["assistantChat"][-1]["modifiedSegments"] == ["S01", "S03"]
+        assert updated["assistantChat"][-1]["modifiedSegments"] == (["S01", "S03"] if context is None else [])
         assert updated["prompts"]["S01"]["promptText"] == "前两秒\n加人群惊叫"
         assert updated["prompts"]["S03"]["promptText"] == "女主人喊 MILO"
         assert updated["prompts"]["S02"] == changed["prompts"]["S02"]
@@ -606,3 +625,378 @@ def test_localize_saved_asset_names_and_observations_preserves_prompt_and_bindin
     assert cat == state["assets"][1]
     assert updated["backgroundDescriptions"]["S01"]["lines"] == ["00:00.000-00:02.000: 手机正在录像。"]
     assert remake_language.localize_saved(store, updated) == updated and len(calls) == 1
+
+
+def test_unified_adaptation_plan_states_consistency_and_resume(tmp_path, monkeypatch):
+    import json
+    from workbench.executors.base import ExecOutcome
+    from workbench.remake import RemakeStore
+
+    # 8-second synthetic source video split into 4 segments (S04..S07 analogy: S01=prep/batter, S02=breading, S03=pan, S04=plate)
+    source = tmp_path / "source.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=0x226688:s=160x120:r=4:d=8.0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source),
+    ], check=True)
+
+    vision_calls = []
+    plan_calls = []
+    prompt_calls = []
+    image_calls = []
+
+    class VisionReader:
+        reads_images = True
+        def start(self, req):
+            # Step 1 vision must NOT be coupled to director initialInstructions.
+            assert "改成西餐" not in req.prompt
+            assert "改成日料" not in req.prompt
+            seg = next(s for s in ("S01", "S02", "S03", "S04") if f"本段 {s}。" in req.prompt)
+            vision_calls.append(seg)
+            obs = {
+                "S01": dict(brief="将青壳蛋放入面糊碗中。", props=[
+                    dict(origName="青壳蛋", visualDesc="完整淡青色蛋壳，正被夹入面糊"),
+                ]),
+                "S02": dict(brief="将裹浆后的青壳蛋放进谷壳盆滚动。", props=[
+                    dict(origName="青壳蛋", visualDesc="表面已裹满湿泥浆的蛋，滚入谷壳"),
+                ]),
+                "S03": dict(brief="平底锅煎青椒和皮蛋。", props=[
+                    dict(origName="青椒", visualDesc="锅里正在煎的青椒"),
+                    dict(origName="皮蛋", visualDesc="锅里翻炒的整颗皮蛋"),
+                ]),
+                "S04": dict(brief="将皮蛋和青椒装盘，淋蚝油。", props=[
+                    dict(origName="青椒", visualDesc="盘中盛放的煎青椒"),
+                    dict(origName="皮蛋", visualDesc="盘中切开的皮蛋"),
+                    dict(origName="蚝油瓶", visualDesc="深色玻璃蚝油瓶"),
+                ]),
+            }[seg]
+            return ExecOutcome(True, structured=dict(
+                storyTheme="两猫做菜",
+                brief=obs["brief"],
+                beats=[dict(action=obs["brief"], sound="", dialogue="")],
+                characters=[dict(origName="白猫", visualDesc="白猫")],
+                scenes=[dict(origName="农场厨房", visualDesc="户外灶台")],
+                props=obs["props"],
+            ))
+
+    class Writer:
+        def start(self, req):
+            assert not req.images and not req.videos
+            if "overallConcept" in req.schema["properties"]:
+                plan_calls.append(req.prompt)
+                is_japanese = "改成日料" in req.prompt
+                veg = "狮子唐青椒" if is_japanese else "迷你甜青椒"
+                return ExecOutcome(True, structured=dict(
+                    overallConcept="整集改为西餐裹粉炸褐蘑菇配煎迷你甜青椒与意式香醋" if not is_japanese else "整集改为日式天妇罗香菇配狮子唐青椒",
+                    segmentPlans=[
+                        dict(segmentId="S01", actionSummary="把新鲜白蘑菇放进面糊碗裹糊"),
+                        dict(segmentId="S02", actionSummary="把裹糊蘑菇滚上面包糠形成裹粉生料"),
+                        dict(segmentId="S03", actionSummary=f"平底锅煎{veg}与褐蘑菇"),
+                        dict(segmentId="S04", actionSummary=f"将煎好的褐蘑菇与{veg}装盘，淋意式香醋"),
+                    ],
+                    characters=[dict(origName="白猫", targetName="LEO", designNote="替换为 LEO", imagePromptEn="LEO white cat", segments=["S01", "S02", "S03", "S04"])],
+                    scenes=[dict(origName="农场厨房", targetName="农场厨房", designNote="保持户外厨房", imagePromptEn="Outdoor farm kitchen", segments=["S01", "S02", "S03", "S04"])],
+                    props=[
+                        dict(origName="青壳蛋", stateLabel="裹糊前", targetName="白蘑菇", designNote="完整新鲜白蘑菇", imagePromptEn="Fresh whole white button mushroom on clean white studio background", segments=["S01"]),
+                        dict(origName="青壳蛋", stateLabel="裹粉后", targetName="裹粉蘑菇", designNote="裹满金黄面包糠的生蘑菇", imagePromptEn="Breaded mushroom coated in golden panko crumbs on clean white studio background", segments=["S02"]),
+                        dict(origName="青椒", stateLabel="", targetName=veg, designNote=f"鲜绿{veg}，下锅与装盘保持同一蔬菜", imagePromptEn="Fresh mini sweet green peppers on clean white studio background", segments=["S03", "S04"]),
+                        dict(origName="皮蛋", stateLabel="", targetName="褐蘑菇", designNote="深褐色煎褐蘑菇", imagePromptEn="Pan-seared brown cremini mushrooms on clean white studio background", segments=["S03", "S04"]),
+                        dict(origName="蚝油瓶", stateLabel="", targetName="意式香醋挤瓶", designNote="透明软挤瓶装意式香醋", imagePromptEn="Clear squeeze bottle of balsamic glaze on clean white studio background", segments=["S04"]),
+                    ],
+                ))
+            assert "promptText" in req.schema["properties"]
+            seg = next(s for s in ("S01", "S02", "S03", "S04") if f"Segment: {s} |" in req.prompt)
+            prompt_calls.append((seg, req.prompt))
+            text = ("subject_definitions: <Subject 1>: LEO, defined by <Picture 1>.\n"
+                    "summary: Cooking continues.\nretention_analysis: Clear motion.\n"
+                    "detailed_description: [Shot 1] LEO cooks with the bound prop.\n"
+                    "overall_soundscape: Sizzling pan.\nnon_diegetic_music: N/A")
+            return ExecOutcome(True, structured={"promptText": text})
+
+    store = RemakeStore(tmp_path)
+    monkeypatch.setattr(store, "_resolve_role", lambda state, role: (Writer(), "writer") if role == "writing" else (VisionReader(), "vision"))
+
+    def fake_run_image(session_id, st, asset_item):
+        aid = asset_item["id"]
+        image_calls.append(aid)
+        img_path = store._dir(session_id) / "assets" / f"{aid}.png"
+        img_path.parent.mkdir(parents=True, exist_ok=True)
+        img_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        asset_item["generatedCaption"] = asset_item.get("promptDesc") or aid
+        return str(img_path), f"/api/remake/sessions/{session_id}/media/asset?assetId={aid}"
+
+    monkeypatch.setattr(store, "_run_single_asset_image", fake_run_image)
+
+    # Create session with 4 segments and Western dish instruction
+    sdir = store._dir("rmk_plan_test")
+    sdir.mkdir(parents=True, exist_ok=True)
+    state = dict(
+        id="rmk_plan_test", code="R10", title="R10 · 拉片测试", projectId="puggy", projectName="PUGGY ROOM",
+        step=1, initialInstructions="白猫替换成LEO，做的饭改成西餐",
+        models=dict(visionModel="v", promptModel="w"),
+        video=dict(path=str(source), hasAudio=False, width=160, height=120, duration=8.0),
+        segments=[
+            dict(id="S01", order=1, label="段 01", start=0.0, end=2.0, duration=2.0),
+            dict(id="S02", order=2, label="段 02", start=2.0, end=4.0, duration=2.0),
+            dict(id="S03", order=3, label="段 03", start=4.0, end=6.0, duration=2.0),
+            dict(id="S04", order=4, label="段 04", start=6.0, end=8.0, duration=2.0),
+        ],
+        assets=[], backgroundDescriptions={}, prompts={}, videos={},
+    )
+    store.save(state)
+
+    st2 = store.confirm_segments_and_prepare_assets("rmk_plan_test")
+    assert st2["step"] == 2
+    assert vision_calls == ["S01", "S02", "S03", "S04"]
+    assert len(plan_calls) == 1
+
+    props = [a for a in st2["assets"] if a["category"] == "prop"]
+    by_name = {a["boundAssetName"]: a for a in props}
+    # Distinct state cards bound only to their own segments
+    assert by_name["白蘑菇"]["segments"] == ["S01"] and by_name["白蘑菇"]["title"] == "青壳蛋（裹糊前） → 白蘑菇"
+    assert by_name["裹粉蘑菇"]["segments"] == ["S02"] and by_name["裹粉蘑菇"]["title"] == "青壳蛋（裹粉后） → 裹粉蘑菇"
+    # Consistent vegetable across pan (S03) and plate (S04), and clear "orig → target" titles
+    assert by_name["迷你甜青椒"]["segments"] == ["S03", "S04"] and by_name["迷你甜青椒"]["title"] == "青椒 → 迷你甜青椒"
+    assert by_name["褐蘑菇"]["title"] == "皮蛋 → 褐蘑菇"
+    assert by_name["意式香醋挤瓶"]["title"] == "蚝油瓶 → 意式香醋挤瓶"
+
+    # Generate images once, then resume batch -> 0 duplicate image dispatches
+    store.generate_batch_assets("rmk_plan_test")
+    first_gen_count = len(image_calls)
+    assert first_gen_count == len(props)
+    store.generate_batch_assets("rmk_plan_test")
+    assert len(image_calls) == first_gen_count
+
+    # Simulate director manually overriding S04's sauce bottle binding -> Step 3 must reflect manual binding
+    sauce_id = by_name["意式香醋挤瓶"]["id"]
+    store.update_asset("rmk_plan_test", sauce_id, {
+        "boundAssetName": "黑松露橄榄油瓶",
+        "title": "蚝油瓶 → 黑松露橄榄油瓶",
+        "promptDesc": "Glass bottle of black truffle olive oil",
+    })
+
+    # Step 3: Build prompts and verify per-segment bindings & consistency
+    st3 = store.build_prompts("rmk_plan_test")
+    assert st3["step"] == 3
+    by_seg_prompt = dict(prompt_calls)
+    assert "target name='白蘑菇'" in by_seg_prompt["S01"] and "裹粉蘑菇" not in by_seg_prompt["S01"].split("Bound Reference Images")[1]
+    assert "target name='裹粉蘑菇'" in by_seg_prompt["S02"] and "target name='白蘑菇'" not in by_seg_prompt["S02"]
+    assert "target name='迷你甜青椒'" in by_seg_prompt["S03"] and "target name='迷你甜青椒'" in by_seg_prompt["S04"]
+    assert "target name='黑松露橄榄油瓶'" in by_seg_prompt["S04"]
+
+    # Bidirectional cache verification:
+    # 1) Same observations + same initialInstructions -> 0 vision calls & 0 plan calls
+    reloaded = store.load("rmk_plan_test")
+    reloaded["step"] = 1
+    store.save(reloaded)
+    store.confirm_segments_and_prepare_assets("rmk_plan_test")
+    assert len(vision_calls) == 4 and len(plan_calls) == 1
+
+    # 2) Changing ONLY initialInstructions -> 0 new vision calls, plan regenerates with new dish!
+    reloaded = store.load("rmk_plan_test")
+    reloaded["step"] = 1
+    reloaded["initialInstructions"] = "白猫替换成LEO，做的饭改成日料"
+    store.save(reloaded)
+    st_jp = store.confirm_segments_and_prepare_assets("rmk_plan_test")
+    assert len(vision_calls) == 4 and len(plan_calls) == 2
+    assert any(a["boundAssetName"] == "狮子唐青椒" and a["title"] == "青椒 → 狮子唐青椒" for a in st_jp["assets"])
+
+
+def test_reconcile_step2_library_target_ref_selection_and_invalid_segments(tmp_path, monkeypatch):
+    import json
+    from workbench import remake_plan
+    from workbench.errors import Rejected
+    from workbench.executors.base import ExecOutcome
+    from workbench.remake import RemakeStore
+
+    store = RemakeStore(tmp_path)
+
+    # --- P1 #2: Library matching must never revert an adapted target back to origName ---
+    lib_both = [
+        dict(id="lib_egg", category="prop", name="青壳蛋", usage="原片鸡蛋", imageUrl="/api/blob/egg"),
+        dict(id="lib_mush", category="prop", name="裹粉蘑菇", usage="裹粉后生料", imageUrl="/api/blob/mush"),
+    ]
+    hit = store._match_target_library(lib_both, orig="青壳蛋", target="裹粉蘑菇", category="prop", state_label="裹粉后")
+    assert hit is not None and hit["id"] == "lib_mush"
+
+    lib_orig_only = [dict(id="lib_egg", category="prop", name="青壳蛋", usage="原片鸡蛋", imageUrl="/api/blob/egg")]
+    assert store._match_target_library(lib_orig_only, orig="青壳蛋", target="裹粉蘑菇", category="prop", state_label="裹粉后") is None
+
+    # --- P2 #4: Invalid segment IDs & missing segmentPlans trigger targeted repair, never silently expand ---
+    plan_attempts = []
+
+    class RepairWriter:
+        def start(self, req):
+            if "overallConcept" in req.schema["properties"]:
+                plan_attempts.append(req.prompt)
+                if len(plan_attempts) == 1:
+                    # Bad first reply: nonexistent S99 and missing S02 in segmentPlans
+                    return ExecOutcome(True, structured=dict(
+                        overallConcept="西餐裹粉蘑菇",
+                        segmentPlans=[dict(segmentId="S01", actionSummary="准备白蘑菇")],
+                        characters=[dict(origName="白猫", targetName="LEO", designNote="LEO", imagePromptEn="LEO", segments=["S01", "S02"])],
+                        scenes=[],
+                        props=[
+                            dict(origName="青壳蛋", stateLabel="裹粉前", targetName="白蘑菇", designNote="白蘑菇", imagePromptEn="White mushroom", segments=["S01"]),
+                            dict(origName="青壳蛋", stateLabel="裹粉后", targetName="裹粉蘑菇", designNote="裹粉蘑菇", imagePromptEn="Breaded mushroom", segments=["S99"]),
+                        ],
+                    ))
+                assert "S99" in req.prompt and "S02" in req.prompt
+                return ExecOutcome(True, structured=dict(
+                    overallConcept="西餐裹粉蘑菇",
+                    segmentPlans=[
+                        dict(segmentId="S01", actionSummary="准备白蘑菇"),
+                        dict(segmentId="S02", actionSummary="裹粉后蘑菇入盆"),
+                    ],
+                    characters=[dict(origName="白猫", targetName="LEO", designNote="LEO", imagePromptEn="LEO", segments=["S01", "S02"])],
+                    scenes=[],
+                    props=[
+                        dict(origName="青壳蛋", stateLabel="裹粉前", targetName="白蘑菇", designNote="白蘑菇", imagePromptEn="White mushroom", segments=["S01"]),
+                        dict(origName="青壳蛋", stateLabel="裹粉后", targetName="裹粉蘑菇", designNote="裹粉蘑菇", imagePromptEn="Breaded mushroom", segments=["S02"]),
+                    ],
+                ))
+            if "selectedIds" in req.schema["properties"]:
+                # P1 #3: Pick late-listed key dish/adapted props over early generic clutter
+                return ExecOutcome(True, structured=dict(
+                    selectedIds=["prop_mush", "prop_vinegar", "prop_plate", "prop_pan", "prop_herb", "prop_tongs"]
+                ))
+            assert "promptText" in req.schema["properties"]
+            text = ("subject_definitions: <Subject 1>: LEO, defined by <Picture 1>.\n"
+                    "summary: Plating dish.\nretention_analysis: Clear plating.\n"
+                    "detailed_description: [Shot 1] LEO plates seared mushrooms with vinegar.\n"
+                    "overall_soundscape: Kitchen ambient.\nnon_diegetic_music: N/A")
+            return ExecOutcome(True, structured={"promptText": text})
+
+    monkeypatch.setattr(store, "_resolve_role", lambda state, role: (RepairWriter(), "writer"))
+    monkeypatch.setattr(store, "list_project_library", lambda pid: lib_orig_only)
+
+    # --- P1 #1: Existing Step 2 session reconciles directly without resetting step to 1 or calling vision ---
+    sid = "rmk_existing_r10"
+    sdir = store._dir(sid)
+    for seg_id, start, end, brief, props in (
+        ("S01", 0.0, 2.0, "把青壳蛋放入面糊。", [dict(origName="青壳蛋", visualDesc="完整青壳蛋")]),
+        ("S02", 2.0, 4.0, "把裹浆蛋滚入谷壳。", [dict(origName="青壳蛋", visualDesc="裹浆后的蛋")]),
+    ):
+        adir = sdir / "vision_run" / f"{seg_id}-{round(start*1000)}-{round(end*1000)}-123"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "analysis.json").write_bytes(canonical(dict(
+            source="all-frames", storyTheme="两猫做菜", brief=brief,
+            beats=[dict(action=brief, sound="", dialogue="")],
+            characters=[dict(origName="白猫", visualDesc="白猫")], scenes=[], props=props,
+        )))
+
+    state = dict(
+        id=sid, code="R10", title="R10 · 已有第2步", projectId="puggy", projectName="PUGGY ROOM",
+        step=2, initialInstructions="白猫替换成LEO，做的饭改成西餐",
+        models=dict(visionModel="v", promptModel="w"),
+        video=dict(path=str(tmp_path / "missing.mp4"), hasAudio=False, width=160, height=120, duration=4.0),
+        segments=[
+            dict(id="S01", order=1, label="段 01", start=0.0, end=2.0, duration=2.0),
+            dict(id="S02", order=2, label="段 02", start=2.0, end=4.0, duration=2.0),
+        ],
+        backgroundDescriptions={
+            "S01": dict(source="all-frames", bounds=[0.0, 2.0], brief="把青壳蛋放入面糊。", lines=["00:00.000-00:02.000: 把青壳蛋放入面糊。"], soundscape="原片无音轨。", intervals=[dict(tag="00:00.000-00:02.000:", t0=0.0, t1=2.0)]),
+            "S02": dict(source="all-frames", bounds=[2.0, 4.0], brief="把裹浆蛋滚入谷壳。", lines=["00:00.000-00:02.000: 把裹浆蛋滚入谷壳。"], soundscape="原片无音轨。", intervals=[dict(tag="00:00.000-00:02.000:", t0=0.0, t1=2.0)]),
+        },
+        assets=[
+            dict(id="asset_char_1", category="character", title="白猫 → LEO", origName="白猫", actionMode="replace",
+                 boundAssetName="LEO", boundImageUrl="/api/blob/leo", boundLibraryId="lib_leo", segments=["S01", "S02"], isAddedRole=False),
+            dict(id="asset_prop_1", category="prop", title="道具 · 青壳蛋", origName="青壳蛋", actionMode="generate",
+                 boundAssetName="青壳蛋", boundImageUrl="/api/blob/old_egg", boundLibraryId="", segments=["S01", "S02"], isAddedRole=False),
+            dict(id="asset_added_owner", category="added_role", title="补入角色 · 女主人", origName="原片无此角色", actionMode="replace",
+                 boundAssetName="女主人", boundImageUrl="/api/blob/owner", boundLibraryId="lib_owner", segments=["S02"], isAddedRole=True),
+        ],
+        prompts={}, videos={},
+    )
+    store.save(state)
+
+    # Preview mode (apply=False) does not mutate saved state
+    preview = store.reconcile_adaptation_plan(sid, apply=False)
+    assert preview["applied"] is False
+    assert len(plan_attempts) == 2  # 1 failed S99 + 1 repaired
+    assert preview["summary"] == {"reuse": 1, "replaceImage": 1, "addState": 1}
+    assert len(store.load(sid)["assets"]) == 3  # Untouched
+
+    # Apply mode reuses cached plan (0 new plan calls), preserves LEO + added owner, updates stale egg card & adds breaded state card
+    applied = store.reconcile_adaptation_plan(sid, apply=True)
+    assert applied["applied"] is True
+    assert len(plan_attempts) == 2  # Cached!
+    new_assets = applied["state"]["assets"]
+    assert any(a["id"] == "asset_char_1" and a["boundImageUrl"] == "/api/blob/leo" for a in new_assets)
+    assert any(a["id"] == "asset_added_owner" and a["isAddedRole"] for a in new_assets)
+    prop_cards = [a for a in new_assets if a["category"] == "prop"]
+    assert {(a["boundAssetName"], tuple(a["segments"])) for a in prop_cards} == {("白蘑菇", ("S01",)), ("裹粉蘑菇", ("S02",))}
+    # Stale egg card cleared its old image and did NOT match lib_orig_only's 青壳蛋
+    assert all(a["boundImageUrl"] == "" and a["actionMode"] == "generate" for a in prop_cards)
+
+    # --- P1 #3: >9 candidate assets select characters + scene + key late-listed adapted/plated props ---
+    many_assets = [
+        dict(id="c1", category="character", title="白猫 → LEO", origName="白猫", boundAssetName="LEO", actionMode="replace", segments=["S02"], boundImageUrl="/i/c1"),
+        dict(id="c2", category="character", title="灰猫 → MILO", origName="灰猫", boundAssetName="MILO", actionMode="replace", segments=["S02"], boundImageUrl="/i/c2"),
+        dict(id="s1", category="scene", title="场景 · 农场", origName="农场", boundAssetName="农场", actionMode="replace", segments=["S02"], boundImageUrl="/i/s1"),
+        *[dict(id=f"clutter_{i}", category="prop", title=f"道具 · 杂物{i}", origName=f"杂物{i}", boundAssetName=f"杂物{i}", actionMode="generate", segments=["S01", "S02"], boundImageUrl=f"/i/cl{i}") for i in range(1, 9)],
+        dict(id="prop_pan", category="prop", title="铁锅 → 铸铁煎锅", origName="铁锅", boundAssetName="铸铁煎锅", actionMode="generate", segments=["S02"], boundImageUrl="/i/pan"),
+        dict(id="prop_herb", category="prop", title="葱花 → 欧芹碎", origName="葱花", boundAssetName="欧芹碎", actionMode="generate", segments=["S02"], boundImageUrl="/i/herb"),
+        dict(id="prop_tongs", category="prop", title="筷子 → 食物夹", origName="筷子", boundAssetName="食物夹", actionMode="generate", segments=["S02"], boundImageUrl="/i/tongs"),
+        dict(id="prop_mush", category="prop", title="皮蛋 → 褐蘑菇", origName="皮蛋", boundAssetName="褐蘑菇", actionMode="generate", segments=["S02"], boundImageUrl="/i/mush"),
+        dict(id="prop_vinegar", category="prop", title="蚝油瓶 → 意式香醋挤瓶", origName="蚝油瓶", boundAssetName="意式香醋挤瓶", actionMode="generate", segments=["S02"], boundImageUrl="/i/vin"),
+        dict(id="prop_plate", category="prop", title="成品盘 → 西餐装盘", origName="成品盘", boundAssetName="西餐装盘", stateLabel="成品装盘", actionMode="generate", segments=["S02"], boundImageUrl="/i/plate"),
+    ]
+    st_many = store.load(sid)
+    st_many["assets"] = many_assets
+    store.save(st_many)
+    built = store.build_prompts(sid)
+    s02_ids = {b["assetId"] for b in built["prompts"]["S02"]["bindings"]}
+    assert len(s02_ids) == 9
+    assert {"c1", "c2", "s1", "prop_mush", "prop_vinegar", "prop_plate"} <= s02_ids
+
+    # Permanently invalid segments must raise Rejected instead of silently expanding
+    class AlwaysBadWriter:
+        def start(self, req):
+            return ExecOutcome(True, structured=dict(
+                overallConcept="坏方案",
+                segmentPlans=[dict(segmentId="S01", actionSummary="只写一段")],
+                characters=[], scenes=[],
+                props=[dict(origName="青壳蛋", stateLabel="错", targetName="错", designNote="错", imagePromptEn="bad", segments=["S99"])],
+            ))
+    monkeypatch.setattr(store, "_resolve_role", lambda state, role: (AlwaysBadWriter(), "writer"))
+    st_bad = store.load(sid)
+    st_bad["initialInstructions"] = "触发新方案校验失败"
+    with pytest.raises(Rejected, match="S99"):
+        remake_plan.plan_adaptation(store, st_bad, store._load_saved_observations(st_bad))
+
+
+def test_recover_inflight_remake_media_resumes_only_accepted_tasks(tmp_path, monkeypatch):
+    from workbench.remake import RemakeStore
+
+    store = RemakeStore(tmp_path)
+    sid = "rmk_recover_media"
+    store.save(dict(
+        id=sid, code="R10", title="R10 · 重启续查", projectId="puggy", projectName="PUGGY ROOM",
+        step=4, initialInstructions="", models={}, video=dict(path=""), segments=[],
+        assets=[], backgroundDescriptions={}, prompts={},
+        videos={
+            "S05": dict(status="generating", version=3, versionLabel="R03", selectedVersion=2, taskId="task-s05-r03"),
+            "S07": dict(status="generating", version=3, versionLabel="R03", selectedVersion=2, taskId="task-s07-r03"),
+            "S01": dict(status="done", version=2, versionLabel="R02", selectedVersion=2, taskId="task-s01-done"),
+            "S02": dict(status="generating", version=1, versionLabel="R01", taskId=""),  # No accepted taskId -> must NOT auto-submit!
+            "S03": dict(status="error", version=1, versionLabel="R01", taskId="task-s03-err"),
+        },
+        bgm=dict(status="generating", taskId="task-bgm-1"),
+    ))
+    resumed_videos = []
+    resumed_bgm = []
+    monkeypatch.setattr(store, "retry_segment_video", lambda session_id, seg_id: resumed_videos.append((session_id, seg_id)))
+    monkeypatch.setattr(store, "generate_bgm", lambda session_id, *, resume=False, **kw: resumed_bgm.append((session_id, resume)))
+
+    out = store.recover_inflight_media()
+    assert resumed_videos == [(sid, "S05"), (sid, "S07")]
+    assert resumed_bgm == [(sid, True)]
+    assert [(x["kind"], x["segmentId"], x["taskId"]) for x in out] == [
+        ("video", "S05", "task-s05-r03"),
+        ("video", "S07", "task-s07-r03"),
+        ("bgm", "bgm", "task-bgm-1"),
+    ]
+
+
+

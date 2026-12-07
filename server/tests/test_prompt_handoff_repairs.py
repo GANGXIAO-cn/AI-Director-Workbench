@@ -130,17 +130,33 @@ def test_legal_location_missing_content_revises_only_target_then_checks(tmp_path
 
 
 def test_fabricated_quote_cannot_mark_applied(tmp_path,monkeypatch):
-    from workbench.continuous import Halt
     env,case,cid,vid=finishing_fixture(tmp_path);wb=env.wb
     b=basis();b['notes']=b['notes'][:1]
     b['stages']['asset_design']={'productionNoteResponses':[response('P01','prompts','assigned',reason='正文负责')]}
     monkeypatch.setattr(pn,'context',lambda db,eid:b)
     invalid=dict(resolutions=[dict(id='P01',mode='record_only',reason='声称完成',whereIds=['G01'],evidence=[dict(segmentId='G01',quote='根本不存在的正文')])])
-    before=len(env.art(case['eid'],'prompts')['versions'])
-    env.codex.script=[reply(dict(segments=["G01"])),reply(invalid),reply(invalid)]
-    with pytest.raises(Halt):wb._repair_prompt_notes(cid,vid)
-    assert len(env.art(case['eid'],'prompts')['versions'])==before
-    assert '引文不属于' in wb._continuous_record(cid)['reason']
+    original = wb._continuous_version(vid)
+    count = len(env.art(case['eid'],'prompts')['versions'])
+    env.codex.script = [reply(dict(segments=['G01'])),reply(invalid)]
+    # Inspect the bounded_judgment argument of the real task-creation call,
+    # including any queued task that never reaches the simulated executor.
+    create = wb.create_task
+    bounded = []
+    def observed(*args, **kwargs):
+        result = create(*args, **kwargs)
+        bounded.append((kwargs.get('bounded_judgment'), kwargs.get('discussion_only')))
+        return result
+    monkeypatch.setattr(wb, 'create_task', observed)
+    assert wb._repair_prompt_notes(cid,vid) == vid
+    assert all(judgment and readonly for judgment, readonly in bounded)
+    assert [judgment['kind'] for judgment, _ in bounded] == ['提醒定位提示词段','制作提醒核对']
+    result = wb._continuous_version(vid)
+    assert result['segments'] == original['segments']
+    records = result.get('productionNoteResponses', [])
+    assert not any(r.get('id') == 'P01' and r.get('status') == 'applied' for r in records)
+    assert '根本不存在的正文' not in json.dumps(records, ensure_ascii=False)
+    assert len(env.art(case['eid'],'prompts')['versions']) == count
+    assert wb._continuous_record(cid)['state'] == 'running'
 
 
 def test_real_grid_asset_scaffold_assembly(tmp_path):

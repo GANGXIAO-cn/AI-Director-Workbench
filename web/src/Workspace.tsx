@@ -17,6 +17,7 @@ import { StageTrial } from "./StageTrial";
 import { VersionCompare } from "./VersionCompare";
 import { EpisodeCooperation, OptionalStage, RevisionBar } from "./Cooperation";
 import { PublishCues } from "./PublishCues";
+import { FourPlatformCopyPanel, type FourPlatformCopyMap, type PlatformCopyItem, type PlatformKey } from "./FourPlatformCopyPanel";
 import { MediaPreview, PromptMedia } from "./PromptMedia";
 import { VersionSignals } from "./PromptSignals";
 import { EpisodeSceneContact, OriginalZoom } from "./SceneContact";
@@ -1623,13 +1624,14 @@ function BatchModal({ batch, assets, close }: { batch: any; assets: any[]; close
       {d.requests.map((r: any) => (
         <div key={r.id} className="spread small" style={{ margin: "4px 0" }}>
           <span>#{r.ordinal} <span className="mono">{r.local_request_id}</span> {r.replaces_id ? "（补发）" : ""}
+            {r.submitted_at && (r.replaces_id || r.provider!==d.provider || r.model!==d.model) && <small> · {r.provider} {r.model}</small>}
             {r.submitted_at && <small> · 发送于 {new Date(r.submitted_at * 1000).toLocaleString()}</small>}
             {r.provider_request_id && <small> · 服务回执 {r.provider_request_id}</small>}</span>
           <span className="row"><Tag tone={r.state === "succeeded" ? "green" : r.state === "unknown" ? "amber" : r.state === "failed" ? "red" : ""}>{REQ[r.state] ?? r.state}</Tag>
             {r.state === "unknown" && <>
               <button className="btn" onClick={() => act.run(async () => { await cmd("reconcile_request", { request_id: r.id, finding: "not_executed" }); b.reload(); })}>核实未执行</button>
               <label className="btn">登记已完成图<input type="file" style={{ display: "none" }} onChange={(e) => e.target.files?.[0] && act.run(async () => { await upload("reconcile", e.target.files![0], { requestId: r.id }); b.reload(); })} /></label></>}
-            {d.billingCurrent && !r.replaced && ["confirmed_not_executed", "failed"].includes(r.state) && <button className="btn" onClick={() => act.run(async () => { await cmd("resubmit_request", { request_id: r.id }); setDispatched(false); b.reload(); })}>按原授权重新提交</button>}
+            {!r.replaced && ["confirmed_not_executed", "failed"].includes(r.state) && <button className="btn" onClick={() => act.run(async () => { await cmd("resubmit_request", { request_id: r.id }); setDispatched(false); b.reload(); })}>按原授权重新提交</button>}
           </span>
         </div>))}
       <ErrorLine error={act.error} />
@@ -1640,7 +1642,7 @@ function BatchModal({ batch, assets, close }: { batch: any; assets: any[]; close
           if(d.spec.items.some((it:any)=>it.target?.needKey)){await cmd("execute_batch",{batch_id:d.id});setDispatched(true);}
           await b.reload();
         })}>确认授权 {d.count} 张</button>}
-        {d.billingCurrent && ["authorized","partial"].includes(d.state) && pending > 0 && <button className="btn primary" disabled={act.busy || sending || dispatched} onClick={() => act.run(async () => {
+        {(d.billingCurrent || d.requests.filter((r:any)=>r.state==="pending").every((r:any)=>r.replaces_id)) && ["authorized","partial"].includes(d.state) && pending > 0 && <button className="btn primary" disabled={act.busy || sending || dispatched} onClick={() => act.run(async () => {
           await cmd("execute_batch", { batch_id: d.id }); setDispatched(true); b.reload();
         })}>发送已授权的 {pending} 张</button>}
         <button className="btn" onClick={close}>关闭</button>
@@ -1933,13 +1935,24 @@ function ReviewView({ ctx }: { ctx: Ctx }) {
 }
 
 // ---------------------------------------------------------------- 09 发布包 (J42)
+const EMPTY_FOUR_PLATFORMS: FourPlatformCopyMap = {
+  youtube: { platform: "YouTube", title: "", description: "", hashtags: "", tags: "" },
+  facebook: { platform: "Facebook", title: "", description: "", hashtags: "", tags: "" },
+  instagram: { platform: "Instagram", title: "", description: "", hashtags: "", tags: "" },
+  tiktok: { platform: "TikTok", title: "", description: "", hashtags: "", tags: "" },
+};
+
 function PublishView({ ctx }: { ctx: Ctx }) {
   const { art, current } = useVersion(ctx, "publish");
   const [form, setForm] = useState<any>(null);
+  const [editing, setEditing] = useState(false);
   const settings = useQuery<any>("publish_settings", {project_id: ctx.view.episode.project_id});
   const composed = useQuery<any>(current ? "compose_publish" : null, { episode_id: ctx.eid, version_id: current?.id }, [current?.id]);
   const act = useAction();
-  useEffect(() => { setForm(current?.content ?? { title: "", body: "", tags: [], extraFields: {}, cues: [] }); }, [current?.id]);
+  useEffect(() => {
+    setForm(current?.content ?? { title: "", body: "", tags: [], platforms: null, extraFields: {}, cues: [] });
+    setEditing(false);
+  }, [current?.id]);
   if (!art) return <div className="empty"><p>正式发布包会引用已采用的提示词。</p>{!ctx.view.expertAdvancing && ctx.view.cooperationMode!=="expert" && artifactFor(ctx.view,"prompts")?.adopted_version_id &&
     <button className="btn primary" disabled={act.busy} onClick={()=>act.run(async()=>{await cmd("open_stage",{episode_id:ctx.eid,stage:"publish"});await ctx.reload();})}>开始写发布文案</button>}<ErrorLine error={act.error}/><button className="btn" onClick={ctx.openTrial}>先试写本阶段</button></div>;
   if (!form) return null;
@@ -1950,37 +1963,134 @@ function PublishView({ ctx }: { ctx: Ctx }) {
   };
   const segments=layout(adoptedContent("plan")).segments;
   const bgm=Object.values(adoptedContent("prompts")?.segments ?? {}).some((entry:any)=>entry.sound?.bgm);
-  const f = composed.data?.fields;
-  const site = composed.data?.website;
-  const bodyLink = typeof site === "string" && /^https?:\/\//i.test(site) ? f?.body?.indexOf(site) ?? -1 : -1;
+  const displayPlatforms: FourPlatformCopyMap =
+    (editing && form.platforms)
+      ? form.platforms
+      : (composed.data?.unifiedPlatforms ?? form.platforms ?? EMPTY_FOUR_PLATFORMS);
+  const aspectRatio: string = composed.data?.aspectRatio || ctx.view.episode?.spec?.aspectRatio || "9:16";
+  const hasSuno = settings.data?.copy_format === "instrumental_v1" || Boolean(form.suno_style || form.suno_exclude || composed.data?.fields?.suno_style);
+
+  const toggleEdit = () => {
+    if (!editing) {
+      const seed: FourPlatformCopyMap = composed.data?.unifiedPlatforms
+        ? JSON.parse(JSON.stringify(composed.data.unifiedPlatforms))
+        : JSON.parse(JSON.stringify(form.platforms ?? EMPTY_FOUR_PLATFORMS));
+      setForm((prev: any) => ({ ...prev, platforms: seed }));
+      setEditing(true);
+    } else {
+      setEditing(false);
+    }
+  };
+
+  const updatePlatformField = (pk: PlatformKey, field: keyof PlatformCopyItem, value: string) => {
+    setForm((prev: any) => {
+      const base: FourPlatformCopyMap = prev.platforms ?? composed.data?.unifiedPlatforms ?? EMPTY_FOUR_PLATFORMS;
+      return {
+        ...prev,
+        platforms: {
+          ...base,
+          [pk]: { ...base[pk], [field]: value },
+        },
+      };
+    });
+  };
+
+  const saveFourPlatformVersion = () => act.run(async () => {
+    const plats: FourPlatformCopyMap = form.platforms ?? composed.data?.unifiedPlatforms ?? EMPTY_FOUR_PLATFORMS;
+    const ytTitle = (plats.youtube?.title || form.title || "").trim();
+    const fbDesc = (plats.facebook?.description || plats.youtube?.description || form.body || "").trim();
+    const ytTags = (plats.youtube?.tags || "").split(/[,，]/).map((t: string) => t.trim()).filter(Boolean);
+    const payload = {
+      ...form,
+      platforms: plats,
+      title: ytTitle,
+      body: fbDesc,
+      tags: ytTags,
+    };
+    const r = await ctx.write("save_manual", { artifact_id: art.id, base_version_id: current?.id ?? null, content: payload });
+    setEditing(false);
+    await ctx.reload();
+    ctx.setFocus(r.versionId);
+  });
+
   return (
     <div className="stage-doc">
       {ctx.view.completion?.completed && <div className="ok small" style={{ marginTop: 12 }}>本集发布文案已采用</div>}
       <div className="stagehead"><h1>10 发布文案</h1></div>
       {current && <VersionTabs ctx={ctx} art={art} current={current} />}
-      <div className="grid2">
-        <fieldset disabled={ctx.locked} className="col edit-fields">
-          {[["title", "发布标题"], ["body", settings.data?.body_fixed_lines?.length ? "正文第一行" : "正文"],
-            ...(settings.data?.additional_fields ?? []).map((v: any) => [v.key, v.label])].map(([k, l]) => {
-              const nested = !["title","body","suno_style","suno_exclude"].includes(k);
-              return <label key={k} className="col" style={{gap:4}}><span className="muted small">{l}</span>
-                <textarea rows={k==="body"?3:1} value={(nested ? form.extraFields?.[k] : form[k]) ?? ""}
-                  onChange={e => setForm(nested ? {...form, extraFields:{...form.extraFields,[k]:e.target.value}} : {...form,[k]:e.target.value})}/></label>;
-            })}
-          <label className="col" style={{ gap: 4 }}><span className="muted small">{settings.data?.tag_policy === "platform_v1" ? "YouTube 后台搜索词候选（逗号分隔）" : "本集话题标签（逗号分隔）"}</span><input value={(form.tags ?? []).join(",")} onChange={(e) => setForm({ ...form, tags: e.target.value.split(/[,，]/) })} /></label>
-          <PublishCues form={form} segments={segments} bgm={bgm} change={patch=>setForm({...form,...patch})}/>
-          <button className="btn primary" onClick={() => act.run(async () => { const r = await ctx.write("save_manual", { artifact_id: art.id, base_version_id: current?.id ?? null, content: {...form, tags: (form.tags ?? []).map((t:string) => t.trim()).filter(Boolean)} }); await ctx.reload(); ctx.setFocus(r.versionId); })}>保存为新版本</button>
-        </fieldset>
-        <div className="col">
-          {f ? Object.entries(f).map(([k, v]) => (
-            <div key={k} className="card"><div className="spread"><span className="muted small">{composed.data.fieldLabels[k]}</span><button className="btn ghost" onClick={() => copy(v as string)}>复制</button></div><div className="small" style={{ whiteSpace: "pre-wrap", userSelect: "all" }}>{k === "body" && bodyLink >= 0 ? <>{f.body.slice(0, bodyLink)}<a href={site} target="_blank" rel="noreferrer">{site}</a>{f.body.slice(bodyLink + site.length)}</> : v as string}</div></div>))
-            : <div className="error small">{composed.error ?? "保存后预览拼接后的平台文案"}</div>}
-          {composed.data && <div className="card"><div className="spread"><span className="muted small">音乐</span><Tag tone={composed.data.music === "启用" ? "green" : ""}>{composed.data.music}</Tag></div>
-            {composed.data.basisFrozen===false && <p className="muted small">此旧版没有保存当时的分段时间依据。此处保留已登记的对位行。</p>}
-            <div className="muted small" style={{ marginTop: 6 }}>英文交付标题：{composed.data.englishTitle}</div>
-            {composed.data.cues.map((c: any, i: number) => <div key={i} className="small">{c.segment ?? c.scene ?? "全片"} · {c.at} · {c.action}</div>)}</div>}
+
+      {composed.error && !editing && <div className="error small" style={{ marginBottom: 12 }}>{composed.error}</div>}
+
+      <FourPlatformCopyPanel
+        platforms={displayPlatforms}
+        markdown={!editing ? composed.data?.unifiedPlatformsMarkdown : undefined}
+        aspectRatio={aspectRatio}
+        busy={act.busy}
+        editable={!ctx.locked}
+        editing={editing}
+        onToggleEdit={toggleEdit}
+        onChangePlatform={updatePlatformField}
+        extraActions={editing && !ctx.locked ? (
+          <button type="button" className="btn primary" disabled={act.busy} onClick={saveFourPlatformVersion}>
+            保存为新版本
+          </button>
+        ) : undefined}
+      />
+
+      {/* 配乐说明与剪辑对位（普通模式专用） */}
+      <div className="card" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="spread">
+          <strong>配乐说明与剪辑对位</strong>
+          {composed.data && <Tag tone={composed.data.music === "启用" ? "green" : ""}>后期配乐 · {composed.data.music}</Tag>}
         </div>
+        {editing && !ctx.locked ? (
+          <fieldset disabled={ctx.locked} className="col edit-fields" style={{ gap: 10 }}>
+            {hasSuno && (
+              <div className="grid2">
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="muted small">Style of Music</span>
+                  <textarea rows={2} value={form.suno_style ?? ""} onChange={e => setForm({ ...form, suno_style: e.target.value })} />
+                </label>
+                <label className="col" style={{ gap: 4 }}>
+                  <span className="muted small">Exclude Styles</span>
+                  <textarea rows={2} value={form.suno_exclude ?? ""} onChange={e => setForm({ ...form, suno_exclude: e.target.value })} />
+                </label>
+              </div>
+            )}
+            <PublishCues form={form} segments={segments} bgm={bgm} change={patch => setForm({ ...form, ...patch })} />
+            <div>
+              <button type="button" className="btn primary" disabled={act.busy} onClick={saveFourPlatformVersion}>保存为新版本</button>
+            </div>
+          </fieldset>
+        ) : (
+          <>
+            {hasSuno && (composed.data?.fields?.suno_style || composed.data?.fields?.suno_exclude) && (
+              <div className="grid2">
+                {composed.data?.fields?.suno_style && (
+                  <div className="card">
+                    <div className="spread"><span className="muted small">Style of Music</span><button className="btn ghost" onClick={() => copy(composed.data.fields.suno_style)}>复制</button></div>
+                    <div className="small" style={{ whiteSpace: "pre-wrap", userSelect: "all" }}>{composed.data.fields.suno_style}</div>
+                  </div>
+                )}
+                {composed.data?.fields?.suno_exclude && (
+                  <div className="card">
+                    <div className="spread"><span className="muted small">Exclude Styles</span><button className="btn ghost" onClick={() => copy(composed.data.fields.suno_exclude)}>复制</button></div>
+                    <div className="small" style={{ whiteSpace: "pre-wrap", userSelect: "all" }}>{composed.data.fields.suno_exclude}</div>
+                  </div>
+                )}
+              </div>
+            )}
+            {composed.data?.basisFrozen === false && <p className="muted small">此旧版没有保存当时的分段时间依据。此处保留已登记的对位行。</p>}
+            {composed.data?.englishTitle && <div className="muted small">英文交付标题：{composed.data.englishTitle}</div>}
+            {composed.data?.cues?.length ? (
+              <div className="col" style={{ gap: 4 }}>
+                {composed.data.cues.map((c: any, i: number) => <div key={i} className="small">{c.segment ?? c.scene ?? "全片"} · {c.at} · {c.action}</div>)}
+              </div>
+            ) : <div className="muted small">暂无音乐对位记录</div>}
+          </>
+        )}
       </div>
+
       <ErrorLine error={act.error} />
       {current && <AdoptBar ctx={ctx} art={art} version={current} next="delivery" hint="采用后进入交付核验" />}
     </div>
@@ -2155,8 +2265,23 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
     const entries=segs.filter(s=>individual[s]).map(s=>[s,packageOverrides(individual[s])]);
     return {delivery_id:did,segments:segs,overrides:packageOverrides(batch),segment_overrides:Object.fromEntries(entries)};
   }
+  const adoptedPublishId = artifactFor(ctx.view, "publish")?.adopted_version_id;
+  const finecutPublish = useQuery<any>(finecut && adoptedPublishId ? "compose_publish" : null, { episode_id: ctx.eid, version_id: adoptedPublishId }, [ctx.eid, adoptedPublishId, finecut]);
   const [copied,setCopied]=useState("");
-  if(finecut) return <section><div className="spread"><h1>13 导演精剪</h1></div>{d && !d.cleanedAt ? <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/> : <p>等待本集采用的视频和配乐。</p>}</section>;
+  if(finecut) return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <div className="spread"><h1>13 导演精剪</h1></div>
+      {d && !d.cleanedAt ? <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/> : <p>等待本集采用的视频和配乐。</p>}
+      {finecutPublish.data?.unifiedPlatforms && (
+        <FourPlatformCopyPanel
+          platforms={finecutPublish.data.unifiedPlatforms}
+          markdown={finecutPublish.data.unifiedPlatformsMarkdown}
+          aspectRatio={finecutPublish.data.aspectRatio || ctx.view.episode?.spec?.aspectRatio || "9:16"}
+          extraActions={<a className="btn" href={`#/e/${ctx.eid}/publish`}>去第 10 步修改文案</a>}
+        />
+      )}
+    </section>
+  );
   const controls=d && d.state!=="needs_recheck" && <div className="package-controls">
     <h2>交给 H3 打包工具</h2>
     <p>{d.scope==="full"?"整集交付":"试验交付"} · 本次选择 {segs.length} / {d.segments.length} 段</p>

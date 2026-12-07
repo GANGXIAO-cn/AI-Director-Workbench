@@ -354,24 +354,27 @@ def test_failed_feedback_review_retries_and_preserves_published_movie(tmp_path, 
     monkeypatch.setattr(cut,"run_skill",lambda *_: None)
     def plan(*args):
         calls.append(args[-1])
-        return dict(cuts=[], musicBreaks=[])
+        value = dict(cuts=[dict(segment='S01', start=0, end=1, speed=1)], musicBreaks=[])
+        (args[2]/'expert-plan.json').write_text(json.dumps(dict(plan=value)))
+        return value
     monkeypatch.setattr(cut,"editing_plan",plan)
     def rendered(work,*_):
         path=work/"candidate.mp4"
         path.write_bytes(b"candidate")
+        (work/'timeline.json').write_text(json.dumps(dict(clips=[dict(out0=0,out1=1)])))
         return path
     monkeypatch.setattr(cut,"render_plan",rendered)
     def reject(data, delivery, work, before, after, feedback, plan):
         assert before.read_bytes()==b"old" and after.read_bytes()==b"candidate"
         assert feedback==changes[0]["text"]
-        raise cut.FeedbackMismatch("新版门仍然打开")
+        raise cut.FeedbackMismatch("S01 新版门仍然打开")
     monkeypatch.setattr(cut,"verify_feedback",reject)
     with pytest.raises(cut.FinecutRevisionPending,match="门仍然打开"):
-        cut.render(tmp_path,"delivery",dict(clips=[],bgm="bgm.wav",bgmSha256="test"), changes, tmp_path/"rendering.mp4")
+        cut.render(tmp_path,"delivery",dict(clips=[dict(segment='S01',video='source.mp4')],bgm="bgm.wav",bgmSha256="test"), changes, tmp_path/"rendering.mp4")
     assert calls[0] is None and len(calls)==2 and "新版门仍然打开" in calls[1]["验收意见"]
     # A fresh scheduler pass starts with the exact retained correction.
     with pytest.raises(cut.FinecutRevisionPending,match="门仍然打开"):
-        cut.render(tmp_path,"delivery",dict(clips=[],bgm="bgm.wav",bgmSha256="test"),changes,tmp_path/"rendering.mp4")
+        cut.render(tmp_path,"delivery",dict(clips=[dict(segment='S01',video='source.mp4')],bgm="bgm.wav",bgmSha256="test"),changes,tmp_path/"rendering.mp4")
     assert calls[2]==calls[1] and len(calls)==4
     assert (tmp_path/"final.mp4").read_bytes()==b"old" and not (tmp_path/"rendering.mp4").exists()
 
@@ -559,3 +562,90 @@ def test_unknown_finecut_stops_without_spinning_and_recovers_on_retry(tmp_path, 
     assert attempts == [1, 2]
     assert filmedit.status(folder)["state"] == "已出片"
     assert (work / "expert/api-dispatch-1.json").is_file()
+
+@pytest.mark.parametrize("text,expected", [
+    ("仅修 47.01–47.53 秒", ["S04-P01","S05-P01"]),
+    ("修 00:47.01 至 00:47.20", ["S04-P01"]),
+    ("第47.20秒的切点", ["S04-P01","S05-P01"]),
+    ("只修 47.21–47.53 秒", ["S05-P01"]),
+    ("47.2s切点前后衔接", ["S04-P01","S05-P01"]),
+    ("仅修 47.01s–47.53 动作", ["S04-P01","S05-P01"]),
+    ("仅修 47.21–47.53s替换段", ["S05-P01"]),
+])
+def test_dispatch_from_reviewed_movie_time(text, expected):
+    from workbench.filmedit import replan_targets
+    spans = [('S03-P01',0,40), ('S04-P01',40,47.2), ('S05-P01',47.2,50)]
+    assert replan_targets(None,None,None,text,[s[0] for s in spans],spans=spans) == expected
+
+
+def test_e48_chinese_adjacent_seconds_locate_from_timeline_without_llm(tmp_path):
+    from workbench.bundledfinecut import bind_reviewed_cuts, executable
+    from workbench.filmedit import feedback_windows, replan_targets
+
+    assert feedback_windows("保持30fps导出，共30segments，检查S02-SEG01") == []
+
+    e48_text = (
+        "独立复核采样后，认定关键因果与动作衔接仍需返修："
+        "①08.64s由MILO得意近景直接切到假猫已呈毛线球身体，缺LEO勾线、假猫腰腹被抽瘪及MILO塞毛巾补腰的可见过程；请在该切点前按S02保留“勾线—抽瘪—补腰”因果，避免跳变。"
+        "②35.06–38.12s替换段中假猫约35.5s突然消失、MILO已在沙发位，缺“拖走假猫入掩体并坐上原位”的过渡；请补MILO拖假猫、翻上沙发、拢球坐定的连续动作。"
+        "③39.2s接梳毛前补女主人抬眼停半拍的反应，再接持梳梳MILO。"
+        "④43.0–46.7s保留两次伸爪取球，并让球被明显压/挪远，形成两次扑空节奏。其余镜头不作全段重剪。"
+    )
+    segment_ids = [f"S0{i}-SEG01" for i in range(1, 8)]
+    spans = [
+        ("S01-SEG01", 0.0, 8.6),
+        ("S02-SEG01", 8.6, 16.2667),
+        ("S03-SEG01", 16.2667, 25.7),
+        ("S04-SEG01", 25.7, 32.9333),
+        ("S05-SEG01", 32.9333, 41.0333),
+        ("S06-SEG01", 41.0333, 49.2667),
+        ("S07-SEG01", 49.2667, 58.7333),
+    ]
+    # Passing None for data/delivery/folder guarantees zero LLM scope calls.
+    located = replan_targets(None, None, None, e48_text, segment_ids, spans=spans)
+    assert located == ["S02-SEG01", "S05-SEG01", "S06-SEG01"]
+
+    # Out-of-scope timestamps must still map to S07-SEG01 so the scope guard blocks them.
+    assert replan_targets(None, None, None, "51.0s画面穿帮", segment_ids, spans=spans) == ["S07-SEG01"]
+
+    # Verify bind_reviewed_cuts binds directly from timeline without calling any scope model.
+    plan = dict(
+        cuts=[dict(segment=sid, start=0.0, end=round(end - start, 3), speed=1.0, note="") for sid, start, end in spans],
+        musicBreaks=[],
+    )
+    timeline = dict(clips=[dict(out0=start, out1=end, src0=0.0, src1=round(end - start, 3)) for _, start, end in spans])
+    (tmp_path / "expert-plan.json").write_text(json.dumps(dict(plan=plan)))
+    (tmp_path / "timeline.json").write_text(json.dumps(timeline))
+    bound = bind_reviewed_cuts(None, None, tmp_path, dict(验收意见=e48_text, 未通过的剪辑安排=executable(plan)), segment_ids)
+    assert bound["targetSegments"] == ["S02-SEG01", "S05-SEG01", "S06-SEG01"]
+    round1_targets = {"S01-SEG01", "S02-SEG01", "S03-SEG01", "S05-SEG01", "S06-SEG01"}
+    assert not (set(bound["targetSegments"]) - round1_targets)
+
+
+def test_finecut_structured_revisions_and_unitless_decimal_guard(tmp_path):
+    from workbench.bundledfinecut import bind_reviewed_cuts, executable
+    from workbench.filmedit import feedback_windows, resolve_structured_revisions
+
+    assert feedback_windows("保持1.0–2.0倍速，音量-3.0–0.0dB，30fps导出") == []
+    assert feedback_windows("删去32.95–34.62建立，改接40.58–42.72") == [(32.95, 34.62), (40.58, 42.72)]
+
+    spans = [("S04-SEG01", 25.7, 32.9333), ("S05-SEG01", 32.9333, 41.0333), ("S06-SEG01", 41.0333, 49.2667)]
+    ids = [s[0] for s in spans]
+    # Exact cutpoint / cross-cutpoint maps to both adjacent segments; explicit segment works directly.
+    assert resolve_structured_revisions([dict(start=32.9333, end=32.9333, change="切点衔接")], ids, spans) == ["S04-SEG01", "S05-SEG01"]
+    assert resolve_structured_revisions([dict(segment="S05-SEG01", change="只修第五段开头")], ids, spans) == ["S05-SEG01"]
+    assert resolve_structured_revisions([dict(start=40.58, end=42.72, change="跨切点收紧")], ids, spans) == ["S05-SEG01", "S06-SEG01"]
+
+    # bind_reviewed_cuts reads structured revisions directly without scraping prose or calling any model.
+    plan = dict(cuts=[dict(segment=sid, start=0.0, end=round(end - start, 3), speed=1.0, note="") for sid, start, end in spans], musicBreaks=[])
+    timeline = dict(clips=[dict(out0=start, out1=end, src0=0.0, src1=round(end - start, 3)) for _, start, end in spans])
+    (tmp_path / "expert-plan.json").write_text(json.dumps(dict(plan=plan)))
+    (tmp_path / "timeline.json").write_text(json.dumps(timeline))
+    bound = bind_reviewed_cuts(
+        None, None, tmp_path,
+        dict(验收意见="专家只改第五段，忽略独审提到的其他时间 48.0s",
+             revisions=[dict(segment="S05-SEG01", start=33.0, end=35.0, change="删去并排镜头")],
+             未通过的剪辑安排=executable(plan)),
+        ids,
+    )
+    assert bound["targetSegments"] == ["S05-SEG01"]

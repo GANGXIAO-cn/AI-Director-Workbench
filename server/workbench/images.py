@@ -72,7 +72,7 @@ def image_wait_timeout(db, provider=None, operation=None):
             "SELECT (r.ended_at - r.submitted_at) AS dur "
             "FROM image_request r JOIN image_batch b ON b.id = r.batch_id "
             "WHERE r.state = 'succeeded' AND r.submitted_at IS NOT NULL AND r.ended_at IS NOT NULL "
-            "AND r.ended_at > r.submitted_at AND b.provider = ? AND b.operation = ? "
+            "AND r.ended_at > r.submitted_at AND COALESCE(json_extract(r.route, '$.provider'), b.provider) = ? AND b.operation = ? "
             "ORDER BY r.ended_at DESC LIMIT ?",
             (provider, operation, IMAGE_TIMEOUT_WINDOW),
         ))
@@ -81,7 +81,7 @@ def image_wait_timeout(db, provider=None, operation=None):
             "SELECT (r.ended_at - r.submitted_at) AS dur "
             "FROM image_request r JOIN image_batch b ON b.id = r.batch_id "
             "WHERE r.state = 'succeeded' AND r.submitted_at IS NOT NULL AND r.ended_at IS NOT NULL "
-            "AND r.ended_at > r.submitted_at AND b.provider = ? "
+            "AND r.ended_at > r.submitted_at AND COALESCE(json_extract(r.route, '$.provider'), b.provider) = ? "
             "ORDER BY r.ended_at DESC LIMIT ?",
             (provider, IMAGE_TIMEOUT_WINDOW),
         ))
@@ -602,7 +602,7 @@ class ImagesMixin:
         with transaction(self.db_path) as db:
             return self._create_image_batch(db, episode_id, provider, operation, items, size, model, quality, budget_cents, command_id)
 
-    def _create_image_batch(self, db, episode_id, provider, operation, items, size, model, quality, budget_cents, command_id):
+    def _create_image_batch(self, db, episode_id, provider, operation, items, size, model, quality, budget_cents, command_id, follow_episode_channel=False):
         if provider not in self.image_providers_map:
             raise Rejected("未配置的图像通道")
         prov = self.image_providers_map[provider]
@@ -675,6 +675,8 @@ class ImagesMixin:
             scene_inputs.append([dict(lock,positions=[n for n,h in enumerate(inputs[-1],1) if h==lock["sha256"]])
                                  for lock in relevant])
         spec = dict(items=prepared_items, inputs=inputs, model=model, quality=quality)
+        if follow_episode_channel:
+            spec["followEpisodeChannel"] = True
         if provider == "gemini-image-api":
             cfg, _ = prov.selected()
             spec["connectionBinding"] = cfg["binding"]
@@ -818,7 +820,6 @@ class ImagesMixin:
             b = row(db, "SELECT * FROM image_batch WHERE id=?", batch_id)
         if b["state"] not in ("authorized", "partial"):
             raise Rejected("批次未授权或已结束")
-        currency = self._batch_currency(b)
         if not b["authorization"]:
             raise Rejected("批次尚未批准")
         return b
@@ -826,7 +827,7 @@ class ImagesMixin:
     def execute_batch(self, batch_id):
         """Send only requests that were never sent. Unknown / submitted ones wait for reconciliation."""
         b = self.execute_batch_precheck(batch_id)
-        prov = self.image_providers_map[b["provider"]]
+        prov = self.image_providers_map.get(b["provider"])
         with connect(self.db_path) as db:
             pending = db.execute("SELECT count(*) FROM image_request WHERE batch_id=? AND state='pending'", (batch_id,)).fetchone()[0]
             command = json.loads(b['authorization']).get('command','') or ''
@@ -835,14 +836,29 @@ class ImagesMixin:
         workers = min(getattr(prov, "max_concurrency", 1), pending)
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="image-batch") as pool:
-                futures = [pool.submit(self._execute_image_batch_loop, b, prov, automatic) for _ in range(workers)]
+                futures = [pool.submit(self._execute_image_batch_loop, b, automatic) for _ in range(workers)]
                 for future in futures:
                     future.result()
         else:
-            self._execute_image_batch_loop(b, prov, automatic)
+            self._execute_image_batch_loop(b, automatic)
         return self.batch_view(batch_id)
 
-    def _execute_image_batch_loop(self, b, prov, automatic):
+    def _current_image_route(self, batch, item):
+        eid = batch["episode_id"]
+        selected = self.episode_image_channel(eid)
+        options = self._image_options(eid, dict(selected, size=batch["size"], quality=json.loads(batch["spec"]).get("quality")))
+        provider = self.image_providers_map[options["provider"]]
+        if batch["operation"] not in provider.capabilities["operations"]:
+            raise Rejected(f"{provider.name} 不支持本次图片操作")
+        if options["provider"] == "gemini-image-api":
+            categories = [self.asset_version(vid)["category"] for vid in item.get("inputs", [])]
+            provider.validate_inputs(options["model"], item.get("inputs", []), categories)
+            config, _ = provider.selected()
+            options.update(connectionBinding=config["binding"], referenceCategories=categories)
+        return options
+
+    def _execute_image_batch_loop(self, original_batch, automatic):
+        b = original_batch
         batch_id = b["id"]
         spec = json.loads(b["spec"])
         while True:
@@ -856,9 +872,21 @@ class ImagesMixin:
                                  (batch_id,)).fetchone()
                 if not req:
                     break
-                db.execute("UPDATE image_request SET state='submitted', submitted_at=? WHERE id=?", (self.clock(), req["id"]))
-            ordinal = self._original_ordinal(req)
-            item = spec["items"][ordinal - 1]
+                ordinal = self._original_ordinal(req)
+                item = spec["items"][ordinal - 1]
+                route = dict(provider=original_batch["provider"], model=original_batch["model"],
+                             size=original_batch["size"], quality=spec.get("quality"))
+                if spec.get("connectionBinding"):
+                    route.update(connectionBinding=spec["connectionBinding"], referenceCategories=item.get("referenceCategories", []))
+                original_route = route
+                if automatic or spec.get("followEpisodeChannel") or req["replaces_id"]:
+                    route = self._current_image_route(original_batch, item)
+                prov = self.image_providers_map.get(route["provider"])
+                if prov is None:
+                    raise Rejected("图像通道不可用")
+                b = dict(original_batch, **route)
+                db.execute("UPDATE image_request SET state='submitted', submitted_at=?, route=? WHERE id=?",
+                           (self.clock(), dumps(route) if route != original_route else None, req["id"]))
             inputs = []
             try:
                 for digest in spec["inputs"][ordinal - 1]:
@@ -872,10 +900,10 @@ class ImagesMixin:
             try:
                 out = prov.submit(dict(local_request_id=req["local_request_id"], operation=b["operation"],
                                        prompt=item["prompt"], inputs=inputs, size=b["size"], model=b["model"],
-                                       quality=spec.get("quality"), timeout=timeout,
-                                       **({"connectionBinding": spec["connectionBinding"],
-                                           "referenceCategories": item.get("referenceCategories", [])}
-                                          if spec.get("connectionBinding") else {})))
+                                       quality=route["quality"], timeout=timeout,
+                                       **({"connectionBinding": route["connectionBinding"],
+                                           "referenceCategories": route["referenceCategories"]}
+                                          if route.get("connectionBinding") else {})))
             except Exception as exc:   # transport error after sending: outcome unknown, never re-sent
                 out = ImageOutcome("unknown", error=repr(exc)[:300])
             self._land(batch_id, req["id"], out, b, item)
@@ -973,6 +1001,7 @@ class ImagesMixin:
         with connect(self.db_path) as db:
             req = row(db, "SELECT * FROM image_request WHERE id=?", request_id)
             b = row(db, "SELECT * FROM image_batch WHERE id=?", req["batch_id"])
+        b.update(json.loads(req["route"] or "{}"))
         if req["state"] not in ("unknown", "submitted"):
             raise Rejected("该请求不需要核对")
         if finding == "completed":
@@ -1001,7 +1030,6 @@ class ImagesMixin:
                 if req["state"] not in ("confirmed_not_executed", "failed"):
                     raise Rejected("结果未查明前不能重新提交")
                 b = row(db, "SELECT * FROM image_batch WHERE id=?", req["batch_id"])
-                self._batch_currency(b)
                 if not b["authorization"]:
                     raise Rejected("批次未授权")
                 if db.execute("SELECT 1 FROM image_request WHERE replaces_id=?", (request_id,)).fetchone():
@@ -1025,6 +1053,7 @@ class ImagesMixin:
             if req.get('error')=='请核对原工作台的请求结果':continue
             with connect(self.db_path) as db:
                 batch=dict(row(db,'SELECT * FROM image_batch WHERE id=?',req['batch_id']))
+            batch.update(json.loads(req["route"] or "{}"))
             prov=self.image_providers_map.get(batch['provider'])
             if prov is None:continue
             try:out=prov.inspect(req['local_request_id'])
@@ -1062,6 +1091,9 @@ class ImagesMixin:
                                                          "FROM image_request r WHERE r.batch_id=? ORDER BY r.ordinal",(batch_id,))]
             ordinals = {}
             for request in b["requests"]:
+                route = json.loads(request.pop("route") or "{}")
+                request["provider"] = route.get("provider", b["provider"])
+                request["model"] = route.get("model", b["model"])
                 parent = request["replaces_id"]
                 origin = ordinals.get(parent) if parent else request["ordinal"]
                 request["sourceOrdinal"] = ordinals[request["id"]] = origin
@@ -1182,7 +1214,9 @@ class ImagesMixin:
                 raise Conflict('制作方案已变化，请按当前方案重新匹配素材用途')
             if need_key is not None:
                 need = db.execute('SELECT adopted_version_id FROM asset_need WHERE episode_id=? AND need_key=? AND removed=0',(episode_id,need_key)).fetchone()
-                if not need or need[0]!=version_id:
+                from .worksheet import locked_board_scenes
+                current_source=locked_board_scenes(db,episode_id).get(need_key,need[0]) if need else None
+                if current_source!=version_id:
                     raise Conflict('素材采用图片已变化，请按当前图片重新匹配')
             asset = self._episode_image(db, episode_id, version_id)
             rules = imagechoices.requirements(db, episode_id)

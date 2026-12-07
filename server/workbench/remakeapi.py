@@ -89,12 +89,18 @@ class ComparisonBody(SelectVersionBody):
     promptText: str | None = None
 
 
+class ReconcileAdaptationBody(BaseModel):
+    apply: bool = False
+    initialInstructions: str | None = None
+
+
 def router(data_root: Path, wb: Any = None) -> APIRouter:
     store = RemakeStore(data_root, wb=wb)
     api = APIRouter(prefix="/api/remake", tags=["remake"])
 
     if wb is not None:
         remake_compare.recover(store)
+        store.recover_inflight_media()
 
     def _guard(fn):
         try:
@@ -172,6 +178,12 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
     def confirm_segments(session_id: str, cancel_pending: bool = False):
         return _guard(lambda: store.confirm_segments_and_prepare_assets(session_id, cancel_pending=cancel_pending))
 
+    @api.post("/sessions/{session_id}/adaptation/reconcile")
+    def reconcile_adaptation(session_id: str, body: ReconcileAdaptationBody):
+        return _guard(lambda: store.reconcile_adaptation_plan(
+            session_id, apply=body.apply, initial_instructions=body.initialInstructions
+        ))
+
     @api.patch("/sessions/{session_id}/assets/{asset_id}")
     def patch_asset(session_id: str, asset_id: str, body: AssetPatchBody):
         return _guard(lambda: store.update_asset(session_id, asset_id, body.patch))
@@ -244,6 +256,16 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
         if not path.is_file():
             raise HTTPException(404)
         return FileResponse(path,media_type="image/png")
+
+    @api.get("/sessions/{session_id}/videos/{segment_id}/versions/{version}/prompt")
+    def video_version_prompt(session_id: str, segment_id: str, version: int):
+        state = _guard(lambda: store.load(session_id))
+        if not any(seg["id"] == segment_id for seg in state["segments"]):
+            raise HTTPException(404, detail="找不到该分段")
+        snapshot = remake_compare.run_dir(store, session_id, segment_id, version) / "input.json"
+        if not snapshot.is_file():
+            raise HTTPException(404, detail="这一版没有保存生成用词")
+        return {"promptText": remake_compare.read(snapshot)["prompt"]["promptText"]}
 
     @api.post("/sessions/{session_id}/videos/{segment_id}/comparison")
     def comparison_action(session_id: str, segment_id: str, body: ComparisonBody):

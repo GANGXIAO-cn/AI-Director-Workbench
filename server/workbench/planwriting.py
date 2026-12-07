@@ -37,7 +37,102 @@ def shot_scope_errors(plan, segments, scope, *, anchors=()):
     return []
 
 
-def ruling_scope_errors(plan, answer):
+def segment_scope_errors(plan, segments, scope):
+    rows = {s["id"]: s for s in plan.get("segments", [])}
+    standard = {"purpose", "strategy", "startState", "endState", "omit", "handoff", "referenceUse",
+                "sound", "gridPrompt", "cells", "duration_ms"}
+    structural = {"id", "order", "scene", "sceneId", "shots", "shotIds", "segment", "origin"}
+    if not isinstance(scope, dict):
+        return ["segmentFields 须按段号列出要改的段字段"]
+    for sid, fields in scope.items():
+        allowed = (standard | set(rows.get(sid, {}))) - structural
+        if sid not in segments or not isinstance(fields, list) or not fields or any(
+            not isinstance(field, str) or field not in allowed for field in fields
+        ):
+            return [f"{sid} 须点名本轮拍摄段及其可改字段：" + "、".join(sorted(allowed))]
+    return []
+
+
+def patch_segment_fields(original, submitted, fields):
+    sid = original["id"]
+    matches = [s for s in submitted if isinstance(s, dict) and s.get("id") == sid] if isinstance(submitted, list) else []
+    if len(matches) != 1 or any(f not in matches[0] for f in fields):
+        raise ValueError(f"{sid} 须提交点名的段字段：" + "、".join(fields))
+    patch = {f: matches[0][f] for f in fields}
+    for field, value in patch.items():
+        expected = type(original[field]) if original.get(field) is not None else (list if field == "cells" else str)
+        if type(value) is not expected:
+            raise ValueError(f"{sid} 的 {field} 格式无效")
+    if all(original.get(f) == v for f, v in patch.items()):
+        raise ValueError(f"{sid} 未收到点名段字段的实际修改")
+    return dict(original, **patch)
+
+
+def duration_order_errors(plan, segment_fields, shot_fields, specs=None, segment_durations=None):
+    """Reject impossible 08 duration repair orders before dispatching or retrying writers."""
+    errors = []
+    segs_by_id = {s["id"]: s for s in (plan.get("segments") or []) if isinstance(s, dict) and s.get("id")}
+    specs_by_id = {s["id"]: s["duration_ms"] for s in (specs or []) if isinstance(s, dict) and s.get("id") and isinstance(s.get("duration_ms"), int)}
+    shots_by_seg = {}
+    for shot in plan.get("shots") or []:
+        if isinstance(shot, dict) and shot.get("segment"):
+            shots_by_seg.setdefault(shot["segment"], []).append(shot)
+
+    if segment_durations:
+        return [f"专家不得改写已采用段长；由系统核对镜头加总与 {timeline.MAX_SEGMENT_MS}ms 硬上限"]
+
+    def seg_budget(sid):
+        seg = segs_by_id.get(sid) or {}
+        if isinstance(seg.get("duration_ms"), int) and timeline.MIN_SEGMENT_MS <= seg["duration_ms"] <= timeline.MAX_SEGMENT_MS:
+            return seg["duration_ms"]
+        if sid in specs_by_id:
+            return specs_by_id[sid]
+        shots = shots_by_seg.get(sid) or []
+        if shots and all(isinstance(s.get("duration_ms"), int) for s in shots):
+            return sum(s["duration_ms"] for s in shots)
+        return None
+
+    seg_fields = segment_fields or {}
+    sh_fields = shot_fields or {}
+
+    for sid, fields in seg_fields.items():
+        if "duration_ms" not in (fields or []):
+            continue
+        seg = segs_by_id.get(sid) or {}
+        budget = seg_budget(sid)
+        if budget is not None and seg.get("duration_ms") == budget:
+            errors.append(
+                f"段 {sid} 总时长已为 {budget}ms，与剧本预算一致，无须补段总时长；"
+                "如需调整镜内节奏，请在不突破剧本段总时长的前提下同时点名至少 2 个镜头重排（每镜 1000/2000/3000ms）"
+            )
+
+    timed_by_seg = {}
+    for shot_id, fields in sh_fields.items():
+        if "duration_ms" not in (fields or []):
+            continue
+        shot = next((s for s in (plan.get("shots") or []) if isinstance(s, dict) and s.get("id") == shot_id), None)
+        if shot and shot.get("segment"):
+            timed_by_seg.setdefault(shot["segment"], []).append(shot_id)
+
+    for sid, timed in timed_by_seg.items():
+        if len(timed) != 1:
+            continue
+        shots = shots_by_seg.get(sid) or []
+        budget = seg_budget(sid)
+        if (budget is not None and shots and all(isinstance(s.get("duration_ms"), int) for s in shots)
+                and sum(s["duration_ms"] for s in shots) == budget):
+            seg = segs_by_id.get(sid) or {}
+            # Allow lone shot only when segment total itself is genuinely missing/mismatched and being backfilled.
+            if "duration_ms" in (seg_fields.get(sid) or []) and seg.get("duration_ms") != budget:
+                continue
+            errors.append(
+                f"段 {sid} 总时长锁定为 {budget}ms，仅点名单个镜头 {timed[0]} 无法在不改动邻镜的前提下调整时长；"
+                "请同时点名至少 2 个镜头重排（每镜 1000/2000/3000ms，合计等于剧本预算）"
+            )
+    return errors
+
+
+def ruling_scope_errors(plan, answer, specs=None):
     segments = answer.get("segments") or []
     anchors = answer.get("anchors")
     scope = answer.get("shotFields")
@@ -45,11 +140,63 @@ def ruling_scope_errors(plan, answer):
     if errors:
         return errors
     shot_segments = {shot["segment"] for shot in plan["shots"] if shot["id"] in (scope or {})}
+    segment_fields = answer.get("segmentFields", {})
+    errors = segment_scope_errors(plan, segments, segment_fields)
+    if errors:
+        return errors
+    partial = shot_segments | set(segment_fields)
     whole = answer.get("wholeSegments", [])
     if (not isinstance(whole, list) or any(not isinstance(sid, str) for sid in whole)
-            or set(whole) & shot_segments or set(whole) | shot_segments != set(segments)):
-        return ["每个返修段须明确选择 shotFields 点名镜头和字段，或在确需整段重排时列入 wholeSegments"]
-    return []
+            or set(whole) & partial or set(whole) | partial != set(segments)):
+        return ["每个返修段须点名镜头字段、段字段，或在确需整段重排时列入 wholeSegments"]
+    seg_durs = answer.get("segmentDurations")
+    if seg_durs is not None:
+        if not isinstance(seg_durs, dict) or any(sid not in set(segments) for sid in seg_durs):
+            return ["segmentDurations 仅可填写本次返修 segments 内的段号与目标毫秒数"]
+    return duration_order_errors(plan, segment_fields, scope, specs=specs, segment_durations=seg_durs)
+
+
+def order_segment_fields(db, decision, base):
+    """Recover fields omitted by older multi-scene orders from the matching expert receipts."""
+    order = db.execute("SELECT continuous_id,reason,detail FROM ai_decision WHERE id=? AND ref=? AND stage='plan'",
+                       (decision, base)).fetchone()
+    if not order:
+        return {}
+    detail = json.loads(order["detail"])
+    if "segmentFields" in detail:
+        return detail["segmentFields"]
+    run = db.execute("SELECT cursor FROM continuous_run WHERE id=?", (order["continuous_id"],)).fetchone()
+    fields = {}
+    for key, receipt in (json.loads(run[0]).get("judgmentReceipts", {}) if run else {}).items():
+        result = receipt.get("result") or {}
+        if (f":{base}:scene:" in key and result.get("action") == "revise"
+                and result.get("reason") and result["reason"] in order["reason"]):
+            fields.update({sid: value for sid, value in (result.get("segmentFields") or {}).items()
+                           if sid in detail.get("segments", [])})
+    return fields
+
+
+def duration_repair_scope(plan, segment_fields, shot_fields, specs):
+    timed_segments = {sid for sid, fields in segment_fields.items() if "duration_ms" in fields}
+    durations = {s["id"]: s["duration_ms"] for s in specs if s["id"] in timed_segments}
+    if set(durations) != timed_segments:
+        raise ValueError("段总时长返修缺少对应的拍摄段时长依据")
+    segs_by_id = {s["id"]: s for s in (plan.get("segments") or []) if isinstance(s, dict) and s.get("id")}
+    edits = dict(shot_fields or {})
+    for sid, duration in durations.items():
+        seg = segs_by_id.get(sid) or {}
+        shots = [s for s in plan["shots"] if s["segment"] == sid]
+        timed = [s["id"] for s in shots if "duration_ms" in edits.get(s["id"], [])]
+        if seg.get("duration_ms") == duration:
+            raise ValueError(f"段 {sid} 总时长已与剧本预算 {duration}ms 一致，无需补段总时长")
+        # A lone shot cannot be retimed when its neighbours and the correct total are fixed;
+        # only drop it when this segment genuinely needed its missing/mismatched total filled.
+        if len(timed) == 1 and sum(s["duration_ms"] for s in shots) == duration:
+            key = timed[0]
+            edits[key] = [f for f in edits[key] if f != "duration_ms"]
+            if not edits[key]:
+                edits.pop(key)
+    return durations, edits
 
 
 def patch_shot_fields(shot_rows, edited_rows, scope):
@@ -58,6 +205,7 @@ def patch_shot_fields(shot_rows, edited_rows, scope):
         raise ValueError("须提交点名镜头的 shots 数组")
     current = {shot["id"]: shot for shot in shot_rows}
     patches = {}
+    unchanged_valid_duration = set()
     for row in edited_rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             raise ValueError("镜头补丁须填写原镜号 id")
@@ -66,6 +214,13 @@ def patch_shot_fields(shot_rows, edited_rows, scope):
             continue
         if sid in patches:
             raise ValueError("点名镜头重复：" + sid)
+        for field in scope[sid]:
+            if field == "duration_ms" and field in row:
+                val = row[field]
+                if not isinstance(val, int) or isinstance(val, bool) or val not in (1000, 2000, 3000):
+                    raise ValueError(f"{sid} 的 duration_ms 格式无效")
+                if val == current[sid].get("duration_ms"):
+                    unchanged_valid_duration.add(sid)
         patch = {k: row[k] for k in scope[sid] if k in row and row[k] != current[sid].get(k)}
         for field, value in patch.items():
             expected = str if field in SHOT_TEXT_FIELDS else {
@@ -75,9 +230,21 @@ def patch_shot_fields(shot_rows, edited_rows, scope):
                     or (field == "duration_ms" and value not in (1000, 2000, 3000))):
                 raise ValueError(f"{sid} 的 {field} 格式无效")
         patches[sid] = patch
+
+    # When >=2 shots in the same segment are retimed together (e.g. 2000+2000+2000 -> 3000+1000+2000),
+    # allow an unchanged duration-only shot as long as at least 2 shots in that segment actually retimed.
+    retimed_by_seg = {}
+    for sid, patch in patches.items():
+        if "duration_ms" in patch and sid in current:
+            retimed_by_seg.setdefault(current[sid]["segment"], set()).add(sid)
+
     for sid in scope:
-        if not patches.get(sid):
-            raise ValueError("未收到点名镜头的实际修改：" + sid)
+        if patches.get(sid):
+            continue
+        if (scope[sid] == ["duration_ms"] and sid in unchanged_valid_duration
+                and len(retimed_by_seg.get(current[sid]["segment"], ())) >= 2):
+            continue
+        raise ValueError("未收到点名镜头的实际修改：" + sid)
     return [dict(shot, **patches[shot["id"]]) if shot["id"] in patches else shot for shot in shot_rows]
 
 
@@ -813,14 +980,46 @@ def write_plan_segments(wb, run, task, manifest, entries):
         target_segments = list(all_segments)
 
     shot_fields = manifest.get("planShotFields")
+    segment_fields = manifest.get("planSegmentFields", {})
+    segment_durations = manifest.get("planSegmentDurations") or {}
+    if segment_durations:
+        base_segs_map = {s["id"]: s for s in ((base_plan or {}).get("segments") or []) if isinstance(s, dict) and s.get("id")}
+        for sid, val in segment_durations.items():
+            if not isinstance(val, int) or isinstance(val, bool) or val > timeline.MAX_SEGMENT_MS or val < timeline.MIN_SEGMENT_MS or val % timeline.SEGMENT_STEP_MS:
+                raise ValueError(f"段 {sid} 目标时长 {val}ms 超出单段 5–15 秒整秒上限")
+        target_segments = [dict(s, duration_ms=segment_durations[s["id"]]) if s["id"] in segment_durations else s for s in target_segments]
+        basis = sha256_bytes(canonical([basis, segment_durations]))
+    elif base_plan:
+        base_segs_map = {s["id"]: s for s in (base_plan.get("segments") or []) if isinstance(s, dict) and s.get("id")}
+        preserved_targets = []
+        for s in target_segments:
+            bseg = base_segs_map.get(s["id"]) or {}
+            bdur = bseg.get("duration_ms")
+            bshots = [sh for sh in base_plan.get("shots", []) if sh.get("segment") == s["id"]]
+            if (isinstance(bdur, int) and not isinstance(bdur, bool)
+                    and timeline.MIN_SEGMENT_MS <= bdur <= timeline.MAX_SEGMENT_MS
+                    and bdur % timeline.SEGMENT_STEP_MS == 0
+                    and bshots and sum(sh.get("duration_ms", 0) for sh in bshots) == bdur):
+                preserved_targets.append(dict(s, duration_ms=bdur))
+            else:
+                preserved_targets.append(s)
+        target_segments = preserved_targets
+    errors = segment_scope_errors(base_plan or {}, scope or [], segment_fields)
+    if errors:
+        raise ValueError("；".join(errors))
+    writer_fields = {sid: [f for f in fields if f != "duration_ms"] for sid, fields in segment_fields.items()
+                     if any(f != "duration_ms" for f in fields)}
+    if writer_fields:
+        basis = sha256_bytes(canonical([basis, segment_fields]))
+    durations, effective_shots = duration_repair_scope(base_plan or {},segment_fields,shot_fields,all_segments)
     shot_scopes = {}
     if shot_fields is not None:
         errors = shot_scope_errors(base_plan or {}, scope or [], shot_fields)
         if errors:
             return wb._finish(rid, "failed", reason="分镜返修范围无效", diagnostic="；".join(errors))
         for shot in base_plan["shots"]:
-            if shot["id"] in shot_fields:
-                shot_scopes.setdefault(shot["segment"], {})[shot["id"]] = shot_fields[shot["id"]]
+            if shot["id"] in effective_shots:
+                shot_scopes.setdefault(shot["segment"], {})[shot["id"]] = effective_shots[shot["id"]]
         basis = sha256_bytes(canonical([basis, shot_fields]))
 
     batches = group_batches(target_segments)
@@ -860,6 +1059,17 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     (tid, basis),
                 ).fetchall()
             }
+            if batch_label in durations:
+                record = prior_rows.get(batch_label)
+                if record is None and batch_label not in shot_scopes and batch_label not in writer_fields:
+                    record = dict(segment=next(s for s in base_plan["segments"] if s["id"]==batch_label),
+                                  shots=[s for s in base_plan["shots"] if s["segment"]==batch_label])
+                if record and (batch_label not in prior_rows or record["segment"].get("duration_ms") != durations[batch_label]):
+                    record["segment"] = dict(record["segment"],duration_ms=durations[batch_label])
+                    db.execute("INSERT INTO prompt_segment_result VALUES(?,?,?,?) ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
+                               (tid,basis,batch_label,dumps(record)))
+                if record:
+                    prior_rows[batch_label] = record
         if all(sid in prior_rows for sid in batch_ids):
             for sid in batch_ids:
                 saved_by_seg[sid] = prior_rows[sid]
@@ -868,6 +1078,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
         # Only ask the LLM for unsaved segments in this batch (supports partial reuse).
         unsaved_batch = [s for s in batch if s["id"] not in prior_rows]
         editable_shots = shot_scopes.get(batch_ids[0])
+        editable_segment = writer_fields.get(batch_ids[0])
+        writable = (["shots"] if editable_shots else []) + (["segments"] if editable_segment else [])
         for sid in batch_ids:
             if sid in prior_rows:
                 saved_by_seg[sid] = prior_rows[sid]
@@ -914,18 +1126,21 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 applied_decisions, applied_notes, remaining_decisions, remaining_notes,
             )
             trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes",
-                                            writable_fields=["shots"] if editable_shots else None)
+                                            writable_fields=writable or None)
             seg_budget_text = "；".join(f"{s['id']}（{s['duration_ms']}ms，场次 {s.get('sceneId') or '未标'}）" for s in unsaved_batch)
             budget_rule = "各段内窗口合计必须精确等于该段预算。"
             if legacy_max_ms is not None:
                 budget_rule = f"所列毫秒数是旧版分镜实长。按返修要求安排本段，合计须在 {timeline.MIN_SEGMENT_MS} 至 {legacy_max_ms} 毫秒内。"
+            if editable_segment:
+                trailer += (f"\n只在 segments 提交 {batch_label} 的原 id 和专家点名的段字段："
+                            + "、".join(editable_segment) + "。其余段字段由系统继承。")
             if editable_shots:
                 trailer += (
                     "\n本段只写入以下镜号及字段：" + dumps(editable_shots)
                     + "。shots 只交点名镜头的补丁，每项写原 id 和要改的字段。"
                     "本段其他镜头和字段只供理解衔接，由系统继承。"
                 )
-            else:
+            if not writable:
                 trailer += (
                     f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
                     "\nsegments 只包含本批这几段，shots 只包含本批这几段的镜头（按段内播放顺序排列）。"
@@ -936,7 +1151,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
                     "\n不要重复输出其他批次的段或镜头。"
                 )
-            if scope and not editable_shots:
+            if scope and not writable:
                 trailer += (
                     "\n局部返修的 productionNoteResponses 按提醒 id、decisionNotes 按 decision 编号替换旧记录。"
                     "只提交本轮需要修正的编号；每个编号提交完整的新记录，保留仍正确的落点，移除错误落点并更新理由或引文。"
@@ -964,11 +1179,11 @@ def write_plan_segments(wb, run, task, manifest, entries):
             if repair.get("segment") == batch_label:
                 if attempt == 1 and cross_run_format_only:
                     prompt = formatrepair.build_format_only_prompt(
-                        trailer, repair.get("previousResponse"), [repair["error"]], patch_only=bool(editable_shots)
+                        trailer, repair.get("previousResponse"), [repair["error"]], patch_only=bool(writable)
                     )
                 elif not cross_run_format_only:
                     prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]],
-                                                      patch_only=bool(editable_shots))
+                                                      patch_only=bool(writable))
 
             work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
             work.mkdir(parents=True, exist_ok=True)
@@ -979,9 +1194,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
             )
             if repair_error is not None:
                 if repair_format_only:
-                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error], patch_only=bool(editable_shots))
+                    request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [repair_error], patch_only=bool(writable))
                 else:
-                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error], patch_only=bool(editable_shots))
+                    request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error], patch_only=bool(writable))
             request.attempt = attempt
             from .usageaccounting import record_dispatch_breakdown
             record_dispatch_breakdown(
@@ -1007,21 +1222,29 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 if result.get("kind") != "draft" or result.get("baseVersionId") != run["base_version_id"]:
                     raise ValueError("须提交对应基版的本批分镜")
                 fields = {}
-                changes = scoped_changes(result["changes"], {"shots"}) if editable_shots else result["changes"]
+                changes = scoped_changes(result["changes"], set(writable)) if writable else result["changes"]
                 for c in changes:
                     key = c["field"]
                     if key not in WRITABLE["plan"] or key in fields or c["targetId"] != task["artifact_id"]:
                         raise ValueError("稿件字段或目标不符")
                     fields[key] = normalize("plan", key, c["value"])
                 failure_stage = "content"
-                if editable_shots:
+                if writable:
                     sid = batch_ids[0]
                     segment = next(s for s in base_plan["segments"] if s["id"] == sid)
+                    if editable_segment:
+                        segment = patch_segment_fields(segment, fields.get("segments"), editable_segment)
+                    if sid in durations:
+                        segment = dict(segment,duration_ms=durations[sid])
+                    if sid in segment_durations:
+                        segment = dict(segment, duration_ms=segment_durations[sid])
                     originals = [s for s in base_plan["shots"] if s["segment"] == sid]
-                    shots = patch_shot_fields(originals, fields.get("shots"), editable_shots)
+                    shots = patch_shot_fields(originals, fields.get("shots"), editable_shots) if editable_shots else originals
                     if any(s["duration_ms"] != old["duration_ms"] for s, old in zip(shots, originals)):
-                        durations = [s["duration_ms"] for s in shots]
-                        if sum(durations) != unsaved_batch[0]["duration_ms"]:
+                        total_ms = sum(s["duration_ms"] for s in shots)
+                        if total_ms > timeline.MAX_SEGMENT_MS:
+                            raise ValueError(f"{sid} 修改后总时长 {total_ms}ms 超过单段硬上限 {timeline.MAX_SEGMENT_MS}ms")
+                        if total_ms != unsaved_batch[0]["duration_ms"]:
                             raise ValueError("修改镜头时长须符合本段时长预算")
                     per_seg_result, batch_meta = {sid: dict(segment=segment, shots=shots)}, {}
                 else:
@@ -1088,9 +1311,22 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     (tid, basis, sid, dumps(record)),
                 )
 
-    if shot_fields and set(shot_scopes) == set(scope):
-        assembled = {"shots": [shot for part in saved_by_seg.values() for shot in part["shots"]
-                                if shot["id"] in shot_fields]}
+    if (shot_fields or segment_fields or segment_durations) and set(shot_scopes) | segment_fields.keys() | segment_durations.keys() == set(scope):
+        assembled = {}
+        if effective_shots:
+            assembled["shots"] = [shot for part in saved_by_seg.values() for shot in part["shots"] if shot["id"] in effective_shots]
+        seg_patch_ids = list(dict.fromkeys([*segment_fields.keys(), *segment_durations.keys()]))
+        if seg_patch_ids:
+            assembled["segments"] = [
+                dict(
+                    id=sid,
+                    **{
+                        f: saved_by_seg[sid]["segment"][f]
+                        for f in dict.fromkeys([*(segment_fields.get(sid) or []), *(["duration_ms"] if sid in segment_durations else [])])
+                    },
+                )
+                for sid in seg_patch_ids
+            ]
     else:
         assembled = assemble_full_plan(all_segments, saved_by_seg, base_plan=base_plan if scope else None)
     changes = [

@@ -139,7 +139,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
     <div className="row wrap worksheet-toolbar">
       {pending.length && !ready.length ? <button className="btn primary" onClick={()=>first(pending[0])}>逐项决定复用还是出图</button> :
        ready.length ? <button className="btn primary" disabled={act.busy||!provider||!size} onClick={()=>act.run(async()=>{
-          const b=await cmd("prepare_asset_batch",{episode_id:ctx.eid,provider,model,size,quality,
+          const b=await cmd("prepare_asset_batch",{episode_id:ctx.eid,provider:null,size,quality,
             needs:Object.fromEntries(ready.map(r=>[r.need_key,r.revision]))});await sheet.reload();ctx.openBatch({id:b.batchId});
        })}>按清单出图（{ready.length} 张）</button> : picks.length ? <button className="btn primary" onClick={()=>first(picks[0])}>去选图</button> :
        sheet.data.complete ? <a className="btn primary" href={link("plan")}>进入 08 分镜制作</a> :
@@ -147,7 +147,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
       <label>出图通道 <select value={provider||""} onChange={e=>changeChannel({provider:e.target.value,model:"",size:""})}>{channels.map(p=><option key={p} value={p}>{providers.data?.[p]?.capabilities.label || p}</option>)}</select></label>
       {!!caps?.models?.length && <label>型号 <select value={model} onChange={e=>changeChannel({model:e.target.value})}>{caps.models.map((m:string)=><option key={m}>{m}</option>)}</select></label>}
       {!!caps && <label>尺寸 <select value={size} onChange={e=>changeChannel({size:e.target.value})}>{caps.sizes.map((s:string)=><option key={s}>{s}</option>)}</select></label>}
-      <span className="muted small">通道和型号是本集设置，连续制作下一张图起也按它出；尺寸按画幅自动选</span>
+      <span className="muted small">{episodeChannel.data?.source==="default" ? "出图和重试跟随系统默认设置" : "出图和重试使用本集指定的通道与型号"}</span>
     </div>
     {waitingBatches.length>0 && <section className="card worksheet-approval">
       <h2>待批准出图 · {waitingCount} 张</h2>
@@ -196,7 +196,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
                 throw new Error("已加入待出图，请先完成依赖图："+updated.missing.map(key=>latest.rows.find(item=>item.need_key===key)?.title||key).join("、"));
               }
               const batch=await cmd("prepare_asset_batch",{
-                episode_id:ctx.eid,provider,model,size,quality:caps?.quality?.[0],
+                episode_id:ctx.eid,provider:null,size,quality:caps?.quality?.[0],
                 needs:{[updated.need_key]:updated.revision}
               });
               ctx.openBatch({id:batch.batchId});

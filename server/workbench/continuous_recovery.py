@@ -149,6 +149,9 @@ class ContinuousRecovery:
                 work = self.store.root/request['path']
                 if pending_request(work,request['purpose']):
                     authorize_retry(work,request['purpose'])
+            if auto is None and cursor.get('stage') == 'assets' and cursor.get('phase') == 'image_review' and (cursor.get('episodeImageReview') or {}).get('invalidRun'):
+                cursor.pop('episodeImageReview', None)
+                cursor['imageReviewRetry'] = cursor.get('imageReviewRetry', 0) + 1
             if cursor.get('stage')=='prompts':
                 from .promptrepairs import retained_writer_notes
                 corrected=retained_writer_notes(db,cursor)
@@ -311,16 +314,15 @@ class ContinuousRecovery:
                     batch = db.execute('SELECT * FROM image_batch WHERE id=? AND episode_id=?', (bid, current['episode_id'])).fetchone()
                     if not batch or not batch['authorization'] or batch['state'] == 'cancelled':
                         continue
-                    provider = self.image_providers_map.get(batch['provider'])
-                    recoverable = getattr(provider, 'cannot_retrieve', None)
-                    if not recoverable:
-                        continue
                     requests = db.execute("SELECT * FROM image_request WHERE batch_id=? AND state='unknown' AND id NOT IN "
                                           "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (bid,)).fetchall()
                     for req in requests:
                         if req['ended_at'] is None or now - req['ended_at'] < IMAGE_RECOVERY_GRACE:
                             continue
-                        if not recoverable(req['local_request_id']):
+                        route = json.loads(req['route'] or '{}')
+                        provider = self.image_providers_map.get(route.get('provider', batch['provider']))
+                        recoverable = getattr(provider, 'cannot_retrieve', None)
+                        if not recoverable or not recoverable(req['local_request_id']):
                             continue
                         ancestor, retries = req, 0
                         while ancestor['replaces_id']:
@@ -372,14 +374,15 @@ class ContinuousRecovery:
                     batch = db.execute('SELECT * FROM image_batch WHERE id=? AND episode_id=?', (bid, current['episode_id'])).fetchone()
                     if not batch or not batch['authorization'] or batch['state'] == 'cancelled':
                         continue
-                    limit = image_wait_timeout(db, batch['provider'], batch['operation'])
                     reqs = db.execute(
                         "SELECT * FROM image_request WHERE batch_id=? AND state='submitted' AND id NOT IN "
                         "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (bid,)
                     ).fetchall()
                     for req in reqs:
+                        sent = dict(batch, **json.loads(req['route'] or '{}'))
+                        limit = image_wait_timeout(db, sent['provider'], sent['operation'])
                         if req['submitted_at'] is not None and now - req['submitted_at'] >= limit:
-                            candidates.append((dict(batch), dict(req), limit))
+                            candidates.append((sent, dict(req), limit))
             for batch, req, limit in candidates:
                 prov = self.image_providers_map.get(batch['provider'])
                 out = None
@@ -469,7 +472,7 @@ class ContinuousRecovery:
             if owner.get_setting('api-key-change:' + b['provider'][4:], 0) > b.get('keyRevision', 0):
                 return True
         if role == 'image':
-            saved = self.get_setting('image-channel:' + r['episode_id']) or {}
+            saved = self.episode_image_channel(r['episode_id'], r['cursor'].get('imageOptions', {}))
             prior = 'codex-native' if b['provider'] == 'codex' else b['provider']
             return bool(saved.get('provider') and (saved['provider'] != prior or
                         'model' in b and saved.get('model') != b['model']))

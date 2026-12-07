@@ -1,7 +1,7 @@
 """Resolve a prompt scaffold's binding findings before retrying the same operation."""
 import json
 
-from . import deliverybindings, imagechoices, promptbasis, promptdraft, referenceops, workflow
+from . import deliverybindings, imagechoices, promptbasis, promptdraft, referenceops, timeline, workflow
 from .db import connect, dumps, transaction
 from .errors import Conflict, PromptBindingRequired
 
@@ -117,22 +117,46 @@ def repair_scaffold(wb, cid, eid, error, *, segments=None):
             error = remaining
 
 
+def _old_shot_segments(db, vid, rule, missing):
+    """Find removed targets on the board whose shot fingerprint was bound."""
+    pending = set(missing)
+    found = {}
+    if not pending:
+        return found
+    basis = rule.get('shotBasis') or {}
+    rows = db.execute("SELECT content FROM version WHERE artifact_id=(SELECT artifact_id FROM version WHERE id=?) "
+                      "AND display_no<(SELECT display_no FROM version WHERE id=?) ORDER BY display_no DESC", (vid, vid))
+    for row in rows:
+        for shot in json.loads(row[0]).get('shots', []):
+            sid = shot['id']
+            if sid in pending and (not basis.get(sid) or timeline.shot_fingerprint(shot) == basis[sid]):
+                found[sid] = shot['segment']
+                pending.remove(sid)
+        if not pending:
+            break
+    return found
+
+
+def scoped_missing_targets(db, vid, rules, plan, segments):
+    current = {shot['id'] for shot in plan['shots']}
+    for rule in rules:
+        locations = _old_shot_segments(db, vid, rule, set(rule['shotIds']) - current)
+        matched = {sid: segment for sid, segment in locations.items() if segment in segments}
+        if matched:
+            raise PromptBindingRequired('指定段的必用图所绑镜号已不存在：' + rule['name'], vid, [
+                dict(kind='binding_target_missing', versionId=rule['versionId'], file=rule['name'],
+                     shotIds=sorted(matched), affectedSegments=sorted(set(matched.values())),
+                     scopedMissing=True)])
+
+
 def _resolve_target(wb, cid, eid, vid, plan, issue, rule):
     image = rule['versionId']
     strategy = {s['id']: s.get('strategy')=='grid' for s in plan['segments']}
     scope = set(issue['affectedSegments'])
-    if issue['kind'] == 'binding_target_missing':
-        # Existing targets on other shots remain valid. Locate a removed shot from its last board.
-        missing = set(issue['shotIds'])
-        scope = set()
+    if issue['kind'] == 'binding_target_missing' and not issue.get('scopedMissing'):
         with connect(wb.db_path) as db:
-            for row in db.execute("SELECT content FROM version WHERE artifact_id=(SELECT artifact_id FROM version WHERE id=?) "
-                                  "AND display_no<(SELECT display_no FROM version WHERE id=?) ORDER BY display_no DESC", (vid,vid)):
-                if not missing:break
-                for shot in json.loads(row[0]).get('shots',[]):
-                    if shot['id'] in missing:
-                        missing.remove(shot['id'])
-                        if shot['segment'] in strategy:scope.add(shot['segment'])
+            locations = _old_shot_segments(db, vid, rule, issue['shotIds'])
+        scope = set(locations.values()) & strategy.keys()
     director = rule.get('selectedBy')=='user'
     required = set(rule.get('bindingBase',rule).get('targetSegments',[])) & strategy.keys() if director else set()
     scope = scope or required or set(strategy)

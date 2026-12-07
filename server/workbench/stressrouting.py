@@ -9,6 +9,62 @@ from .topicruntime import read_runtime
 
 REPORT_LIMIT = 3
 REPORT_FIELDS = set(workflow.FIELDS['stress'])
+ITEM_KEYS = {'issues': 'id', 'options': 'issueId', 'productionNotes': 'id'}
+ITEM_SUBFIELDS = {
+    'issues': frozenset(('stage', 'sceneIds', 'evidence', 'problem', 'severity')),
+    'options': frozenset(('repairScope', 'proposal', 'changesCore')),
+    'productionNotes': frozenset(('sceneIds', 'note')),
+}
+
+
+def parse_report_fields(fields, report):
+    """Parse top-level report fields and optional item/subfield paths (e.g. issues.I02.problem)."""
+    if not isinstance(fields, list) or not fields or not isinstance(report, dict):
+        return None
+    top_fields = []
+    whole_fields = set()
+    explicit_items = {}
+    whole_items = set()
+    explicit_subfields = {}
+    for entry in fields:
+        if not isinstance(entry, str) or not entry:
+            return None
+        if entry in REPORT_FIELDS:
+            if entry not in top_fields:
+                top_fields.append(entry)
+            whole_fields.add(entry)
+            continue
+        parts = entry.split('.')
+        if len(parts) not in (2, 3) or any(not p for p in parts):
+            return None
+        field, item_id = parts[0], parts[1]
+        sub = parts[2] if len(parts) == 3 else None
+        key = ITEM_KEYS.get(field)
+        rows = report.get(field) if key else None
+        if not key or not isinstance(rows, list):
+            return None
+        matched = [r for r in rows if isinstance(r, dict) and r.get(key) == item_id]
+        if not matched:
+            return None
+        if sub is not None and (sub == key or (sub not in ITEM_SUBFIELDS[field] and not any(sub in r for r in matched))):
+            return None
+        if field not in top_fields:
+            top_fields.append(field)
+        bucket = explicit_items.setdefault(field, [])
+        if item_id not in bucket:
+            bucket.append(item_id)
+        if sub is None:
+            whole_items.add((field, item_id))
+            explicit_subfields.get(field, {}).pop(item_id, None)
+        elif (field, item_id) not in whole_items:
+            subs = explicit_subfields.setdefault(field, {}).setdefault(item_id, [])
+            if sub not in subs:
+                subs.append(sub)
+    for field in whole_fields:
+        explicit_items.pop(field, None)
+        explicit_subfields.pop(field, None)
+    explicit_subfields = {f: m for f, m in explicit_subfields.items() if m}
+    return top_fields, explicit_items, explicit_subfields
 
 
 def pending_spec_notice(db, kickoff):
@@ -93,7 +149,7 @@ INSTRUCTION = (
 )
 
 
-def ruling_errors(answer, report):
+def ruling_errors(answer, report, *, script_scenes=None):
     choices = answer.get('issueDecisions', [])
     ids = {i.get('id') for i in report.get('issues',[]) if isinstance(i,dict)}
     if not isinstance(choices,list) or any(not isinstance(c,dict) or not isinstance(c.get('issueId'),str)
@@ -101,12 +157,30 @@ def ruling_errors(answer, report):
         return ['issueDecisions 须逐条引用本报告的问题编号']
     if answer.get('action') == 'revise_report':
         fields = answer.get('reportFields')
-        if not isinstance(fields, list) or not fields or any(not isinstance(f, str) or f not in REPORT_FIELDS for f in fields):
-            return ['请在 reportFields 点名本报告确需修订的实际字段']
+        parsed = parse_report_fields(fields, report)
+        if parsed is None:
+            return ['请在 reportFields 点名本报告确需修订的实际字段（顶层字段：retelling、scope、diagnosis、issues、options、productionNotes、notes，或已有条目路径如 issues.I02、issues.I02.problem）']
+        top_fields, explicit_items, _ = parsed
+        for field in top_fields:
+            key = ITEM_KEYS.get(field)
+            if not key:
+                continue
+            rows = report.get(field)
+            if not isinstance(rows, list):
+                continue
+            unique_ids = list(dict.fromkeys(r.get(key) for r in rows if isinstance(r, dict) and isinstance(r.get(key), str)))
+            if len(unique_ids) > 1 and field not in explicit_items:
+                return [f'本报告 {field} 有多项记录，请在 reportFields 点名具体条目（如 {field}.{unique_ids[0]}）']
+        if 'retelling' in top_fields and script_scenes and len(script_scenes) > 1:
+            valid_scenes = {s['id'] for s in script_scenes if isinstance(s, dict) and isinstance(s.get('id'), str)}
+            chosen_scenes = answer.get('retellingScenes')
+            if (not isinstance(chosen_scenes, list) or not chosen_scenes
+                    or any(not isinstance(s, str) or s not in valid_scenes for s in chosen_scenes)):
+                return ['订正多场剧本的冷读复述时，请在 retellingScenes 点名对照的实际场号']
     return []
 
 
-def correct_report_fields(wb, cid, report, order, fields):
+def correct_report_fields(wb, cid, report, order, fields, *, retelling_scenes=None):
     """Apply corrections to the existing report and retain the original cold reading."""
     from .db import connect, transaction
     from .stressrepairs import upstream_basis
@@ -116,11 +190,19 @@ def correct_report_fields(wb, cid, report, order, fields):
     with connect(wb.db_path) as db:
         basis = upstream_basis(db, eid)
         script = wb._adopted_content(db, eid, 'script') or {}
+    parsed = parse_report_fields(fields, report['content'])
+    if parsed is not None:
+        top_fields, explicit_items, explicit_subfields = parsed
+    else:
+        top_fields, explicit_items, explicit_subfields = list(fields), {}, {}
     changes = {}
-    if 'retelling' in fields:
+    if 'retelling' in top_fields:
         original=report['content'].get('retelling','')
         scenes=script.get('scenes',[])
-        named=[r for r in scenes if r['id'] in order['reason']]
+        if retelling_scenes:
+            named=[r for r in scenes if r['id'] in retelling_scenes]
+        else:
+            named=[r for r in scenes if r['id'] in order['reason']]
         if not named and len(scenes)>1:
             ids={r['id']:r.get('heading','') for r in scenes}
             answer,_=wb._continuous_bounded_json(cid,'06勘误定位',report['id'],
@@ -134,15 +216,18 @@ def correct_report_fields(wb, cid, report, order, fields):
             '对照点名场次订正复述的一处错误。reply 返回 {"before":"准确原句","after":"订正句"}。',
             dict(original=original,reason=order['reason'],scenes=named or scenes[:1]),valid,stage='stress')
         changes['retelling']=original.replace(patch['before'],patch['after'],1)
-    other = sorted(set(fields) - {'retelling'})
+    other = sorted(set(top_fields) - {'retelling'})
     if other:
         with connect(wb.db_path) as db:
             settings = wb._kickoff(db,eid)['settings_snapshot']
         import re
-        keys={'issues':'id','options':'issueId','productionNotes':'id'}
+        keys=ITEM_KEYS
         scope={}
         for field in other:
             if field not in keys or not report['content'].get(field):continue
+            if field in explicit_items:
+                scope[field]=set(explicit_items[field])
+                continue
             key=keys[field]
             rows=report['content'][field]
             ids=list(dict.fromkeys(r[key] for r in rows))
@@ -164,7 +249,24 @@ def correct_report_fields(wb, cid, report, order, fields):
                         or [r.get(key) for r in patches]!=[r[key] for r in old if r[key] in ids]):
                     raise ValueError('按原顺序仅提交点名记录：'+field)
                 it=iter(patches)
-                result[field]=[dict(r,**next(it)) if r[key] in ids else r for r in old]
+                merged_rows=[]
+                for r in old:
+                    if r[key] not in ids:
+                        merged_rows.append(r)
+                        continue
+                    patch=next(it)
+                    allowed_subs=explicit_subfields.get(field,{}).get(r[key])
+                    if allowed_subs:
+                        missing=[k for k in allowed_subs if k not in patch]
+                        if missing:
+                            raise ValueError(f'{field}.{r[key]} 缺少点名子字段：' + '、'.join(missing))
+                        extra=[k for k,v in patch.items() if k!=key and k not in allowed_subs and v!=r.get(k)]
+                        if extra:
+                            raise ValueError(f'{field}.{r[key]} 只允许修改子字段：' + '、'.join(allowed_subs))
+                        merged_rows.append({**r, **{k: patch[k] for k in allowed_subs}})
+                    else:
+                        merged_rows.append(dict(r,**patch))
+                result[field]=merged_rows
             return result
         def validate(answer):
             if not isinstance(answer,dict) or set(answer)!=set(other):
@@ -178,10 +280,13 @@ def correct_report_fields(wb, cid, report, order, fields):
                 art = row(db,'SELECT * FROM artifact WHERE id=?', report['artifact_id'])
                 errors = wb._content_gate(db,art,merged,check_supplement_conflicts=False)['formatErrors']
             return errors + workflow.check('stress', merged, new_receipt=True)
+        diag_instruction = '按专家指出的报告错误局部订正。reply 只返回 fields 中的字段及其完整值，保留其他已确认问题和编号。'
+        diag_material = dict(fields=other,report={k:([r for r in report['content'][k] if r[keys[k]] in scope[k]] if k in scope else report['content'].get(k)) for k in other},reason=order['reason'],settings=settings)
+        if explicit_subfields:
+            diag_instruction += '若提供了 allowedSubfields，对应条目只允许改动列出的子字段，其余子字段必须保持原值。'
+            diag_material['allowedSubfields'] = explicit_subfields
         answer, _ = wb._continuous_bounded_json(cid, '06诊断勘误', report['id'],
-            '按专家指出的报告错误局部订正。reply 只返回 fields 中的字段及其完整值，保留其他已确认问题和编号。',
-            dict(fields=other,report={k:([r for r in report['content'][k] if r[keys[k]] in scope[k]] if k in scope else report['content'].get(k)) for k in other},reason=order['reason'],settings=settings),
-            validate, stage='stress')
+            diag_instruction, diag_material, validate, stage='stress')
         changes.update(scoped_changes(answer))
     state = wb._continuous_checkpoint(cid)
     kind = '06诊断勘误' if other else '06复述勘误'

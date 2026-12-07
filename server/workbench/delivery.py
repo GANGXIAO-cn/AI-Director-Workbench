@@ -179,6 +179,9 @@ class DeliveryMixin:
         story = self._adopted_content(db, episode_id, "story") or {}
         plan = self._adopted_plan(db, episode_id) or {}
         prompts = self._adopted_content(db, episode_id, "prompts") or {}
+        k_row = db.execute("SELECT spec FROM kickoff WHERE episode_id=?", (episode_id,)).fetchone()
+        spec = json.loads(k_row["spec"]) if k_row and k_row["spec"] else {}
+        aspect_ratio = spec.get("aspectRatio") or "9:16"
         shots = {s["id"]:s for s in plan.get("shots", [])}
         rows = []
         for seg in timeline.layout(plan)["segments"]:
@@ -186,7 +189,7 @@ class DeliveryMixin:
             rows.append(dict(segment=seg["id"], at=fmt(seg["start_ms"])+"–"+fmt(seg["end_ms"]),
                              nativeBgm=bool(sound.get("bgm")), silent=bool(sound.get("silent")),
                              actions=[dict(shot=s, action=shots[s].get("action","")) for s in seg["shots"]]))
-        return dict(versions=versions, synopsis=story.get("synopsis",""), segments=rows)
+        return dict(versions=versions, aspectRatio=aspect_ratio, synopsis=story.get("synopsis",""), segments=rows)
 
     def compose_publish(self, episode_id, version_id=None, *, package_basis=None):
         with connect(self.db_path) as db:
@@ -200,12 +203,79 @@ class DeliveryMixin:
             cfg = json.loads(snapshot[0]) if snapshot else self.publish_settings(ep["project_id"])
             frozen = db.execute("SELECT basis FROM version_publish_basis WHERE version_id=?", (vid,)).fetchone()
             basis = json.loads(frozen[0]) if frozen else self._publish_basis(db, episode_id)
+            k_row = db.execute("SELECT spec FROM kickoff WHERE episode_id=?", (episode_id,)).fetchone()
+            ep_spec = json.loads(k_row["spec"]) if k_row and k_row["spec"] else {}
         if package_basis and frozen:
             content=dict(content,cues=publishing.package_cues(content.get('cues') or [],basis,package_basis))
             basis=package_basis
-        return self._compose_publish_content(content, cfg, basis, bool(frozen))
+        aspect_ratio = (basis or {}).get("aspectRatio") or ep_spec.get("aspectRatio") or "9:16"
+        return self._compose_publish_content(content, cfg, basis, bool(frozen), aspect_ratio=aspect_ratio)
 
-    def _compose_publish_content(self, content, cfg, basis, frozen):
+    def _compose_publish_content(self, content, cfg, basis, frozen, *, aspect_ratio=None):
+        aspect = str(aspect_ratio or (basis or {}).get("aspectRatio") or "9:16").strip() or "9:16"
+        chapters = publishing.chapters_from_basis(basis)
+        raw_platforms = content.get("platforms")
+        has_four_platforms = isinstance(raw_platforms, dict) and bool(raw_platforms)
+        if has_four_platforms:
+            unified_platforms = publishing.normalize_four_platform_copy(
+                raw_platforms,
+                aspect_ratio=aspect,
+                chapters=chapters,
+                cfg=cfg,
+                fallback_title=str(content.get("title") or ""),
+            )
+            yt = unified_platforms["youtube"]
+            fb = unified_platforms["facebook"]
+            title = yt["title"]
+            body_joined = fb["description"] or publishing._clean_description(yt["description"])
+            tags = [t.strip() for t in yt["tags"].split(",") if t.strip()]
+            bgm = any(s["nativeBgm"] for s in basis.get("segments", []))
+            music = content.get("music") or ("enabled" if bgm or content.get("suno_style") else "backup")
+            strict = cfg.get("copy_format") == "instrumental_v1"
+            suno_fields = {}
+            for key, _lbl in publishing.MUSIC_FIELDS:
+                val = content.get(key)
+                if isinstance(val, str) and val.strip():
+                    suno_fields[key] = val.strip()
+            if strict:
+                if not suno_fields.get("suno_style") or not re.search(r"\b\d{2,3}\s*BPM\b", suno_fields["suno_style"], re.I):
+                    raise Rejected("Style of Music 须写 BPM")
+                if "vocals" not in suno_fields.get("suno_exclude", "").lower():
+                    raise Rejected("Exclude Styles 须排除 vocals")
+            cues = publishing.cue_rows(content.get("cues") or [], music, basis.get("segments", []), strict, frozen=bool(frozen))
+            fields = dict(title=title, body=body_joined, tags=yt["tags"], **suno_fields)
+            labels = dict(publishing.CORE, **{k: v for k, v in publishing.MUSIC_FIELDS})
+            unified_md = publishing.format_unified_platforms_markdown(unified_platforms)
+            prefix = cfg.get("title_prefix", "")
+            english_title = title[len(prefix):] if prefix and title.startswith(prefix) else title
+            platforms = {
+                pname: {
+                    **pdata,
+                    "tagList": pdata["tags"],
+                    "pureDescription": pdata["description"],
+                    **({"caption": pdata["description"]} if pname == "instagram" else {}),
+                }
+                for pname, pdata in unified_platforms.items()
+            }
+            return dict(
+                fields=fields,
+                copyText=unified_md,
+                fieldLabels=labels,
+                settings=cfg,
+                platforms=platforms,
+                unifiedPlatforms=unified_platforms,
+                unifiedPlatformsMarkdown=unified_md,
+                isUnifiedFourPlatform=True,
+                aspectRatio=aspect,
+                hasYouTubeTimestamps=(aspect == "16:9"),
+                music="备用" if music == "backup" else "启用",
+                musicState=music,
+                cueBasis=basis,
+                basisFrozen=bool(frozen),
+                cues=cues,
+                englishTitle=english_title,
+                website=cfg.get("website"),
+            )
         if not all(isinstance(content.get(k), str) and content[k].strip() for k in ("title","body")):
             raise Rejected("发布标题与正文须有实际内容")
         prefix = cfg.get("title_prefix", "")
@@ -291,6 +361,8 @@ class DeliveryMixin:
             },
             fixed_tags=fixed,
             cfg=cfg,
+            aspect_ratio=aspect,
+            chapters=chapters,
         )
         # Attach separated description/hashtags/tags directly on each platform entry for new videos
         for pname, pdata in unified_platforms.items():
@@ -304,6 +376,9 @@ class DeliveryMixin:
         return dict(fields=fields, copyText=copy_text, fieldLabels=labels, settings=cfg, platforms=platforms,
                     unifiedPlatforms=unified_platforms,
                     unifiedPlatformsMarkdown=publishing.format_unified_platforms_markdown(unified_platforms),
+                    isUnifiedFourPlatform=False,
+                    aspectRatio=aspect,
+                    hasYouTubeTimestamps=(aspect == "16:9"),
                     music="备用" if music == "backup" else "启用",
                     musicState=music, cueBasis=basis, basisFrozen=bool(frozen),
                     cues=cues, englishTitle=english_title, website=cfg.get("website"))
@@ -353,7 +428,7 @@ class DeliveryMixin:
         return dict(groups=rows,problems=problems,roleReceipts=receipts,evidence=evidence,segments=evidence.get("segments", []),
                     includesPublish=scope=='full' and any(rec['stage']=='publish' for rec in receipts))
 
-    def delivery_problems(self, episode_id, scope="full", segments=None, require_publish=True, *, _checked=None, _evidence=None):
+    def delivery_problems(self, episode_id, scope="full", segments=None, require_publish=True, *, _checked=None, _evidence=None, _sync_products=False):
         from .workflow import ORDER, OPTIONAL
         if scope not in ("full", "trial"):
             raise Rejected("scope须为full或trial")
@@ -465,7 +540,8 @@ class DeliveryMixin:
             grid_drifts = [
                 d
                 for d in referenceops.plan_reference_drifts(
-                    db, episode_id, None, plan, segment_ids={s["id"] for s in segs}
+                    db, episode_id, None, plan, check_grid_content=False,
+                    segment_ids=None if scope == "full" else {s["id"] for s in segs}
                 )
                 if d.get("kind") == "grid_cell_binding"
             ]
@@ -509,7 +585,7 @@ class DeliveryMixin:
             rhythm_result = rhythm.check(plan,pr.get("segments",{}),[s["id"] for s in segs])
         except (ValueError,TypeError,KeyError) as exc:
             problems.append(dict(stage="prompts",segment=None,file=None,problem=str(exc)))
-        placements = self.product_placements(episode_id)
+        placements = self.product_placements(episode_id, use_adopted=True, sync_adopted=_sync_products)
         if scope == "full" and placements["verified"] < placements["minimum"]:
             reason = "、".join(dict.fromkeys(p["issue"] for p in placements["records"] if p["issue"]))
             problems.append(dict(stage="assets", kind="product_reference", segment=None, file=None,
@@ -582,7 +658,7 @@ class DeliveryMixin:
             prior = self._existing_command(db, command_id, "deliver", payload)
             if prior:
                 return self._local_output(db, prior)
-        problems, ctx = self.delivery_problems(episode_id, scope, segments, require_publish=not pre_publication)
+        problems, ctx = self.delivery_problems(episode_id, scope, segments, require_publish=not pre_publication, _sync_products=(scope == "full"))
         if problems:
             raise Rejected("结构阻断：交付核验未通过", detail=problems)
         ep, segs = ctx["ep"], ctx["segs"]
@@ -757,6 +833,7 @@ class DeliveryMixin:
                 matrix=self._cast_matrix(db,ctx['ep']['id'])
                 packets={seg['id']:shotrefs.segment_packet(self,db,ctx['ep']['id'],plan,matrix,seg['id'],
                            ctx['prompts']['segments'][seg['id']]) for seg in segs}
+                manifest["workbench"]["shotBindingPolicy"] = "actual-inputs-v1"
                 shotrefs.export_packets(root,manifest,put,packets=packets)
         placements = ctx["placements"]
         for p in placements:

@@ -86,3 +86,90 @@ def test_binding_structure_rejects_wrong_scope_without_image_review(tmp_path):
     packet['manifest']['segments'][0]['references'][0]['shots']=['unknown-shot']
     with pytest.raises(ValueError,match='作用镜头'):
         shotrefs.check_binding_structure(packet['files'].__getitem__,packet['manifest'])
+
+
+def test_role_summary_mismatch_full_delivery_without_retired_receipt(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from workbench import shotrefs
+    env, case, cid, vid = finishing_fixture(tmp_path, True, spec_overrides=dict(targetDuration='story_driven'))
+    wb, eid = env.wb, case['eid']
+    packet_for = shotrefs.segment_packet
+
+    def stale_summary(*args, **kwargs):
+        packet = packet_for(*args, **kwargs)
+        packet['manifest']['segments'][0]['on_screen_roles'] = []
+        return packet
+
+    monkeypatch.setattr(shotrefs, 'segment_packet', stale_summary)
+    assert not wb.adoption_gate(vid)['formatErrors']
+    wb._continuous_adopt(cid, 'prompts', vid)
+    assert env.art(eid, 'prompts')['adopted_version_id'] == vid
+    assert wb.delivery_problems(eid, 'full')[0] == []
+    delivery = wb.deliver(eid, 'full', 'role-summary-delivery')
+    verification = wb.verify_delivery(delivery['deliveryId'])
+    assert verification['ok'], verification
+    root = Path(delivery['path'])
+    episode = json.loads((root / 'episode.json').read_bytes())
+    assert episode['scope'] == 'full'
+    assert 'prompt_review' not in episode
+    assert episode['workbench']['shotBindingPolicy'] == 'actual-inputs-v1'
+    index = episode['workbench']['shotReferencePackets']
+    assert set(index) == {'G01', 'G02'}
+    for path in index.values():
+        assert json.loads((root / path).read_bytes())['segments'][0]['on_screen_roles'] == []
+
+
+def test_legacy_receipt_with_shot_references_requires_role_summary(tmp_path):
+    import json
+    import pytest
+    from workbench import promptreceipt, shotrefs
+    from workbench.storage import canonical, sha256_bytes
+
+    env, case, _, vid = finishing_fixture(tmp_path / 'workbench', True)
+    wb, eid = env.wb, case['eid']
+    sid = 'G01'
+    entry = wb._continuous_version(vid)['segments'][sid]
+    with env.db() as db:
+        packet = shotrefs.segment_packet(wb, db, eid, wb._adopted_plan(db, eid),
+                                         wb._cast_matrix(db, eid), sid, entry)
+    root = tmp_path / 'legacy-package'
+    files = {}
+    def put(name, data):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        files[name] = sha256_bytes(data)
+
+    source = packet['manifest']
+    assets = [dict(asset, path=f"assets/{asset['id']}.png") for asset in source['assets']]
+    for asset in assets:
+        put(asset['path'], wb.asset_bytes(asset['id']))
+    segment = dict(id=sid, prompt='G01.txt', references=[dict(r) for r in source['segments'][0]['references']])
+    put(segment['prompt'], entry['txt'].encode())
+    paths = dict(requirements='requirements.json', story='story.json', plan='plan.json')
+    episode = dict(schema_version=2, assets=assets, segments=[segment], prompt_review=paths,
+                   workbench=dict(page=dict(version=2, bindings=[])))
+    put(paths['requirements'], canonical(dict(role='提示词和逐镜引用审核')))
+    put(paths['story'], canonical(dict(scene='阿福巡店')))
+    def write_reviewed_plan():
+        plan = dict(segment=dict(id=sid), shotReferences=packet)
+        put(paths['plan'], canonical([dict(role='plan_segment', text=json.dumps(plan, ensure_ascii=False))]))
+
+    write_reviewed_plan()
+    shotrefs.export_packets(root, episode, put)
+    put('episode.json', canonical(episode))
+    expected = promptreceipt.inputs(episode, lambda name: (root / name).read_bytes(), wb.asset_bytes)[sid]
+    put('review.md', ('覆盖段：G01\n冷读观察：阿福巡店\n对照结论：本段提示词与引用图对应\n结论：通过\n问题处理：无\n'
+                      + 'TXT哈希：' + expected['txt_sha256'] + '\n输入图片：' + json.dumps(expected['images'])).encode())
+    assert 'shotBindingPolicy' not in episode['workbench']
+    assert promptreceipt.verify_package(root, episode, files)['status'] == 'passed'
+
+    # The exported packet and the frozen review must agree, so change the same
+    # summary in both. The shot table, image bytes and review hashes stay intact.
+    assert source['segments'][0]['on_screen_roles'] == ['阿福']
+    source['segments'][0]['on_screen_roles'] = []
+    write_reviewed_plan()
+    put(episode['workbench']['shotReferencePackets'][sid], canonical(source))
+    with pytest.raises(ValueError, match='^G01：逐镜角色与本段出镜登记不一致$'):
+        promptreceipt.verify_package(root, episode, files)

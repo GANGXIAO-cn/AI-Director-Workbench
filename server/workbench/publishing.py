@@ -140,11 +140,21 @@ def instrumental_draft_schema(cfg):
     return record(fields)
 
 
+DRAFT_REPAIR_INSTRUCTION = (
+    "沿用上轮标题、正文、标签和可用的配乐说明。把原回复中已有的内容归入对应字段；"
+    "只按本集发布依据补齐缺项或改正报错处。配乐速度由写稿人确定，tempoBpm 必须写为整数。"
+    "最终只交完整 JSON，不加标题行、代码围栏或填写说明。"
+)
+
+
 def instrumental_draft_fields(reply, schema, cfg):
     from jsonschema import Draft202012Validator
-    problem = next(Draft202012Validator(schema).iter_errors(reply), None)
-    if problem:
-        raise ValueError("发布稿 " + ".".join(map(str, problem.absolute_path)) + " " + problem.message)
+    errors = []
+    for problem in Draft202012Validator(schema).iter_errors(reply):
+        path = ".".join(map(str, problem.absolute_path))
+        errors.append(f"{path} {problem.message}".strip())
+    if errors:
+        raise ValueError("发布稿：" + "；".join(errors))
     fields = dict(reply)
     fixed = {tag.casefold() for tag in cfg.get("fixed_tags", [])}
     fields["tags"] = [tag.lower() for tag in unique_tags(fields["tags"]) if tag.casefold() not in fixed]
@@ -283,11 +293,12 @@ def check_copy_pack(markdown, cfg):
 
 
 def _clean_description(body: str) -> str:
-    """Keep pure video description without trailing hashtag dump."""
+    """Keep pure video description without trailing or inline hashtag dump."""
     lines = [ln.rstrip() for ln in (body or "").splitlines()]
     while lines and re.fullmatch(r"(?:#\w+\s*)+", lines[-1].strip()):
         lines.pop()
-    return "\n".join(lines).strip()
+    cleaned = [re.sub(r"(?:\s+#[A-Za-z0-9_\u4e00-\u9fff]+)+\s*$", "", ln).rstrip() for ln in lines]
+    return "\n".join(cleaned).strip()
 
 
 def _format_hashtags(words, limit=None):
@@ -382,6 +393,258 @@ def format_chapters_block(chapters):
     if not lines:
         return ""
     return "Chapters:\n" + "\n".join(lines)
+
+
+def chapters_from_basis(basis):
+    """Build default YouTube chapter timestamps from publish_basis segments."""
+    segments = (basis or {}).get("segments") or []
+    if not segments:
+        return []
+    chapters = []
+    step = max(1, len(segments) // 6)
+    for idx, seg in enumerate(segments):
+        if idx == 0 or idx % step == 0 or idx == len(segments) - 1:
+            raw_at = str(seg.get("at") or "00:00").split("–")[0].split("-")[0].strip()
+            ms = cue_time_ms(raw_at)
+            if ms is None:
+                ts = "00:00"
+            else:
+                sec = max(0, int(round(ms / 1000.0)))
+                ts = f"{sec // 60:02d}:{sec % 60:02d}"
+            actions = seg.get("actions") or []
+            first_action = ""
+            if actions and isinstance(actions[0], dict):
+                first_action = str(actions[0].get("action") or "").strip()
+            label = first_action.split(".")[0].split("。")[0][:42].strip() or str(seg.get("segment") or f"Part {idx + 1}")
+            chapters.append({"at": ts, "label": label})
+    if chapters:
+        chapters[0]["at"] = "00:00"
+    return chapters
+
+
+def four_platform_schema():
+    """Shared SocialPublisher-aligned 4-platform JSON schema (used by both Normal and Remake modes)."""
+    return {
+        "type": "object",
+        "properties": {
+            "youtube": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "tags": {"type": "string"},
+                },
+                "required": ["title", "description", "tags"],
+                "additionalProperties": False,
+            },
+            "facebook": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "topics": {"type": "string"},
+                },
+                "required": ["title", "description", "topics"],
+                "additionalProperties": False,
+            },
+            "instagram": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string"},
+                    "topics": {"type": "string"},
+                },
+                "required": ["description", "topics"],
+                "additionalProperties": False,
+            },
+            "tiktok": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "hashtags": {"type": "string"},
+                    "tags": {"type": "string"},
+                },
+                "required": ["title", "description", "hashtags", "tags"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["youtube", "facebook", "instagram", "tiktok"],
+        "additionalProperties": False,
+    }
+
+
+def four_platform_prompt_rules(*, aspect_ratio="9:16", website=None, is_tiktok_shop=False):
+    """Shared SocialPublisher-aligned 4-platform writing rules for both Normal and Remake modes."""
+    is_long_16_9 = str(aspect_ratio or "").strip() == "16:9"
+    yt_ts_rule = (
+        "   - **MANDATORY 16:9 LONG-VIDEO TIMESTAMPS**: Because this video is 16:9 widescreen (long-form), "
+        "the YouTube `description` MUST include a clean YouTube Chapters section starting at `00:00` with 4–7 accurate `MM:SS Short Chapter Title` lines matching the real timeline, followed by 3–5 `#Hashtags` at the very bottom!\n"
+        if is_long_16_9 else
+        "   - Because this video is NOT 16:9 (short-form vertical/square), do NOT add chapter timestamps; end the YouTube `description` directly with 3–5 `#Hashtags`.\n"
+    )
+    if is_tiktok_shop:
+        cta_rule = "NO external website URLs and NO 'link in bio' CTAs anywhere in any platform copy."
+    elif website:
+        cta_rule = f"Include a natural website CTA ({website}) in every description."
+    else:
+        cta_rule = "Keep descriptions engaging and tailored to this episode."
+    return (
+        "STRICT 4-PLATFORM RULES (SocialPublisher API-enforced):\n"
+        f"{cta_rule}\n"
+        "1. **YouTube**:\n"
+        "   - `title`: Required, <= 100 characters, NO `<` or `>` characters.\n"
+        "   - `description`: <= 5000 UTF-8 bytes, NO `<` or `>`, engaging 3–5 sentence story summary + CTA + 3–5 `#Hashtags` directly at the end of `description`.\n"
+        f"{yt_ts_rule}"
+        "   - `tags`: Comma-separated backend SEO tags (<= 480 chars total, pure keywords without `#`, tailored to this story).\n"
+        "2. **Facebook**:\n"
+        "   - `title`: <= 255 characters (for regular video; Reels ignores title).\n"
+        "   - `description`: Pure engaging 2–4 sentence story copy + CTA (NO `#` hashtags inside description — SocialPublisher appends them automatically).\n"
+        "   - `topics`: 3 to 5 BARE topic words separated by spaces WITHOUT `#` (e.g. `PuggyRoom MiloAndLeo FunnyCats CatCooking`).\n"
+        "3. **Instagram**:\n"
+        "   - NO title field.\n"
+        "   - `description` (Caption): Concise 2–3 sentence aesthetic caption with line breaks + CTA (NO `#` inside caption; total with appended topics <= 2200 chars).\n"
+        "   - `topics`: STRICTLY 3 to 5 BARE topic words separated by spaces WITHOUT `#` (IG recommends <= 5 topics to avoid reach throttling).\n"
+        "4. **TikTok** (manual publishing):\n"
+        "   - `title`: <= 100 chars punchy hook.\n"
+        "   - `description`: Snappy 2-sentence caption with engagement question + CTA.\n"
+        "   - `hashtags`: 3 to 5 `#Hashtags` separated by spaces.\n"
+        "   - `tags`: 8 to 12 comma-separated keywords.\n"
+        "Write pure English publishing copy tailored to this episode's actual story. No unrelated trending buzzwords or duplicate synonyms."
+    )
+
+
+def normalize_four_platform_copy(raw_platforms, *, aspect_ratio="9:16", chapters=None, cfg=None, fallback_title=""):
+    """Validate and normalize 4-platform copy to SocialPublisher hard limits (shared by Normal & Remake)."""
+    if not isinstance(raw_platforms, dict):
+        raise Rejected("四平台发布文案须为对象")
+    cfg = cfg or {}
+    is_long_16_9 = str(aspect_ratio or "").strip() == "16:9"
+    yt_raw = raw_platforms.get("youtube") or {}
+    fb_raw = raw_platforms.get("facebook") or {}
+    ig_raw = raw_platforms.get("instagram") or {}
+    tt_raw = raw_platforms.get("tiktok") or {}
+    for pk, raw in (("youtube", yt_raw), ("facebook", fb_raw), ("instagram", ig_raw), ("tiktok", tt_raw)):
+        if not isinstance(raw, dict) or not str(raw.get("description") or "").strip():
+            raise Rejected(f"{PLATFORM_LABELS.get(pk, pk)} 描述不能为空")
+
+    yt_title = sanitize_youtube_text(yt_raw.get("title") or fallback_title)[:100]
+    if not yt_title:
+        raise Rejected("YouTube 标题不能为空")
+    yt_desc = sanitize_youtube_text(yt_raw.get("description") or "")
+    if is_long_16_9 and "00:00" not in yt_desc and chapters:
+        ch_block = format_chapters_block(chapters)
+        if ch_block:
+            yt_desc = yt_desc + "\n\n" + ch_block
+    while len(yt_desc.encode("utf-8")) > 5000:
+        yt_desc = yt_desc[:-20].rstrip()
+    yt_tags = trim_youtube_tags(yt_raw.get("tags") or "", limit=500)
+
+    fb_title = str(fb_raw.get("title") or fallback_title or yt_title).strip()[:255]
+    fb_desc = _clean_description(str(fb_raw.get("description") or "").strip())[:63000]
+    fb_topics = format_plain_topics(fb_raw.get("topics") or fb_raw.get("hashtags") or "", max_count=5)
+
+    ig_topics = format_plain_topics(ig_raw.get("topics") or ig_raw.get("hashtags") or "", max_count=5)
+    ig_budget = max(200, 2200 - len(ig_topics) - 20)
+    ig_desc = _clean_description(str(ig_raw.get("description") or "").strip())[:ig_budget].rstrip()
+
+    tt_title = str(tt_raw.get("title") or fallback_title or yt_title).strip()[:100]
+    tt_desc = str(tt_raw.get("description") or "").strip()
+    tt_hashtags_raw = tt_raw.get("hashtags") or tt_raw.get("topics") or ""
+    tt_hashtags = _format_hashtags(_split_candidates(tt_hashtags_raw), limit=5)
+    raw_tt_tags = [x.strip().lstrip("#") for x in re.split(r"[,，\n]+", str(tt_raw.get("tags") or "")) if x.strip().lstrip("#")]
+    tt_tags = ", ".join(unique_tags(raw_tt_tags)[:12]) if raw_tt_tags else ""
+
+    platforms = {
+        "youtube": {
+            "platform": "YouTube",
+            "title": yt_title,
+            "description": yt_desc,
+            "hashtags": "",
+            "tags": yt_tags,
+        },
+        "facebook": {
+            "platform": "Facebook",
+            "title": fb_title,
+            "description": fb_desc,
+            "hashtags": fb_topics,
+            "tags": "",
+        },
+        "instagram": {
+            "platform": "Instagram",
+            "title": "",
+            "description": ig_desc,
+            "hashtags": ig_topics,
+            "tags": "",
+        },
+        "tiktok": {
+            "platform": "TikTok",
+            "title": tt_title,
+            "description": tt_desc,
+            "hashtags": tt_hashtags,
+            "tags": tt_tags,
+        },
+    }
+    if cfg.get("platform") == "tiktok_shop":
+        for p in platforms.values():
+            all_text = "\n".join([p["title"], p["description"], p["hashtags"], p["tags"]])
+            if re.search(r"https?://|www\.|\b(?:link in bio|puggyroom\.com|puggy\.room)\b", all_text, re.I):
+                raise Rejected("TikTok Shop 文案不能包含站外链接或 link in bio 引导")
+    return platforms
+
+
+def unified_draft_schema(cfg):
+    """Unified 4-platform + music draft schema for ALL Normal Mode projects."""
+    def record(properties):
+        return dict(type="object", properties=properties, required=list(properties), additionalProperties=False)
+
+    string = {"type": "string"}
+    fields = dict(
+        platforms=four_platform_schema(),
+        music=dict(type="string", enum=["enabled", "backup"]),
+        cues=dict(type="array", items=record(dict(segment=string, at=string, action=string))),
+    )
+    need_suno = cfg.get("copy_format") == "instrumental_v1" or any(
+        isinstance(f, dict) and f.get("key") in LEGACY_KEYS for f in (cfg.get("additional_fields") or [])
+    )
+    if need_suno:
+        fields["tempoBpm"] = dict(type="integer", minimum=10, maximum=999)
+        fields["suno_style"] = string
+        fields["suno_exclude"] = string
+    return record(fields)
+
+
+def unified_draft_fields(reply, schema, cfg, *, aspect_ratio="9:16", chapters=None):
+    """Validate and convert unified 4-platform draft reply into publish artifact content."""
+    from jsonschema import Draft202012Validator
+    errors = []
+    for problem in Draft202012Validator(schema).iter_errors(reply):
+        path = ".".join(map(str, problem.absolute_path))
+        errors.append(f"{path} {problem.message}".strip())
+    if errors:
+        raise ValueError("发布稿：" + "；".join(errors))
+    platforms = normalize_four_platform_copy(
+        reply["platforms"],
+        aspect_ratio=aspect_ratio,
+        chapters=chapters,
+        cfg=cfg,
+    )
+    yt = platforms["youtube"]
+    fb = platforms["facebook"]
+    tags_list = [t.strip() for t in yt["tags"].split(",") if t.strip()]
+    fields = {
+        "platforms": platforms,
+        "title": yt["title"],
+        "body": fb["description"] or _clean_description(yt["description"]),
+        "tags": tags_list,
+        "music": reply.get("music") or "enabled",
+        "cues": reply.get("cues") or [],
+    }
+    if "tempoBpm" in reply:
+        tempo = reply["tempoBpm"]
+        style = re.sub(r"\b\d{2,3}\s*BPM\b", "", str(reply.get("suno_style") or ""), flags=re.I).strip(" ,，")
+        fields["suno_style"] = f"{tempo} BPM, {style}" if style else f"{tempo} BPM"
+        fields["suno_exclude"] = str(reply.get("suno_exclude") or "vocals").strip() or "vocals"
+    return fields
 
 
 def build_unified_platforms(

@@ -11,15 +11,18 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
     with connect(wb.db_path) as db:
         ep = wb._kickoff(db, eid)
         plan = wb._adopted_content(db,eid,"plan")
-        from .promptbindings import prompt_plan
+        from .promptbindings import prompt_plan, scoped_missing_targets
         plan=prompt_plan(db,eid,plan)
         if not plan: raise Rejected("请先采用本集制作方案")
         working = binding_candidate.get()
+        review_shot_changes = bool(working and working['episode'] == eid)
         plan_id = (working['version'] if working and working['episode']==eid else
                    db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'", (eid,)).fetchone()[0])
         files = {r["role"]:r["text"] for r in wb._source_entries(db,eid,"prompts")}
         choices = [dict(r) for r in db.execute("SELECT * FROM image_choice WHERE episode_id=? AND mark IN ('required','adopted') ORDER BY created_at,id",(eid,))]
         rules=imagechoices.requirements(db,eid,plan)
+        if segments is not None and not review_shot_changes:
+            scoped_missing_targets(db, plan_id, rules, plan, segments)
         effective={r['versionId']:r for r in rules}
         choices=[c for c in choices if c['mark']!='required']+[
             dict(asset_version_id=r['versionId'],shot_ids=json.dumps(r['shotIds']),mark='required') for r in rules]
@@ -144,7 +147,7 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             if len(candidates)!=1:
                 message=f"{sid} 请先为本段镜头明确选图：在镜卡绑定起落幅，或为本段标记必用图。"
                 # An orphaned required image can itself be the reason no reference was selected.
-                _,issues=imagechoices.check_scope(requirements,plan,"trial" if segments is not None else "full",segments if segments is not None else {s["id"] for s in lay["segments"]},{})
+                _,issues=imagechoices.check_scope(requirements,plan,"trial" if segments is not None else "full",segments if segments is not None else {s["id"] for s in lay["segments"]},{}, review_shot_changes=review_shot_changes)
                 unplaced={r['versionId'] for r in requirements if not r['targetSegments'] and not r['shotIds']}
                 findings=[p for p in issues if p['kind']=='binding_target_missing'
                           or p['kind']=='binding_drift' and sid in p['affectedSegments']
@@ -198,7 +201,7 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
         readable.flat_windows(join(*lines),seg['duration_ms'],sid)
         out[sid]=dict(materialUses=inherited_uses, refs=list(refs.values()), txt=readable.render(parts), prompt_format="readable_v3", fixedSections=fixed_sections,
                       blocks=parts, sound=sound)
-    _, missing = imagechoices.check_scope(requirements, plan, "trial" if segments is not None else "full", out, used)
+    _, missing = imagechoices.check_scope(requirements, plan, "trial" if segments is not None else "full", out, used, review_shot_changes=review_shot_changes)
     if missing:
         raise PromptBindingRequired("请在素材页确认必用图的目标段：" + "、".join(dict.fromkeys(p["file"] for p in missing)), plan_id, missing)
     return dict(segments=out)
