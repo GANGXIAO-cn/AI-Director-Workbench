@@ -228,11 +228,15 @@ def repair(wb,cid,problem):
                 instruction=('只修当前包中这一段的交付结构。保留镜头编号、动作顺序、对白、参考和未涉及时窗。'
                              'txt 交修正后的本段投递文本。只在 fixTiming 时用 durations 指明需要调整的镜头毫秒数，'
                              '保留对白实长，优先调整停顿。reason 写依据。'+diagnostic)
+                executor=wb.executors[slot['provider']]
+                if getattr(executor,'strict_schema',False):
+                    instruction+=('不调整时长时 durations 填 []。非时长的定点替换在 replacements 中逐项提供'
+                                  '唯一匹配的原文 before 和替换文字 after，仅改时窗或无需替换时填 []。')
                 req=ExecRequest('delivery-'+stamp[:22],'delivery_repair','draft',instruction+'\n'+dumps(material),
                                 PATCH,'ephemeral',work,slot.get('model'),slot.get('effort'),connection=conn)
                 from .videoreview import MediaCallError, MediaSubmissionUnknown
                 try:
-                    result,_=run_call(wb.executors[slot['provider']],req,base_attempt=attempt+1)
+                    result,_=run_call(executor,req,base_attempt=attempt+1)
                 except MediaSubmissionUnknown:
                     wb._continuous_cursor(cid,unknownExpertRequest=dict(path=str(work.relative_to(wb.store.root)),purpose='delivery_repair'))
                     raise

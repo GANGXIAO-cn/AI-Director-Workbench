@@ -24,6 +24,61 @@ def _make_sample_video(path: Path) -> Path:
     return path
 
 
+def test_analysis_progress_reads_survive_restart_and_cut_changes(tmp_path):
+    from workbench import remake_progress
+    from workbench.remake import RemakeStore
+
+    store = RemakeStore(tmp_path)
+    sid = "rmk_progress"
+    folder = store._dir(sid)
+    folder.mkdir()
+    source = folder / "source.mp4"
+    source.write_bytes(b"fixture")
+    state = dict(id=sid, step=1, video=dict(path=str(source), duration=4), segments=[
+        dict(id="S01", start=0, end=2), dict(id="S02", start=2, end=4)])
+    store.save(state)
+    stem = remake_progress.clip_stem(state["segments"][0], source.stat().st_mtime_ns)
+    result = folder / "vision_run" / stem / "analysis.json"
+    result.parent.mkdir(parents=True)
+    result.write_text("{}")
+    # A record from an older version without a reporter is a saved result only.
+    before = {f: f.stat().st_mtime_ns for f in folder.rglob("*")}
+    saved = store.details(sid)["analysisProgress"]
+    assert saved["status"] == "interrupted" and saved["completed"] == 1
+    assert saved["segments"][0]["finishedAt"] == result.stat().st_mtime
+    assert not store.list_sessions()[0]["running"]
+    assert {f: f.stat().st_mtime_ns for f in folder.rglob("*")} == before
+
+    second = state["segments"][1]
+    last = folder / "vision_run" / remake_progress.clip_stem(second, source.stat().st_mtime_ns) / "analysis.json"
+    last.parent.mkdir(parents=True)
+    last.write_text("{}")
+    completed_state = dict(state, step=2, adaptationPlan={"basisHash": "fixture"},
+                           backgroundDescriptions={s["id"]: {"bounds": [s["start"], s["end"]]} for s in state["segments"]})
+    (folder / "adaptation_plan.json").write_text('{"basisHash":"fixture"}')
+    legacy = remake_progress.read(folder, completed_state, legacy=True)
+    assert legacy["status"] == "completed" and legacy["completed"] == 2
+    assert {event["label"] for event in legacy["history"]} == {"S01 识别结果已保存", "S02 识别结果已保存", "整集改编方案已保存"}
+
+    # Simulate loss of the worker after its last durable checkpoint, before completion.
+    state["segments"].append(dict(id="S03", start=4, end=6))
+    state["video"]["duration"] = 6
+    store.save(state)
+    with pytest.raises(SystemExit):
+        with remake_progress.AnalysisProgress.track(folder, state) as progress:
+            progress.record("正在识别分段画面", phase="recognizing")
+            progress.segment("S03", "running")
+            assert RemakeStore(tmp_path).details(sid)["analysisProgress"]["status"] == "running"
+            raise SystemExit()
+    restarted = RemakeStore(tmp_path)
+    interrupted = restarted.details(sid)["analysisProgress"]
+    assert interrupted["status"] == "interrupted" and interrupted["completed"] == 2
+    assert interrupted["segments"][2]["status"] == "interrupted"
+    assert not restarted.list_sessions()[0]["running"]
+    restarted.update_segments(sid, [dict(start=0, end=1), dict(start=1, end=4)])
+    assert "analysisProgress" not in restarted.details(sid)
+
+
 @pytest.mark.parametrize("error_class", [None, "timeout"])
 def test_all_frames_uses_source_and_resumes_only_missing_batch(tmp_path, monkeypatch, error_class):
     from workbench import remake_frames
@@ -85,6 +140,18 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
             assert all(Path(p).is_file() for p in request.images)
             segment = "S01" if "本段 S01。" in request.prompt else "S02"
             reads.append((segment, request.attempt))
+            detail = client.get(f"/api/remake/sessions/{sid}").json()["analysisProgress"]
+            listing = client.get("/api/remake/sessions").json()["sessions"][0]
+            assert detail["status"] == "running" and detail["phase"] == "recognizing"
+            assert listing["running"] and listing["runningLabel"] == detail["label"]
+            assert listing["runningUpdatedAt"] == detail["updatedAt"]
+            if len(reads) == 1:
+                for changed in (
+                    client.post(f"/api/remake/sessions/{sid}/segments/confirm"),
+                    client.post(f"/api/remake/sessions/{sid}/segments/redetect", json={"threshold": 0.2}),
+                    client.put(f"/api/remake/sessions/{sid}/segments", json={"segments": []}),
+                ):
+                    assert changed.status_code == 400 and "正在处理分段" in changed.json()["detail"]
             if segment == "S01" and first_segment_times_out:
                 return ExecOutcome(False, error_class="timeout", diagnostic="timeout")
             return ExecOutcome(True, structured=dict(storyTheme="两段换色", brief="画面切换颜色。",
@@ -146,6 +213,12 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
     assert "S01" in failed.json()["detail"] and "已自动重试 2 次" in failed.json()["detail"]
     assert client.get(f"/api/remake/sessions/{sid}").json()["step"] == 1
     assert reads == [("S01", 1), ("S01", 2), ("S01", 3), ("S02", 1)]
+    failed_progress = client.get(f"/api/remake/sessions/{sid}").json()["analysisProgress"]
+    assert failed_progress["status"] == "failed" and failed_progress["completed"] == 1
+    first, second = failed_progress["segments"]
+    assert first["status"] == "failed" and first["retries"] == 2 and "超时" in first["error"]
+    assert second["status"] == "done" and second["startedAt"] <= second["finishedAt"]
+    assert not client.get("/api/remake/sessions").json()["sessions"][0]["running"]
 
     first_segment_times_out = False
     res_conf = client.post(f"/api/remake/sessions/{sid}/segments/confirm")
@@ -153,6 +226,11 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
     assert reads[-1] == ("S01", 4) and len(reads) == 5
     st2 = res_conf.json()
     assert st2["step"] == 2
+    tracked = st2["analysisProgress"]
+    assert tracked["status"] == "completed" and tracked["completed"] == tracked["total"] == 2
+    assert tracked["segments"][1]["reused"] and tracked["segments"][1]["finishedAt"] == second["finishedAt"]
+    assert any("绑定素材" in event["label"] for event in tracked["history"])
+    assert tracked == client.get(f"/api/remake/sessions/{sid}").json()["analysisProgress"]
     assert len(list((tmp_path / "remake_sessions" / sid).rglob("sheet-*.jpg"))) == 6
     assert client.get(st2["assets"][0]["origClipUrl"]).content[4:8] == b"ftyp"
     assert set(st2["backgroundDescriptions"].keys()) == {"S01", "S02"}
@@ -683,6 +761,10 @@ def test_unified_adaptation_plan_states_consistency_and_resume(tmp_path, monkeyp
         def start(self, req):
             assert not req.images and not req.videos
             if "overallConcept" in req.schema["properties"]:
+                detail = store.details("rmk_plan_test")["analysisProgress"]
+                assert detail["phase"] == "planning" and detail["status"] == "running"
+                assert detail["completed"] == detail["total"] == 4
+                assert store.list_sessions()[0]["runningLabel"] == detail["label"]
                 plan_calls.append(req.prompt)
                 is_japanese = "改成日料" in req.prompt
                 veg = "狮子唐青椒" if is_japanese else "迷你甜青椒"

@@ -481,15 +481,13 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
               "未满足、画面不清、检查错位置、或缺少证据时 passed=false。finding 写明秒数、可见状态和仍待处理之处。"
               "采用剧本要求：" + json.dumps(script_context,ensure_ascii=False) + "\n导演原话：" + feedback + "。图片顺序：" + "、".join(p.name for p in images))
     (review/"expert").mkdir(exist_ok=True)
-    from .videoreview import media_verdict
+    from .videoreview import finecut_decision_schema, media_verdict
     step("独立评审正在核对修改前后的成片")
     verdict=media_verdict(data,delivery,'review','finecut_feedback',review,prompt,schema,images)['result']
     if not verdict["finding"].strip():
         raise ValueError("成片反馈验收缺少具体画面依据")
     keep_previous_reply(review/"result.json")
     write_atomic(review/"result.json", canonical(dict(feedback=feedback, selection=slot, **verdict)))
-    from .videoreview import finecut_decision_schema, media_verdict
-    from .videosegment import episode_expert
     expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
     expert_images = images if supports_images(expert_exec, expert_slot.get("model")) else []
     step("专家 AI 正在根据独立验收意见决定是否返修剪辑")

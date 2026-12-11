@@ -107,7 +107,7 @@ def reconcile(queue, db):
                 result="failed"
             except subprocess.TimeoutExpired:
                 continue
-        elif state in ("rejected","cloud_failed","capacity"):
+        elif state in ("rejected","cloud_failed","cancelled","capacity"):
             result = "failed"
         mark(db,d,s,n,result)
 

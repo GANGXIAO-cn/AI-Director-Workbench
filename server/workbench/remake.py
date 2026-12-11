@@ -20,10 +20,11 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import finecutmedia as media, publishing, remakefinecut, remake_compare, remake_language
+from . import finecutmedia as media, publishing, remakefinecut, remake_compare, remake_language, remake_progress
 from .errors import Rejected
 from .storage import canonical, write_atomic
 
@@ -459,7 +460,7 @@ class RemakeStore:
         from .remake_dispatch import dispatch
         return dispatch(self, state, role, executor, request)
 
-    def _recognize_with_model(self, state, clips):
+    def _recognize_with_model(self, state, clips, progress=None):
         from .executors.base import ExecRequest, film_input_mode
         from .remake_frames import analyze_frames
         from jsonschema import validate, ValidationError
@@ -482,9 +483,11 @@ class RemakeStore:
             if old is not None:
                 return old
             outcome = self._model_call(state, "vision", executor, request)
-            for _ in range(VISION_TIMEOUT_RETRIES):
+            for retry in range(1, VISION_TIMEOUT_RETRIES + 1):
                 if outcome.ok or outcome.error_class != "timeout":
                     break
+                if progress:
+                    progress.retry(sid, retry)
                 outcome = self._model_call(state, "vision", executor, request)
             if not outcome.ok and outcome.error_class == "timeout":
                 outcome.diagnostic = f"画面分析超时，已自动重试 {VISION_TIMEOUT_RETRIES} 次"
@@ -515,9 +518,12 @@ class RemakeStore:
             directory = self._dir(state["id"]) / "vision_run" / clip.stem
             directory.mkdir(parents=True, exist_ok=True)
             cached = directory / "analysis.json"
-            if cached.is_file():
+            reused = cached.is_file()
+            if reused:
                 result = json.loads(cached.read_bytes())
             else:
+                if progress:
+                    progress.segment(sid, "running")
                 source = Path(state["video"]["path"])
                 known = {k: list(items) for k, items in combined.items()}
                 context = f"本段 {sid}。已见原片实体：{known}。只客观记录原片内容与前后状态，不编造改编方案。"
@@ -525,6 +531,8 @@ class RemakeStore:
                     result = analyze_frames(source, seg["start"], seg["duration"], directory, intervals, schema, context, dispatch)
                 except (Rejected, ValidationError, ValueError) as exc:
                     errors.append(f"{sid}：{str(exc)[:240]}")
+                    if progress:
+                        progress.segment(sid, "failed", error=str(exc)[:240])
                     continue
                 write_atomic(cached, canonical(result))
             evidence = result.get("source", "segment-mp4")
@@ -554,6 +562,8 @@ class RemakeStore:
                         record = entities.setdefault(key, dict(item, segments=[], representativeSegment=sid))
                         if sid not in record["segments"]:
                             record["segments"].append(sid)
+            if progress:
+                progress.segment(sid, "done", saved_at=cached.stat().st_mtime, reused=reused)
         if errors:
             raise Rejected(f"{len(observations)}/{len(clips)} 段分析完成。未完成分段：" + "；".join(errors))
         state["backgroundDescriptions"] = observations
@@ -633,6 +643,13 @@ class RemakeStore:
         write_atomic(self._state_path(state["id"]), canonical(state))
         return state
 
+    def details(self, session_id):
+        state = self.load(session_id)
+        progress = remake_progress.read(self._dir(session_id), state, legacy=True)
+        if progress:
+            state["analysisProgress"] = progress
+        return state
+
     @staticmethod
     def _session_running_info(st: dict[str, Any]) -> tuple[bool, str]:
         active_video_states = {"queued", "uploading", "submitting", "generating", "retrying"}
@@ -666,7 +683,11 @@ class RemakeStore:
                 continue
             if project_id and st.get("projectId") != project_id:
                 continue
-            running, running_label = self._session_running_info(st)
+            progress = remake_progress.read(child, st)
+            if progress and progress["status"] == "running":
+                running, running_label = True, progress["label"]
+            else:
+                running, running_label = self._session_running_info(st)
             step = st.get("step", 1)
             items.append({
                 "id": st["id"],
@@ -681,6 +702,7 @@ class RemakeStore:
                 "updatedAt": st.get("updatedAt"),
                 "running": running,
                 "runningLabel": running_label,
+                **({"runningUpdatedAt": progress["updatedAt"]} if progress and progress["status"] == "running" else {}),
             })
         return items
 
@@ -786,7 +808,22 @@ class RemakeStore:
         return self.save(state)
 
     # ---------- Step 1: Update cuts manually or re-detect with new threshold ----------
+    @contextmanager
+    def _cut_lock(self, session_id):
+        if not self._state_path(session_id).is_file():
+            raise Rejected("未找到该拉片任务")
+        with (self._dir(session_id) / "analysis.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Rejected("本集正在处理分段，请等待当前操作完成")
+            yield
+
     def update_segments(self, session_id: str, segments: list[dict[str, Any]]) -> dict[str, Any]:
+        with self._cut_lock(session_id):
+            return self._update_segments(session_id, segments)
+
+    def _update_segments(self, session_id, segments):
         state = self.load(session_id)
         if not segments:
             raise Rejected("至少需要保留 1 个视频片段")
@@ -812,6 +849,10 @@ class RemakeStore:
         return self.save(state)
 
     def redetect_segments(self, session_id: str, threshold: float) -> dict[str, Any]:
+        with self._cut_lock(session_id):
+            return self._redetect_segments(session_id, threshold)
+
+    def _redetect_segments(self, session_id, threshold):
         state = self.load(session_id)
         src_path = Path(state["video"]["path"])
         cut_info = detect_cuts_and_waveform(
@@ -831,32 +872,36 @@ class RemakeStore:
 
     # Step 1 -> Step 2: analyze the original cuts and bind the resulting assets.
     def confirm_segments_and_prepare_assets(self, session_id: str, cancel_pending=False) -> dict[str, Any]:
-        with (self._dir(session_id) / "analysis.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Rejected("本集正在分析全帧拼图")
-            if cancel_pending:
-                from .remake_dispatch import cancel_pending as cancel, reading_connection
-                reader = reading_connection(*self._resolve_vision_executor(self.load(session_id)))
-                cancel(self, session_id, reader)
-            return self._prepare_segment_assets(session_id)
+        with self._cut_lock(session_id):
+            state = self.load(session_id)
+            complete = state.get("backgroundDescriptions", {})
+            already_ready = state.get("step", 1) > 1 and all(
+                    complete.get(seg["id"], {}).get("source") in ("segment-mp4", "all-frames")
+                    and complete[seg["id"]].get("bounds") == [seg["start"],seg["end"]] for seg in state["segments"])
+            with (nullcontext() if already_ready else remake_progress.AnalysisProgress.track(self._dir(session_id), state)) as progress:
+                if cancel_pending:
+                    from .remake_dispatch import cancel_pending as cancel, reading_connection
+                    if progress:
+                        progress.record("正在核对并停止上一次分析请求")
+                    reader = reading_connection(*self._resolve_vision_executor(state))
+                    cancel(self, session_id, reader)
+                if already_ready:
+                    remake_language.localize_saved(self, state)
+                else:
+                    self._prepare_segment_assets(state, progress)
+            return self.details(session_id)
 
-    def _prepare_segment_assets(self, session_id):
-        state = self.load(session_id)
-        sdir = self._dir(session_id)
-        clips_dir = sdir / "clips"
-        complete = state.get("backgroundDescriptions", {})
-        if state.get("step", 1) > 1 and all(
-                complete.get(seg["id"], {}).get("source") in ("segment-mp4", "all-frames")
-                and complete[seg["id"]].get("bounds") == [seg["start"],seg["end"]] for seg in state["segments"]):
-            return remake_language.localize_saved(self,state)
+    def _prepare_segment_assets(self, state, progress):
+        session_id = state["id"]
+        clips_dir = self._dir(session_id) / "clips"
         clips_dir.mkdir(exist_ok=True)
         src_path = Path(state["video"]["path"])
         clips = []
-        for seg in state["segments"]:
-            clip_out = clips_dir / f"{seg['id']}-{round(seg['start']*1000)}-{round(seg['end']*1000)}-{src_path.stat().st_mtime_ns}.mp4"
+        revision = src_path.stat().st_mtime_ns
+        for index, seg in enumerate(state["segments"], 1):
+            clip_out = clips_dir / (remake_progress.clip_stem(seg, revision) + ".mp4")
             if not clip_out.is_file():
+                progress.record(f"正在准备第 {index}/{len(state['segments'])} 段原片")
                 pending = clip_out.with_suffix(".partial.mp4")
                 subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(seg["start"]), "-t", str(seg["duration"]),
                     "-i", str(src_path), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags",
@@ -875,9 +920,11 @@ class RemakeStore:
             return f"/api/remake/sessions/{session_id}/media/source-clip?segmentId={sid}"
 
         # Call user's selected vision model to recognize real characters, scenes & props from segment MP4s
-        recognized = self._recognize_with_model(state, clips)
+        progress.record("正在识别分段画面", phase="recognizing")
+        recognized = self._recognize_with_model(state, clips, progress)
         if state.get("step", 1) > 1:
-            return self.save(state)
+            return self._save_analysis(state)
+        progress.record(f"{len(clips)}/{len(clips)} 段已识别 · 正在整理全片观察", phase="planning")
         if recognized and str(recognized.get("storyTheme") or "").strip():
             theme = str(recognized["storyTheme"]).strip()
             code = state.get("code") or "R01"
@@ -890,6 +937,7 @@ class RemakeStore:
         from . import remake_plan
         planned_entities = recognized
         if remake_plan.needs_plan(recognized):
+            progress.record(f"{len(clips)}/{len(clips)} 段已识别 · 正在制定整集改编方案")
             envelope = remake_plan.plan_adaptation(self, state, recognized)
             plan = envelope["plan"]
             state["adaptationPlan"] = {
@@ -904,6 +952,7 @@ class RemakeStore:
                 props=plan["props"],
             )
 
+        progress.record(f"{len(clips)}/{len(clips)} 段已识别 · 正在绑定素材并准备素材卡", phase="binding")
         assets: list[dict[str, Any]] = []
 
         if planned_entities and (planned_entities.get("characters") or planned_entities.get("scenes") or planned_entities.get("props")):
@@ -1017,7 +1066,13 @@ class RemakeStore:
         remake_language.localize_display(self,state)
         state["visionRecognized"] = bool(recognized)
         state["step"] = max(state.get("step", 2), 2)
-        return self.save(state)
+        return self._save_analysis(state)
+
+    def _save_analysis(self, state):
+        # A director can save model settings while a long-running analysis is observing its frozen inputs.
+        with self._get_state_lock():
+            state["models"] = self.load(state["id"])["models"]
+            return self.save(state)
 
     def _load_saved_observations(self, state: dict[str, Any]) -> dict[str, Any]:
         """Reconstruct full-episode recognized entities from saved per-segment analysis.json without vision calls."""

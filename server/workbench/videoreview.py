@@ -393,20 +393,24 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
     if purpose in labels:
         step(labels[purpose])
     from .mediarequests import run_call
-    # Keep the saved decision's fingerprint and business contract compatible with older rounds.
-    wire_schema = schema
-    if purpose == "video_decision" and getattr(executor, "strict_schema", False):
-        fields = dict(schema["properties"])
-        fields["action"] = dict(fields["action"], type="string")
-        wire_schema = dict(schema, properties=fields, required=list(fields))
-        prompt += ("\n回包须填写格式中列出的全部字段。无返工镜号或后段补图建议填 []，"
-                   "无局部改法或剪点备注填空字符串，沿用独审时段的起止时间填 null。")
+    # Apply transport instructions only after matching the original receipt.
+    if getattr(executor, "strict_schema", False):
+        fields = schema.get("properties", {})
+        if purpose == "video_decision":
+            prompt += ("\n回包须填写格式中列出的全部字段。无返工镜号或后段补图建议填 []，"
+                       "无局部改法或剪点备注填空字符串，沿用独审时段的起止时间填 null。")
+        elif purpose == "prompt_confirmation" and "repairShots" in fields:
+            prompt = ("严格格式下“无需填写”指保留空数组。确认提交时 repairShots 和 shotEdits 均填 []，"
+                      "退回补修时两项须逐镜对应，只填本轮允许补修的镜头。" + prompt)
+        elif purpose == "finecut_decision" and "revisions" in fields:
+            prompt = ("采用时 revisions 填 []。返修时逐项填写 change、segment、start 和 end，"
+                      "按段定位时未用的时间填 null，按成片时间定位时未用的段号填 null。" + prompt)
     req = ExecRequest(
         purpose + "-" + basis[:16],
         purpose,
         "review" if role == "review" else "draft",
         prompt,
-        wire_schema,
+        schema,
         "ephemeral",
         folder,
         slot.get("model"),

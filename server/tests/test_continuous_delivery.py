@@ -145,6 +145,60 @@ def test_legacy_delivery_overrun_writes_and_merges_only_second_segment(tmp_path,
     assert wb.verify_delivery(wb.deliver(eid,'full','local-package')['deliveryId'])['ok']
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_delivery_repair_wire_format_and_saved_patch(tmp_path, monkeypatch, strict):
+    import json
+    from copy import deepcopy
+    from jsonschema import validate
+    from test_continuous_wake import run_record
+    from workbench import deliveryrepair
+    from workbench.db import transaction
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01": [4000, 2000], "G02": [4000, 5000]}, deliver=False)
+    wb, eid = env.wb, case["eid"]
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE kickoff SET spec=json_set(spec,'$.segmentMaxSeconds',8) WHERE episode_id=?", (eid,))
+    cid = run_record(env, eid)
+    snapshot = wb.delivery_problems(eid, "full")
+    issue = next(p for p in snapshot[0] if "8 秒上限" in p["problem"])
+    executor = wb.executors[wb.episode_expert(eid)["provider"]]
+    executor.strict_schema = strict
+    original = deepcopy(deliveryrepair.PATCH)
+    sent = []
+
+    def reply(req):
+        sent.append(req)
+        assert req.purpose == "delivery_repair"
+        material = json.loads(req.prompt.splitlines()[-1])
+        assert material["segment"] == "G02" and material["fixTiming"]
+        result = dict(reason="只改时窗", txt=material["current"]["txt"].replace("00:09.000", "00:08.000"),
+                      durations=[dict(shot=material["shots"][-1]["id"], ms=4000)])
+        if strict:
+            assert set(req.schema["required"]) == set(req.schema["properties"])
+            assert "replacements" in req.prompt
+            result["replacements"] = []
+        else:
+            assert req.schema == original
+        validate(result, req.schema)
+        return result
+
+    executor.script = [reply, lambda req: pytest.fail("已保存的修正不得重新派单")]
+    assert deliveryrepair.repair(wb, cid, issue)
+    # Simulate an older saved patch which predates the replacements field.
+    path, = (wb.store.root / "runs" / "delivery-repairs" / cid).glob("*/result.json")
+    previous = json.loads(path.read_bytes())
+    previous.pop("replacements", None)
+    path.write_text(json.dumps(previous))
+    # Only an identical input is a cache hit. The patched package has a new duration.
+    with monkeypatch.context() as patch:
+        patch.setattr(wb, "delivery_problems", lambda *_: snapshot)
+        assert deliveryrepair.repair(wb, cid, issue)
+    assert len(sent) == 1 and deliveryrepair.PATCH == original
+    problems, ctx = wb.delivery_problems(eid, "full")
+    assert not problems and ctx["plan"]["shots"][:2] == case["plan"]["shots"][:2]
+
+
 def fixture(tmp_path):
     env=Env(tmp_path);case=env.full_episode(deliver=False);wb=env.wb
     from test_continuous_wake import run_record

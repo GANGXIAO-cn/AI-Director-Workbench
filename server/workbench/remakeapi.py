@@ -155,7 +155,7 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
 
     @api.get("/sessions/{session_id}")
     def get_session(session_id: str):
-        return _guard(lambda: store.load(session_id))
+        return _guard(lambda: store.details(session_id))
 
     @api.get("/sessions/{session_id}/model-receipts")
     def model_receipts(session_id: str):

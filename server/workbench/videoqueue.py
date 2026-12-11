@@ -19,6 +19,8 @@ from .local_credentials import LocalCredentials
 from .h3rework import WriterRevisionError
 from . import filmedit, productionmusic, videosegment, videobudget, onlineworkflows, videoimports
 
+VIDEO_STOP_STATES = {"cancelled": "已取消", "timed_out": "已超时"}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account(
  name TEXT PRIMARY KEY, site TEXT, instance TEXT, capacity INTEGER,
@@ -167,7 +169,7 @@ class VideoQueue:
                 ).fetchone():
                     raise ValueError("账户还有已绑定的配乐任务")
                 if db.execute(
-                    "SELECT 1 FROM job WHERE account=? AND state IN ('排队中','生成中','待核对','需处理')",
+                    "SELECT 1 FROM job WHERE account=? AND state IN ('排队中','生成中','待核对','需处理','已超时')",
                     (name,),
                 ).fetchone():
                     raise ValueError("账户还有已绑定的云端任务")
@@ -718,6 +720,16 @@ class VideoQueue:
             )
         self.wake.set()
 
+    @staticmethod
+    def _record_video_stop(db, job, result):
+        key = (job["delivery"], job["segment"], job["round"])
+        # A local timeout leaves the remote outcome unknown and its round reserved.
+        if result == "cancelled":
+            videobudget.mark(db, *key, "failed")
+        job.update(state=VIDEO_STOP_STATES[result], error=videosegment.VIDEO_QUERY_MESSAGES[result])
+        db.execute("UPDATE job SET state=?,error=? WHERE delivery=? AND segment=? AND round=?",
+                   (job["state"], job["error"], *key))
+
     def dispatch(self):
         with self.db() as db:
             self.register_old_deliveries(db)
@@ -738,6 +750,13 @@ class VideoQueue:
                 )
             }
             for job in jobs:
+                if job["state"] == "待核对" and job["delivery"] not in ended:
+                    worker = self.running.get((job["delivery"], job["segment"]))
+                    if not (worker and worker.is_alive()):
+                        result = videosegment.reconcile_waiting_video(
+                            self.directory(job["delivery"], job["segment"], job["round"]))
+                        if result:
+                            self._record_video_stop(db, job, result)
                 if (job["delivery"] not in paused and job["state"] == "需处理"
                         and interrupted_upload(self.directory(job["delivery"], job["segment"], job["round"]), job["error"])):
                     job.update(state="排队中", error="上传超时，接续未完成素材，保留已上传结果")
@@ -829,6 +848,10 @@ class VideoQueue:
                     job['receiveOnly'] = True
                 if ident[0] in ended:
                     continue
+                if job["state"] == "生成中" and job["segment"] is not None and not job.get("receiveOnly"):
+                    receipt = self.directory(*ident, job["round"]) / "trial.json"
+                    if receipt.is_file() and json.loads(receipt.read_bytes()).get("status") == "timed_out":
+                        job["receiveOnly"] = True
                 if job['state'] == '排队中' and ident in changed_joins:
                     continue
                 # If a source produced video but has no usable frame, keep the target's original reference.
@@ -1128,6 +1151,7 @@ class VideoQueue:
                     workflow=job["workflow"],
                     prepared=prepared,
                     stop=self.stop_signal(delivery),
+                    workbench_video=True,
                 )
                 if not self._video_received(job,out):
                     return
@@ -1262,6 +1286,9 @@ class VideoQueue:
                         (delivery, segment),
                     )
                     return
+                if status in VIDEO_STOP_STATES:
+                    self._record_video_stop(db, job, status)
+                    return
                 if status == "cloud_failed" and not (out/"failed-submission.json").exists():
                     # A confirmed failure can retry this creative round once. Keep the cloud receipt.
                     videosegment.reset_failed(out)
@@ -1288,7 +1315,7 @@ class VideoQueue:
             row = db.execute(
                 "SELECT * FROM job WHERE delivery=? AND segment=?", (delivery, segment)
             ).fetchone()
-            if not row or row["state"] not in ("待核对", "需处理", "审片中"):
+            if not row or row["state"] not in ("待核对", "需处理", "审片中", "已取消", "已超时"):
                 raise ValueError("该段没有可恢复的任务")
             path = self.directory(delivery, segment, row["round"]) / "trial.json"
             r = json.loads(path.read_bytes()) if path.exists() else {}
@@ -1301,7 +1328,9 @@ class VideoQueue:
                 mediarequests.authorize_expert_retry(expert)
                 db.execute("UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?",
                            (delivery, segment, row["round"]))
-            elif mediarequests.pending_media(expert) or self._segment_pre_submit_pending(db, row, path.parent):
+            elif row["state"] not in ("已取消", "已超时") and (
+                mediarequests.pending_media(expert) or self._segment_pre_submit_pending(db, row, path.parent)
+            ):
                 resumed_state = self._authorize_segment_recovery(db, row, path.parent)
                 if not resumed_state:
                     raise ValueError('原审片请求仍在处理中，请等待原请求结束')
@@ -1309,7 +1338,7 @@ class VideoQueue:
                            (delivery, segment, row['round']))
             if r.get("status") == "submitting" and not r.get("task"):
                 raise ValueError("云端可能已接单，请先核对原任务号")
-            if r.get("status") in ("rejected", "cloud_failed"):
+            if videosegment.video_query_status(r) in ("rejected", "cloud_failed", "cancelled"):
                 # An explicit recovery after correcting the provider or workflow stays in this same round.
                 previous = path.parent / "failed-submission.json"
                 if previous.is_file():

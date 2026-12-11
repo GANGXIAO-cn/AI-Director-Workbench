@@ -4,13 +4,14 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
 
 from .executors.base import supports_images
 from .production_steps import step
-from .cloudtask import fetch_output
+from .cloudtask import GenerationTimedOut, fetch_output, timing
 from .h3online import RunningHub, overrides, prompt_for_segment
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 
@@ -392,10 +393,72 @@ class CloudCapacity(Exception):
     """Provider has explicitly declined admission without creating a task."""
 
 
+VIDEO_GENERATION_TIMEOUT = 30 * 60
+VIDEO_QUERY_MESSAGES = {
+    "cancelled": "视频生成已取消（原任务查询返回 807）",
+    "timed_out": "视频生成已超时（工作台已等候 30 分钟），可恢复核对原任务",
+}
+
+
+def video_query_status(receipt):
+    status = receipt.get("status")
+    if status == "query_error" and receipt.get("task") and str(receipt.get("code")) == "807":
+        return "cancelled"
+    return status
+
+
+def _record_video_outcome(out, state, clock, status, when, code=None):
+    # Record the decision with its original task before changing the display clock.
+    # The clock can then be restored if a restart occurs between the two writes.
+    if state.get("status") != status or "outcomeAt" not in state:
+        state.update(status=status, outcomeAt=when, message=VIDEO_QUERY_MESSAGES[status])
+        if code is not None:
+            state["code"] = code
+        write_atomic(out / "trial.json", canonical(state))
+    task = str(state["task"])
+    if clock.get("task") != task:
+        clock = {"task": task}
+        if state.get("submittedAt") is not None:
+            clock.update(startedAt=state["submittedAt"], observedOnly=False)
+    values = dict(endedAt=state["outcomeAt"], generationStatus=status,
+                  failures=0, nextCheck=0, retryMessage="")
+    if any(clock.get(k) != v for k, v in values.items()):
+        write_atomic(out / "cloud-task.json", canonical(dict(clock, **values)))
+
+
+def reconcile_waiting_video(out):
+    """Classify a parked accepted video from its receipts without contacting H3."""
+    receipt = out / "trial.json"
+    if not receipt.is_file():
+        return None
+    state = json.loads(receipt.read_bytes())
+    status = video_query_status(state)
+    if not state.get("task") or status not in ("submitted", "query_error", "cancelled", "timed_out"):
+        return None
+    clock = timing(out)
+    if status in VIDEO_QUERY_MESSAGES:
+        when = state.get("outcomeAt", receipt.stat().st_mtime)
+        _record_video_outcome(out, state, clock, status, when, "807" if status == "cancelled" else None)
+        return status
+    matching_clock = clock if clock.get("task") == str(state["task"]) else {}
+    if matching_clock.get("phase") == "下载" or (
+        matching_clock.get("endedAt") and matching_clock.get("generationStatus") != "timed_out"
+    ):
+        return None
+    started = matching_clock.get("startedAt", state.get("submittedAt"))
+    if started is None and status == "submitted":
+        started = receipt.stat().st_mtime
+        state["submittedAt"] = started
+    if started is None or time.time() < started + VIDEO_GENERATION_TIMEOUT:
+        return None
+    _record_video_outcome(out, state, clock, "timed_out", started + VIDEO_GENERATION_TIMEOUT)
+    return "timed_out"
+
+
 def reset_failed(out):
     receipt = out/"trial.json"
     state = json.loads(receipt.read_bytes())
-    if state.get("status") not in ("cloud_failed","rejected"):
+    if video_query_status(state) not in ("cloud_failed","rejected","cancelled"):
         raise ValueError("只有云端明确失败的任务能重新提交")
     archive = out/"failed-submission.json"
     if not archive.is_file():
@@ -416,6 +479,7 @@ def generate(
     probe_empty=True,
     prepared=None,
     stop=None,
+    workbench_video=False,
 ):
     seg, assets, inputs = prepared or load_segment(data, delivery, segment)
     key, site = account["key"], account["site"]
@@ -528,8 +592,12 @@ def generate(
                 save()
                 raise ValueError(f"云端未返回任务号，{state.get('code')} {state.get('message')}")
             state["status"] = "submitted"
+            if workbench_video:
+                state["submittedAt"] = time.time()
+                for field in ("outcomeAt", "message", "error"):
+                    state.pop(field, None)
             save()
-        return _receive_submitted(hub, key, out, state, stop)
+        return _receive_submitted(hub, key, out, state, stop, workbench_video)
 
 
 def receive_existing(delivery, segment, out, account, stop):
@@ -540,21 +608,43 @@ def receive_existing(delivery, segment, out, account, stop):
             delivery, segment, account['site'], sha256_bytes(account['key'].encode())[:16]):
         raise ValueError('已提交任务与当前交付、分段或账号不符')
     with httpx.Client(timeout=120) as client:
-        return _receive_submitted(RunningHub(client,account['site'],account['key']),account['key'],out,state,stop)
+        return _receive_submitted(RunningHub(client,account['site'],account['key']),account['key'],out,state,stop,
+                                  workbench_video=True)
 
 
-def _receive_submitted(hub,key,out,state,stop):
+def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
     receipt = out/'trial.json'
     if (
         state["status"] == "downloaded"
         and file_sha256(out / "result.mp4") == state["sha256"]
     ):
         return
+    if workbench_video and video_query_status(state) == "cancelled":
+        reconcile_waiting_video(out)
+        raise ValueError(VIDEO_QUERY_MESSAGES["cancelled"])
     print("云端任务", state["task"], flush=True)
     pending = out / "result.partial"
-    submitted_at = receipt.stat().st_mtime if state.get("status") == "submitted" else None
-    result = fetch_output(hub, state["task"], pending, "214", file_type="mp4", submitted_at=submitted_at, stop=stop)
+    submitted_at = state.get("submittedAt")
+    if submitted_at is None and state.get("status") == "submitted":
+        submitted_at = receipt.stat().st_mtime
+    if workbench_video and state["status"] == "timed_out":
+        # An explicit recovery checks the same task. A subsequent download/validation
+        # error belongs to that operation, not to the previous local timeout.
+        state["status"] = "submitted"
+        state.pop("outcomeAt", None)
+        state.pop("message", None)
+        write_atomic(receipt, canonical(state))
+    try:
+        result = fetch_output(hub, state["task"], pending, "214", file_type="mp4",
+                              submitted_at=submitted_at, stop=stop,
+                              generation_timeout=VIDEO_GENERATION_TIMEOUT if workbench_video else None)
+    except GenerationTimedOut as exc:
+        _record_video_outcome(out, state, timing(out), "timed_out", exc.deadline, exc.query_code)
+        raise ValueError(VIDEO_QUERY_MESSAGES["timed_out"]) from exc
     code = str(result.get("code"))
+    if workbench_video and code == "807":
+        _record_video_outcome(out, state, timing(out), "cancelled", time.time(), code)
+        raise ValueError(VIDEO_QUERY_MESSAGES["cancelled"])
     if code != "0":
         state.update(
             status="cloud_failed" if code == "805" else "query_error", code=code
@@ -600,6 +690,8 @@ def _receive_submitted(hub,key,out,state,stop):
                     "-map", "0:v:0", "-f", "null", "-"], check=True, timeout=90, capture_output=True)
     dest = out / "result.mp4"
     pending.replace(dest)
+    if workbench_video:
+        state["code"] = code
     state.update(status="downloaded", media=info, sha256=file_sha256(dest))
     write_atomic(receipt, canonical(state))
     print("已取回", dest, info, flush=True)

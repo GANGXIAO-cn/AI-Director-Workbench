@@ -22,6 +22,66 @@ def body(seg, deps=None):
     return dict(segment=seg, dependencies=deps or [])
 
 
+@pytest.mark.parametrize("code, expected", [("807", "已取消"), ("806", "已超时")])
+def test_parked_accepted_video_classified_after_restart(setup, monkeypatch, code, expected):
+    import time
+    from workbench import videobudget
+
+    queue = setup
+    account(queue, "first", 1)
+    queue.enqueue_batch("d", [body("A"), body("B", [dict(source="A", slot=2, note="ramp", seconds=1)])])
+    folder = queue.directory("d", "A", 0)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "trial.json").write_text(json.dumps(dict(task="accepted-A", status="query_error", code=code, error={})))
+    (folder / "cloud-task.json").write_text(json.dumps(dict(task="accepted-A", startedAt=time.time()-3000)))
+    with queue.db() as db:
+        videobudget.reserve(db, "d", "A", 0)
+        db.execute("UPDATE job SET state='待核对',account='first' WHERE segment='A'")
+    restarted = VideoQueue(queue.data)
+    launches = []
+    monkeypatch.setattr(restarted, "execute", lambda *args: launches.append(args))
+    restarted.dispatch()
+    restarted.dispatch()
+    result = restarted.view("d")
+    item, following = result["jobs"]
+    assert (item["state"], following["state"]) == (expected, "排队中")
+    assert item["cloud"]["endedAt"] and launches == []
+    assert result["budget"]["used"] == 0
+    assert result["budget"]["reserved"] == int(expected == "已超时")
+    restarted.retry("d", "A")
+    receipt = json.loads((folder / "trial.json").read_bytes())
+    if expected == "已取消":
+        assert receipt["status"] == "retry_ready" and not receipt["task"]
+        assert json.loads((folder / "failed-submission.json").read_bytes())["task"] == "accepted-A"
+    else:
+        assert receipt["task"] == "accepted-A"
+    assert restarted.view("d")["jobs"][0]["state"] == ("排队中" if expected == "已取消" else "生成中")
+    assert launches == []
+
+
+@pytest.mark.parametrize("receipt_status, expected", [("cancelled", "已取消"), ("timed_out", "已超时")])
+def test_worker_records_video_outcome_without_resubmitting(setup, monkeypatch, receipt_status, expected):
+    queue = setup
+    account(queue, "first", 1)
+    queue.enqueue_batch("d", [body("A")])
+    calls = []
+
+    def receive(data, delivery, segment, folder, account, **kwargs):
+        folder.mkdir(exist_ok=True, parents=True)
+        (folder / "trial.json").write_text(json.dumps(dict(task="accepted-A", status=receipt_status)))
+        calls.append(segment)
+        raise ValueError(expected)
+
+    monkeypatch.setattr(videosegment, "prepare", lambda *args: ((), []))
+    monkeypatch.setattr(videosegment, "generate", receive)
+    queue.dispatch()
+    for worker in queue.running.values():
+        worker.join(2)
+    queue.dispatch()
+    assert queue.view("d")["jobs"][0]["state"] == expected
+    assert calls == ["A"]
+
+
 def account(q, name, capacity, pool=""):
     q.account(
         name,

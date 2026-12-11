@@ -2,7 +2,8 @@ import {RoleModelSelect, remakeSlot} from "./RoleModelSelect";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, MessageSquare, Package, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { remakeApi, videoApi } from "./api";
-import { Modal, useQuery } from "./ui";
+import { Modal, usePoll, useQuery } from "./ui";
+import { RemakeAnalysisProgress, ObservationState, type AnalysisProgress } from "./RemakeAnalysisProgress";
 import { FourPlatformCopyPanel } from "./FourPlatformCopyPanel";
 
 type RemakeSegment = {
@@ -65,6 +66,7 @@ type RemakeState = {
     videoChannel: string;
   };
   step: number;
+  analysisProgress?: AnalysisProgress;
   video: { duration: number; width: number; height: number; fps: number; aspect: string; filename: string };
   cutAnalysis: { threshold: number; sceneCuts: number[]; silencePoints: number[]; waveform: number[] };
   segments: RemakeSegment[];
@@ -174,6 +176,11 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   const [state, setState] = useState<RemakeState | null>(null);
   const [activeStep, setActiveStep] = useState<number>(1);
   const [busy, setBusy] = useState<string>("");
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress>();
+  const confirming = useRef(false);
+  const analysisRead = useRef(0);
+  const analysisRunning = analysisProgress?.status === "running";
+  const cutsLocked = analysisRunning || confirming.current;
   const [error, setError] = useState<string>("");
   const [selectedSegIdx, setSelectedSegIdx] = useState<number>(0);
   const [selectedIndices, setSelectedIndices] = useState<number[]>([0]);
@@ -227,6 +234,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
     try {
       const data = await apiJson<RemakeState>(`/api/remake/sessions/${id}`);
       setState(data);
+      setAnalysisProgress(data.analysisProgress);
       setActiveStep(data.step || 1);
       setThreshold(data.cutAnalysis?.threshold ?? 0.12);
       if (data.segments[0] && !data.prompts[selectedPromptSeg]) {
@@ -239,11 +247,37 @@ export default function RemakeWorkspace({ id }: { id: string }) {
 
   useEffect(() => { void load(); }, [load]);
 
+  const refreshAnalysis = useCallback(async () => {
+    const read = ++analysisRead.current;
+    const latest = await apiJson<RemakeState>(`/api/remake/sessions/${id}`);
+    if (read !== analysisRead.current) return;
+    setAnalysisProgress(latest.analysisProgress);
+    // Update the workspace only on handoff. Polling while editing cuts must preserve local edits.
+    if (latest.step >= 2 && latest.analysisProgress?.status === "completed") {
+      setState(current => current?.step === 1 ? latest : current);
+    }
+  }, [id]);
+
+  // The background operation can start in another tab or survive this page's original POST.
+  usePoll(!!state && (activeStep === 1 || analysisRunning || confirming.current), () => {
+    if (!document.hidden) return refreshAnalysis();
+  }, 3000);
+
+  const previousStep = useRef<number>();
+  useEffect(() => {
+    if (previousStep.current === 1 && (state?.step ?? 0) >= 2) {
+      setActiveStep(current => current === 1 ? 2 : current);
+    }
+    previousStep.current = state?.step;
+  }, [state?.step]);
+
   async function runAction(label: string, fn: () => Promise<RemakeState>) {
     setBusy(label);
     setError("");
     try {
       const updated = await fn();
+      ++analysisRead.current;
+      if (updated.analysisProgress) setAnalysisProgress(updated.analysisProgress);
       setState(updated);
       return updated;
     } catch (e: any) {
@@ -251,6 +285,19 @@ export default function RemakeWorkspace({ id }: { id: string }) {
       return null;
     } finally {
       setBusy("");
+    }
+  }
+
+  async function confirmSegments(cancelPending = false) {
+    if (confirming.current || analysisRunning) return;
+    confirming.current = true;
+    try {
+      const result = await runAction("后台识别视频并自动绑定素材", () =>
+        apiJson<RemakeState>(`/api/remake/sessions/${id}/segments/confirm${cancelPending ? "?cancel_pending=true" : ""}`, { method: "POST" }));
+      if (result && result.step >= 2) setActiveStep(current => current === 1 ? 2 : current);
+    } finally {
+      confirming.current = false;
+      void refreshAnalysis().catch(() => {});
     }
   }
 
@@ -458,7 +505,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   }
 
   function startDragCut(idx: number, e: React.MouseEvent) {
-    if (!state || idx < 0 || idx >= state.segments.length - 1) return;
+    if (!state || cutsLocked || idx < 0 || idx >= state.segments.length - 1) return;
     e.preventDefault();
     e.stopPropagation();
     const a = state.segments[idx];
@@ -562,7 +609,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
           </div>
 
           <div className="rm-topbar-actions">
-            {busy && <span className="rm-busy-pill">⏳ {busy}…</span>}
+            {busy && !(confirming.current && analysisRunning) && <span className="rm-busy-pill">⏳ {busy}…</span>}
             <button
               type="button"
               className={`btn rm-icon-btn${showModels ? " is-active" : ""}`}
@@ -584,10 +631,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
               </button>
             )}
             {activeStep === 1 && (
-              <button className="btn primary" disabled={!!busy} onClick={async () => {
-                const u = await runAction("后台识别视频并自动绑定素材", () => apiJson(`/api/remake/sessions/${state.id}/segments/confirm`, { method: "POST" }));
-                if (u) setActiveStep(2);
-              }}>确认分段，进入第 2 步 →</button>
+              <button className="btn primary" disabled={!!busy || cutsLocked} onClick={() => confirmSegments()}>确认分段，进入第 2 步 →</button>
             )}
             {activeStep === 2 && (
               <button className="btn primary" disabled={!!busy} onClick={async () => {
@@ -723,7 +767,9 @@ export default function RemakeWorkspace({ id }: { id: string }) {
       {/* Main Content Area */}
       <main className="rm-main" style={{ overflow: activeStep === 1 ? "hidden" : "auto" }}>
 
-        {error && <div style={{ padding: "8px 12px", borderRadius: 8, background: "#321619", border: "1px solid #ef4444", color: "#fca5a5" }}>{error}{/服务端处理中/.test(error) && <button className="btn" onClick={()=>runAction("停止并重试",()=>remakeApi("POST",`sessions/${id}/segments/confirm?cancel_pending=true`))}>停止原分析并重试</button>}</div>}
+        {analysisProgress && (activeStep <= 2 || analysisRunning) && <RemakeAnalysisProgress progress={analysisProgress} />}
+        {error && error !== analysisProgress?.error && <div style={{ padding: "8px 12px", borderRadius: 8, background: "#321619", border: "1px solid #ef4444", color: "#fca5a5" }}>{error}</div>}
+        {/服务端处理中/.test(error || analysisProgress?.error || "") && !cutsLocked && <button className="btn" onClick={() => confirmSegments(true)}>停止原分析并重试</button>}
 
         {/* ================= STEP 1: NLE Video Cutter (Fixed Single-Screen Viewport!) ================= */}
         {activeStep === 1 && (
@@ -757,6 +803,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                           <span style={{ fontSize: 11, color: seg.duration >= 4 && seg.duration <= 15 ? "#2ec785" : "#f59e0b" }}>{seg.duration.toFixed(1)}s</span>
                         </div>
                         <div style={{ fontSize: 11, color: "#9ea4b2", marginTop: 2 }}>{fmtTime(seg.start)} – {fmtTime(seg.end)}</div>
+                        {analysisProgress?.segments[idx]?.id === seg.id && <ObservationState item={analysisProgress.segments[idx]} />}
                       </div>
                     );
                   })}
@@ -780,7 +827,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 </div>
                 <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
                   <button className="btn" onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 1 / state.video.fps); }}>◀ -1帧</button>
-                  <button className="btn primary" onClick={splitAtPlayhead}>✂ 在播放头切开</button>
+                  <button className="btn primary" disabled={cutsLocked} onClick={splitAtPlayhead}>✂ 在播放头切开</button>
                   <button className="btn" onClick={() => { if (videoRef.current) videoRef.current.currentTime = Math.min(totalDur, videoRef.current.currentTime + 1 / state.video.fps); }}>+1帧 ▶</button>
                 </div>
               </div>
@@ -793,9 +840,9 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     <div style={{ fontWeight: 600 }}>当前：{curSeg.label}（{curSeg.duration.toFixed(2)}s）</div>
                     <div style={{ fontSize: 11, color: "#9ea4b2" }}>区间：{fmtTime(curSeg.start)} – {fmtTime(curSeg.end)}</div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="btn" disabled={selectedSegIdx >= state.segments.length - 1} onClick={() => nudgeCut(selectedSegIdx, -0.5)}>右切点 -0.5s</button>
-                      <button className="btn" disabled={selectedSegIdx >= state.segments.length - 1} onClick={() => nudgeCut(selectedSegIdx, 0.5)}>右切点 +0.5s</button>
-                      <button className={canMergeSelected ? "btn primary" : "btn"} disabled={!canMergeSelected} onClick={mergeSelected}>
+                      <button className="btn" disabled={cutsLocked || selectedSegIdx >= state.segments.length - 1} onClick={() => nudgeCut(selectedSegIdx, -0.5)}>右切点 -0.5s</button>
+                      <button className="btn" disabled={cutsLocked || selectedSegIdx >= state.segments.length - 1} onClick={() => nudgeCut(selectedSegIdx, 0.5)}>右切点 +0.5s</button>
+                      <button className={canMergeSelected ? "btn primary" : "btn"} disabled={cutsLocked || !canMergeSelected} onClick={mergeSelected}>
                         🔗 合并选中段 ({selectedIndices.length})
                       </button>
                     </div>
@@ -807,7 +854,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     切点检测灵敏度：{threshold.toFixed(2)}
                     <input type="range" min={0.05} max={0.45} step={0.01} value={threshold} onChange={e => setThreshold(Number(e.target.value))} style={{ width: "100%" }} />
                   </label>
-                  <button className="btn" onClick={() => runAction("按新灵敏度重算初分切点", () => apiJson(`/api/remake/sessions/${state.id}/segments/redetect`, { method: "POST", body: JSON.stringify({ threshold }) }))}>
+                  <button className="btn" disabled={cutsLocked} onClick={() => runAction("按新灵敏度重算初分切点", () => apiJson(`/api/remake/sessions/${state.id}/segments/redetect`, { method: "POST", body: JSON.stringify({ threshold }) }))}>
                     按新灵敏度重算切点
                   </button>
                 </div>

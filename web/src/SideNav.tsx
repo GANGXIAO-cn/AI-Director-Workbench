@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAttention, useAttentionTitle } from "./Attention";
 import { remakeApi } from "./api";
-import { usePoll } from "./ui";
+import { ChatTime, usePoll } from "./ui";
 import {
   BookOpen, ChevronUp, Clapperboard, FileText, Film, FolderOpen, GripHorizontal, Images, ListChecks, Menu,
   MessagesSquare, Minus, NotebookPen, Palette, PanelLeftClose, PencilLine, Settings,
@@ -39,6 +39,7 @@ type RemakeSessionLink = {
   updatedAt?: number;
   running?: boolean;
   runningLabel?: string;
+  runningUpdatedAt?: number;
 };
 
 type NavItem = [id: string, label: string, href: string, icon: LucideIcon];
@@ -51,6 +52,7 @@ type RunningEntry = {
   label: string;
   href: string;
   statusText: string;
+  progressAt?: number;
   tooltip: string;
   isCurrent: boolean;
 };
@@ -123,18 +125,6 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
   }, []);
 
   useEffect(() => {
-    if (!floatPos) return;
-    const clamp = () => {
-      const r = floatDock.current?.getBoundingClientRect();
-      if (!r) return;
-      const x = Math.max(8, Math.min(window.innerWidth - r.width - 8, floatPos.x));
-      const y = Math.max(8, Math.min(window.innerHeight - r.height - 8, floatPos.y));
-      if (x !== floatPos.x || y !== floatPos.y) setFloatPos({ x, y });
-    };
-    window.addEventListener("resize", clamp);
-    return () => window.removeEventListener("resize", clamp);
-  }, [floatPos]);
-  useEffect(() => {
     if (!opened) return;
     const close = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -183,16 +173,19 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
   } catch { /* use recent episodes */ }
 
   const [remakeSessions, setRemakeSessions] = useState<RemakeSessionLink[]>([]);
-  const loadRemakes = useCallback(() => {
-    remakeApi<{ sessions?: RemakeSessionLink[] }>("GET", "sessions")
-      .then(d => setRemakeSessions(d?.sessions || []))
-      .catch(() => {});
+  const remakeListRead = useRef(0);
+  const loadRemakes = useCallback(async () => {
+    const read = ++remakeListRead.current;
+    try {
+      const data = await remakeApi<{ sessions?: RemakeSessionLink[] }>("GET", "sessions");
+      if (read === remakeListRead.current) setRemakeSessions(data.sessions || []);
+    } catch { /* Keep the last observed tasks during a connection interruption. */ }
   }, []);
 
-  useEffect(() => { loadRemakes(); }, [hash, loadRemakes]);
+  useEffect(() => { void loadRemakes(); }, [hash, loadRemakes]);
   usePoll(true, () => {
-    loadRemakes();
     dispatchEvent(new Event("projects-changed"));
+    return loadRemakes();
   }, 5000);
 
   const remakeRecent = useMemo(() => remakeSessions.slice(0, 6), [remakeSessions]);
@@ -230,12 +223,32 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
         label: rm.title || "未命名拉片",
         href: `#/remake/${rm.id}`,
         statusText,
+        progressAt: rm.runningUpdatedAt,
         tooltip: `[拉片] ${rm.title || "未命名拉片"} · ${rm.stepLabel || "制作中"} · ${statusText}`,
         isCurrent: curRemakeId === rm.id,
       });
     }
     return list;
   }, [projects, remakeSessions, curEpisodeId, curRemakeId]);
+
+  const hasRunning = runningEntries.length > 0;
+  useEffect(() => {
+    const dock = floatDock.current;
+    if (!dock || !floatPos || !hasRunning) return;
+    const clamp = () => {
+      const r = dock.getBoundingClientRect();
+      const x = Math.max(8, Math.min(window.innerWidth - r.width - 8, floatPos.x));
+      const y = Math.max(8, Math.min(window.innerHeight - r.height - 8, floatPos.y));
+      if (x !== floatPos.x || y !== floatPos.y) setFloatPos({ x, y });
+    };
+    const size = new ResizeObserver(clamp);
+    size.observe(dock);
+    window.addEventListener("resize", clamp);
+    return () => {
+      size.disconnect();
+      window.removeEventListener("resize", clamp);
+    };
+  }, [floatPos, hasRunning]);
 
   const hasBothKinds = recent.length > 0 && remakeRecent.length > 0;
   const effectiveFilter: RecentFilter = hasBothKinds ? recentFilter : "all";
@@ -455,7 +468,7 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
               {runningEntries.map(item => (
                 <a
                   key={item.key}
-                  className={"floating-running-item" + (item.isCurrent ? " on" : "")}
+                  className={"floating-running-item " + item.kind + (item.isCurrent ? " on" : "")}
                   href={item.href}
                   aria-current={item.isCurrent ? "page" : undefined}
                   title={item.tooltip}
@@ -465,6 +478,7 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
                     ? <Film size={13} className="nav-kind-icon remake" aria-hidden="true" />
                     : <FileText size={13} className="nav-kind-icon episode" aria-hidden="true" />}
                   <span className="floating-running-name">{item.label}</span>
+                  {item.progressAt && <small className="floating-running-time">最近进展 <ChatTime at={item.progressAt} /></small>}
                   <span className="nav-status-pill running">{item.statusText}</span>
                 </a>
               ))}

@@ -85,6 +85,29 @@ def next_attempt(folder, purpose, *, base_attempt=1):
     return max(max(existing) + 1, current)
 
 
+def strict_output_schema(schema):
+    """Close declared objects on a transport copy, including items inside arrays.
+
+    Optional business fields use empty lists/strings or an already nullable type.
+    Keep the original schema for receipt fingerprints and legacy result validation.
+    """
+    wire = dict(schema)
+    if "properties" in schema:
+        fields = {name: strict_output_schema(field) for name, field in schema["properties"].items()}
+        wire.update(properties=fields, required=list(fields), additionalProperties=False)
+    if "items" in schema:
+        wire["items"] = strict_output_schema(schema["items"])
+    if "anyOf" in schema:
+        wire["anyOf"] = [strict_output_schema(branch) for branch in schema["anyOf"]]
+    if "type" not in schema and schema.get("enum"):
+        kinds = {type(value) for value in schema["enum"]}
+        if kinds == {str}:
+            wire["type"] = "string"
+        elif kinds == {int}:
+            wire["type"] = "integer"
+    return wire
+
+
 def run_call(
     executor,
     request,
@@ -105,6 +128,8 @@ def run_call(
 
     req_attempt = next_attempt(request.workdir, request.purpose, base_attempt=base_attempt)
     req = replace(request, attempt=req_attempt)
+    if req.schema and getattr(executor, "strict_schema", False):
+        req.schema = strict_output_schema(req.schema)
     result = executor.start(req)
     if not result.ok:
         if result.error_class == "submission_unknown":

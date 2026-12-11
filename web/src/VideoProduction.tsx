@@ -23,7 +23,7 @@ function TaskElapsed({task,local=false}:{task?:Timing;local?:boolean}) {
   const label=local?"精剪用时":task.observedOnly?"自首次查询起":"接单后用时";
   const retryIn=Math.max(0,Math.ceil((task.nextCheck??now)-now));
   return <div className="small muted"><span role="timer" aria-live="off" className="run-elapsed"
-    title={local?"从开始精剪到本轮结束":task.observedOnly?"从恢复跟踪此任务时开始记录":"从取得任务号到确认云端结束，含云端排队"}>
+    title={local?"从开始精剪到本轮结束":task.observedOnly?"从恢复跟踪此任务时开始记录":"从取得任务号到工作台记录本轮结果，含云端排队"}>
     {label} {clock}</span>{task.retryMessage && <div>{task.retryMessage} · {retryIn?retryIn+" 秒后重查":"正在重查"}</div>}</div>;
 }
 
@@ -90,7 +90,13 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
     <div className="row continuous-actions">
       {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
       {!ended && !status.paused && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
-      {!ended && !status.paused && working.filter(j=>["待核对","需处理"].includes(j.state)).map(j=><button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{j.canRetryExpert?`重试 ${j.segment} 专家确认`:`恢复 ${j.segment} 原任务`}</button>)}
+      {!ended && !status.paused && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)).map(j=>{
+        let label = `恢复 ${j.segment} 原任务`;
+        if (j.canRetryExpert) label = `重试 ${j.segment} 专家确认`;
+        if (j.state === "已超时") label = `查询 ${j.segment} 原任务`;
+        if (j.state === "已取消") label = `重新提交 ${j.segment} 本轮视频`;
+        return <button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{label}</button>;
+      })}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
       {!ended && !status.paused && cut?.state==="精剪待恢复" && <button className="btn primary" disabled={busy} onClick={()=>run("finecut/retry")}>恢复精剪</button>}
       {!ended && cut?.state==="修改受阻" && cut?.hasUserChanges && <button className="btn" disabled={busy} onClick={()=>run("finecut/undo")}>撤销上一条修改并重试</button>}
@@ -233,7 +239,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   const stateTone=(state?:string)=>{
     if(state==="已采用" || state==="已出片待选剪") return "green";
     if(state==="生成中" || state==="审片中") return "blue";
-    if(state==="待核对" || state==="需处理") return "amber";
+    if(state==="待核对" || state==="需处理" || state==="已超时" || state==="已取消") return "amber";
     if(state==="已止损" || state==="云端失败") return "red";
     return "";
   };

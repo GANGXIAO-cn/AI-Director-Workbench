@@ -99,3 +99,184 @@ def test_restart_after_h3_acceptance_resumes_original_task(tmp_path, monkeypatch
     assert len(submissions)==1 and queries==["accepted-job"]*2
     assert "正在向 H3 提交，本轮接单待确认" in steps
     assert json.loads((tmp_path/"trial.json").read_bytes())["status"]=="downloaded"
+
+
+def test_workbench_deadline_and_director_recheck_keep_the_original_task(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from workbench import videosegment
+
+    now = [1899.]
+    timer = SimpleNamespace(time=lambda: now[0])
+    monkeypatch.setattr(cloudtask, "time", timer)
+    monkeypatch.setattr(videosegment, "time", timer)
+    responses = iter([504, 813, 807])
+    queried = []
+
+    def query(task, *, timeout):
+        queried.append((task, now[0], timeout))
+        code = next(responses)
+        if code == 504:
+            raise httpx.ReadTimeout("network")
+        return {"code": code, "data": {}}
+
+    class Clock:
+        def wait(self, seconds):
+            now[0] += seconds
+            return False
+
+    receipt = tmp_path / "trial.json"
+    receipt.write_text(json.dumps(dict(task="original", status="submitted", submittedAt=100.)))
+
+    def receive():
+        videosegment._receive_submitted(SimpleNamespace(query=query), "sample", tmp_path,
+                                        json.loads(receipt.read_bytes()), Clock(), workbench_video=True)
+
+    with pytest.raises(ValueError, match="超时"):
+        receive()
+    assert queried == [("original", 1899., 1.)]
+    assert json.loads(receipt.read_bytes())["status"] == "timed_out"
+    assert cloudtask.timing(tmp_path)["endedAt"] == 1900.
+    now[0] = 2000.
+    with pytest.raises(ValueError, match="超时"):
+        receive()
+    with pytest.raises(ValueError, match="已取消"):
+        receive()
+    with pytest.raises(ValueError, match="已取消"):
+        receive()
+    assert queried[1:] == [("original", 2000., 5.)] * 2
+    saved = json.loads(receipt.read_bytes())
+    assert (saved["task"], saved["status"], saved["code"]) == ("original", "cancelled", "807")
+    assert cloudtask.timing(tmp_path)["endedAt"] == 2000.
+
+
+def test_parked_old_807_survives_restart_without_query_or_duplicate_writes(tmp_path):
+    import os
+    from workbench import videosegment
+
+    receipt = tmp_path / "trial.json"
+    receipt.write_text(json.dumps(dict(task="original", status="query_error", code=807)))
+    os.utime(receipt, (10000, 10000))
+    clock = tmp_path / "cloud-task.json"
+    clock.write_text(json.dumps(dict(task="original", startedAt=5000)))
+    assert videosegment.reconcile_waiting_video(tmp_path) == "cancelled"
+    assert cloudtask.timing(tmp_path)["endedAt"] == 10000
+    saved = json.loads(receipt.read_bytes())
+    assert (saved["status"], saved["code"], saved["task"]) == ("cancelled", "807", "original")
+    stamps = (receipt.stat().st_mtime_ns, clock.stat().st_mtime_ns)
+    assert videosegment.reconcile_waiting_video(tmp_path) == "cancelled"
+    assert (receipt.stat().st_mtime_ns, clock.stat().st_mtime_ns) == stamps
+    # A restart between the decision and clock writes can repair the clock from the receipt.
+    clock.write_text(json.dumps(dict(task="original", startedAt=5000)))
+    assert videosegment.reconcile_waiting_video(tmp_path) == "cancelled"
+    assert cloudtask.timing(tmp_path)["endedAt"] == 10000
+    videosegment.reset_failed(tmp_path)
+    assert json.loads((tmp_path / "failed-submission.json").read_bytes()) == saved
+    assert json.loads(receipt.read_bytes())["task"] is None
+
+
+def test_download_recovery_is_outside_generation_deadline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    now = [1905.]
+    monkeypatch.setattr(cloudtask, "time", SimpleNamespace(time=lambda: now[0]))
+    (tmp_path / "cloud-task.json").write_text(json.dumps(dict(
+        task="original", startedAt=100, endedAt=1900, generationStatus="timed_out")))
+    calls = []
+    def send(req):
+        calls.append(req.method)
+        if req.method == "POST":
+            assert json.loads(req.content)["taskId"] == "original"
+            return httpx.Response(200, json={"code": 0, "data": [
+                dict(nodeId="214", fileType="mp4", fileUrl="https://media.invalid/result")]})
+        return httpx.Response(503 if calls.count("GET") == 1 else 200, content=b"completed")
+
+    class Clock:
+        def wait(self, seconds):
+            now[0] += seconds
+            return False
+
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        hub = RunningHub(client, "https://www.runninghub.ai", "sample")
+        path = tmp_path / "result.partial"
+        cloudtask.fetch_output(hub, "original", path, "214", file_type="mp4", stop=Clock(),
+                               generation_timeout=1800)
+    assert calls == ["POST", "GET", "POST", "GET"]
+    assert path.read_bytes() == b"completed"
+    assert cloudtask.timing(tmp_path)["endedAt"] == 1905.
+
+
+def test_standalone_segment_query_keeps_provider_status(tmp_path):
+    from types import SimpleNamespace
+    from workbench import videosegment
+
+    state = dict(task="standalone", status="submitted", submittedAt=1)
+    (tmp_path / "trial.json").write_text(json.dumps(state))
+    hub = SimpleNamespace(query=lambda task: {"code":807, "data":{}})
+    with pytest.raises(ValueError, match="查询返回 807"):
+        videosegment._receive_submitted(hub, "sample", tmp_path, state, Event(), workbench_video=False)
+    assert json.loads((tmp_path / "trial.json").read_bytes())["status"] == "query_error"
+
+
+def test_parked_deadline_uses_only_the_current_unfinished_generation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from workbench import videosegment
+
+    monkeypatch.setattr(videosegment, "time", SimpleNamespace(time=lambda: 3000))
+    receipt = tmp_path / "trial.json"
+    receipt.write_text(json.dumps(dict(task="current", status="query_error", code="unknown")))
+    stamp = receipt.stat().st_mtime_ns
+    clock = tmp_path / "cloud-task.json"
+    for fields in [dict(task="older", startedAt=10), dict(task="current", startedAt=1201),
+                   dict(task="current", startedAt=10, endedAt=15, phase="下载")]:
+        clock.write_text(json.dumps(fields))
+        assert videosegment.reconcile_waiting_video(tmp_path) is None
+        assert receipt.stat().st_mtime_ns == stamp
+    clock.write_text(json.dumps(dict(task="current", startedAt=1200, observedOnly=True)))
+    assert videosegment.reconcile_waiting_video(tmp_path) == "timed_out"
+    assert cloudtask.timing(tmp_path)["endedAt"] == 3000
+    assert json.loads(receipt.read_bytes())["code"] == "unknown"
+
+
+def test_normal_poll_stops_at_deadline_and_caps_the_http_query(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    now = [1899.]
+    monkeypatch.setattr(cloudtask, "time", SimpleNamespace(time=lambda: now[0]))
+    queries = []
+    def send(req):
+        queries.append(req.extensions["timeout"])
+        return httpx.Response(200, json={"code": 804, "data": {}})
+
+    class Clock:
+        def wait(self, seconds):
+            now[0] += seconds
+            return False
+
+    with httpx.Client(transport=httpx.MockTransport(send), timeout=120.) as client:
+        hub = RunningHub(client, "https://www.runninghub.ai", "sample")
+        with pytest.raises(cloudtask.GenerationTimedOut) as error:
+            cloudtask.fetch_output(hub, "original", tmp_path / "partial", "214", stop=Clock(),
+                                   submitted_at=100., generation_timeout=1800)
+    assert queries == [dict(connect=1., read=1., write=1., pool=1.)]
+    assert error.value.query_code == "804" and error.value.deadline == now[0] == 1900.
+
+
+def test_new_task_has_its_own_clock_and_requires_a_video_result(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    now = [2000.]
+    monkeypatch.setattr(cloudtask, "time", SimpleNamespace(time=lambda: now[0]))
+    (tmp_path / "cloud-task.json").write_text(json.dumps(dict(
+        task="previous", startedAt=10, endedAt=15, generationStatus="cancelled")))
+    unrelated = dict(code=0, data=[dict(nodeId="49", fileType="mp3", fileUrl="https://media.invalid/audio")])
+    hub = SimpleNamespace(query=lambda task, **kwargs: unrelated)
+    path = tmp_path / "partial"
+    with pytest.raises(ValueError, match="正式输出"):
+        cloudtask.fetch_output(hub, "next", path, "214", submitted_at=2000,
+                               file_type="mp4", stop=Event(), generation_timeout=1800)
+    clock = cloudtask.timing(tmp_path)
+    assert clock["startedAt"] == 2000 and clock["task"] == "next" and "endedAt" not in clock
+    now[0] = 3800.
+    with pytest.raises(cloudtask.GenerationTimedOut):
+        cloudtask.fetch_output(hub, "next", path, "214", file_type="mp4",
+                               stop=Event(), generation_timeout=1800)

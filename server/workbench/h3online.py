@@ -3,6 +3,8 @@ from collections import Counter
 import json
 import re
 
+import httpx
+
 from .officialh3 import MEDIA, package_text
 
 RATIOS = dict(
@@ -153,7 +155,14 @@ class RunningHub:
             ),
         )
 
-    def query(self, task):
+    def query(self, task, *, timeout=None):
+        options = {}
+        if timeout is not None:
+            limits = self.client.timeout.as_dict()
+            options["timeout"] = httpx.Timeout(**{
+                phase: timeout if limit is None else min(limit, timeout)
+                for phase, limit in limits.items()
+            })
         return self.post(
-            "/task/openapi/outputs", json=dict(apiKey=self.key, taskId=task)
+            "/task/openapi/outputs", json=dict(apiKey=self.key, taskId=task), **options
         )
