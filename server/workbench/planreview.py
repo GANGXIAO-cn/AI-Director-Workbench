@@ -1,5 +1,6 @@
 """Review 08 plan one adopted scene (分场) at a time with strict scene isolation, deduped images, and checkpoints."""
 import json
+import re
 from pathlib import Path
 
 from . import boardnotes, contracts, formatrepair, planscenes, prompts
@@ -115,6 +116,11 @@ def _scoped_review_entries(
     if scoped_notes:
         plan_slice["notes"] = scoped_notes
     location_ids = batch_shot_ids | batch_id_set | {scene_id}
+    def local_position(text):
+        return isinstance(text,str) and any(
+            re.search(r'(?<![A-Za-z0-9_])'+re.escape(loc)+r'(?![A-Za-z0-9_])',text)
+            for loc in location_ids)
+
     for field in ("decisionNotes", "productionNoteResponses"):
         records = []
         for record in plan.get(field, []):
@@ -128,15 +134,20 @@ def _scoped_review_entries(
                 raw_locs = record.get("whereIds") or ([where_val] if isinstance(where_val, str) and where_val else [])
                 if isinstance(raw_locs, str):
                     raw_locs = [raw_locs]
-                kept_locs = [i for i in raw_locs if isinstance(i, str) and (i in location_ids or any(loc in i for loc in location_ids))]
+                kept_locs = [i for i in raw_locs if local_position(i)]
                 raw_add = record.get("additionalEvidence")
                 kept_add = [
                     ev for ev in (raw_add if isinstance(raw_add, list) else [])
-                    if isinstance(ev, dict) and isinstance(ev.get("where"), str) and any(loc in ev["where"] for loc in location_ids)
+                    if isinstance(ev, dict) and local_position(ev.get("where"))
                 ]
                 if not kept_locs and not kept_add:
                     continue
                 trimmed = dict(record)
+                if not kept_locs:
+                    trimmed.pop("whereIds",None)
+                    trimmed.update(kept_add.pop(0))
+                elif "whereIds" in trimmed:
+                    trimmed["whereIds"]=kept_locs
                 if isinstance(raw_add, list):
                     trimmed["additionalEvidence"] = kept_add
                 records.append(trimmed)
@@ -372,7 +383,6 @@ def review_plan_segments(wb, run, task, manifest, entries):
     snapshot = wb._review_settings(task, manifest)
     valid_setting_keys = {s["key"] for s in snapshot}
     required_keys = [s["key"] for s in snapshot if s["strength"] == "required"]
-    valid_decision_codes = set(wb._review_decisions(manifest))
     review_schema = contracts.review_content_schema("plan")
 
     saved_batches: list[dict] = []
@@ -442,6 +452,10 @@ def review_plan_segments(wb, run, task, manifest, entries):
                     scoped.append(e)
         else:
             scoped = _scoped_review_entries(entries, plan, all_scene_ids, scene_unit, batch_num, len(scene_units), script)
+        from .productionnotes import scene_entries
+        scoped = list(scene_entries(scoped,{scene_id}))
+        valid_decision_codes = {d["code"] for e in scoped if e.get("role")=="director_decisions"
+                                for d in json.loads(e["text"]) if isinstance(d,dict) and d.get("code")}
         work = wb.store.run_dir(rid) / f"review-scene-{batch_num:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         scoped_with_images, images = None, None

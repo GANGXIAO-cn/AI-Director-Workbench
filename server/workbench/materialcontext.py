@@ -18,9 +18,9 @@ def identity_context(db,eid,vid):
 def material_context(db,eid,refs):
     result=[]
     from . import productionnotes
-    has_notes=refs and db.execute("""SELECT 1 FROM ai_decision WHERE episode_id=? AND kind='fill_observation'
-        AND json_extract(detail,'$.recordKind') IN ('verified_image_note','image_note_disposition')
-        AND reverted_at IS NULL LIMIT 1""",(eid,)).fetchone()
+    has_notes=refs and db.execute("""SELECT 1 FROM artifact a JOIN version v ON v.id=a.adopted_version_id
+        WHERE a.episode_id=? AND a.stage='stress' AND json_array_length(v.content,'$.productionNotes')>0""",
+        (eid,)).fetchone()
     checks=productionnotes.context(db,eid)['imageChecks'] if has_notes else []
     conclusions={}
     for check in checks:

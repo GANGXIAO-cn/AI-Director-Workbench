@@ -1,7 +1,7 @@
 """Single-item revisions in 07/08. Keep the writer's scope and its source evidence together."""
 import json
 
-from . import decisions, productionnotes as pn, prompts, supplements, noteprotocol
+from . import decisions, productionnotes as pn, prompts, supplements, noteprotocol, noteitems
 from .db import dumps
 from .errors import Conflict, Rejected
 from .storage import canonical, sha256_bytes
@@ -10,12 +10,14 @@ from .methodpack import method_entries, dedupe_method_entries
 from .materialcontext import material_context
 
 VERSION_NOTE = '按点名条目局部修订'
+class RegistrationMismatch(Conflict):
+    """A committed expectation and the stored candidate disagree inside the transaction."""
+
+
 NOTES = "productionNoteResponses"
 INSTRUCTION = (
     '只改单张已有素材卡时，在 revise 决定附 localEdit={"field":"assets","id":"素材编号"}。'
-    '只修登记须在 localEdit.expectedResponse 明确 {id,owner,status,whereIds,reason}，不得把待核验派成登记落实。'
-    '正文已落实、只修一条提醒登记或责任分工时，附 localEdit={"field":"productionNoteResponses",'
-    '"id":"提醒编号","whereIds":["需核对的卡、段或镜号"]}。正文缺动作或图错绑时派回对应正文或引用。'
+    '登记不齐、重复或缺少引文时保留合格正文，不派作者补表。正文缺必要动作或图错绑时，只点名对应正文或引用。'
     '旧登记错指实际动作时另附 obsoleteWhereIds 和原因。新增引用的商品或素材依赖可用 productCodes、dependsOn 点名。需要新增、删除或改多项时仍按实际范围返修。'
 )
 
@@ -78,7 +80,7 @@ def material(wb, db, task, scope, content):
     key, field = scope['id'], scope['field']
     rows = [r for r in content.get(NOTES, []) if isinstance(r, dict)]
     assets = index(content.get('assets', []))
-    old = next((r for r in rows if r.get('id') == key), {})
+    matching = noteitems.distinct([r for r in rows if r.get('id') == key])
     locations = set(scope.get('whereIds', []))
     locations.update(scope.get('expectedResponse', {}).get('whereIds', []))
     if field == 'shots':
@@ -86,10 +88,8 @@ def material(wb, db, task, scope, content):
         scenes = set(note.get('sceneIds', []))
         related = [note]
     elif field == NOTES:
-        try:
-            locations.update(pn.normalize_where_ids(old))
-        except ValueError:
-            pass
+        for old in matching:
+            locations.update(noteitems.locations(old))
         note = index(notes)[key]
         scenes = set(note.get('sceneIds', []))
         related = [note]
@@ -161,16 +161,16 @@ def material(wb, db, task, scope, content):
             refs.setdefault(p['version_id'], {})['product'] = p['code']
     assignments = []
     if stage == 'plan' and field == NOTES:
+        basis = pn.context(db, eid)
         for upstream in ('asset_design', 'acting'):
-            doc = wb._adopted_content(db, eid, upstream) or {}
+            doc = basis['stages'][upstream]
             assignments.extend(r for r in doc.get(NOTES, []) if r.get('id') == key)
     kickoff = wb._kickoff(db, eid)
-    existing = {r.get('decision') for r in content.get('decisionNotes', [])}
     applicable = decisions.applicable_decisions(db, eid, stage)
     decision_rows = [
         dict(code=r['code'], text=r['text'], scope=r['scope_kind'], scenes=r['scenes'])
         for r in applicable
-        if r['code'] not in existing or r['scope_kind'] == 'episode' or scenes.intersection(r['scenes'])
+        if r['scope_kind'] == 'episode' or scenes.intersection(r['scenes'])
     ]
     requirements = wb._stage_reference_entries(eid, stage)
     pack, profile = wb._episode_method(db, eid)
@@ -194,7 +194,7 @@ def material(wb, db, task, scope, content):
         shots=shots,
         segments=[s for s in content.get('segments', []) if s['id'] in segments],
         notes=related,
-        responses=[old] if field == NOTES and old else [r for r in rows if r.get('id') in index(related)],
+        responses=matching if field == NOTES else [r for r in rows if r.get('id') in index(related)],
         assignments=assignments,
         scriptScenes=[s for s in script.get('scenes', []) if s['id'] in scenes],
         shootingSegments=script_segments,
@@ -391,18 +391,6 @@ def merge(content, updates, scope, data, report, stage):
     patch = dict(selected[0])
     if field == 'assets' and patch == index(content.get('assets', [])).get(key):
         raise ValueError('未收到点名素材卡的实际修改：' + key)
-    decision_rows = content.get('decisionNotes', [])
-    if field == 'assets' and 'decisionNotes' in updates and updates['decisionNotes'] != decision_rows:
-        submitted = updates['decisionNotes']
-        allowed = {d['code'] for d in data['decisions']}
-        if not isinstance(submitted, list) or any(not isinstance(r, dict) for r in submitted):
-            raise ValueError('只能同步本卡适用的导演决定落点')
-        submitted = [r for r in submitted if r.get('decision') in allowed]
-        by_code = {r['decision']: r for r in submitted}
-        if len(by_code) != len(submitted):
-            raise ValueError('导演决定落点重复')
-        kept = [by_code.pop(r['decision'], r) for r in decision_rows]
-        content = dict(content, decisionNotes=kept + list(by_code.values()))
     if field == NOTES:
         expected = scope.get('expectedResponse')
         if expected and any(patch.get(k) != v for k, v in expected.items()):
@@ -427,12 +415,14 @@ def merge(content, updates, scope, data, report, stage):
                     for e in evidence
                 ):
                     raise ValueError('缺少对应正文引文：' + loc)
-            prior = index(content.get(field, [])).get(key, {})
+            prior = noteitems.target(content.get(field, []), patch, scope, stage) or {}
             retained = set(prior.get('whereIds') or ([prior['where']] if prior.get('where') else []))
             dropped = retained.intersection(sources) - set(locations)
             if dropped - set(scope.get('obsoleteWhereIds', [])):
                 raise ValueError('须保留本轮未点名更正的其他落实位置')
     items = content.get(field, [])
+    if field == NOTES:
+        return dict(content, **{field:noteitems.update(items,patch,scope,stage)})
     result = [patch if r.get('id') == key else r for r in items]
     if key not in index(items):
         result.append(patch)
@@ -441,7 +431,7 @@ def merge(content, updates, scope, data, report, stage):
 
 def _registration_evidence(doc, response, scope, report):
     """Resolve each citation inside its named object in the frozen manuscript."""
-    prior = index(doc.get(NOTES, [])).get(response['id'], {})
+    prior = noteitems.target(doc.get(NOTES, []), dict(response,reportVersionId=report), scope, response.get('owner')) or {}
     same_report = prior.get('reportVersionId') == report
     saved = prior.get('evidence', []) if same_report else []
     cards = index(doc.get('assets', []))
@@ -476,14 +466,33 @@ def _registration_evidence(doc, response, scope, report):
     return evidence
 
 
-def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False):
+def registration_basis(db, eid, stage):
+    """Bind an order to the decisions and the actual requirements seen at judgment."""
+    report = db.execute("""SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id
+                            WHERE a.episode_id=? AND a.stage='stress'""",(eid,)).fetchone()
+    notes = json.loads(report[0]).get('productionNotes',[]) if report else []
+    return digest([pn.handoff_value(notes),decisions.decision_entries(db,eid,stage)])
+
+
+def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False, expected_basis=None):
     """Apply the expert's exact registration in one receipt before creating a writer task."""
     from .db import transaction
     with transaction(wb.db_path) as db:
         doc = json.loads(wb._version_of(db, base, art['id'])['content'])
         basis = pn.context(db, art['episode_id'])
+        if expected_basis and expected_basis!=registration_basis(db,art['episode_id'],art['stage']):
+            raise Conflict('导演决定或制作要求已更新，原登记未写入，须按当前依据核对')
         def apply():
-            merged = doc
+            live = db.execute("SELECT adopted_version_id FROM artifact WHERE id=?", (art['id'],)).fetchone()
+            run = db.execute("SELECT cursor,pause_requested,state FROM continuous_run WHERE id=? AND episode_id=?",
+                             (cid,art['episode_id'])).fetchone()
+            if (live[0]!=art.get('adopted_version_id') or run and
+                    (run['state']!='running' or run['pause_requested'] or json.loads(run['cursor']).get('pendingUserChange'))):
+                raise Conflict('待登记时导演已更新依据或暂停，保留原裁决，按当前稿核对')
+            # The display projection may renumber old receipts or add virtual
+            # judgments. Only persist the named edits and proven lost handoffs.
+            merged = (noteitems.recover_design(db,art['episode_id'],base,doc,links=basis['noteLinks'])
+                      if art['stage']=='asset_design' else doc)
             if per_scene:
                 from . import boardnotes
                 prior = boardnotes.with_saved_parts(db, base, doc.get(NOTES, []))
@@ -500,12 +509,30 @@ def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False):
                 merged = merge(merged, {NOTES:[response]}, scope, data, report, art['stage'])
             if merged == doc:
                 return base
-            return wb._new_version(db, art['id'], base, 'combined', merged,
+            # The persistence path can normalize its input in place. Keep a
+            # separate, immutable expectation for the whole-document comparison.
+            saved = wb._new_version(db, art['id'], base, 'combined', json.loads(dumps(merged)),
                                    note='按专家裁决登记制作提醒', same_edition=True, continuous_id=cid)
+            readback = json.loads(wb._version_of(db, saved, art['id'])['content'])
+            if readback != merged or {k:v for k,v in readback.items() if k != NOTES} != {k:v for k,v in doc.items() if k != NOTES}:
+                fields = sorted(k for k in set(merged) | set(readback) if merged.get(k)!=readback.get(k))
+                expected = [r for r in merged.get(NOTES,[]) if r not in readback.get(NOTES,[])]
+                unexpected = [r for r in readback.get(NOTES,[]) if r not in merged.get(NOTES,[])]
+                raise RegistrationMismatch('制作提醒局部登记未按预期保存，保留原裁决与底稿。差异字段：'+'、'.join(fields)
+                               +'；未保存：'+dumps(expected)+'；多出：'+dumps(unexpected))
+            return saved
         payload = [base, basis['reportVersionId'], scopes]
+        if expected_basis:payload.append(expected_basis)
         if per_scene:
             payload.append('sceneNoteEdits')
-        return wb._command(db, cid+':registration:'+digest(payload), 'registration', payload, apply)
+        key=cid+':registration:'+digest(payload)
+        prior=wb._existing_command(db,key,'registration',payload)
+        if prior is not None:
+            return prior
+        saved=apply()
+        if saved==base:
+            return base
+        return wb._command(db,key,'registration',payload,lambda:saved)
 
 
 def local_manifest(wb, db, vid):
@@ -605,25 +632,30 @@ def impacts(wb, db, eid, stage, old, new):
     def add(target, reason):
         targets.setdefault(target, []).append(reason)
 
-    original, revised = (index(doc.get(NOTES, [])) for doc in (old, new))
-    for key in original.keys() | revised.keys():
+    # A reminder can have multiple simultaneous owners and multiple locations.
+    # Compare effective work, independent of row order and duplicate receipts.
+    def grouped(doc):
+        result={}
+        for row in doc.get(NOTES, []):
+            if not isinstance(row,dict) or not isinstance(row.get("id"),str):
+                continue
+            work=result.setdefault(row["id"],{})
+            slot=(row.get("owner"),row.get("status"))
+            work.setdefault(slot,set()).update(noteitems.locations(row))
+        return result
+
+    original, revised = map(grouped,(old,new))
+    for key in sorted(original.keys() | revised.keys()):
         was, now = original.get(key, {}), revised.get(key, {})
-        if (was.get('owner'), was.get('status')) == (now.get('owner'), now.get('status')):
-            if now.get('status') == 'applied':
-
-                def places(row):
-                    return set(row.get('whereIds') or ([row['where']] if row.get('where') else []))
-
-                if places(was) != places(now) and stage == 'plan' and wb._adopted_content(db, eid, 'prompts'):
-                    segments = {s['id']: s['segment'] for s in new.get('shots', [])}
-
-                    def located(row):
-                        return {segments.get(i, i) for i in places(row)}
-
-                    for sid in located(now) ^ located(was):
-                        add('prompts:segment:' + sid, '制作提醒 ' + key + ' 的分镜落实段已变化')
-            continue
-        for owner in {now.get('owner')} & ({'plan', 'prompts'} - {stage}):
+        if stage=='plan' and ('plan','applied') in was and ('plan','applied') in now:
+            prior, current = was['plan','applied'], now['plan','applied']
+            if prior != current and wb._adopted_content(db, eid, 'prompts'):
+                segments = {s['id']: s['segment'] for s in new.get('shots', [])}
+                def located(places):
+                    return {segments.get(i, i) for i in places}
+                for sid in sorted(located(prior) ^ located(current)):
+                    add('prompts:segment:' + sid, '制作提醒 ' + key + ' 的分镜落实段已变化')
+        for owner in {role for role,_ in now.keys()-was.keys()} & ({'plan','prompts'} - {stage}):
             if wb._adopted_content(db, eid, owner):
                 add(f'{owner}:note:{key}', '制作提醒 ' + key + ' 的分工变化')
     if changed:
@@ -695,10 +727,11 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources
         }
         data['upstreamStages'] = [s for s in upstream if upstream[s]]
         basis_notes = pn.context(db, eid)
+        frozen_basis = registration_basis(db,eid,stage)
         catalog, sources = noteprotocol.evidence_catalog(wb, db, eid, stage)
         data['evidenceCatalog'] = catalog
         data['inspectedSources'] = {k: sources[k] for k in inspected_sources if k in sources}
-        data['recordContract'] = pn.CONTRACT
+        data['recordContract'] = pn.RECORD_CONTRACT
         failures = wb._continuous_record(cid)['cursor'].get('noteConflictHistory', {})
         data['previousFailures'] = [dict(attempt=digest(rid), **item) for rid, item in list(failures.items())[-3:] if item['id'] == key]
         for item in data['previousFailures']:item.pop('version', None)
@@ -794,6 +827,9 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources
     if set(ids) - seen or requested_sources - set(inspected_sources):
         return route_note(wb, cid, stage, vid, key, reason, sorted(seen | set(inspected) | set(ids)),
                           sorted(set(inspected_sources) | requested_sources), references_checked=references_checked)
+    if answer.get('sceneNoteEdits') and answer['mode']=='record':
+        return ordered_revision(wb,cid,eid,stage,vid,answer['reason'],[],None,f'note:{key}:{basis}',
+                                scene_edits=answer['sceneNoteEdits'],expected_basis=frozen_basis)
     if answer['mode']=='upstream':
         evidence=dict(problem=answer['reason'],note=key,locations=ids,
                       current=data.get('segmentFindings') or [r for k in ('assets','segments','shots') for r in doc.get(k,[]) if r['id'] in ids])
@@ -880,10 +916,11 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources
             if review:
                 wb._stage_ruling(cid, stage, dict(id=vid, content=doc), wb.adoption_gate(vid), review)
         return route_note(wb,cid,stage,vid,key,'本轮点名引用已核对，请依据当前绑定确认提醒是否落实。'+answer['reason'],ids,inspected_sources,references_checked=True)
-    return ordered_revision(wb, cid, eid, stage, vid, answer['reason'], segments, scope, f'note:{key}:{basis}')
+    return ordered_revision(wb, cid, eid, stage, vid, answer['reason'], segments, scope, f'note:{key}:{basis}',
+                            frozen_basis if answer['mode']=='record' else None)
 
 
-def ordered_revision(wb, cid, eid, stage, vid, reason, segments, scope, token):
+def ordered_revision(wb, cid, eid, stage, vid, reason, segments, scope, token, expected_basis=None, *, scene_edits=None):
     gate = wb.adoption_gate(vid)
     detail = dict(
         versionId=vid,
@@ -893,10 +930,16 @@ def ordered_revision(wb, cid, eid, stage, vid, reason, segments, scope, token):
         acceptance=gate.get('revisionAcceptance'),
         localEdit=scope,
     )
+    if expected_basis:
+        detail['registrationBasis']=expected_basis
+    if scene_edits:
+        detail['sceneNoteEdits']=scene_edits
     # A stable order also ties 08 acceptance to the correct first review.
     from .db import transaction, new_id
 
     with transaction(wb.db_path) as db:
+        if expected_basis and expected_basis!=registration_basis(db,eid,stage):
+            raise Conflict('导演决定或制作要求已更新，原登记未写入，须按当前依据核对')
 
         def record():
             oid = new_id()
@@ -906,11 +949,15 @@ def ordered_revision(wb, cid, eid, stage, vid, reason, segments, scope, token):
             )
             return oid
 
-        order = wb._command(
-            db, f'{cid}:local-order:{vid}:{token}', 'local_order', [vid, reason, segments, scope], record
-        )
+        payload = [vid,reason,segments,scope]
+        if scene_edits:
+            payload.extend([scene_edits,expected_basis])
+        order = wb._command(db, f'{cid}:local-order:{vid}:{token}', 'local_order', payload, record)
+    if scene_edits:
+        return register_confirmed(wb,cid,wb._continuous_art(eid,stage),vid,scene_edits,
+                                  per_scene=True,expected_basis=expected_basis)
     if scope and scope.get('field') == NOTES and scope.get('expectedResponse'):
-        return register_confirmed(wb, cid, wb._continuous_art(eid, stage), vid, [scope])
+        return register_confirmed(wb, cid, wb._continuous_art(eid, stage), vid, [scope], expected_basis=expected_basis)
     job = wb._continuous_create(
         cid,
         stage,
@@ -993,7 +1040,10 @@ def recheck_impact(wb, cid, impact_id):
                 else set(index(current.get('segments', [])))
             )
             active = active and key in ids
-        if kind == 'note':
+        if kind == 'note' and stage == 'prompts':
+            # A legacy request for a registration row never licenses a 09 rewrite.
+            active = False
+        elif kind == 'note':
             basis = pn.context(db, eid)
             upstream = pn.coverage_status(stage, {}, basis)
             active = active and upstream['owners'].get(key) == stage and key not in upstream['applied']
@@ -1030,16 +1080,7 @@ def recheck_impact(wb, cid, impact_id):
         wb._continuous_adopt(cid, stage, revised)
 
     if kind == 'note':
-        if stage == 'prompts':
-            revised = wb._repair_prompt_notes(cid, vid)
-            with connect(wb.db_path) as db:
-                coverage = pn.coverage_status(
-                    stage, wb._continuous_version(revised), pn.context(db, eid), coverage=True
-                )
-            if key in coverage['missing']:
-                wb._continuous_problem(cid,impact['reason'],stage='prompts',repair_base=vid)
-        else:
-            revised = route_note(wb, cid, stage, vid, key, impact['reason'])
+        revised = route_note(wb, cid, stage, vid, key, impact['reason'])
         if revised != vid:
             accept(revised)
     else:
@@ -1147,11 +1188,12 @@ def merge_untouched_reminder_where_ids(stage, original_doc, current_doc, scope):
     rem_scope = dict(scope)
     if not isinstance(original_doc, dict) or rem_scope.get('field') != NOTES:
         return rem_scope
-    orig_resp = next(
-        (item for item in (original_doc.get(NOTES) or [])
-         if isinstance(item, dict) and item.get('id') == rem_scope.get('id')),
-        None,
-    )
+    siblings = [r for r in original_doc.get(NOTES,[]) if isinstance(r,dict) and r.get('id')==scope.get('id')]
+    expected = scope.get('expectedResponse') or {}
+    matching = [r for r in siblings if r.get('owner') == expected.get('owner',stage)]
+    named = set(scope.get('whereIds') or []) | set(scope.get('obsoleteWhereIds') or [])
+    selected = [r for r in matching if noteitems.locations(r).intersection(named)]
+    orig_resp = selected[0] if len(selected)==1 else matching[0] if len(matching)==1 else None
     if not orig_resp:
         return rem_scope
     try:

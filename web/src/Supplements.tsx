@@ -15,7 +15,8 @@ export function Supplements({eid,refresh}:any) {
   async function reload() {await records.reload();await refresh();}
   return <section><h2>制作补充</h2><details onToggle={e=>setOpen(e.currentTarget.open)}><summary>查看制作补充 · {rows.length} 条</summary>
     {rows.map(s=><article className="card" key={s.id}><b>{s.code} · {s.subject}</b><p>{s.statement}</p>
-      <small>无出处 · {s.reason} · {s.scenes.join("、")} · <a href={`#/e/${eid}/${s.origin_stage}?v=${s.origin_version_id}`}>{Object.fromEntries(FILM_STAGES)[s.origin_stage]} {rno(s.display_no)}</a> · {{confirmed:"已确认",proposed:"待确认",rejected:"已拒绝",superseded:"已替换"}[s.state]}</small>
+      <small>{s.reason && s.reason+" · "}{s.scenes.join("、") || "整集"} · {s.origin_version_id ?
+        <a href={`#/e/${eid}/${s.origin_stage}?v=${s.origin_version_id}`}>{Object.fromEntries(FILM_STAGES)[s.origin_stage]} {rno(s.display_no)}</a> : "无出处"} · {{confirmed:"已确认",proposed:"待确认",rejected:"已拒绝",superseded:"已替换"}[s.state]}</small>
       {["confirmed","proposed"].includes(s.state) && <div>{s.state==="proposed" && <button className="btn" onClick={()=>act.run(async()=>{await decide(s.id,"confirm");await reload();})}>确认</button>}
         <button className="btn" onClick={()=>act.run(async()=>{await decide(s.id,"reject");await reload();})}>拒绝</button>
         <input aria-label={s.code+" 替代说法"} value={changes[s.id]??""} onChange={e=>change({...changes,[s.id]:e.target.value})}/>

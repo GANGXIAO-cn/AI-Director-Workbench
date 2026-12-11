@@ -278,6 +278,12 @@ class ProductionMixin:
 
     def _after_adopt(self, db, art, version_id, previous_id):
         from .workflow import LABELS
+        from . import supplements
+        if previous_id and art["stage"] in supplements.STAGES:
+            old,new = [json.loads(row(db,'SELECT content FROM version WHERE id=?',v)['content'])
+                       for v in (previous_id,version_id)]
+            if supplements.only_spelling_changed(old,new):
+                return []  # The original source, outstanding decisions and package are unchanged.
         self._mark_deliveries_stale(db, art["episode_id"], LABELS.get(art["stage"], art["stage"]) + "已采用新稿",
                                     stage=art["stage"], adopted=version_id)
         self._register_supplements(db,art,version_id)
@@ -287,24 +293,49 @@ class ProductionMixin:
         is_partial = False
         if previous_id and art['stage'] in ('asset_design','plan'):
             from . import localrevision
-            old,new = [json.loads(row(db,'SELECT content FROM version WHERE id=?',v)['content']) for v in (previous_id,version_id)]
             local_impacts = localrevision.impacts(self,db,art['episode_id'],art['stage'],old,new)
             is_partial = bool(localrevision.local_manifest(self,db,version_id).get('localEdit')) or (
                 old != new and local_impacts is not None)
         if art['stage'] == 'asset_design':
             self._sync_asset_needs(db, art['episode_id'], version_id, previous_id)
         if is_partial:
-            old_notes = {n.get('decision'):n for n in old.get('decisionNotes',[])}
-            for n in new.get('decisionNotes',[]):
-                code=n.get('decision')
-                if n!=old_notes.get(code):
-                    db.execute('''UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='decision_change'
-                                  AND target_ref=? AND state='pending' AND source_ref IN
-                                  (SELECT id FROM director_decision WHERE episode_id=? AND code=?)''',
-                               (art['episode_id'],'workflow:'+art['stage'],art['episode_id'],code))
+            from .decisions import supplied_decisions
+            version = row(db, 'SELECT * FROM version WHERE id=?', version_id)
+            supplied = supplied_decisions(self, db, version)
+            field = 'assets' if art['stage']=='asset_design' else 'shots'
+            prior = {r['id']:r for r in old.get(field, [])}
+            changed = [r for r in new.get(field, []) if prior.get(r['id']) != r]
+            scenes = {s for r in changed for s in r.get('sceneIds', [])}
+            scenes.update((r.get('origin') or {}).get('scene') for r in changed)
+            for requirement in supplied:
+                if not changed or (requirement.get('scope') == 'scenes'
+                                   and not scenes.intersection(requirement.get('scenes', []))):
+                    continue
+                db.execute("""UPDATE impact SET state='resolved' WHERE episode_id=? AND kind='decision_change'
+                              AND target_ref=? AND state='pending' AND source_ref IN
+                              (SELECT id FROM director_decision WHERE episode_id=? AND code=? AND text=? AND state='active')""",
+                           (art['episode_id'],'workflow:'+art['stage'],art['episode_id'],
+                            requirement['code'],requirement.get('text')))
         else:
-            db.execute("UPDATE impact SET state='resolved' WHERE episode_id=? AND kind IN ('workflow_change','decision_change','supplement_change','palette_change') AND target_ref=? AND state='pending'",
-                       (art['episode_id'],'workflow:'+art['stage']))
+            target = (art['episode_id'], 'workflow:'+art['stage'])
+            db.execute("""UPDATE impact SET state='resolved' WHERE episode_id=? AND target_ref=?
+                          AND kind IN ('workflow_change','supplement_change','palette_change') AND state='pending'""",
+                       target)
+            # A later decision cannot have been addressed by a previously frozen request.
+            # For an explicit manual draft use the time of the director's own edit.
+            pending = db.execute("""SELECT i.id,d.code,d.text,d.state FROM impact i
+                    JOIN director_decision d ON d.id=i.source_ref AND d.episode_id=i.episode_id
+                    JOIN version v ON v.id=? LEFT JOIN run r ON r.id=v.source_run_id
+                    WHERE i.episode_id=? AND i.target_ref=? AND i.kind='decision_change'
+                    AND i.state='pending' AND i.created_at<=coalesce(r.created_at,v.created_at)""",
+                    (version_id,*target)).fetchall()
+            if pending:
+                from .decisions import supplied_decisions
+                version = row(db, 'SELECT * FROM version WHERE id=?', version_id)
+                supplied = {(d['code'],d.get('text')) for d in supplied_decisions(self,db,version)}
+                db.executemany("UPDATE impact SET state='resolved' WHERE id=? AND state='pending'",
+                    [(p['id'],) for p in pending if version['origin']=='manual' or p['state']=='revoked'
+                     or (p['code'],p['text']) in supplied])
         out = self._stage_specific_impacts(db, art, version_id, previous_id)
         if local_impacts is not None:
             return out + self._record_impacts(db,art,local_impacts,'local_revision',art['stage']+':'+version_id)
@@ -721,6 +752,8 @@ class ProductionMixin:
                                   "ORDER BY a.name,av.version_no", (task["episode_id"],task["episode_id"]))
             inventory = [{k:v[k] for k in ("id","name","category","roles","grid")}
                          for r in versions for v in [self.asset_version(r[0],db)]]
+            from .planwriting import freeze_inventory_scope
+            inventory = freeze_inventory_scope(db, task["episode_id"], inventory)
             extra.append(dict(role="plan_asset_inventory",name="当前实际可用参考图.json",text=dumps(inventory)))
             bookmarks = self.episode_bookmarks(task["episode_id"])
             extra.append(dict(role="bookmarks", name="bookmarks.json", text=dumps(bookmarks)))

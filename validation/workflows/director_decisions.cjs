@@ -27,10 +27,12 @@ const { chromium } = require("playwright");
     assert.equal((await query("director_decisions",{episode_id:eid}))[0].state,"revoked");
     await page.keyboard.press("Escape");
     await page.goto(base+"/#/e/"+eid+"/story");
-    const triggers=page.locator(".composer:visible .model-trigger");
+    const allModels=page.locator(".composer:visible .model-trigger");
+    const triggers=allModels.filter({has:page.locator("small",{hasText:/^(创作|独审)$/})});
     await triggers.nth(1).waitFor();
     assert.equal(await triggers.count(),2);
-    for(const trigger of await triggers.all()) {
+    assert.deepEqual(await allModels.locator("small").allTextContents(),["创作","独审","专家"]);
+    for(const trigger of await allModels.all()) {
       assert((await trigger.locator("span").innerText()).trim());
     }
     const message=page.locator(".msg.user:visible").filter({has:page.getByRole("button",{name:"记为决定"})}).first();

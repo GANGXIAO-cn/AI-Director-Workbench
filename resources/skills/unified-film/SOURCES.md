@@ -459,7 +459,7 @@ A2 无声可读归第四批项目 script.md，第六节机制判断归项目 sto
 - plan.md 文件为 13726 字节。
 - plan_review.md 文件为 974 字节。
 - product_placement.md 文件为 1602 字节。
-- prompts.md 文件为 791 字节。
+- prompts.md 文件为 818 字节。
 - script.md 文件为 3279 字节。
 - story.md 文件为 5529 字节。
 - story_review.md 文件为 4847 字节。

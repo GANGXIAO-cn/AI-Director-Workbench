@@ -226,7 +226,7 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
         "stress-notes",
     )
 
-    # 07 asset_design: respond to ALL notes (apply P01, assign P02->plan & P03->prompts)
+    # D1: even a legacy writer claim cannot substitute for a scoped expert handoff.
     def write_07(req):
         parsed = sections(req.prompt)
         assert "production_notes" not in parsed
@@ -253,15 +253,31 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
     v07 = env.art(eid, "asset_design")["versions"][-1]["id"]
     with env.db() as db:
         c07 = json.loads(db.execute("SELECT content FROM version WHERE id=?", (v07,)).fetchone()[0])
-        assert all(r["reportVersionId"] == report_vid for r in c07["productionNoteResponses"])
-        assert not pn.check("asset_design", c07, pn.context(db, eid))
+        assert not c07.get("productionNoteResponses")
+    from test_image_assess import reply
+    wb.save_episode_expert(eid,"codex")
+    before = len(env.codex.calls)
+    env.codex.script = [reply(dict(noteAssignments=[
+        dict(id="P01", owner="asset_design", status="applied", whereIds=["doorbell"], reason="右侧门铃"),
+        dict(id="P02", owner="plan", status="assigned", whereIds=[], reason="跨段安排木托盘"),
+        dict(id="P03", owner="prompts", status="assigned", whereIds=[], reason="强调杯底轻响"),
+    ]))]
     wb.adopt(env.art(eid, "asset_design")["id"], v07, env.art(eid, "asset_design")["adopted_version_id"], "adopt-07")
+    assert len(env.codex.calls)==before+1
+    with env.db() as db:
+        basis=pn.context(db,eid)
+        effective=basis["stages"]["asset_design"]
+        assert [(r["id"],r["owner"]) for r in effective["productionNoteResponses"]]==[
+            ("P01","asset_design"),("P02","plan"),("P03","prompts")]
+        assert all(r["reportVersionId"]==report_vid for r in effective["productionNoteResponses"])
+        assert not pn.check("asset_design",effective,basis)
+        assert wb._continuous_version(v07)==c07
 
     # 08 plan: responds to P02 with valid cross-segment shot IDs; production_notes deduped at send time
     def write_08(req):
         parsed = sections(req.prompt)
         assert "production_notes" not in parsed
-        assert "production_note_assignments" in parsed
+        assert [r["id"] for r in json.loads(parsed["production_note_assignments"])["notes"]]==["P02"]
         batch = json.loads(parsed["plan_batch"])
         segs_out, shots_out = [], []
         for s in batch["segments"]:

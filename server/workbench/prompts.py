@@ -47,7 +47,7 @@ def render_kickoff(kickoff: dict, source_text: str | None) -> str:
     return "\n".join(lines)
 
 
-DECISION_CONTRACT = "若提供了导演决定清单，逐条在 decisionNotes 中回答。每条必须有 decision 键，值逐字复制该项的 code（如 D01）。已落实的条目 status 填 applied，where 写场号、镜号或段号，quote 逐字摘录本稿中体现该决定的一句原文。本阶段确实不涉及的条目 status 填 not_applicable 并写 reason。不得省略任何一条，不得改写决定的文字。决定之间或与开工资料冲突时，在 notes 中指出并停止在冲突处，不自行取舍。"
+DECISION_CONTRACT = "在本阶段的实际内容中落实适用的导演原话。彼此矛盾或与开工资料冲突时在备注中指出具体分歧，不自行改写导演要求。无需另交落实登记或引文。"
 
 SCRIPT_LOCKED_CONTRACT = ("导演已锁定剧本原文。只切分和拆解。scenes 每场仅写 id、heading、action、dialogue、sound；heading、action 按原文顺序逐字照抄，"
                           "保留标点、对白原位，不重叠。dialogue 逐句摘自本场 action，sound 仅引用本场写明的声音。"
@@ -134,6 +134,11 @@ def document_entries(entries):
 def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False) -> str:
     from .productionnotes import model_entries, MODEL_BOUNDARY
     entries = dedupe_method_entries(entries)
+    if purpose in ("create", "revise", "parallel"):
+        from .supplements import CONTRACT as supplement_contract
+        current = {"导演决定落点": DECISION_CONTRACT, "制作补充登记要求": supplement_contract}
+        entries = [dict(e, text=current[e["name"]]) if e.get("role") == "stage_contract"
+                   and e.get("name") in current else e for e in entries]
     entries, production_notes = model_entries(entries)
     head = ("你是本次任务的独立审查者。只依据下列材料审查，不使用任何工具，不读取其他文件。"
             if purpose in ("review", "cold_read", "comparison") else
@@ -152,6 +157,7 @@ def prompt_from(entries: list[dict], trailer: str, purpose: str, document=False)
 
 def draft_trailer(stage, entries=(), mode="changes", dialogue=False, *, writable_fields=None) -> str:
     writable = WRITABLE[stage] if writable_fields is None else writable_fields
+    writable = [k for k in writable if k not in ("decisionNotes", "productionNoteResponses")]
     if stage == "publish":
         import json
         from .publishing import LEGACY_KEYS, settings, tag_instruction

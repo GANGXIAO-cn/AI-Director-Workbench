@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import acting, contracts, decisions, formatrepair, prompts, shooting, shotrefs, timeline
+from . import acting, contracts, decisions, productionnotes, formatrepair, prompts, shooting, shotrefs, timeline
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .replyformat import bind_writing_reply, document_to_internal, scoped_changes
@@ -379,6 +379,53 @@ def _compact_handoff(saved_part: dict | None) -> dict | None:
     )
 
 
+def freeze_inventory_scope(db, eid, inventory):
+    """Store explicit bindings with this task so a resumed batch never reads a later selection."""
+    from . import imagechoices
+
+    bindings = {}
+    shared = set()
+    for row in db.execute("""
+        WITH needs AS (SELECT id,adopted_version_id,scene_ids FROM asset_need
+                       WHERE episode_id=? AND removed=0)
+        SELECT adopted_version_id,scene_ids FROM needs WHERE adopted_version_id IS NOT NULL
+        UNION SELECT c.version_id,n.scene_ids FROM needs n JOIN asset_need_candidate c ON c.need_id=n.id
+        ORDER BY 1,2""", (eid,)):
+        vid, scenes = row[0], json.loads(row[1])
+        if scenes:
+            bindings.setdefault(vid, {}).setdefault("sceneIds", []).extend(scenes)
+        else:
+            shared.add(vid)
+    for rule in imagechoices.requirements(db, eid):
+        vid = rule["versionId"]
+        if rule.get("shotIds") or rule.get("targetSegments"):
+            bindings.setdefault(vid, {}).update(shotIds=rule["shotIds"], segmentIds=rule["targetSegments"])
+        else:
+            shared.add(vid)
+    return [dict(image, scope=bindings[image["id"]])
+            if image["id"] in bindings and image["id"] not in shared else image for image in inventory]
+
+
+def _batch_inventory(inventory, scenes, segments, base_plan):
+    by_shot = {s["id"]: s["segment"] for s in (base_plan or {}).get("shots", [])}
+    # A reference already in use here must remain available, even if the worksheet has a narrower scope.
+    used = {r.get("imageId") for seg in (base_plan or {}).get("segments", []) if seg["id"] in segments
+            for r in seg.get("referenceImages", []) if isinstance(r, dict)}
+    used.update(s.get(field) for s in (base_plan or {}).get("shots", []) if s["segment"] in segments
+                for field in ("startAssetId", "endAssetId"))
+    visible = []
+    for image in inventory:
+        scope = image.get("scope") or {}
+        bound_scenes = scope.get("sceneIds", [])
+        targets = set(scope.get("segmentIds", []))
+        targets.update(by_shot[s] for s in scope.get("shotIds", []) if s in by_shot)
+        if (image["id"] in used or not (targets or bound_scenes)
+                or (bound_scenes and (not scenes or scenes.intersection(bound_scenes)))
+                or segments.intersection(targets)):
+            visible.append({k: v for k, v in image.items() if k != "scope"})
+    return visible
+
+
 def _scoped_entries(
     entries: list[dict],
     script: dict,
@@ -422,26 +469,34 @@ def _scoped_entries(
         shootingSegments=batch,
     )
 
+    if base_plan:
+        # A named repair only needs the target scene, including its own connecting shots.
+        script_slice.pop("neighborScenes",None)
+        script_slice.pop("episodeOutline",None)
     result: list[dict] = []
-    for e in entries:
+    for e in productionnotes.scene_entries(entries,batch_scene_set):
         role = e.get("role")
         if role == "adopted_script":
             result.append(dict(e, text=dumps(script_slice)))
+            continue
+        if role == "plan_asset_inventory":
+            inventory = _batch_inventory(_source_document(e), batch_scene_set, batch_id_set, base_plan)
+            result.append(dict(e, text=dumps(inventory)))
             continue
         if role == "adopted_asset_design":
             try:
                 design = _source_document(e)
                 assets = design.get("assets", [])
-                relevant, others = [], []
+                relevant = []
                 for asset in assets:
                     if not isinstance(asset, dict):
                         continue
                     sids = asset.get("sceneIds") or []
-                    if not sids or not batch_scene_set or any(sid in batch_scene_set for sid in sids):
+                    if not sids or not batch_scene_set:
                         relevant.append(asset)
-                    else:
-                        others.append({k: asset[k] for k in ("id", "kind", "roleId", "title") if k in asset})
-                slim = dict(strategy=design.get("strategy"), assets=relevant, otherAssets=others)
+                    elif batch_scene_set.intersection(sids):
+                        relevant.append(dict(asset, sceneIds=[sid for sid in sids if sid in batch_scene_set]))
+                slim = dict(strategy=design.get("strategy"), assets=relevant)
                 result.append(dict(e, text=dumps(slim)))
                 continue
             except Exception:
@@ -471,11 +526,6 @@ def _scoped_entries(
             base_segs = [s for s in base_plan.get("segments", []) if s.get("id") in batch_id_set]
             base_shots = [s for s in base_plan.get("shots", []) if s.get("segment") in batch_id_set]
             base_slice = dict(segments=base_segs, shots=base_shots)
-            # These records are episode-wide, even though the prose is scoped.
-            # A replacement must be able to retain valid evidence outside this batch.
-            for key in ("productionNoteResponses", "decisionNotes"):
-                if key in base_plan:
-                    base_slice[key] = base_plan[key]
             result.append(dict(e, name="本批原分镜.json", text=dumps(base_slice)))
             continue
         result.append(e)
@@ -488,21 +538,12 @@ def _scoped_entries(
             for s in batch
         ],
         allowedRoleIds=_extract_role_ids(entries),
-        allowedPropIds=_extract_prop_ids(entries),
+        allowedPropIds=_extract_prop_ids(result),
         silentRoles=silent_roles,
         numberingRule="段号与段序由系统锁定；全局镜号 id、全局镜序 order 与引用回填由系统代码统一生成，模型只需按播放先后输出本批段内窗口。",
     )
     if previous_handoff:
         batch_spec["previousHandoff"] = previous_handoff
-    if already_applied_decisions:
-        batch_spec["alreadyAppliedDecisions"] = already_applied_decisions
-    if already_applied_notes:
-        batch_spec["alreadyAppliedProductionNotes"] = already_applied_notes
-    if remaining_decisions is not None:
-        batch_spec["remainingRequiredDecisions"] = remaining_decisions
-    if remaining_notes is not None:
-        batch_spec["remainingRequiredProductionNotes"] = remaining_notes
-
     result.append(dict(role="plan_batch", name=f"batch-{batch_index:02d}.json", text=dumps(batch_spec)))
     return result
 
@@ -777,7 +818,7 @@ def normalize_and_validate_batch(
             item = dict(note)
             points = item.get("additionalEvidence", [])
             if not isinstance(points, list) or any(not isinstance(p, dict) for p in points):
-                raise ValueError("导演决定的补充落点须为记录数组")
+                continue
             if "where" in item:
                 item["where"] = _decision_location(item["where"], decision_aliases)
             if points:
@@ -788,7 +829,7 @@ def normalize_and_validate_batch(
     if isinstance(fields.get("productionNoteResponses"), list) and fields["productionNoteResponses"]:
         fixed_responses = []
         for resp in fields["productionNoteResponses"]:
-            if not isinstance(resp, dict):
+            if not isinstance(resp, dict) or not isinstance(resp.get("id"),str):
                 continue
             item = dict(resp)
             if report_version_id:
@@ -798,6 +839,7 @@ def normalize_and_validate_batch(
             if item.get("status") == "applied":
                 item["owner"] = "plan"
             if isinstance(item.get("whereIds"), list):
+                if any(not isinstance(w,str) for w in item["whereIds"]):continue
                 item["whereIds"] = list(dict.fromkeys(
                     batch_alias_map[w] if isinstance(w, str) and w in batch_alias_map and w not in spec_by_id else w
                     for w in item["whereIds"]
@@ -852,21 +894,8 @@ def _merge_decision_notes(all_notes: list[dict]) -> list[dict]:
 
 def _merge_production_note_responses(all_responses: list[dict]) -> list[dict]:
     from .productionnotes import merge_segment_responses
-    applied_ids = {r.get("id") for r in all_responses if isinstance(r, dict) and r.get("status") == "applied"}
-    filtered: list[dict] = []
-    seen_other: set[tuple] = set()
-    for resp in all_responses:
-        if not isinstance(resp, dict):
-            continue
-        rid = resp.get("id")
-        if resp.get("status") == "applied":
-            filtered.append(resp)
-        elif rid not in applied_ids:
-            key = (rid, resp.get("owner"), resp.get("status"))
-            if key not in seen_other:
-                seen_other.add(key)
-                filtered.append(resp)
-    return merge_segment_responses(filtered)
+    from .noteitems import distinct
+    return merge_segment_responses(distinct(all_responses))
 
 
 def _replace_revised_records(previous: list[dict], submitted: list[dict], key: str) -> list[dict]:
@@ -876,6 +905,18 @@ def _replace_revised_records(previous: list[dict], submitted: list[dict], key: s
     union resurrects removed locations/quotes and can override a new status.
     Omitted records remain untouched, matching the local-revision contract.
     """
+    if key == "id":
+        from . import noteitems
+        rows = list(previous)
+        for item in submitted:
+            if isinstance(item,dict) and isinstance(item.get("id"),str):
+                old = noteitems.target(rows,item,{},'plan')
+                matches = [r for r in rows if isinstance(r,dict) and r.get('id')==item['id']
+                           and r.get('reportVersionId')==item.get('reportVersionId')]
+                if not old and len(matches)==1 and matches[0].get('owner')=='plan' and item.get('status')=='reassign':
+                    old=matches[0]
+                rows = [r for r in rows if r is not old] + [item]
+        return noteitems.distinct(rows)
     replaced = {item[key] for item in submitted if isinstance(item, dict) and isinstance(item.get(key), str)}
     return [item for item in previous if not isinstance(item, dict) or item.get(key) not in replaced] + submitted
 
@@ -1037,16 +1078,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
     values = {e["role"]: e for e in entries}
     decision_specs = json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []
     decision_specs = [d for d in decision_specs if isinstance(d, dict) and d.get("code")]
-    decisions_required = [d["code"] for d in decision_specs]
     report_entry = values.get("production_note_assignments")
     report_info = json.loads(report_entry["text"]) if report_entry else {}
     report_version_id = report_info.get("reportVersionId")
-    assignment_rows = report_info.get("assignments") or report_info.get("notes") or []
-    notes_required = list(dict.fromkeys(
-        n["id"] for n in assignment_rows
-        if isinstance(n, dict) and n.get("id") and n.get("owner") in ("plan", "acting") and n.get("status") != "applied"
-    ))
-
     saved_by_seg: dict[str, dict] = {}
     outcome = ExecOutcome(ok=True)
     seg_index_map = {s["id"]: idx for idx, s in enumerate(all_segments)}
@@ -1095,7 +1129,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
 
         first_idx = seg_index_map[unsaved_batch[0]["id"]]
         prev_part = None
-        if first_idx > 0:
+        if first_idx > 0 and (not scope or (unsaved_batch[0].get("sceneId") and
+                all_segments[first_idx-1].get("sceneId")==unsaved_batch[0]["sceneId"])):
             prev_sid = all_segments[first_idx - 1]["id"]
             prev_part = saved_by_seg.get(prev_sid) or prior_rows.get(prev_sid)
             if not prev_part and base_plan:
@@ -1103,21 +1138,6 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 prev_shots = [s for s in sorted(base_plan.get("shots", []), key=lambda x: x.get("order", 0)) if s.get("segment") == prev_sid]
                 if prev_seg_obj and prev_shots:
                     prev_part = dict(segment=prev_seg_obj, shots=prev_shots)
-
-        applied_decisions: list[str] = []
-        applied_notes: list[str] = []
-        for rec in saved_by_seg.values():
-            meta = rec.get("meta") or {}
-            for dn in meta.get("decisionNotes") or []:
-                if isinstance(dn, dict) and dn.get("status") == "applied" and dn.get("decision") not in applied_decisions:
-                    applied_decisions.append(dn["decision"])
-            for pn in meta.get("productionNoteResponses") or []:
-                if isinstance(pn, dict) and pn.get("status") == "applied" and pn.get("id") not in applied_notes:
-                    applied_notes.append(pn["id"])
-
-        is_last_batch = batch_num == len(batches)
-        remaining_decisions = [c for c in decisions_required if c not in applied_decisions] if is_last_batch and decisions_required and not scope else None
-        remaining_notes = [n for n in notes_required if n not in applied_notes] if is_last_batch and notes_required and not scope else None
 
         repair_error = None
         repair_format_only = False
@@ -1133,7 +1153,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
             scoped = _scoped_entries(
                 prompts.document_entries(entries) if document else entries, script, all_segments, unsaved_batch, batch_num, len(batches),
                 _compact_handoff(prev_part), silent_roles_list, base_plan,
-                applied_decisions, applied_notes, remaining_decisions, remaining_notes,
+                [], [], None, None,
             )
             trailer = prompts.draft_trailer("plan", scoped, mode="document" if document else "changes",
                                             writable_fields=writable or None)
@@ -1161,17 +1181,6 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     "\n每镜必须填写 visibleRoles（实际可见角色 ID 数组，空镜用 []）与 propStates（道具状态对象，无道具用 {}）。"
                     "\n不要重复输出其他批次的段或镜头。"
                 )
-            if scope and not writable:
-                trailer += (
-                    "\n局部返修的 productionNoteResponses 按提醒 id、decisionNotes 按 decision 编号替换旧记录。"
-                    "只提交本轮需要修正的编号；每个编号提交完整的新记录，保留仍正确的落点，移除错误落点并更新理由或引文。"
-                    "没有提交的编号由系统原样保留；不因此重写其他段或重新审核已完成部分。"
-                )
-            if remaining_notes:
-                trailer += f"\n这是最后一批：以下制作提醒尚未在前面批次标记落实，请在本批 productionNoteResponses 中给出最终回应（applied 或 reassign）：{'、'.join(remaining_notes)}。"
-            if remaining_decisions:
-                trailer += f"\n这是最后一批：以下导演决定尚未在前面批次标记落实，请在本批 decisionNotes 中给出最终回应（applied 或 not_applicable）：{'、'.join(remaining_decisions)}。"
-
             prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
             repair = manifest.get("segmentRepair", {})
             cross_run_format_only = (
@@ -1273,23 +1282,10 @@ def write_plan_segments(wb, run, task, manifest, entries):
                         fields, unsaved_batch, silent_roles, report_version_id=report_version_id, legacy_max_ms=legacy_max_ms,
                         legacy_base=base_plan if legacy_max_ms is not None else None,
                     )
-                if not scope and decision_specs and (batch_meta.get("decisionNotes") or is_last_batch):
-                    # Catch a bad quote while the writer can still correct this batch.
-                    # A scoped revision may legitimately cite the unchanged base.
-                    notes = _merge_decision_notes(batch_meta.get("decisionNotes", []))
-                    submitted = {n.get("decision") for n in notes}
-                    if is_last_batch:
-                        answered = {n.get("decision") for rec in saved_by_seg.values()
-                                    for n in (rec.get("meta") or {}).get("decisionNotes", [])}
-                        submitted.update(set(decisions_required) - answered)
-                    batch_plan = dict(batch_meta, decisionNotes=notes,
-                                      segments=[part["segment"] for part in per_seg_result.values()],
+                if not scope and batch_meta.get("decisionNotes"):
+                    batch_plan = dict(batch_meta, segments=[part["segment"] for part in per_seg_result.values()],
                                       shots=[shot for part in per_seg_result.values() for shot in part["shots"]])
-                    problems = decisions.check_decision_notes(
-                        [d for d in decision_specs if d["code"] in submitted], "plan", batch_plan, batch_plan,
-                    )
-                    if problems:
-                        raise ValueError("；".join(problems))
+                    batch_meta["decisionNotes"] = decisions.valid_notes(decision_specs, "plan", batch_plan, batch_plan)
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 previous = outcome.structured

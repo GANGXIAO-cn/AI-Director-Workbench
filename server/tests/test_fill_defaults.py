@@ -150,11 +150,18 @@ def test_W_B2_conflicting_new_statement_cannot_replace_confirmed_fact(tmp_path):
 
 def test_W_B2_different_scene_is_not_assumed_conflicting(tmp_path):
     env,eid,cid,old,new=conflict_fixture(tmp_path)
-    specific=dict(new,subject='场02手机.位置',scenes=['场02'])
-    env.codex.script=[lambda req:dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=json.dumps(dict(conflict=False,keep='both',reason='不同场次可以同时成立'))),
-                      lambda req:draft(req,supplements=json.dumps([specific]))]
+    before = len(env.codex.calls)
+    env.codex.script=[lambda req:dict(draft(req),kind='discussion',changes=[],directorRequest='',
+        reply=json.dumps(dict(conflict=False,keep='both',reason='同场先放口袋，随后移入手袋，两个时刻可以同时成立')))]
     candidate=env.art(eid,'script')['versions'][-1]['id']
     env.wb._continuous_adopt(cid,'script',candidate)
     records=env.wb.production_supplements(eid)
     assert next(r for r in records if r['id']==old['id'])['state']=='confirmed'
-    assert next(r for r in records if r['subject']==specific['subject'])['state']=='confirmed'
+    calls = [env.wb.run_manifest(req.run_id)['manifest'] for req in env.codex.calls[before:]]
+    assert [m.get('judgmentKind') for m in calls] == ['制作补充冲突判断', '采用决定']
+    assert env.art(eid,'script')['adopted_version_id'] == candidate
+    kept, = [r for r in records if r['statement']==new['statement']]
+    assert kept['subject'] == old['subject'] and kept['state'] == 'confirmed'
+    assert not env.wb.adoption_gate(candidate)['formatErrors']
+    assert env.wb._continuous_prepare_supplements(cid, 'script', candidate) == candidate
+    assert len(env.codex.calls) == before + 2

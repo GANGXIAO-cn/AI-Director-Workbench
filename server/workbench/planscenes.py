@@ -390,11 +390,11 @@ def scene_review_summary(db, episode_id: str, version_id: str, store=None) -> di
     run_rows = db.execute(
         """SELECT r.id, r.task_id, r.purpose, r.status, r.format_attempts, r.input_hash, r.manifest_relpath
            FROM run r JOIN task t ON t.id=r.task_id
-           WHERE t.artifact_id=? AND (r.target_version_id=? OR r.base_version_id=?)""",
+           WHERE t.artifact_id=? AND (r.target_version_id=? OR r.base_version_id=?) ORDER BY r.rowid""",
         (art["id"], version_id, version_id),
     ).fetchall()
 
-    cached_scenes: set[str] = set()
+    cached_scenes: dict[str, dict] = {}
     active_scene: str | None = None
     for rr in run_rows:
         if rr["purpose"] != "review":
@@ -409,12 +409,19 @@ def scene_review_summary(db, episode_id: str, version_id: str, store=None) -> di
             if rr["status"] == "running" and cur in resolved["byScene"]:
                 active_scene = cur
             for crow in db.execute(
-                "SELECT segment FROM prompt_segment_result WHERE task_id=? AND basis=?",
+                "SELECT segment,fields FROM prompt_segment_result WHERE task_id=? AND basis=?",
                 (rr["task_id"], prog["basis"]),
             ).fetchall():
                 key = crow["segment"] or ""
                 if key.startswith(SCENE_CACHE_PREFIX):
-                    cached_scenes.add(key[len(SCENE_CACHE_PREFIX):])
+                    scene = key[len(SCENE_CACHE_PREFIX):]
+                    try:
+                        record=json.loads(crow["fields"])
+                    except (ValueError,TypeError):
+                        continue
+                    if (isinstance(record,dict) and record.get("sceneId")==scene and scene in resolved["byScene"]
+                            and record.get("segments")==list(resolved["byScene"][scene]["segmentIds"])):
+                        cached_scenes[scene]=record
 
     # Count actual model requests, retries, cache reuses, and token receipts from durable logs/receipts.
     accounting = dict(
@@ -498,7 +505,21 @@ def scene_review_summary(db, episode_id: str, version_id: str, store=None) -> di
         if rev:
             status = "needs_revision" if unresolved_issues else "passed"
         elif sc in cached_scenes:
-            status = "passed"
+            saved=cached_scenes[sc]
+            for index, finding in enumerate(saved.get("issues") or []):
+                if not isinstance(finding,dict):
+                    continue
+                loc=finding.get("location") or {}
+                sc_issues.append(dict(id=scene_cache_key(sc)+":"+str(index),
+                    anchor=loc.get("anchor") or loc.get("objectId"), objectId=loc.get("objectId"),
+                    reason=finding.get("reason"),category=finding.get("category"),
+                    blocking=finding.get("decision")=="return",waived=False))
+            if saved.get("decision")=="return" or any(i["blocking"] for i in sc_issues):
+                status="needs_revision"
+            elif saved.get("decision")=="pass" and not sc_issues:
+                status="passed"
+            else:
+                status="pending"
         elif sc == active_scene:
             status = "reviewing"
         else:

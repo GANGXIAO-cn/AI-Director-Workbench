@@ -105,7 +105,7 @@ def test_normalization_never_invents_current_batch_evidence(locations):
     assert meta["productionNoteResponses"] == [original]
 
 
-def test_scoped_context_keeps_full_records_but_only_requested_segment_prose():
+def test_scoped_writer_gets_only_requested_segment_while_system_keeps_full_records():
     base = plan_fixture()
     base["productionNoteResponses"] = [dict(response(), whereIds=["seg-03_S01", "seg-07"])]
     base["decisionNotes"] = [dict(decision="D01", status="applied", where="seg-07", quote="原引文")]
@@ -113,7 +113,10 @@ def test_scoped_context_keeps_full_records_but_only_requested_segment_prose():
     entries = _scoped_entries([dict(role="base_version", name="base.json", text=json.dumps(base))],
         {}, specs, [specs[2]], 1, 1, None, [], base, [], [], None, None)
     scoped = json.loads(next(e["text"] for e in entries if e["role"] == "base_version"))
-    assert scoped["productionNoteResponses"] == base["productionNoteResponses"]
-    assert scoped["decisionNotes"] == base["decisionNotes"]
+    assert "productionNoteResponses" not in scoped and "decisionNotes" not in scoped
+    assert "原引文" not in str(scoped) and "seg-07" not in str(scoped)
+    assembled=assemble_full_plan(specs,{"seg-03":saved(base,"seg-03")},base)
+    for field in ("productionNoteResponses","decisionNotes"):
+        assert assembled[field]==base[field]
     assert [s["id"] for s in scoped["segments"]] == ["seg-03"]
     assert [s["segment"] for s in scoped["shots"]] == ["seg-03"]

@@ -1,7 +1,7 @@
 import { Drawer } from "./Drawer";
-import { DecisionNotes, decisionEvidence } from "./Decisions";
-import { useEffect, useState } from "react";
-import { blob, q } from "./api";
+import { ProductionTracking } from "./ProductionTracking";
+import { useState } from "react";
+import { blob } from "./api";
 import { Modal, rno, useQuery } from "./ui";
 import { FILM_STAGES } from "./workflow";
 
@@ -38,21 +38,10 @@ export function InputGroups({groups}:{groups:Group[]}) {
   </>;
 }
 
-export function StageInputs({versionId,art,records,onSave,close}:{versionId:string;art:any;records:any[];onSave:(vid:string)=>void;close:()=>void}) {
+export function StageInputs({eid,versionId,art,close}:{eid:string;versionId:string;art:any;close:()=>void}) {
   const {data,error}=useQuery("version_inputs",{version_id:versionId});
   const groups:Group[]=data?.groups ?? [];
   const version=art.versions.find(v=>v.id===versionId);
-  const [decisions,setDecisions]=useState<any[]>([]);
-  const [readError,setReadError]=useState("");
-  useEffect(()=>{
-    let active=true;
-    const entries=(data?.groups??[]).flatMap(g=>g.items).filter(i=>i.role==="director_decisions");
-    Promise.all(entries.map(async i=>JSON.parse((await q("input_text",{run_id:i.runId,sha256:i.sha256})).text)))
-      .then(lists=>{if(active)setDecisions(Array.from(new Map(lists.flat().map(d=>[d.code,d])).values()));})
-      .catch(e=>{if(active)setReadError(String(e));});
-    return ()=>{active=false;};
-  },[data]);
-  const frozen=new Set(decisions.map(d=>d.code));
   const summary = !data ? "读取中…" : groups.length ? "本稿读取了："+groups.map(g=>{
     const versions=g.items.map(upstream).filter(Boolean);
     return groupLabel(g)+" "+g.items.length+" 份"+(versions.length?"（"+versions.join("、")+"）":"");
@@ -65,15 +54,8 @@ export function StageInputs({versionId,art,records,onSave,close}:{versionId:stri
     <div className="muted small" style={{ marginBottom: 14 }}>{summary}</div>
     {error && <p role="alert">{error}</p>}
     {data?.derivedFrom && <p className="small">手工编辑，基于 {rno(data.derivedFrom.display_no)}；下列为其起草时读取的内容。</p>}
+    <ProductionTracking eid={eid} versionId={versionId}/>
     <InputGroups groups={groups}/>
     {version?.content.supplements?.map((s,i)=><p key={i}>本稿新报制作补充 · {s.subject} · {s.statement} · {s.scenes?.join("、")}</p>)}
-    {readError && <p role="alert">{readError}</p>}
-    {decisions.map(d=>{
-      const notes=version?.content.decisionNotes?.filter(n=>n.decision===d.code)??[];
-      return <div key={d.code}><p>{d.code} · {d.text}</p>{notes.length
-        ?notes.flatMap((n,i)=>decisionEvidence(n).map((point,j)=><p key={`${i}-${j}`}>{(n.segmentId || point.where) && (n.segmentId || point.where)+" · "}{point.quote||n.reason}</p>))
-        :<p>待填写落点</p>}</div>;
-    })}
-    {version && data && <DecisionNotes records={records} art={art} version={version} onSave={onSave} frozen={frozen}/>}
   </Modal>;
 }

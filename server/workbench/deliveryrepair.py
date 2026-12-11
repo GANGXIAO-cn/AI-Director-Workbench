@@ -160,6 +160,9 @@ def recheck(wb,cid,problem):
             source=db.execute('SELECT text,scope_value AS scenes FROM director_decision WHERE id=?',(impact['source_ref'],)).fetchone()
         elif impact['kind']=='supplement_change':
             source=db.execute('SELECT subject,statement,scenes FROM production_supplement WHERE id=?',(impact['source_ref'],)).fetchone()
+            if source:
+                from .supplements import subject_name
+                source = dict(source, subject=subject_name(source['subject']))
         locations=set(problem.get('affectedSegments') or [])
         current={}
         if len(target)==3:

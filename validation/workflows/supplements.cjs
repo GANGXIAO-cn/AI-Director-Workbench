@@ -16,7 +16,12 @@ const {chromium} = require("playwright");
     await section.getByText("查看制作补充 · 1 条",{exact:true}).click();
     await section.getByText("手机在左侧口袋",{exact:true}).waitFor();
     await section.getByRole("button",{name:"全部确认"}).click();
-    await section.getByText(/无出处.*已确认/).waitFor();
+    const source = section.getByRole("link",{name:"05 剧本编写 R01",exact:true});
+    await source.waitFor();
+    const [record] = await query("production_supplements",{episode_id:eid});
+    assert.equal(await source.getAttribute("href"),"#/e/"+eid+"/script?v="+record.origin_version_id);
+    await section.locator("small").filter({hasText:/原文未说明.*场01.*已确认/}).waitFor();
+    assert.equal(await section.getByText(/无出处/).count(),0);
     assert.equal((await query("production_supplements",{episode_id:eid}))[0].state,"confirmed");
     console.log("PASS director inspected and confirmed proposed supplement");
   } finally { await browser.close(); }

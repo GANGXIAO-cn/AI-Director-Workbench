@@ -70,12 +70,46 @@ def dependency_errors(assets):
 
 
 class WorksheetMixin:
+    def _derive_asset_sources(self, db, eid, assets):
+        """Record the source of AI-drafted cards. A source alone never verifies a visual requirement."""
+        if not isinstance(assets, list):
+            return
+        from .productoriginals import uploaded_originals
+        fixed = {r[0] for r in db.execute("""SELECT role FROM episode_role_baseline WHERE episode_id=?
+                                            UNION SELECT role FROM fixed_role_asset WHERE episode_id=?""", (eid, eid))}
+        uploads = {v['versionId'] for v in uploaded_originals(db, eid)}
+        for item in assets:
+            if not isinstance(item, dict):
+                continue
+            role = item.get('roleId')
+            ids = item.get('sourceVersionIds')
+            if (item.get('kind') in ('identity', 'character') and item.get('stateId') in ('default', 'base', '', None)
+                    and isinstance(role, str) and (role in fixed or self._resolve_fixed_role_id(db, eid, role))):
+                status = 'verified'
+            elif item.get('libraryEntryId'):
+                # The content gate checks project, entry approval and category before saving.
+                status = 'candidate'
+            elif (item.get('kind') in ('prop', 'product') and
+                  (item.get('productCode') or isinstance(ids, list) and ids and
+                   all(isinstance(vid, str) and vid in uploads for vid in ids))):
+                status = 'provided'
+            elif item.get('evidenceStatus') == 'provided' and item.get('kind') in ('prop', 'product') and uploads:
+                # Legacy requests can specify the kind of original without selecting a version.
+                # Preserve the no-redraw constraint until the actual upload is identified.
+                item.setdefault('sourceMode', 'uploaded_original')
+                status = 'candidate'
+            elif 'evidenceStatus' in item:
+                status = 'planned'
+            else:
+                continue
+            item['evidenceStatus'] = status
+
     def _asset_library_sources(self, db, episode_id, assets):
         """Resolve declared originals, including version references in pre-ID drafts."""
         wanted = [a for a in assets if a.get('libraryEntryId') is not None or
                   (a.get('evidenceStatus') == 'candidate' and not a.get('imagePrompt')
                    and not (a.get('kind') in ('prop','product') and
-                            (asset_product_code(a) or a.get('sourceVersionIds'))))]
+                            (asset_product_code(a) or a.get('sourceVersionIds') or a.get('sourceMode') == 'uploaded_original')))]
         if not wanted:
             return {}, []
         entries = db.execute("""SELECT l.id,l.usage,a.category,a.roles FROM library_entry l
@@ -349,7 +383,13 @@ class WorksheetMixin:
                     return dict(needKey=need_key, directorImageRound=need["id"],
                                 afterBatch=db.execute("SELECT coalesce(max(rowid),0) FROM image_batch").fetchone()[0])
                 return dict(needKey=need_key)
-            return self._command(db, command_id, "set_asset_need", [episode_id,need_key,revision,action,prompt,reason,entry_id,version_id] + ([product_code] if product_code is not None else []), apply)
+            result = self._command(db, command_id, "set_asset_need", [episode_id,need_key,revision,action,prompt,reason,entry_id,version_id] + ([product_code] if product_code is not None else []), apply)
+        if not continuous_id and action == 'reuse':
+            from .assetnoteexpert import verify_manual
+            warnings = verify_manual(self, episode_id, [need_key])
+            if warnings:
+                return dict(result, noteWarnings=warnings)
+        return result
 
     def prepare_asset_batch(self, episode_id, needs, provider, size, command_id, model=None, quality=None, budget_cents=None):
         with transaction(self.db_path) as db:
@@ -432,4 +472,10 @@ class WorksheetMixin:
                     db.execute("""UPDATE asset_need SET adopted_version_id=?,adopted_by=?,asset_id=?,generation_requested=0,base_version_id=NULL,
                         revision=revision+1,updated_at=? WHERE id=?""",(vid,"workbench" if continuous_id else "director",v["asset_id"],self.clock(),need["id"]))
                 return dict(adopted=list(selections))
-            return self._command(db,command_id,"adopt_asset_needs",[episode_id,selections,bulk],apply)
+            result = self._command(db,command_id,"adopt_asset_needs",[episode_id,selections,bulk],apply)
+        if not continuous_id:
+            from .assetnoteexpert import verify_manual
+            warnings = verify_manual(self, episode_id, selections)
+            if warnings:
+                return dict(result, noteWarnings=warnings)
+        return result

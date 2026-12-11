@@ -206,6 +206,17 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     p = req.prompt
     sec = sections(p)
     request = sec.get("request", "")
+    instruction = sec.get('judgment_instruction', '')
+    if '手动素材实图核验' in instruction:
+        answer = dict(action='use_existing', reason='按可见外观使用导演选择的原图。',
+                      limitation='静态参考不证明连续动作。', usage='分镜落实具体接触动作。')
+        return dict(draft(req), kind='discussion', changes=[], directorRequest='', reply=_json.dumps(answer))
+    if '07素材待验安排' in instruction:
+        material = _json.loads(sec['judgment_materials'])
+        notes = material.get('productionNotes', [])
+        answer = dict(action='adopt', reason='已对照清单及本次提醒。', noteAssignments=[
+            dict(id=n['id'], owner='plan', status='assigned', whereIds=[], reason=n['note']) for n in notes])
+        return dict(draft(req), kind='discussion', changes=[], directorRequest='', reply=_json.dumps(answer))
     if '只看当前拍摄段及相邻接点' in sec.get('judgment_instruction',''):
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(finding='已核对本段及前后接点。')))
     if '根据问题定位要修改的字段' in sec.get('judgment_instruction',''):

@@ -30,8 +30,21 @@ def current_inputs(db, task, run, manifest):
             if name.startswith(stage+':'):
                 adopted = db.execute('SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage=?',
                                      (task['episode_id'],stage)).fetchone()
-                if not adopted or adopted[0] != name.partition(':')[2]:
+                if not adopted or not adopted[0]:
                     return False
+                previous = name.partition(':')[2]
+                if adopted[0] != previous:
+                    if task['stage'] != 'prompts':
+                        return False
+                    rows = db.execute("""SELECT v.content FROM version v JOIN artifact a ON a.id=v.artifact_id
+                        WHERE a.episode_id=? AND a.stage=? AND v.id IN (?,?)""",
+                        (task['episode_id'], stage, previous, adopted[0])).fetchall()
+                    if len(rows) != 2:
+                        return False
+                    old, current = [{k:v for k,v in json.loads(r[0]).items()
+                                     if k not in ('productionNoteResponses','decisionNotes')} for r in rows]
+                    if old != current:
+                        return False
     if db.execute('SELECT 1 FROM version WHERE source_run_id=?',(run['id'],)).fetchone():
         return False
     return not db.execute('SELECT 1 FROM version WHERE artifact_id=? AND created_at>?',
@@ -121,7 +134,12 @@ def candidate(wb, db, run, task, manifest, reason):
             or not current_inputs(db,task,run,manifest)):
         return
     if reason in UNITS:
-        return unit(db,wb,run,reason)
+        saved = unit(db,wb,run,reason)
+        if saved and reason == '分段提示词校验失败' and not manifest.get('promptNotesOnly'):
+            from .segmentwriting import reusable_reply
+            if task['stage'] != 'prompts' or not reusable_reply(wb, db, run, task, manifest, saved):
+                return
+        return saved
     if reason in WHOLE:
         return whole(wb,run,task,manifest)
 
@@ -134,7 +152,8 @@ def queue(wb, db, rid, *, segmented=False):
     pinned = reason.startswith(MARK)
     if pinned:
         reason = reason[len(MARK):].partition(':')[2]
-    if not (reason in WHOLE or (segmented or pinned) and reason in UNITS):
+    manual_segment = not segmented and not pinned and reason == '分段提示词校验失败'
+    if not (reason in WHOLE or (segmented or pinned or manual_segment) and reason in UNITS):
         return False
     task = db.execute('SELECT * FROM task WHERE id=?',(run['task_id'],)).fetchone()
     if db.execute('SELECT 1 FROM run WHERE task_id=? AND rowid>(SELECT rowid FROM run WHERE id=?)',
@@ -147,7 +166,9 @@ def queue(wb, db, rid, *, segmented=False):
         saved = candidate(wb,db,run,task,manifest,reason)
         if not saved:
             return False
-    except (ValueError,TypeError,KeyError,OSError,Rejected,Conflict):
+        if manual_segment and manifest.get('promptNotesOnly'):
+            return False
+    except (ValueError,TypeError,KeyError,OSError,AttributeError,Rejected,Conflict):
         return False
     # The run itself is the durable queue item. Bind the exact checked payload to
     # the claim, without replacing the original raw responses or resetting counters.

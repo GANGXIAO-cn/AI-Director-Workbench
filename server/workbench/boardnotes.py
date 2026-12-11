@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import noteprotocol, productionnotes as pn
+from . import noteitems, noteprotocol, productionnotes as pn
 
 FIELD = "productionNoteResponses"
 RULING_INSTRUCTION = (
@@ -51,7 +51,7 @@ def prepare_scene_edit(edit, outer_obsolete, old, allowed):
 
 def with_saved_parts(db, vid, rows):
     """Recover only checkpoint groups which reproduce this exact candidate's registration."""
-    unresolved = {r["id"]: r for r in rows if isinstance(r, dict) and r.get("id")
+    unresolved = {i: r for i,r in enumerate(rows) if isinstance(r, dict) and r.get("id")
                   and not r.get("reasonParts") and len(locations(r)) > 1}
     recovered = {}
     while vid and unresolved:
@@ -66,8 +66,9 @@ def with_saved_parts(db, vid, rows):
             "ORDER BY json_extract(s.fields,'$.segment.order'),s.rowid", (rid,)
         ):
             for entry in json.loads(value).get("meta", {}).get(FIELD, []):
-                if entry.get("id") in unresolved:
-                    groups.setdefault(entry["id"], []).append(entry)
+                for i, row in unresolved.items():
+                    if all(row.get(k)==entry.get(k) for k in ("id","owner","status","reportVersionId")):
+                        groups.setdefault(i, []).append(entry)
         for key, parts in groups.items():
             merged = pn.merge_segment_responses(parts)
             row = unresolved[key]
@@ -76,7 +77,7 @@ def with_saved_parts(db, vid, rows):
                 continue
             recovered[key] = dict(row, reasonParts=[dict(whereIds=locations(p), reason=p.get("reason", "")) for p in parts])
             unresolved.pop(key)
-    return [recovered.get(r.get("id"), r) if isinstance(r, dict) else r for r in rows]
+    return [recovered.get(i,r) for i,r in enumerate(rows)]
 
 
 def project(rows, allowed):
@@ -147,7 +148,7 @@ def apply_edits(base_rows, current, edits, basis):
     """Apply approved notes against the final shot text, preserving evidence outside each edit."""
     from .localrevision import prose
     rows = list(current.get(FIELD, []))
-    prior = {r["id"]: r for r in base_rows}
+    prior = noteitems.distinct(base_rows)
     shots = {s["id"]: s for s in current["shots"]}
     segments = {s["id"]: [s, *(sh for sh in shots.values() if sh["segment"] == s["id"])] for s in current["segments"]}
     for edit in edits:
@@ -156,7 +157,10 @@ def apply_edits(base_rows, current, edits, basis):
         errors = noteprotocol.response_errors("plan", key, response, current, basis)
         if errors:
             raise noteprotocol.NoteConflict(key, errors)
-        old = prior.get(key, {})
+        target = dict(response,reportVersionId=basis["reportVersionId"])
+        if response["status"] == "reassign" and edit.get("sceneIds"):
+            target["sceneIds"] = edit["sceneIds"]
+        old = noteitems.target(prior,target,edit,"plan") or {}
         old_locs = locations(old)
         locs = locations(response)
         changed = set(locs) | set(edit.get("obsoleteWhereIds", []))
@@ -180,12 +184,9 @@ def apply_edits(base_rows, current, edits, basis):
                 if not quote:
                     raise ValueError("缺少对应正文引文：" + loc)
                 ev.append(dict(whereId=loc, quote=quote[:120]))
-        row = dict(response, reportVersionId=basis["reportVersionId"], reasonParts=parts, evidence=ev,
+        row = dict(target, reasonParts=parts, evidence=ev,
                    whereIds=list(dict.fromkeys([*(loc for loc in old_locs if loc in kept or loc in locs), *locs])),
                    reason="\n".join(dict.fromkeys(p["reason"] for p in parts if p["reason"])))
-        if key in {r["id"] for r in rows}:
-            rows = [row if r["id"] == key else r for r in rows]
-        else:
-            rows.append(row)
-        prior[key] = row
+        rows = noteitems.update(rows,row,edit,"plan")
+        prior = noteitems.update(prior,row,edit,"plan")
     return dict(current, **{FIELD: rows})

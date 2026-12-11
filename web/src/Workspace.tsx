@@ -239,7 +239,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
       {showDecisions && <Decisions eid={id} stage={stage} records={decisions.data??[]} scenes={episodeScenes(v)} refresh={reload} close={()=>setShowDecisions(false)}/>}
       {showPalettes && <EpisodePaletteSettings key={stage} eid={id} stage={stage} close={() => setShowPalettes(false)}/>}
       {showMethod && <StageMethods key={id+stage} pid={v.episode.project_id} eid={id} stage={stage} close={() => setShowMethod(false)} />}
-      {showStageInputs && stageArtifact && inputVersion && <StageInputs key={inputVersion} versionId={inputVersion} records={decisions.data??[]} art={stageArtifact} onSave={async vid=>{await reload();setFocus(vid);}} close={() => setShowStageInputs(false)}/>}
+      {showStageInputs && stageArtifact && inputVersion && <StageInputs key={inputVersion} versionId={inputVersion} eid={id} art={stageArtifact} close={() => setShowStageInputs(false)}/>}
       {requirements && <StepRequirements key={stage} pid={v.episode.project_id} eid={id} stage={["space","cast"].includes(stage)?"assets":versionStage} close={()=>{setRequirements(false); void reload();}} toComposer={stage==="review"?undefined:text=>{composeRef.current?.(text); if (window.matchMedia("(max-width: 1120px)").matches) setFocusChat(true);}}/>}
       {batch && <BatchModal batch={batch} assets={ctx.assets} close={() => { setBatch(null); reload(); }} />}
     </div></LocateStory.Provider></FilmStatusScope>
@@ -386,13 +386,13 @@ function AdoptBar({ ctx, art, version, hint, next }: { ctx: Ctx; art: any; versi
 const FILM_FIELD_NAMES: Record<string,string> = {
   synopsis:"故事梗概",cast:"角色与身份",handoff:"制作交接",notes:"说明",scenes:"场次",rules:"世界规则",assets:"素材条目",
   shots:"镜头",segments:"生成段",retelling:"冷读复述",scope:"审查范围",diagnosis:"诊断结论",issues:"问题与证据",options:"返修方案",
-  title:"标题",body:"正文",action:"动作",durationBudget:"时长预算",supplements:"制作补充",decisionNotes:"导演决定落实情况",
+  title:"标题",body:"正文",action:"动作",durationBudget:"时长预算",supplements:"制作补充",decisionNotes:"历史导演决定记录",
   id:"编号", name:"名称", identity:"身份", goal:"目标", obstacle:"阻碍", behavior:"行为特征", voice:"声音身份",
   rule:"规则", choiceImpact:"对选择的影响", evidence:"依据", heading:"场景", characters:"人物", event:"事件", result:"结果",
   identityRequired:"需要身份基准", identityReason:"基准说明", timePoint:"发生时间", elapsedTime:"距上一场", rolePositions:"各角色位置", stateChanges:"状态变化",
   durationEstimateSec:"估计秒数", stage:"返修阶段", sceneIds:"涉及场次", problem:"问题", issueId:"对应问题", repairScope:"修改范围",
   proposal:"建议", kind:"类型", roleId:"角色编号", stateId:"状态编号", description:"描述", imagePrompt:"中文出图提示词",
-  evidenceStatus:"实际证据状态", sceneId:"场号", objective:"表演目标", strategy:"策略", beats:"节拍", subtext:"潜台词", voiceDirection:"声音表演",
+  evidenceStatus:"清单中的依据说明", sceneId:"场号", objective:"表演目标", strategy:"策略", beats:"节拍", subtext:"潜台词", voiceDirection:"声音表演",
 };
 function FilmValue({value}: {value:any}) {
   if (Array.isArray(value)) return value.length ? <>{value.map((item,i)=><div className="card" key={i}><FilmValue value={item}/></div>)}</> : <p className="muted">无</p>;
@@ -511,7 +511,7 @@ function StressRepair({ctx,stage,reportId,optionIndex}:{ctx:Ctx;stage:string;rep
 function AssetDesignCards({value}:{value:any}) {
   if (!Array.isArray(value) || !value.length) return <FilmValue value={value}/>;
   const kinds:Record<string,string>={character:"角色",prop:"道具",scene:"场景"};
-  const states:Record<string,string>={verified:"已核验",untested:"待验证"};
+  const states:Record<string,string>={verified:"稿件注明有依据",untested:"待验证"};
   return <div className="asset-design-list">{value.map((asset,i)=>{
     if (!asset || typeof asset!=="object") return <FilmValue key={i} value={asset}/>;
     const {name,roleId,stateId,kind,id,sceneIds,evidenceStatus,description,imagePrompt,...extra}=asset;
@@ -520,7 +520,7 @@ function AssetDesignCards({value}:{value:any}) {
       <header><h3>{subject}</h3><span>{kinds[kind] || kind}</span></header>
       {description && <p>{description}</p>}
       <div className="asset-card-meta">{Array.isArray(sceneIds) && sceneIds.length>0 && <span>涉及场次　{sceneIds.map(String).map(s=>s.replace(/^scene_0*(\d+)$/, "第 $1 场")).join("、")}</span>}
-        {evidenceStatus && <span>证据状态　{states[evidenceStatus] || evidenceStatus}</span>}</div>
+        {evidenceStatus && <span>清单说明　{states[evidenceStatus] || evidenceStatus}</span>}</div>
       {imagePrompt && <details><summary>查看出图提示词</summary><FilmValue value={imagePrompt}/></details>}
       <details><summary>素材编号与详情</summary><FilmValue value={{id,roleId,stateId,...extra}}/></details>
     </article>;
@@ -550,7 +550,7 @@ function FilmDocument({stage,ctx}: {stage:string;ctx:Ctx}) {
       {stage==="asset_design" && current.gate.formatErrors.length>0
         ? <aside className="film-output asset-errors"><strong>清单已生成，补全以下内容后才能采用</strong><ul>{current.gate.formatErrors.map((error:string,i:number)=><li key={i}>{error}</li>)}</ul><button className="btn" disabled={ctx.locked || act.busy || art.tasks.some((t:any)=>t.runs.some((r:any)=>["running","queued"].includes(r.status)))} onClick={()=>act.run(async()=>{
             await ctx.write("create_task",{episode_id:ctx.eid,stage,base_version_id:current.id,workspace_revision:art.revision,
-              goal:"基于当前素材清单解决以下校验问题，保留其余有效内容。已登记补充沿用资料中的原因；新增补充核对依据后说明原因。请提交完整修订稿。\n"+current.gate.formatErrors.join("\n")});
+              goal:"只修正当前清单中以下具体问题，保留其余有效内容。已有补充沿用原记录。\n"+current.gate.formatErrors.join("\n")});
             ctx.setFocus(null);await ctx.reload();
           })}>让创作助手修正并生成新稿</button><ErrorLine error={act.error}/></aside>
         : current.gate.formatErrors.map((error:string,i:number)=><p className="error" key={i}>{error}</p>)}

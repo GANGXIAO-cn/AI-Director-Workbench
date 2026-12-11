@@ -66,6 +66,18 @@ def _review_errors(answer, editable, candidate, decision_only):
     return ['缺少尺寸或无法从画面确定时选 use_existing，填写 limitation 和 usage。仅可按本次允许的动作作决定。']
 
 
+def review_cards(wb, eid, cards):
+    """The image limit removes a card from review without certifying its appearance."""
+    from .effectiveversions import image_choice
+    with connect(wb.db_path) as db:
+        locked = {item['card']['id'] for item in cards if image_choice(wb, db, eid, item['card']['id'])}
+    return [item for item in cards if item['card']['id'] not in locked], sorted(locked)
+
+
+def release_reason(locked):
+    return '、'.join(locked) + ' 已达三版上限，沿用采用图，未再次核验'
+
+
 def verify(wb, cid, eid, selected=None):
     from .continuous import PROGRESS, production_position
     from .continuous_images import MaterialWait
@@ -75,9 +87,7 @@ def verify(wb, cid, eid, selected=None):
 
     while True:
         with connect(wb.db_path) as db:
-            design = wb._adopted_content(db, eid, 'asset_design') or {}
-            if not any(r.get('status') == 'pending' for r in design.get('productionNoteResponses', [])):
-                return
+            # Expert mappings may live outside the author's draft.
             checks = productionnotes.context(db, eid)['imageChecks']
         for check in checks:
             cards = check['material']['cards']
@@ -95,14 +105,11 @@ def verify(wb, cid, eid, selected=None):
             return
 
         wb._continuous_checkpoint(cid)
-        from .effectiveversions import image_choice
-        with connect(wb.db_path) as db:
-            locked = {k for k in keys if image_choice(wb, db, eid, k)}
-        cards = [item for item in cards if item['card']['id'] not in locked]
-        keys -= locked
+        cards, locked = review_cards(wb, eid, cards)
+        keys.difference_update(locked)
         if not cards:
-            wb._continuous_log(cid,'assets','fill_observation',check['signature'],'本条所涉图片均已满三版，沿用采用图',
-                               dict(recordKind='image_note_disposition',noteId=check['id'],lockedCards=sorted(locked)))
+            wb._continuous_log(cid,'assets','fill_observation',check['signature'],release_reason(locked),
+                               dict(recordKind='image_note_disposition',noteId=check['id'],lockedCards=locked))
             continue
         images = {item['card']['id']: item['versionId'] for item in cards}
         signature = check['signature']
@@ -122,7 +129,7 @@ def verify(wb, cid, eid, selected=None):
         receipts = cursor.get('judgmentReceipts',{})
         old = receipts.get('素材提醒实图核验:'+signature,{})
         decision_only = bool(evidence) or (old.get('result') or {}).get('action') == 'supplement'
-        candidate = _returned_repair(wb,cid,signature,images,old)
+        candidate = _returned_repair(wb,cid,signature,{k:v for k,v in images.items() if k not in protected},old)
         review_key = signature+':visible-review' + (':'+','.join(sorted(keys)) if locked else '')
         material['previousCardRepairs'] = [r for r in _repair_history(wb,cursor,check['id'],review_key) if r['cardId'] in keys]
         if evidence:
@@ -156,10 +163,12 @@ def verify(wb, cid, eid, selected=None):
         )
         if decision_only:
             instruction += '本条的原卡此前已被保留，遗留的是证明要求。只返回 use_existing、reason、limitation、usage，明确按已有素材如何制作，不登记为尺寸实测通过。'
-        else:
+        elif keys - protected:
             instruction += ('只有素材本身已画出明显穿帮，才可派修单张可修原卡：'
                             '{"action":"repair","finding":"visible_defect","cardId":"卡号","where":"画面位置",'
                             '"observed":"实际画错了什么","expected":"与已定外观或结构具体哪里冲突","reason":"局部修法"}。')
+        if protected:
+            instruction += ' protectedCards 内是只读图片，只能核对实际画面并记录限制和使用方式，不能修改或替换。'
         if candidate:
             instruction += '若已返回的修订图更合适，可选 use_returned，写 versionId 和 reason，直接沿用。'
         verdict,_ = wb._continuous_bounded_json(cid,'素材提醒实图核验',review_key,instruction,material,
@@ -169,11 +178,14 @@ def verify(wb, cid, eid, selected=None):
         if action in ('verified','use_existing'):
             reason = verdict['reason']
             detail = dict(noteId=check['id'],images=images,action=action)
+            if locked:
+                detail['lockedCards'] = locked
+                reason += '；' + release_reason(locked)
             if action == 'use_existing':
                 detail.update(recordKind='image_note_disposition',limitation=verdict['limitation'],usage=verdict['usage'])
                 reason += '；未确认：'+verdict['limitation']+'；采用办法：'+verdict['usage']
             else:
-                detail['recordKind'] = 'verified_image_note'
+                detail['recordKind'] = 'image_note_disposition' if locked else 'verified_image_note'
             wb._continuous_log(cid,'assets','fill_observation',signature,reason,detail)
             continue
         if action == 'use_returned':

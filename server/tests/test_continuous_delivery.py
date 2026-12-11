@@ -249,7 +249,7 @@ def test_J_T1_delivery_problem_routes_and_spec_stops(tmp_path,monkeypatch,stage)
     env,case,cid=fixture(tmp_path);wb=env.wb;called=[]
     # The routing branch is tested separately from the real command tests in I/H.
     for method in ('_continuous_confirm_supplements','_image_fill_records','_continuous_cast'):
-        monkeypatch.setattr(wb,method,lambda *args,_name=method,**kw:called.append(_name) or True)
+        monkeypatch.setattr(wb,method,lambda *args,_name=method,**kw:called.append(_name) or ([] if _name=="_continuous_confirm_supplements" else True))
     monkeypatch.setattr(wb,'_continuous_create',lambda *a,**k:pytest.fail('11 不得回派写稿'))
     problem=dict(stage=stage,segment='G01' if stage=='cast' else None,file=None,problem='本项核验问题')
     if stage in ('space','cast'):
@@ -406,3 +406,17 @@ def test_three_verified_trial_packets_reuse_latest_without_fourth_write(tmp_path
         assert wb.deliver(eid,'trial',cmd,['G01'])['deliveryId']==history[-1]
     assert len(stamps)==count
     assert wb.deliver(eid,'trial','other-range',['G02'])['deliveryId'] not in history
+
+
+def test_unresolved_supplement_preserves_evidence_without_retrying_or_rewriting(tmp_path,monkeypatch):
+    env,case,cid=fixture(tmp_path)
+    wb=env.wb
+    calls=[]
+    monkeypatch.setattr(wb,'delivery_problems',lambda *a:([dict(stage='space',problem='补充未确认')],None))
+    monkeypatch.setattr(wb,'_continuous_confirm_supplements',lambda c,stage:calls.append(stage) or ['围裙状态缺少对应场次'])
+    monkeypatch.setattr(wb,'_continuous_create',lambda *a,**k:pytest.fail('11 不得因补充回派写稿'))
+    with pytest.raises(Halt):
+        wb._continuous_prepare_handoff(cid)
+    state=wb._continuous_record(cid)
+    assert calls==['delivery'] and state['cursor']['stage']=='delivery'
+    assert '围裙状态缺少对应场次' in state['reason'] and not state['cursor'].get('nextRepair')

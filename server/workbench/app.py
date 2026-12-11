@@ -121,7 +121,7 @@ QUERIES = {
     "executor_defaults", "episode_expert", "film_executors", "material_issues",
     "continuous_view", "attention_episodes", "similar_topics", "standard_goals",
     "stress_worklist", "asset_worksheet",
-    "production_supplements", "director_decisions", "decision_candidates",
+    "production_supplements", "director_decisions", "decision_candidates", "production_note_status",
     "free_chat","film_chat_context","free_chat_options","topic_researches",
     "episode_contact_options", "space_locks", "api_providers", "gemini_price",
     "step_history", "prompt_scene_sources", "segment_palette_trace", "rhythm_review", "shot_reference_view",

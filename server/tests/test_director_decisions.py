@@ -32,15 +32,20 @@ def test_keep_sync_scope_frozen_text_and_current_adoption_gate(tmp_path):
     art = env.art(eid,"script")
     base = art["versions"][-1]["id"]
     assert not wb.adoption_gate(base)["formatErrors"]
-    assert env.art(eid,"script")["tasks"][-1]["runs"][-1]["format_attempts"] == 1
+    assert env.art(eid,"script")["tasks"][-1]["runs"][-1]["format_attempts"] == 0
     incomplete = wb.save_manual(art["id"], base, {"decisionNotes":[]}, "missing-note")["versionId"]
-    assert "决定 D01 没有落点说明" in wb.adoption_gate(incomplete)["formatErrors"]
+    assert not wb.adoption_gate(incomplete)["formatErrors"]
     note = dict(decision="D01",where="场01",status="applied",quote="从未写过的动作")
     def save(note,key):
         return wb.save_manual(art["id"],base,dict(scenes=[dict(id="场01",heading="便利店",action="他检查门锁。")],decisionNotes=[note],notes=note["quote"]),key)["versionId"]
-    assert "决定 D01 的引文不在本稿中" in wb.adoption_gate(save(note,"bad-quote"))["formatErrors"]
+    invalid = save(note,"bad-quote")
+    assert not wb.adoption_gate(invalid)["formatErrors"]
+    wb.adopt(art["id"],invalid,None,"adopt-legacy")
+    decision = wb.director_decisions(eid)[0]
+    assert not decision["placements"]
+    assert decision["sources"] == [dict(stage="script",versionId=invalid,provided=True,reviewed=False,adopted=True)]
     vid=save(dict(note,quote="他检查门锁。"),"good-quote")
-    wb.adopt(art["id"],vid,None,"adopt-script")
+    wb.adopt(art["id"],vid,invalid,"adopt-script")
     assert wb.director_decisions(eid)[0]["placements"][0]["versionId"]==vid
     wb.revoke_decision(rows[0]["id"],"revoke")
     assert any(i["kind"]=="decision_change" and i["target_ref"]=="workflow:script" for i in wb.impacts(eid))
@@ -121,3 +126,32 @@ def test_operational_messages_do_not_interrupt_adopt_and_continue(tmp_path):
     assert len(wb.decision_candidates(art["id"])) >= 3
     result = wb.adopt(art["id"], vid, None, "continue", and_continue=True)
     assert result["next"]["stage"] == "characters"
+
+
+def test_adoption_leaves_decisions_that_arrived_after_the_draft_was_frozen_pending(tmp_path):
+    from test_segmentwriting import segment_text
+    from workbench.executors.fake import sections
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01":[8000]}, deliver=False)
+    wb, eid = env.wb, case["eid"]
+    first = wb.add_decision(eid, "保留门锁", "prompts", "episode", [], "before-freeze")
+    job = wb.create_task(eid,"prompts","只改门锁动作",base_version_id=case["prompts"],
+                         prompt_segments=["G01"],prompt_images=False)
+    late = wb.add_decision(eid, "保留台面纸条", "prompts", "episode", [], "after-freeze")
+    def writer(req):
+        packet = sections(req.prompt)
+        assert [r["code"] for r in json.loads(packet["director_decisions"])] == [first["code"]]
+        return draft(req,segments=json.dumps({"G01":dict(txt=segment_text(req,"The dog checks the lock."))}))
+    env.codex.script = [writer]
+    env.drain(job["runId"])
+    art = env.art(eid,"prompts")
+    version = art["versions"][-1]["id"]
+    assert version != case["prompts"]
+    wb.adopt(art["id"],version,case["prompts"],"adopt-frozen")
+    assert [r["source_ref"] for r in wb.impacts(eid) if r["kind"]=="decision_change"] == [late["id"]]
+    earlier, newer = wb.director_decisions(eid)
+    assert earlier["sources"][-1]["provided"] and not newer["sources"]
+    # The director can still make a new explicit choice after the instruction.
+    manual = wb.save_manual(art["id"],version,{"notes":"台面纸条已另行核对"},"director-choice")["versionId"]
+    wb.adopt(art["id"],manual,version,"director-adopt")
+    assert not any(r["kind"]=="decision_change" for r in wb.impacts(eid))

@@ -63,6 +63,30 @@ if __name__ == "__main__":
         env.codex.script=[lambda req:draft(req,rules=json.dumps([dict(id="r1",rule="柜台钥匙由值班员交接",choiceImpact="先查门锁")])),
                           compare("巡店检查"),compare("巡店员检查门锁"),
                           lambda req:discussion(req,[dict(id=i,status="已解决",note="钥匙交接与检查顺序明确") for i in ("I01","I02")])]
+    elif os.environ.get("ADW_TEST_PRODUCTION_TRACKING"):
+        from test_asset_note_expert import _report, _pending, _assignment
+        from test_image_assess import fixture, reply
+        env, eid, image = fixture(folder)
+        env.image(env.wb.episode_view(eid)["episode"]["project_id"], eid, "门铃上传原图", "reference", rgb=(180,70,30))
+        env.wb.save_episode_expert(eid, "codex")
+        _report(env, eid)
+        env.codex.script = [
+            reply(dict(noteAssignments=[_pending(), _pending("静态图可否说明按动"), _pending("检查固定孔"), _assignment()])),
+            reply(dict(action="verified", reason="底座与木门贴合。")),
+            reply(dict(action="use_existing", reason="按动时刻未拍到。", limitation="看不到按动。", usage="保留正面图，分镜拍动作。")),
+            reply(dict(action="repair", finding="visible_defect", cardId="bell", where="底座左侧",
+                       observed="固定孔偏左。", expected="固定孔在右侧。", reason="须核对孔位。")),
+        ]
+        env.codex.script.extend([
+            reply(dict(action="verified", reason="上传图里底座贴合。")),
+            reply(dict(action="use_existing", reason="上传的是静态正面图。", limitation="看不到按动。", usage="分镜拍动作。")),
+            reply(dict(action="repair", finding="visible_defect", cardId="bell", where="左侧螺丝",
+                       observed="原图螺丝松动。", expected="螺丝应拧紧。", reason="核对原图。")),
+        ])
+        env.save_adopt(eid, "asset_design", dict(notes="使用实景门铃。"), "manual-07")
+        need = env.wb._need(eid, "bell")
+        with env.db() as db:
+            db.execute("INSERT OR IGNORE INTO asset_need_candidate VALUES(?,?)", (need["id"], image))
     elif os.environ.get("ADW_TEST_ASSET_WORKSHEET"):
         pid, eid = env.new_episode()
         env.adopt_story(eid)
@@ -105,7 +129,9 @@ if __name__ == "__main__":
         _, eid = env.new_episode()
         env.adopt_story(eid)
         env.script(eid)
+        env.wb.add_decision(eid,"保留门锁的声音","script","episode",[],"before-plan")
         env.drain(env.wb.create_task(eid, "plan", "完成镜头方案")["runId"])
+        env.wb.add_decision(eid,"下一稿增加停顿","plan","episode",[],"after-plan")
     elif os.environ.get("ADW_TEST_STAGE_CHECKLIST"):
         pid,eid=env.new_episode(name="车站检查清单")
         wb=env.wb
@@ -299,4 +325,9 @@ if __name__ == "__main__":
         env.image(pid,eid,"值班员身份图","identity",rgb=(65,92,97))
         env.image(pid,eid,"G01 开场九宫格","grid",grid=True,rgb=(130,150,170))
     print("Workflow fixture", env.wb.store.root, flush=True)
+    if os.environ.get("ADW_WORKFLOW_WEB_ROOT"):
+        from workbench import app as preview_app
+        preview_app.REPO = Path(os.environ["ADW_WORKFLOW_WEB_ROOT"])
+        if not (preview_app.REPO / "web/dist/index.html").is_file():
+            raise RuntimeError("隔离页面尚未构建")
     uvicorn.run(create_app(env.wb, inline_worker=True), host="127.0.0.1", port=int(os.environ.get("ADW_TEST_PORT", "18768")), log_level="warning")

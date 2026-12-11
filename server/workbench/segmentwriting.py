@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from . import contracts, formatrepair, prompts, shotrefs
-from .decisions import check_decision_notes
+from .decisions import valid_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .officialh3 import has_unquoted_chinese
@@ -79,8 +79,67 @@ def requested_scope(reply, entries, manifest):
     return sorted(set(scope))
 
 
+def refresh_retry_inputs(wb, db, task, header, entries):
+    """Refresh project dependencies only for a new, explicitly retried 09 run."""
+    from . import decisions, productionnotes, supplements, workflow
+    eid = task["episode_id"]
+    wb._require_workflow_inputs(db, eid, "prompts")
+    original = dict(task, promptSegments=header.get("promptSegments"))
+    if any(e.get("name") == "原图输入范围" and e["role"] == "stage_contract" for e in entries):
+        original["reads_images"] = False
+    roles = {"prompt_scaffold", "material_use_conclusions", "plan_layout", "shot_rhythm", "role_states",
+             "script_scene_source", "cast_bindings", "episode_assets", "dialogue_timing",
+             "required_images", "product_placement"}
+    def dynamic(entry):
+        return (entry["role"] in roles or entry["role"] == "image"
+                and not Path(entry["name"]).stem.startswith("附件"))
+    fresh = [e for e in wb._extra_creation_inputs(db, original) if dynamic(e)]
+    roles.update(("director_decisions", "production_notes", "production_supplements", "production_note_assignments"))
+    fresh.extend(decisions.decision_entries(db, eid, "prompts"))
+    fresh.extend(supplements.entries(db, eid))
+    report = productionnotes.model_context(db, eid)
+    if report.get("notes"):
+        fresh.append(dict(role="production_notes", name="制作提醒.json", text=canonical(report["notes"]).decode()))
+    fresh.append(dict(role="production_note_assignments", name="制作提醒来源与分工.json", text=dumps(report)))
+    for stage in workflow.DEPENDENCIES["prompts"]:
+        role = "adopted_" + stage
+        roles.add(role)
+        version = db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage=?",
+                             (eid, stage)).fetchone()
+        if version and version[0]:
+            fresh.append(dict(role=role, name=stage + ":" + version[0],
+                              text=wb._adopted_stage_text(db, eid, stage)))
+    # Preserve the order of methods, director messages and non-project attachments.
+    by_role = {}
+    for e in fresh:
+        by_role.setdefault(e["role"], []).append(e)
+    result = []
+    for e in entries:
+        if dynamic(e):
+            result.extend(by_role.pop(e["role"], []))
+        else:
+            result.append(e)
+    for pending in by_role.values():
+        result.extend(pending)
+    return result
+
+
 def scoped_entries(entries, sid, segment, layout, *, shots=()):
     refs = [ref["assetVersionId"] for ref in segment["refs"]]
+    scenes = {(shot.get("origin") or {}).get("scene") for shot in shots} - {None, ""}
+    for entry in entries:
+        if entry["role"] == "script_scene_source":
+            scenes.update(r["sceneId"] for r in json.loads(entry["text"])["segments"].get(sid, []))
+
+    from .productionnotes import scoped_handoff
+    handoff = next((scoped_handoff(json.loads(e["text"]), scenes, stage="prompts")
+                    for e in entries if e["role"] == "production_note_assignments"), None)
+
+    def applies(item):
+        scope = item.get("sceneIds") or item.get("scenes")
+        return ((not scope or bool(scenes.intersection(scope)))
+                and (not item.get("segments") or sid in item["segments"]))
+
     images = {}
     result = []
     for e in entries:
@@ -90,7 +149,27 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
             continue
         if role.startswith("adopted_") or role in {"required_images", "format_repair_source"}:
             continue
-        if role in {"prompt_scaffold", "material_use_conclusions", "plan_layout", "shot_rhythm",
+        if role in {"director_decisions", "production_notes", "production_supplements"}:
+            rows = (handoff["notes"] if handoff is not None and role == "production_notes" else
+                    [r for r in json.loads(e["text"]) if applies(r)])
+            if not rows:
+                continue
+            e = dict(e, text=dumps(rows))
+        elif role == "product_placement":
+            rows = [r for r in json.loads(e["text"]) if r.get("segment") == sid]
+            if not rows:
+                continue
+            e = dict(e, text=dumps(rows))
+        elif role == "role_states":
+            rows = [r for r in json.loads(e["text"]) if r.get("imageId") in refs]
+            if not rows:
+                continue
+            e = dict(e, text=dumps(rows))
+        elif role == "production_note_assignments":
+            if not handoff["notes"]:
+                continue
+            e = dict(e, text=dumps(handoff))
+        elif role in {"prompt_scaffold", "material_use_conclusions", "plan_layout", "shot_rhythm",
                     "script_scene_source", "cast_bindings", "episode_assets", "dialogue_timing"}:
             data = json.loads(e["text"])
             if role in {"prompt_scaffold", "material_use_conclusions"}:
@@ -98,8 +177,8 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
             elif role == "plan_layout":
                 data = dict(layout=dict(segments=[layout]), shots=[s for s in data["shots"] if s["segment"] == sid])
             elif role == "script_scene_source":
-                scenes = data["segments"].get(sid, [])
-                data = dict(segments={sid:scenes}, scenes={s["sceneId"]:data["scenes"].get(s["sceneId"]) for s in scenes})
+                bindings = data["segments"].get(sid, [])
+                data = dict(segments={sid:bindings}, scenes={s["sceneId"]:data["scenes"].get(s["sceneId"]) for s in bindings})
             elif role == "cast_bindings":
                 data["rows"] = [r for r in data["rows"] if r["segment"] == sid]
                 visible = shotrefs.visible_roles(shots)
@@ -121,17 +200,139 @@ def segment_map(value, sid):
     return segment_entry(value, sid)
 
 
-def segment_decision_errors(fields, sid, scaffold, decisions, plan):
-    notes = fields.get("decisionNotes", [])
-    if not isinstance(notes, list) or any(not isinstance(note, dict) for note in notes):
-        return ["decisionNotes 须为记录数组"]
-    # The request is bound to one segment; the writer need not repeat its ID.
-    for note in notes:
-        note["segmentId"] = sid
-    if not decisions:
-        return []
+def retain_segment_evidence(fields, sid, scaffold, decisions, plan):
+    """A legacy quotation is optional and must come from this segment."""
+    if "decisionNotes" not in fields:
+        return
+    notes = fields["decisionNotes"]
+    rows = [dict(n, segmentId=sid) for n in notes if isinstance(n, dict)
+            and n.get("segmentId", sid) == sid] if isinstance(notes, list) else []
     entry = assemble(fields["segments"][sid], scaffold)
-    return check_decision_notes(decisions, "prompts", {"segments": {sid: entry}, "decisionNotes": notes}, plan)
+    fields["decisionNotes"] = valid_notes(decisions, "prompts",
+        {"segments": {sid: entry}, "decisionNotes": rows}, plan)
+
+
+def segment_basis(scoped, notes_only=False):
+    """Compare what this segment needs, independently of whole-episode registration."""
+    parts = []
+    for entry in scoped:
+        role = entry["role"]
+        if role == "stage_contract" and entry["name"] in {
+                "导演决定落点", "制作补充登记要求", "制作提醒落实", "制作提醒回应契约"}:
+            continue
+        if entry.get("binary"):
+            parts.append((role, entry["sha256"]))
+            continue
+        text = entry["text"]
+        if role in {"director_decisions", "production_supplements", "production_notes",
+                    "production_note_assignments"}:
+            rows = json.loads(text)
+            if isinstance(rows, dict):
+                assigned = rows.get("assignments", [])
+                rows = [dict(r, instructions=[a.get("reason") for a in assigned
+                                if a.get("owner") == "prompts" and a.get("id") == r.get("id")
+                                and a.get("reason")]) for r in rows.get("notes", [])]
+            projected = []
+            for row in rows:
+                item = {k:v for k,v in row.items() if k not in
+                        {"id", "code", "reportVersionId", "state", "originStage"}}
+                if role == "production_supplements":
+                    item.pop("reason", None)
+                for key in ("scenes", "sceneIds", "instructions"):
+                    if isinstance(item.get(key), list):
+                        item[key] = sorted(item[key])
+                projected.append(item)
+            if projected:
+                parts.append((role, sorted(projected, key=canonical)))
+            continue
+        if role == "cast_bindings":
+            # The frozen shots and actual image bindings own cast presence.
+            continue
+        if role == "episode_assets":
+            data = [{k:v for k,v in r.items() if k != "name"} for r in json.loads(text)]
+            text = sorted(data, key=lambda row: row["assetVersionId"])
+        if role == "material_use_conclusions":
+            text = json.loads(text)
+            for rows in text.values():
+                for row in rows or []:
+                    row.pop("assessmentId", None)
+                    for use in row.get("adoptedUses", []):
+                        use.pop("source_version_id", None)
+                    for note in row.get("imageNoteConclusions", []):
+                        note.pop("noteId", None)
+        parts.append((role, text))
+    return sha256_bytes(canonical([notes_only, sorted(parts, key=lambda part: part[0])]))
+
+
+def decode_fields(run, task, result, *, document, notes_only=False):
+    if document:
+        result = document_to_internal(run,task,result,None,WRITABLE["prompts"])
+    else:
+        result = bind_writing_reply(run, task, result)
+    if result.get("kind") != "draft" or result.get("baseVersionId") != run["base_version_id"]:
+        raise ValueError("须提交对应基版的本段提示词")
+    fields = {}
+    changes = scoped_changes(result["changes"], {"notes"}) if notes_only else result["changes"]
+    for c in changes:
+        key = c["field"]
+        if key not in WRITABLE["prompts"] or c["targetId"] != task["artifact_id"]:
+            raise ValueError("稿件字段或目标不符")
+        if key in ("decisionNotes", "productionNoteResponses"):
+            fields.setdefault(key, []).extend(normalize("prompts",key,c["value"]))
+        elif key in fields:
+            raise ValueError("稿件字段或目标不符")
+        else:
+            fields[key] = normalize("prompts",key,c["value"])
+    return fields
+
+
+def validate_entry(wb, db, eid, fields, scaffold, layout, shots):
+    sid = layout["id"]
+    entry = assemble(fields["segments"][sid], scaffold)
+    errors = [p["problem"] for p in check_segment_prompt(
+        sid, entry, layout["duration_ms"], layout["strategy"], layout["shots"], windows=shots)]
+    if has_unquoted_chinese(entry.get("txt", "")):
+        errors.append("正文须为英文，仅原语言对白和画面文字可保留中文")
+    errors.extend(wb._prompt_reference_errors(db, eid, {sid:entry}, require_observations=False))
+    if errors:
+        raise ValueError("；".join(errors))
+
+
+def _input_keys(entries, scope):
+    """Compare a retained reply to today's effective units without changing its frozen identity."""
+    values = {e["role"]:e for e in entries}
+    plan = json.loads(values["plan_layout"]["text"])
+    scaffold = json.loads(values["prompt_scaffold"]["text"])
+    result = {}
+    for layout in plan["layout"]["segments"]:
+        sid = layout["id"]
+        if scope and sid not in scope:
+            continue
+        shots = [s for s in plan["shots"] if s["segment"]==sid]
+        result[sid] = segment_basis(scoped_entries(entries,sid,scaffold[sid],layout,shots=shots))
+    return result
+
+
+def reusable_reply(wb, db, run, task, manifest, saved):
+    """Check a manual retry locally before claiming the old response instead of a new request."""
+    if manifest.get("promptNotesOnly"):
+        return False
+    raw = saved["result"]
+    sid = saved["segment"]
+    fields = decode_fields(run, task, raw, document=isinstance(raw, dict) and "changes" not in raw)
+    fields["segments"] = segment_map(fields.get("segments"), sid)
+    entries = wb.store.manifest_texts(manifest)
+    source = {e["role"]:e["text"] for e in entries}
+    plan = json.loads(source["plan_layout"])
+    layout, = [r for r in plan["layout"]["segments"] if r["id"] == sid]
+    shots = [r for r in plan["shots"] if r["segment"] == sid]
+    scaffold = json.loads(source["prompt_scaffold"])[sid]
+    validate_entry(wb, db, task["episode_id"], fields, scaffold, layout, shots)
+    scope_path = wb.store.run_dir(run["id"])/"prompt-scope.json"
+    scope = json.loads(scope_path.read_bytes()) if scope_path.is_file() else manifest.get("promptSegments")
+    refreshed = refresh_retry_inputs(wb, db, task, dict(manifest,promptSegments=scope), entries)
+    refreshed = [dict(e,binary=True,sha256=sha256_bytes(e["data"])) if "data" in e else e for e in refreshed]
+    return _input_keys(entries,scope) == _input_keys(refreshed,scope)
 
 
 def combined_fields(parts):
@@ -170,9 +371,47 @@ def saved_note_blocks(db, version_id, notes):
     return blocks
 
 
+def legacy_checkpoint(wb, db, task_id, sid, segment_key, scoped, manifest, snapshots):
+    """Recover the old per-episode checkpoint only from its verified original manifest."""
+    for prior in db.execute("""SELECT p.fields,p.basis,r.input_hash,r.manifest_relpath
+            FROM prompt_segment_result p JOIN prompt_segment_progress g ON g.basis=p.basis
+            JOIN run r ON r.id=g.run_id AND r.task_id=p.task_id
+            WHERE p.task_id=? AND p.segment=? AND json_type(p.fields,'$._segmentInput') IS NULL
+            ORDER BY r.rowid DESC""", (task_id, sid)):
+        try:
+            if prior["basis"] not in snapshots:
+                source, digest = wb.store.load_manifest(prior["manifest_relpath"])
+                frozen = wb.store.manifest_texts(source)
+                if digest != prior["input_hash"] or checkpoint_basis(frozen) != prior["basis"]:
+                    continue
+                snapshots[prior["basis"]] = (source, frozen)
+            source, frozen = snapshots[prior["basis"]]
+            if (source.get("baseVersionId") != manifest.get("baseVersionId")
+                    or bool(source.get("promptNotesOnly")) != bool(manifest.get("promptNotesOnly"))):
+                continue
+            original = {e["role"]:e["text"] for e in frozen}
+            plan = json.loads(original["plan_layout"])
+            layout, = [r for r in plan["layout"]["segments"] if r["id"] == sid]
+            shots = [r for r in plan["shots"] if r["segment"] == sid]
+            block = json.loads(original["prompt_scaffold"])[sid]
+            old = scoped_entries(frozen, sid, block, layout, shots=shots)
+            if manifest.get("promptSegments"):
+                old = [e for e in old if e["role"] != "base_version"]
+                old.extend(e for e in scoped if e["role"] == "base_version")
+            if segment_basis(old, bool(manifest.get("promptNotesOnly"))) == segment_key:
+                return prior
+        except (ValueError, TypeError, OSError, KeyError):
+            continue
+
+
+def checkpoint_basis(entries):
+    return sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
+
+
 def write_segments(wb, run, task, manifest, entries):
     rid, tid = run["id"], task["id"]
-    basis = sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
+    basis = checkpoint_basis(entries)
+    snapshots = {}
     values = {e["role"]:e for e in entries}
     scaffold = json.loads(values["prompt_scaffold"]["text"])
     plan = json.loads(values["plan_layout"]["text"])
@@ -191,29 +430,11 @@ def write_segments(wb, run, task, manifest, entries):
             note_blocks = saved_note_blocks(db,base_id,base.get("notes",""))
     decisions = json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []
     report_entry = values.get("production_note_assignments")
-    report = json.loads(report_entry["text"])["reportVersionId"] if report_entry else None
+    report = json.loads(report_entry["text"]).get("reportVersionId") if report_entry else None
     parts = []
     outcome = ExecOutcome(ok=True)
     for number, layout in enumerate(layouts, 1):
         sid = layout["id"]
-        with transaction(wb.db_path) as db:
-            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                return []
-            db.execute("INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",(rid,basis,sid,len(layouts)))
-            prior = db.execute("SELECT fields FROM prompt_segment_result WHERE task_id=? AND basis=? AND segment=?",
-                               (tid,basis,sid)).fetchone()
-        if prior:
-            saved = json.loads(prior[0])
-            if notes_only or not segment_decision_errors(saved, sid, scaffold[sid], decisions, plan):
-                parts.append(saved)
-                continue
-        if not notes_only:
-            with connect(wb.db_path) as db:
-                problems = wb._prompt_reference_errors(db, task["episode_id"], {sid: scaffold[sid]}, require_observations=False)
-            if problems:
-                return wb._finish(rid, "failed", reason=PROMPT_INPUT_ERROR, diagnostic="；".join(problems))
-        # Presence is derived from the already-frozen board. Keep the original
-        # checkpoint basis so completed segments survive a stale cast projection.
         shots = [shot for shot in plan.get("shots", []) if shot["segment"] == sid]
         scoped = scoped_entries(entries, sid, scaffold[sid], layout, shots=shots)
         if scope:
@@ -222,6 +443,35 @@ def write_segments(wb, run, task, manifest, entries):
             previous = dict(segments={sid:base.get("segments",{}).get(sid)},
                             notes=base.get("notes","") if legacy_notes else note_blocks.get(sid,""))
             scoped.append(dict(role="base_version", name="本段原稿", text=render("prompts",previous)))
+        segment_key = segment_basis(scoped, notes_only)
+        with transaction(wb.db_path) as db:
+            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                return []
+            db.execute("INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",(rid,basis,sid,len(layouts)))
+            prior = db.execute("""SELECT fields,basis FROM prompt_segment_result WHERE task_id=? AND segment=?
+                AND (basis=? OR json_extract(fields,'$._segmentInput')=?)
+                ORDER BY basis=? DESC,rowid DESC LIMIT 1""", (tid,sid,basis,segment_key,basis)).fetchone()
+            if not prior:
+                prior = legacy_checkpoint(wb, db, tid, sid, segment_key, scoped, manifest, snapshots)
+        if not notes_only:
+            with connect(wb.db_path) as db:
+                problems = wb._prompt_reference_errors(db, task["episode_id"], {sid: scaffold[sid]}, require_observations=False)
+            if problems:
+                return wb._finish(rid, "failed", reason=PROMPT_INPUT_ERROR, diagnostic="；".join(problems))
+        if prior:
+            saved = json.loads(prior["fields"])
+            recorded = saved.pop("_segmentInput", None)
+            if recorded is None or recorded == segment_key:
+                if not notes_only:
+                    retain_segment_evidence(saved, sid, scaffold[sid], decisions, plan)
+                if prior["basis"] != basis:
+                    with transaction(wb.db_path) as db:
+                        if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                            return []
+                        db.execute("INSERT OR IGNORE INTO prompt_segment_result VALUES(?,?,?,?)",
+                                   (tid,basis,sid,dumps(dict(saved, _segmentInput=segment_key))))
+                parts.append(saved)
+                continue
         work = wb.store.run_dir(rid) / f"segment-{number:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         images = []
@@ -313,19 +563,7 @@ def write_segments(wb, run, task, manifest, entries):
                 result = outcome.structured
                 if replaying:
                     document = isinstance(result,dict) and "changes" not in result
-                if document:
-                    result = document_to_internal(run,task,result,None,WRITABLE["prompts"])
-                else:
-                    result = bind_writing_reply(run, task, result)
-                if result.get("kind") != "draft" or result.get("baseVersionId") != base_id:
-                    raise ValueError("须提交对应基版的本段提示词")
-                fields = {}
-                changes = scoped_changes(result["changes"], {"notes"}) if notes_only else result["changes"]
-                for c in changes:
-                    key = c["field"]
-                    if key not in WRITABLE["prompts"] or key in fields or c["targetId"] != task["artifact_id"]:
-                        raise ValueError("稿件字段或目标不符")
-                    fields[key] = normalize("prompts",key,c["value"])
+                fields = decode_fields(run, task, result, document=document, notes_only=notes_only)
                 failure_stage = "content"
                 if report and isinstance(fields.get("productionNoteResponses"), list):
                     fields["productionNoteResponses"] = [dict(item, reportVersionId=report) if isinstance(item, dict) else item
@@ -351,15 +589,9 @@ def write_segments(wb, run, task, manifest, entries):
                         raise ValueError("须提交本段备注的实际修改")
                     break
                 fields["segments"] = segment_map(fields.get("segments"), sid)
-                entry = assemble(fields["segments"][sid], scaffold[sid])
-                errors = [p["problem"] for p in check_segment_prompt(sid,entry,layout["duration_ms"],layout["strategy"],layout["shots"],windows=shots)]
-                errors.extend(segment_decision_errors(fields, sid, scaffold[sid], decisions, plan))
-                if has_unquoted_chinese(entry.get("txt","")):
-                    errors.append("正文须为英文，仅原语言对白和画面文字可保留中文")
                 with connect(wb.db_path) as db:
-                    errors.extend(wb._prompt_reference_errors(db,task["episode_id"],{sid:entry},require_observations=False))
-                if errors:
-                    raise ValueError("；".join(errors))
+                    validate_entry(wb, db, task["episode_id"], fields, scaffold[sid], layout, shots)
+                retain_segment_evidence(fields, sid, scaffold[sid], decisions, plan)
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 previous = outcome.structured
@@ -385,7 +617,7 @@ def write_segments(wb, run, task, manifest, entries):
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []
-            db.execute("INSERT INTO prompt_segment_result VALUES(?,?,?,?) ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",(tid,basis,sid,dumps(fields)))
+            db.execute("INSERT INTO prompt_segment_result VALUES(?,?,?,?) ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",(tid,basis,sid,dumps(dict(fields, _segmentInput=segment_key))))
         parts.append(fields)
     fields = combined_fields(parts)
     if scope:

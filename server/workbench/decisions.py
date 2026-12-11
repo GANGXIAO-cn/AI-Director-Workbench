@@ -21,15 +21,22 @@ def applicable_decisions(db, episode_id, stage):
 
 
 def decision_entries(db, episode_id, stage, scenes=None, segment=None):
-    def applies(record):
-        if segment is None or record['origin_kind']!='dialogue':return True
-        run=db.execute("SELECT scope FROM continuous_run WHERE id=? AND mode='fix'",(record['origin_ref'],)).fetchone()
-        tasks=json.loads(run[0]) if run else []
-        task=next((t for t in tasks if t.get('decisionId')==record['id']),None)
-        return not task or not task.get('segments') or segment in task['segments']
-    items = [dict(code=r["code"], text=r["text"], originStage=r["origin_stage"], scope=r["scope_kind"], scenes=r["scenes"])
-             for r in applicable_decisions(db, episode_id, stage)
-             if applies(r) and (scenes is None or r["scope_kind"] == "episode" or scenes.intersection(r["scenes"]))]
+    items = []
+    for record in applicable_decisions(db, episode_id, stage):
+        if scenes is not None and record["scope_kind"] != "episode" and not scenes.intersection(record["scenes"]):
+            continue
+        item = dict(code=record["code"], text=record["text"], originStage=record["origin_stage"],
+                    scope=record["scope_kind"], scenes=record["scenes"])
+        if record["origin_kind"] == "dialogue" and (stage in ("prompts", "review") or segment is not None):
+            run = db.execute("SELECT scope FROM continuous_run WHERE id=? AND mode='fix'",
+                             (record["origin_ref"],)).fetchone()
+            tasks = json.loads(run[0]) if run else []
+            task = next((t for t in tasks if t.get("decisionId") == record["id"]), None)
+            if task and task.get("segments"):
+                if segment is not None and segment not in task["segments"]:
+                    continue
+                item["segments"] = task["segments"]
+        items.append(item)
     return [dict(role="director_decisions", name="导演决定清单.json", text=canonical(items).decode())] if items else []
 
 
@@ -55,9 +62,39 @@ def _plan_location_rows(content, where):
     return segments + shots
 
 
-def decision_errors(db, art, content, plan):
-    decisions = applicable_decisions(db, art["episode_id"], art["stage"])
-    return check_decision_notes(decisions, art["stage"], content, plan)
+def valid_notes(decisions, stage, content, plan):
+    """Retain attributable legacy evidence independently of manuscript acceptance."""
+    rows = content.get("decisionNotes")
+    if not isinstance(rows, list):
+        return []
+    by_code = {d["code"]: d for d in decisions}
+    result = []
+    for note in rows:
+        if not isinstance(note, dict) or not isinstance(note.get("decision"), str):
+            continue
+        requirement = by_code.get(note["decision"])
+        if requirement is None or note in result:
+            continue
+        if not check_decision_notes([requirement], stage, dict(content, decisionNotes=[note]), plan):
+            result.append(note)
+    return result
+
+
+def supplied_decisions(wb, db, version):
+    """Use the checked creation manifest, never the current list of active requirements."""
+    try:
+        entries = wb._version_materials(db, version, {"director_decisions", "local_material"})
+        result = []
+        for entry in entries:
+            data = json.loads(entry["text"])
+            rows = data.get("decisions", []) if isinstance(data, dict) else data
+            if isinstance(rows, list):
+                result.extend(item for item in rows if isinstance(item, dict)
+                              and isinstance(item.get("code"), str))
+        return result
+    except (OSError, ValueError, Rejected, TypeError, KeyError):
+        # A retired local input is not evidence of delivery.
+        return []
 
 
 def check_decision_notes(decisions, stage, content, plan):
@@ -84,7 +121,7 @@ def check_decision_notes(decisions, stage, content, plan):
                 continue
             seen.add(sid)
             values = [segments[sid].get("txt","")] if sid else [
-                t for k,v in content.items() if k not in ("decisionNotes","notes") for t in _text_fields(v)]
+                t for k,v in content.items() if k not in ("decisionNotes","notes","productionNoteResponses","supplements") for t in _text_fields(v)]
             body = [re.sub(r'\s+', '', t) for t in values if isinstance(t,str)]
             def field(key):
                 return n[key].strip() if isinstance(n.get(key), str) else ""
@@ -129,17 +166,21 @@ def check_decision_notes(decisions, stage, content, plan):
 
 def revised_segment_notes(previous, submitted, changed, current):
     """Keep the notes attached to unchanged segments when applying a local revision."""
-    if not isinstance(submitted, list) or any(not isinstance(n, dict) for n in submitted):
-        raise ValueError("decisionNotes 须为记录数组")
+    previous = [n for n in previous if isinstance(n, dict) and isinstance(n.get("decision"), str)
+                and isinstance(n.get("segmentId", ""), str)] if isinstance(previous, list) else []
     replacements = []
-    for note in submitted:
+    for note in submitted if isinstance(submitted, list) else []:
+        if not isinstance(note, dict) or not isinstance(note.get("decision"), str):
+            continue
         sid = note.get("segmentId")
+        if sid is not None and not isinstance(sid, str):
+            continue
         if sid and sid not in changed:
             continue
         if not sid and len(changed) == 1:
             note = dict(note, segmentId=next(iter(changed)))
         elif not sid and any(n.get("segmentId") and n.get("decision")==note.get("decision") for n in previous):
-            raise ValueError("同时修订多段时，请在每条决定落点填写 segmentId")
+            continue  # Ambiguous legacy row cannot replace scoped evidence.
         replacements.append(note)
     keys = {(n.get("decision"), n.get("segmentId")) for n in replacements}
     replaced_codes = {code for code, _ in keys}
@@ -217,11 +258,28 @@ class DecisionMixin:
 
     def director_decisions(self, episode_id):
         with connect(self.db_path) as db:
-            versions = [dict(v,notes=json.loads(v["content"]).get("decisionNotes",[])) for v in db.execute(
-                "SELECT v.id,v.content,a.stage FROM artifact a JOIN version v ON a.adopted_version_id=v.id WHERE a.episode_id=?", (episode_id,))]
-            return [dict(d, scenes=json.loads(d["scope_value"]), placements=[
-                dict(n,stage=v["stage"],versionId=v["id"]) for v in versions for n in v["notes"]
-                if n["decision"]==d["code"]]) for d in db.execute("SELECT * FROM director_decision WHERE episode_id=? ORDER BY rowid",(episode_id,))]
+            records = [dict(d, scenes=json.loads(d["scope_value"]), placements=[], sources=[])
+                       for d in db.execute("SELECT * FROM director_decision WHERE episode_id=? ORDER BY rowid",
+                                           (episode_id,))]
+            if not records:
+                return []
+            by_code = {d["code"]: d for d in records}
+            plan = self._adopted_content(db, episode_id, "plan") or {}
+            for v in db.execute("""SELECT v.*,a.stage,
+                        EXISTS(SELECT 1 FROM review WHERE version_id=v.id) AS reviewed
+                        FROM artifact a JOIN version v ON a.adopted_version_id=v.id
+                        WHERE a.episode_id=?""", (episode_id,)):
+                content = json.loads(v["content"])
+                stage = v["stage"]
+                supplied = {row["code"] for row in supplied_decisions(self, db, v)
+                            if row["code"] in by_code and row.get("text") == by_code[row["code"]]["text"]}
+                evidence = valid_notes(records, stage, content, plan)
+                for note in evidence:
+                    by_code[note["decision"]]["placements"].append(dict(note, stage=stage, versionId=v["id"]))
+                for code in sorted(supplied.union(n["decision"] for n in evidence)):
+                    by_code[code]["sources"].append(dict(stage=stage, versionId=v["id"],
+                        provided=code in supplied, reviewed=bool(v["reviewed"]), adopted=True))
+            return records
 
     def decision_candidates(self, artifact_id):
         """Unregistered messages, including questions. The director chooses what to record."""

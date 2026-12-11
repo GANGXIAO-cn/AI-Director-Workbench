@@ -93,7 +93,11 @@ class ContinuousDelivery:
             if deliveryrepair.repair(self,cid,problem):
                 return True
         if stage=='space':
-            self._continuous_confirm_supplements(cid,'prompts')
+            pending=self._continuous_confirm_supplements(cid,'delivery')
+            if pending:
+                from .continuous import Halt
+                self._continuous_update(cid,state='failed',reason='交付保留待确认的制作补充：'+'；'.join(pending),choice=None)
+                raise Halt()
             return True
         if stage=='cast' and problem.get('segment'):
             self._continuous_cast(cid,{problem['segment']})

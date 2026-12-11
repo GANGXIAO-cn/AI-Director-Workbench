@@ -185,15 +185,18 @@ def test_I_T7_prompt_supplement_decided_before_adoption(tmp_path,conflict):
     env.codex.script=[lambda req:draft(req,supplements=json.dumps([new]))]
     wb._continuous_create(cid,'prompts','登记本段制作补充',base=vid)
     candidate=env.art(eid,'prompts')['versions'][-1]['id']
-    specific=dict(new,subject='场02手机.位置')
-    env.codex.script=[reply(dict(conflict=conflict,keep='existing' if conflict else 'both',reason='核对采用剧本及各自场次')),lambda req:draft(req,supplements=json.dumps([] if conflict else [specific]))]
+    before = len(env.codex.calls)
+    env.codex.script=[reply(dict(conflict=conflict,keep='existing' if conflict else 'both',reason='核对采用剧本及各自场次'))]
     wb._continuous_adopt(cid,'prompts',candidate)
+    assert len(env.codex.calls) == before + int(conflict)
+    assert env.art(eid,'prompts')['adopted_version_id'] == candidate
     records=wb.production_supplements(eid)
     assert any(r['statement']==new['statement'] and r['state']==('rejected' if conflict else 'confirmed') for r in records)
     assert any(r['statement']==old['statement'] and r['state']=='confirmed' for r in records)
     adopted=env.art(eid,'prompts')['adopted_version_id']
     assert not wb.adoption_gate(adopted)['formatErrors']
-    if not conflict:assert any(r['subject']==specific['subject'] for r in records)
+    assert len(records) == 2 and {r['subject'] for r in records} == {old['subject']}
+    assert [r['scenes'] for r in records] == [old['scenes'], new['scenes']]
 
 
 def test_I_entry_from_07_finishes_09_and_resumes_without_new_drafts(tmp_path,monkeypatch):

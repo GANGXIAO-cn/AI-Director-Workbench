@@ -252,19 +252,19 @@ def test_decision_quotes_are_checked_and_repaired_per_segment(tmp_path):
         return draft(req,segments=json.dumps({sid:dict(txt=segment_text(req, lines[sid]),sound={})}),
                      decisionNotes=json.dumps([note]))
 
-    env.codex.script = [writer]*3
+    env.codex.script = [writer]*2
     env.drain(job["runId"])
+    assert seen == ["G01","G02"]
     with env.db() as db:
-        assert [r[0] for r in db.execute("SELECT segment FROM prompt_segment_result")] == ["G01"]
-    env.codex.script = [writer]
-    retry = wb.retry_run(job["runId"])
-    env.drain(retry["runId"])
-    assert seen == ["G01","G02","G02","G02"]
-    with env.db() as db:
-        run = db.execute("SELECT status,diagnostic FROM run WHERE id=?",(retry["runId"],)).fetchone()
+        run = db.execute("SELECT status,diagnostic,format_attempts FROM run WHERE id=?",(job["runId"],)).fetchone()
         assert run["status"] == "succeeded", run["diagnostic"]
-    notes = env.art(eid,"prompts")["versions"][-1]["content"]["decisionNotes"]
-    assert [(n["decision"],n["segmentId"],n["quote"]) for n in notes] == [(code,s,txt) for s,txt in lines.items()]
+        assert run["format_attempts"] == 0
+        assert sorted(r[0] for r in db.execute("SELECT segment FROM prompt_segment_result")) == ["G01","G02"]
+    version, = env.art(eid,"prompts")["versions"]
+    notes = version["content"]["decisionNotes"]
+    assert [(n["decision"],n["segmentId"],n["quote"]) for n in notes] == [(code,"G01",lines["G01"])]
+    assert all(txt in version["content"]["segments"][sid]["txt"] for sid,txt in lines.items())
+    assert not wb.adoption_gate(version["id"])["formatErrors"]
 
 
 def test_local_revision_keeps_other_decision_quotes():
@@ -476,3 +476,135 @@ def test_e36_four_a_receipt_requires_third_shot_before_h3_reads_it(tmp_path):
     assert shot_window_mapping(txt,case['plan']['shots'])=={1:1,2:2,3:3}
     wb._continuous_execute(cid,job['runId'])
     assert len(calls)==2 and len(env.art(eid,'prompts')['versions'])==1
+
+
+@pytest.mark.parametrize("change", ["registration", "legacy-registration", "second-image", "first-decision"])
+def test_retry_compares_actual_segment_inputs_before_reusing_completed_bodies(tmp_path, monkeypatch, change):
+    """A failed assembly must not discard successful segments, even if the manifest changed."""
+    env, case, _, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    original = case["img"]["versionId"]
+    plan = case["plan"]
+    plan["shots"][0]["origin"]["scene"] = "场01"
+    for shot in plan["shots"]:
+        shot["startAssetId"] = original
+    env.save_adopt(eid, "plan", plan, "frozen-sources")
+    seen = []
+    def write(req):
+        packet = sections(req.prompt)
+        sid, = json.loads(packet["prompt_scaffold"])
+        seen.append(sid)
+        if change == "first-decision" and len(seen) > 2:
+            assert sid == "G01" and "本场看门锁" in packet["director_decisions"]
+        return draft(req, segments=json.dumps({sid:dict(txt=segment_text(req, "The dog checks the lock."))}))
+    job = wb.create_task(eid, "prompts", "按分镜组装", prompt_images=False)
+    env.codex.script = [write] * 4
+    check = wb._precheck
+    def interrupt(run, task, kind, result):
+        errors = check(run, task, kind, result)
+        assert not errors, errors
+        return ["模拟两段已保存后，本地整稿组装中断"]
+    with monkeypatch.context() as patch:
+        patch.setattr(wb, "_precheck", interrupt)
+        env.drain(job["runId"])
+    assert seen == ["G01", "G02"]
+    assert not env.art(eid, "prompts")["versions"]
+    replacement = original
+    if change == "legacy-registration":
+        with env.db() as db:
+            for row in db.execute("SELECT rowid,fields FROM prompt_segment_result WHERE task_id=?", (job["taskId"],)):
+                legacy = {k:v for k,v in json.loads(row["fields"]).items() if k != "_segmentInput"}
+                db.execute("UPDATE prompt_segment_result SET fields=? WHERE rowid=?", (json.dumps(legacy),row["rowid"]))
+    if change == "second-image":
+        replacement = env.image(case["pid"],eid,"门口", "scene",rgb=(110,120,130))["versionId"]
+        plan["shots"][-1]["startAssetId"] = replacement
+    elif change == "first-decision":
+        wb.add_decision(eid, "本场看门锁", "prompts", "scenes", ["场01"], "scene-one")
+    else:
+        plan["decisionNotes"] = [dict(decision="历史编号",status="applied",where="S01",quote="不存在")]
+    env.save_adopt(eid, "plan", plan, "refresh-plan")
+    retry = wb.retry_run(job["runId"])
+    env.drain(retry["runId"])
+    assert seen == ["G01", "G02"] + {"registration":[], "legacy-registration":[], "second-image":["G02"], "first-decision":["G01"]}[change]
+    version, = env.art(eid,"prompts")["versions"]
+    result = version["content"]["segments"]
+    assert result["G01"]["refs"][0]["assetVersionId"] == original
+    assert result["G02"]["refs"][0]["assetVersionId"] == replacement
+    assert not wb.adoption_gate(version["id"])["formatErrors"]
+    assert "_segmentInput" not in version["content"]
+
+
+@pytest.mark.parametrize("updated", [False,True])
+def test_manual_retry_recovers_old_quote_only_rejection_without_new_request(tmp_path, updated):
+    from workbench.storage import canonical
+    env, case, _, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    wb.add_decision(eid, "表现狗的动作", "prompts", "episode", [], "dog")
+    case["plan"]["shots"][-1]["origin"]["scene"] = "场01"
+    env.save_adopt(eid,"plan",case["plan"],"new-first-scene")
+    job = wb.create_task(eid,"prompts","逐段组装",prompt_images=False)
+    saved = []
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        entry = dict(txt=segment_text(req,"The dog steps back."))
+        if sid == "G02":
+            saved.append(draft(req,segments=json.dumps({sid:entry}),decisionNotes="旧登记损坏"))
+            return draft(req,segments="{}")
+        return draft(req,segments=json.dumps({sid:entry}))
+    env.codex.script = [write] * 3
+    env.drain(job["runId"])
+    receipt = wb.store.run_dir(job["runId"])/"segment-repair.json"
+    data = json.loads(receipt.read_bytes())
+    assert data["segment"] == "G02"
+    receipt.write_bytes(canonical(dict(data, previousResponse=saved[-1],error="决定 D01 的引文不在本稿中")))
+    original = receipt.read_bytes()
+    before = len(env.codex.calls)
+    if updated:
+        wb.add_decision(eid,"本场望向门锁","prompts","scenes",["场01"],"new-rule")
+        def fresh(req):
+            packet = sections(req.prompt)
+            assert list(json.loads(packet["prompt_scaffold"])) == ["G02"]
+            assert "本场望向门锁" in packet["director_decisions"]
+            return draft(req,segments=json.dumps({"G02":dict(txt=segment_text(req,"The dog watches the lock."))}))
+        env.codex.script = [fresh]
+    retry = wb.retry_run(job["runId"])
+    assert (retry["runId"] != job["runId"]) == updated
+    env.drain(retry["runId"])
+    assert len(env.codex.calls) == before + int(updated) and receipt.read_bytes() == original
+    version, = env.art(eid,"prompts")["versions"]
+    assert set(version["content"]["segments"]) == {"G01", "G02"}
+    assert not version["content"].get("decisionNotes")
+    assert not wb.adoption_gate(version["id"])["formatErrors"]
+
+
+def test_wrong_second_image_is_blocked_before_writing_and_retry_reuses_first(tmp_path, monkeypatch):
+    env, case, _, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    actual_inputs = wb._extra_creation_inputs
+    def wrong_image(db, task):
+        entries = actual_inputs(db,task)
+        frozen, = [e for e in entries if e["role"] == "prompt_scaffold"]
+        segments = json.loads(frozen["text"])
+        segments["G02"]["refs"][0]["assetVersionId"] = "other-episode-image"
+        frozen["text"] = json.dumps(segments)
+        return entries
+    with monkeypatch.context() as patch:
+        patch.setattr(wb, "_extra_creation_inputs", wrong_image)
+        job = wb.create_task(eid, "prompts", "核对实际图片", prompt_images=False)
+    seen = []
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        seen.append(sid)
+        return draft(req,segments=json.dumps({sid:dict(txt=segment_text(req,"The dog watches the door."))}))
+    env.codex.script = [write] * 3
+    env.drain(job["runId"])
+    assert seen == ["G01"]
+    with env.db() as db:
+        run = db.execute("SELECT reason,diagnostic FROM run WHERE id=?", (job["runId"],)).fetchone()
+        assert run["reason"] == "分段提示词输入校验失败" and "G02" in run["diagnostic"]
+    retry = wb.retry_run(job["runId"])
+    env.drain(retry["runId"])
+    assert seen == ["G01","G02"]
+    version, = env.art(eid,"prompts")["versions"]
+    assert version["content"]["segments"]["G02"]["refs"][0]["assetVersionId"] == case["img"]["versionId"]
+    assert not wb.adoption_gate(version["id"])["formatErrors"]

@@ -595,8 +595,7 @@ def test_prompt_registration_only_preserves_prose_and_adopts(tmp_path, scenario)
                           "AND r.purpose IN ('create','revise') ORDER BY r.rowid", (eid,start)).fetchall()
     packets = [wb.run_manifest(r[0])['manifest'] for r in runs]
     assert all(p.get('contextProfile') == 'bounded_judgment' for p in packets), packets
-    expected = [] if scenario == 'damaged-registration' else ['提醒定位提示词段','制作提醒核对']
-    assert [p['judgmentKind'] for p in packets] == expected
+    assert packets == []  # Neither missing nor damaged records trigger a 09 model request.
 
 
 def test_e51_failed_ruling_reuses_saved_second_reply_and_orders_exact_scope(tmp_path):

@@ -1369,15 +1369,8 @@ class ContinuousImages(ProgressExpert):
             self._continuous_stage(cid,'asset_design')
         design=self._continuous_art(eid,'asset_design');vid=design['adopted_version_id']
         content=next(v['content'] for v in design['versions'] if v['id']==vid)
-        note_errors=self._continuous_note_errors(eid,'asset_design',content)
-        if note_errors:
-            from . import localrevision
-            fixed=localrevision.repair_invalid_note(self,cid,'asset_design',vid)
-            if fixed!=vid:
-                self._continuous_adopt(cid,'asset_design',fixed)
-                return self._continuous_images(cid,only_keys)
-            self._continuous_cursor(cid,stage='asset_design')
-            self._continuous_problem(cid,'按当前06报告补齐制作提醒回应：'+'；'.join(note_errors))
+        from . import assetnoteexpert
+        assetnoteexpert.prepare_current(self,eid,cid)
         self.initialize_asset_worksheet(eid,vid,f'{cid}:worksheet:{vid}')
         rows=self.asset_worksheet(eid)['rows']
         selected=None if only_keys is None else set(only_keys)

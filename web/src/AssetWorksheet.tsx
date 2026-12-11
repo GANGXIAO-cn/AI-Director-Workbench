@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { blob, cmd, q } from "./api";
 import { ErrorLine, rno, useAction, useQuery } from "./ui";
+import { ProductionTracking } from "./ProductionTracking";
 import { RequiredImage } from "./RequiredImage";
 
 type Need = {
@@ -18,7 +19,7 @@ function group(r:Need) {
 function status(r:Need) {
   if(r.request?.batchState==="awaiting_authorization") return "待批准";
   if(r.request) return r.request.state==="unknown"?"待核对":"出图中";
-  if(r.adopted_version_id) return r.decision==="reuse"?"已有图":"已完成";
+  if(r.adopted_version_id) return r.decision==="reuse"?"已有图":"已采用";
   if(r.requires_original) return "待关联原图";
   if(r.decision==="text_only") return "只用文字";
   if(r.decision==="pending") return "待决定";
@@ -44,6 +45,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
 
   const library=useQuery<any[]>("library",{project_id:ctx.view.episode.project_id});
   const providers=useQuery<any>("image_providers");
+  const [noteWarnings,setNoteWarnings]=useState<string[]>([]);
   const [preferences,choose]=useState(readChannel);
   const [excluded,setExcluded]=useState<string[]>([]);
   const [productPicker,setProductPicker]=useState<string|null>(null);
@@ -102,9 +104,13 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
   const pending=rows.filter(r=>status(r)==="待决定");
   const picks=rows.filter(r=>status(r)==="待选图");
   const first=(row:Need)=>document.getElementById("need-"+row.id)?.scrollIntoView({block:"center"});
-  const setNeed=(r:Need,action:string,extra:any={})=>cmd("set_asset_need",{episode_id:ctx.eid,need_key:r.need_key,revision:r.revision,action,...extra});
+  const setNeed=async(r:Need,action:string,extra:any={})=>{
+    const result=await cmd<{noteWarnings?:string[]}>("set_asset_need",{episode_id:ctx.eid,need_key:r.need_key,revision:r.revision,action,...extra});
+    setNoteWarnings(result?.noteWarnings ?? []);
+  };
   const select=async(selections:Need[],bulk:boolean,vid?:string)=>{
-    await cmd("adopt_asset_needs",{episode_id:ctx.eid,bulk,selections:Object.fromEntries(selections.map(r=>[r.need_key,{versionId:vid||r.candidates[0],revision:r.revision}]))});
+    const result=await cmd<{noteWarnings?:string[]}>("adopt_asset_needs",{episode_id:ctx.eid,bulk,selections:Object.fromEntries(selections.map(r=>[r.need_key,{versionId:vid||r.candidates[0],revision:r.revision}]))});
+    setNoteWarnings(result?.noteWarnings ?? []);
     await refresh();
   };
   const count=(label:string)=>rows.filter(r=>status(r)===label).length;
@@ -116,7 +122,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
   const needsReview=blockers.length>0 || awaitingReview;
   const listHref=link("asset_design")+(list?"?v="+list.id:"");
   if(needsReview || !sheet.data.versionId) return <section className="asset-worksheet worksheet-entry">
-    <h1>备图工作单</h1><p className="muted">本集已采用素材清单 {rno(list?.display_no)} · 对照剧本 {rno(script?.display_no)}</p>
+    <h1>备图工作单</h1><p className="muted">本集素材清单 {rno(list?.display_no)} · 对照剧本 {rno(script?.display_no)}</p>
     <section className="card worksheet-next">
       <h2>{needsReview?"先完成故事审查":list?"先采用素材清单":"先起草素材清单"}</h2>
       {needsReview ? <>{blockers.length ? <>{issueIds.length>0 && <p>待处理的审查问题：{issueIds.join("、")}</p>}
@@ -131,11 +137,13 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
       {needsReview && <a href={listHref}>查看完整清单</a>}</section>}
   </section>;
   return <section className="asset-worksheet"><div className="stagehead"><div><h1>07 素材生成</h1><p className="muted small" style={{ margin: "6px 0 0" }}>备图工作单 · 本集已采用素材清单 {rno(list?.display_no)} · 对照剧本 {rno(script?.display_no)}</p></div></div>
+    {noteWarnings.map((message,i)=><p key={i} role="alert">{message}</p>)}
+    <ProductionTracking eid={ctx.eid} worksheetKey={JSON.stringify([sheet.data.versionId,rows.map(r=>[r.need_key,r.adopted_version_id,r.revision])])}/>
     {!rows.length ? <><p>本集的素材清单采用于工作单上线之前，重新采用一次清单即可生成工作单。</p>
       <button className="btn" disabled={act.busy} onClick={()=>act.run(async()=>{
         await cmd("initialize_asset_worksheet",{episode_id:ctx.eid,version_id:sheet.data!.versionId});await refresh();
       })}>用当前采用清单生成工作单</button></> : <>
-    <p>共 {rows.length} 项 · 已有图 {count("已有图")} · 待决定 {pending.length} · 待出图 {count("待出图")} · 待选图 {picks.length} · 已完成 {rows.filter(r=>r.adopted_version_id||r.decision==="text_only").length}</p>
+    <p>共 {rows.length} 项 · 已有图 {count("已有图")} · 待决定 {pending.length} · 待出图 {count("待出图")} · 待选图 {picks.length} · 已选定用途 {rows.filter(r=>r.adopted_version_id||r.decision==="text_only").length}</p>
     <div className="row wrap worksheet-toolbar">
       {pending.length && !ready.length ? <button className="btn primary" onClick={()=>first(pending[0])}>逐项决定复用还是出图</button> :
        ready.length ? <button className="btn primary" disabled={act.busy||!provider||!size} onClick={()=>act.run(async()=>{
@@ -184,7 +192,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
         productPicker={productPicker===r.id} toggleProducts={()=>setProductPicker(productPicker===r.id?null:r.id)}
         products={catalog.data?.products} productError={catalog.error}
         useProduct={async(code:string)=>{await setNeed(r,"reuse",{product_code:code});setProductPicker(null);await refresh();}}
-        onRefresh={refresh}
+        onRefresh={async(warnings:string[])=>{setNoteWarnings(warnings);await refresh();}}
         checked={!excluded.includes(r.id)} toggle={()=>setExcluded(excluded.includes(r.id)?excluded.filter(id=>id!==r.id):[...excluded,r.id])}
         change={async(action:string,extra:any)=>{
           await setNeed(r,action,extra);
@@ -227,9 +235,9 @@ function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required
   const toggleUpload=(id:string)=>setSelectedUploads(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);
   const applyUploadedProduct=async ()=>{
     if (!selectedUploads.length) return;
-    await cmd("use_uploaded_product",{episode_id:ctx.eid,need_key:r.need_key,version_ids:selectedUploads});
+    const result=await cmd<{noteWarnings?:string[]}>("use_uploaded_product",{episode_id:ctx.eid,need_key:r.need_key,version_ids:selectedUploads});
     setUploadPicker(false);setSelectedUploads([]);
-    if (onRefresh) await onRefresh();
+    await onRefresh(result?.noteWarnings ?? []);
   };
   const picture=asset(r.adopted_version_id || (r.generation_requested ? null : r.candidates[0]));
   const text=(r.title+" "+r.description).toLowerCase();

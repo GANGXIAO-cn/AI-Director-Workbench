@@ -125,21 +125,26 @@ def test_07_scoped_candidate_is_adopted_and_08_inherits_valid_handoffs(tmp_path)
         assert pn.check('plan', {}, pn.context(db, eid)) == ['制作提醒 P01 尚未回应（负责阶段：plan）']
 
 
-def test_PN_T1_continuous_adoption_rejects_missing_note_response(tmp_path):
-    from test_image_assess import fixture
+def test_PN_T1_continuous_adoption_maps_missing_response_without_rewriting(tmp_path):
+    from test_image_assess import fixture, reply
+    from test_continuous_wake import run_record
     env,eid,_=fixture(tmp_path)
-    old=env.art(eid,'asset_design')['adopted_version_id']
-    env.save_adopt(eid,'stress',dict(retelling='门铃在门厅',scope='本集',diagnosis='故事成立',issues=[],options=[],productionNotes=[dict(id='P01',note='保持门厅位置',sceneIds=['场01'])]),'report')
-    result=env.wb.start_continuous(eid,target_stage='delivery',command_id='start')
-    # Exercise the adoption boundary directly; the legacy fixture deliberately
-    # skips stress, so its preceding orchestration is not part of this scenario.
-    from workbench.continuous import UserChange
-    import pytest
-    env.wb._continuous_update(result['id'],state='running')
-    with pytest.raises(UserChange):env.wb._continuous_adopt(result['id'],'asset_design',old)
-    assert 'P01' in env.wb._continuous_record(result['id'])['reason']
-    assert env.wb._continuous_record(result['id'])['cursor']['nextRepair']['stage']=='asset_design'
-    assert env.art(eid,'asset_design')['adopted_version_id']==old
+    art=env.art(eid,'asset_design')
+    old=art['adopted_version_id']
+    report,_=env.save_adopt(eid,'stress',dict(retelling='门铃在门厅',scope='本集',diagnosis='故事成立',issues=[],options=[],productionNotes=[dict(id='P01',note='保持门厅位置',sceneIds=['场01'])]),'report')
+    candidate=env.wb.save_manual(art['id'],old,dict(notes='保留门厅位置'),'candidate')['versionId']
+    cid=run_record(env,eid,stage='asset_design',progressStage='asset_design')
+    initial=len(env.codex.calls)
+    assignment=dict(id='P01',owner='asset_design',status='pending',whereIds=['bell'],reason='核对门铃位置')
+    env.codex.script=[reply(dict(action='adopt',reason='清单可用，实图待看',noteAssignments=[assignment]))]
+    env.wb._continuous_adopt(cid,'asset_design',candidate)
+    assert not env.wb._continuous_record(cid)['cursor'].get('nextRepair')
+    after=env.art(eid,'asset_design')
+    assert after['adopted_version_id']==candidate and len(after['versions'])==len(art['versions'])+1
+    assert len(env.codex.calls)==initial+1
+    with env.db() as db:
+        item,=pn.context(db,eid)['imageChecks']
+        assert item['row']==dict(assignment,reportVersionId=report) and not item['verified']
     job=env.wb.create_task(eid,'asset_design','核对提醒输入',discussion_only=True,workspace_revision=env.art(eid,'asset_design')['revision'])
     manifest=env.wb.run_manifest(job['runId'])['manifest']
     assert any(entry['role']=='production_note_assignments' for entry in manifest['inputs'])

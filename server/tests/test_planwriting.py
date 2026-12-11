@@ -266,7 +266,8 @@ def test_document_mode_and_batch_validation_repair(tmp_path):
     assert wb.adoption_gate(env.art(eid, "plan")["versions"][-1]["id"])["formatErrors"] == []
 
 
-def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_quote", [False, True])
+def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypatch, bad_quote):
     from workbench.continuous import Halt
     from test_continuous_wake import run_record
     from workbench.db import transaction
@@ -301,7 +302,9 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypa
         batch = json.loads(sections(req.prompt)["plan_batch"])
         sid = batch["segmentIds"][0]
         seen_remaining[sid] = (batch.get("remainingRequiredProductionNotes"), batch.get("remainingRequiredDecisions"))
-        # Batch 1 applies P01 (using a local shot alias 'SH1') and D01; Batch 2 sees P02 remaining and applies it.
+        handoff=json.loads(sections(req.prompt)["production_note_assignments"])
+        assert [n["id"] for n in handoff["notes"]]==["P01" if sid=="SEG01" else "P02"]
+        assert "remainingRequired" not in req.prompt and "alreadyApplied" not in req.prompt
         extra = {"decisionNotes": json.dumps([dict(decision="D01", status="applied", where=["SH1"],
                                                    quote=f"{sid}保持家猫比例")], ensure_ascii=False)}
         if sid == "SEG01":
@@ -327,7 +330,7 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypa
         field["value"] = json.dumps([dict(note, quote="本段没有这句")], ensure_ascii=False)
         return reply
 
-    env.codex.script = [responder, bad_second_quote, responder]
+    env.codex.script = [responder, bad_second_quote if bad_quote else responder]
     job = wb.create_task(eid, "plan", "分段分镜带提醒与决定", command_id="plan-notes")
     cid = run_record(env, eid, stage="plan")
     wb._continuous_cursor(cid, queue=[job["runId"]])
@@ -338,19 +341,19 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypa
     stopped = wb._continuous_record(cid)
     assert stopped["state"] == "failed" and not stopped["cursor"]["blocks"]
     assert "分镜已保存" in stopped["reason"]
-    assert "引文不在本稿中" in env.codex.calls[-1].prompt
-    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
+    assert "引文不在本稿中" not in env.codex.calls[-1].prompt
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 2
     # Reopen the same frozen checkpoints, including the location form saved by old builds.
     with transaction(wb.db_path) as db:
         db.execute("""UPDATE prompt_segment_result SET fields=json_set(fields, '$.meta.decisionNotes[0].where',
                    json_array('SEG01_S01')) WHERE segment='SEG01'""")
         wb._claim_resume(db, cid)
     wb._continuous_execute(cid)
-    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 3
+    assert len([r for r in env.codex.calls if r.purpose!='expert_rule']) == 2
     assert not wb._continuous_record(cid)["cursor"]["queue"]
 
     assert seen_remaining["SEG01"] == (None, None)
-    assert seen_remaining["SEG02"] == (["P02"], [])
+    assert seen_remaining["SEG02"] == (None, None)
     ver = env.art(eid, "plan")["versions"][-1]
     plan = ver["content"]
     assert wb.adoption_gate(ver["id"])["formatErrors"] == []
@@ -361,7 +364,10 @@ def test_production_notes_and_decisions_merged_across_batches(tmp_path, monkeypa
     assert p01["owner"] == "plan" and p01["reportVersionId"] == stress_vid and p01["whereIds"] == ["SEG01_S01"]
     note, = plan["decisionNotes"]
     assert note["where"] == "SEG01_S01" and note["quote"] == "SEG01保持家猫比例"
-    assert note["additionalEvidence"] == [dict(where="SEG02_S01", quote="SEG02保持家猫比例")]
+    if bad_quote:
+        assert "additionalEvidence" not in note and "本段没有这句" not in str(plan)
+    else:
+        assert note["additionalEvidence"] == [dict(where="SEG02_S01", quote="SEG02保持家猫比例")]
     from workbench.decisions import check_decision_notes
     mismatched = dict(note, additionalEvidence=[dict(where="SEG02_S01", quote=note["quote"])])
     errors = check_decision_notes([dict(code="D01")], "plan", dict(plan, decisionNotes=[mismatched]), plan)

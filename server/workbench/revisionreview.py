@@ -360,20 +360,38 @@ def registration_review(wb, db, eid, version):
         (base['artifact_id'], base['id'], prior.get('firstReviewId'), base['id'])).fetchone()
     if not first:
         return None
-    before = indexed(old.get(field, []))
-    after = indexed(new.get(field, []))
+    before = {canonical(r):r for r in old.get(field, []) if isinstance(r,dict)}
+    after = {canonical(r):r for r in new.get(field, []) if isinstance(r,dict)}
     locations = set()
-    for key in before.keys() | after.keys():
-        if before.get(key) != after.get(key):
-            for item in (before.get(key), after.get(key)):
-                if item:
-                    locations.update(item.get('whereIds') or [item.get('where')])
+    for key in before.keys() ^ after.keys():
+        item = before.get(key) or after[key]
+        locations.update(item.get('whereIds') or [item.get('where')])
     requested = {s['segment'] for s in new['shots'] if s['id'] in locations}
     requested.update(s['id'] for s in new['segments'] if s['id'] in locations)
     previous = prior.get('sourceBasis') if first['id'] == prior.get('firstReviewId') else None
     payload, record = plan_changes(wb, db, eid, old, new, set(), first['run_id'], previous,
                                    registration_locations=requested)
     instruction = '核对此次登记涉及的位置，沿用原分镜首审。'
+    # A binding-only operation can be followed by a same-edition registration
+    # before acceptance. Preserve the actual shot receipt across that local save.
+    if payload['sourceOnly']:
+        bound = db.execute("""SELECT e.detail,o.reason FROM ai_decision e
+            JOIN ai_decision o ON o.id=json_extract(e.detail,'$.orderId')
+            WHERE e.ref=? AND e.reverted_at IS NULL AND o.reverted_at IS NULL
+            AND json_extract(e.detail,'$.recordKind')='reference_edit'
+            AND json_extract(o.detail,'$.manuscriptChange')=0 ORDER BY e.rowid DESC LIMIT 1""",
+            (base['id'],)).fetchone()
+        if bound:
+            from . import referenceops
+            execution = json.loads(bound['detail'])['execution']
+            touched = {s['segment'] for s in new['shots'] if s['id'] in execution['shots']}
+            if set(payload['sourceOnly']) <= touched:
+                instruction = bound['reason']
+                payload.update(bindingExecution=execution,previousReferences=material_context(
+                    db,eid,list(execution['before'].values())))
+                payload['imageIds']=list(dict.fromkeys([*payload['imageIds'],*execution['before']]))
+                record.update(bindingExecution=execution,
+                              bindingBasis=referenceops.binding_basis(db,eid,new,record['checked']))
     payload.update(version=version['id'], stage='plan', repairInstruction=instruction,
                    directorDecisions=[json.loads(e['text']) for e in decision_entries(db,eid,'plan')],
                    requirements=wb._kickoff(db,eid).get('settings_snapshot'))

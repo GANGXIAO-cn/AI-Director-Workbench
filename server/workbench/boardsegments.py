@@ -149,7 +149,8 @@ def _slim_scene_note_packet(data, scene_id, seg_ids, all_scene_ids, problem):
     packet.update(
         problem=problem,
         responses=boardnotes.project(data.get("responses", []), allowed_locs),
-        assignments=data.get("assignments", []),
+        assignments=[r for r in data.get("assignments", []) if r.get("owner") in ("acting","plan")
+                     and (not r.get("sceneIds") or scene_id in r["sceneIds"])],
         locations=scoped_locations,
         upstreamStages=data.get("upstreamStages", []),
         evidenceCatalog=data.get("evidenceCatalog", []),
@@ -228,7 +229,7 @@ def run_scene_note_ruling(
             if not isinstance(ans, dict) or not isinstance(ans.get("reason"), str) or not ans["reason"].strip():
                 return ["给出本场判断与实际依据"]
             obsolete = ans.get("obsoleteWhereIds", [])
-            if not isinstance(obsolete, list) or any(not isinstance(i, str) or i not in allowed for i in obsolete):
+            if not isinstance(obsolete, list) or any(not isinstance(i, str) or i not in _scene_locs for i in obsolete):
                 return ["obsoleteWhereIds 只用于明确指出已失效的旧落点"]
             mode = ans.get("mode")
             if mode == "upstream":
@@ -237,7 +238,7 @@ def run_scene_note_ruling(
             if (
                 mode not in ("record", "body", "reference", "inspect")
                 or not isinstance(ids, list)
-                or any(not isinstance(i, str) or i not in allowed for i in ids)
+                or any(not isinstance(i, str) or i not in allowed or i not in _scene_locs for i in ids)
             ):
                 return ["选择本场的处理方式并列出有效落点"]
             if mode == "reference" and references_checked:
@@ -255,7 +256,7 @@ def run_scene_note_ruling(
                 if not isinstance(resp, dict):
                     return ["response 须为登记对象"]
                 # Allow a scene with no direct match to report empty whereIds or valid response
-                if resp.get("whereIds"):
+                if resp.get("whereIds") or resp.get("status") == "reassign":
                     errors = noteprotocol.response_errors("plan", key, resp, plan, basis_notes)
                     if errors:
                         return errors
@@ -365,6 +366,16 @@ def run_scene_note_ruling(
         response=final_resp,
         evidence=merged_evidence,
     )
+    # An expression handed on to 09 must survive even when a different
+    # scene already performed its action in 08.
+    if any(r.get("status") == "reassign" for r in responses):
+        combined["sceneNoteEdits"] = [
+            dict(field=boardnotes.FIELD, id=key, sceneIds=[scene],
+                 whereIds=a.get("whereIds",[]), obsoleteWhereIds=a.get("obsoleteWhereIds",[]),
+                 expectedResponse=a["response"])
+            for scene,a in per_scene if isinstance(a.get("response"),dict)
+            and (a["response"].get("whereIds") or a["response"].get("status")=="reassign")
+        ]
     if all_obsolete:
         combined["obsoleteWhereIds"] = all_obsolete
     return combined, merged_basis, data
@@ -549,6 +560,11 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
         d for d in (material.get("directorDecisions") or [])
         if isinstance(d, dict) and (d.get("scope") == "episode" or not d.get("scenes") or scene_id in d["scenes"])
     ]
+    from .productionnotes import scoped_handoff
+    handoff = scoped_handoff(material.get('productionHandoff') or dict(notes=material.get('productionNotes') or []),{scene_id})
+    if handoff['notes']:
+        packet['productionNotes']=handoff['notes']
+        packet['productionAssignments']=handoff['assignments']
     scene_notes = boardnotes.project(plan.get(boardnotes.FIELD, []), seg_id_set | shot_ids | {scene_id})
     if scene_notes:
         packet[boardnotes.FIELD] = scene_notes
@@ -627,7 +643,11 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
                 response = edit.get("expectedResponse")
                 if not isinstance(response, dict):
                     continue
-                old = next((r for r in plan.get(boardnotes.FIELD, []) if r.get("id") == edit.get("id")), {})
+                related = [r for r in plan.get(boardnotes.FIELD, []) if r.get("id") == edit.get("id")
+                           and allowed.intersection(boardnotes.locations(r))]
+                named = set(edit.get("whereIds") or []) | set(response.get("whereIds") or [])
+                hits = [r for r in related if named.intersection(boardnotes.locations(r))]
+                old = hits[0] if len(hits)==1 else related[0] if len(related)==1 else {}
                 errors = boardnotes.prepare_scene_edit(edit, answer.get("obsoleteWhereIds", []), old, allowed)
                 if errors:
                     return errors
@@ -704,6 +724,11 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
             )
             if k in material
         } | {"checkedSegments": locations, "manuscriptUnchanged": True}
+        from .productionnotes import scoped_handoff
+        compact["directorDecisions"] = [d for d in compact.get("directorDecisions",[])
+                                            if not d.get("scenes") or compact_scenes[0] in d["scenes"]]
+        if material.get("productionHandoff"):
+            compact["productionHandoff"] = scoped_handoff(material["productionHandoff"],{compact_scenes[0]})
         if plan.get(boardnotes.FIELD):
             compact[boardnotes.FIELD] = boardnotes.project(plan[boardnotes.FIELD], set(locations))
         check = lambda answer: validate_scene(answer, locations)

@@ -1730,3 +1730,16 @@ button.link:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--acc); bor
 .remake-chat-images img, .remake-chat-attachment img { width: 60px; height: 48px; object-fit: contain; border-radius: 4px; }
 .remake-chat-attachment { color: #b8bfcd; font-size: 12px; }
 .remake-chat-attachment button { margin-left: auto; }
+
+.production-tracking { margin: 12px 0; padding: var(--card-padding); background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius-card); overflow-wrap: anywhere; }
+.production-tracking article { border-top: 1px solid var(--line); padding: 12px 0 6px; }
+.production-tracking .row { flex-wrap: wrap; gap: 8px; }
+.production-tracking p, .production-tracking blockquote { line-height: 1.65; margin: 6px 0; white-space: pre-wrap; }
+.production-tracking .muted { color: var(--ink2); }
+.production-tracking a { color: var(--acc-ink); text-decoration: underline; text-underline-offset: 3px; }
+.production-tracking summary { cursor: pointer; font-weight: 600; }
+.production-tracking section + details { margin-top: 12px; }
+.production-tracking ul { list-style: none; padding: 0; margin: 8px 0; }
+.production-tracking li, .production-tracking blockquote { padding: 8px 12px; background: var(--card);
+  border-left: 2px solid var(--acc-line); margin-top: 6px; }

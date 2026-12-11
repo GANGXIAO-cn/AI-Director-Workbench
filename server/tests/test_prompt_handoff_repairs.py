@@ -96,15 +96,16 @@ def test_record_patch_preserves_prose_and_recovers_owned_candidate(tmp_path,monk
     env.codex.script=[reply({'segments':['G01']}),reply({'resolutions':[dict(id='P01',mode='record_only',whereIds=['G01'],evidence=[dict(segmentId='G01',quote=quote)],reason='正文有对应动作') ]})]
     final=wb._repair_prompt_notes(cid,vid)
     updated=wb._continuous_version(final)
-    assert final!=vid and updated['segments']==original['segments']
-    assert updated['productionNoteResponses'][0]['whereIds']==['G01']
-    assert wb._continuous_record(cid)['cursor']['promptCandidate']==final
+    assert final==vid and updated==original
+    assert wb._continuous_record(cid)['cursor']['promptCandidate']==vid
+    owned = wb.save_manual(env.art(case['eid'],'prompts')['id'],vid,
+                           dict(original, notes='更新后的制作说明'),'owned-note')['versionId']
+    wb._continuous_internal_version(cid,owned)
     wb._set_prompt_candidate(cid,vid)
-    assert wb._resume_prompt_candidate(cid,vid)==final
-    assert wb._repair_prompt_notes(cid,final)==final
-    assert len(env.codex.calls)==before+2
-    manifest=wb.run_manifest(env.codex.calls[-1].run_id)['manifest']
-    assert manifest['stage']=='prompts'
+    assert wb._resume_prompt_candidate(cid,vid)==owned
+    assert wb._repair_prompt_notes(cid,owned)==owned
+    assert wb._continuous_version(owned)['segments']==original['segments']
+    assert len(env.codex.calls)==before
 
 
 def test_legal_location_missing_content_revises_only_target_then_checks(tmp_path,monkeypatch):
@@ -149,7 +150,7 @@ def test_fabricated_quote_cannot_mark_applied(tmp_path,monkeypatch):
     monkeypatch.setattr(wb, 'create_task', observed)
     assert wb._repair_prompt_notes(cid,vid) == vid
     assert all(judgment and readonly for judgment, readonly in bounded)
-    assert [judgment['kind'] for judgment, _ in bounded] == ['提醒定位提示词段','制作提醒核对']
+    assert bounded == []
     result = wb._continuous_version(vid)
     assert result['segments'] == original['segments']
     records = result.get('productionNoteResponses', [])

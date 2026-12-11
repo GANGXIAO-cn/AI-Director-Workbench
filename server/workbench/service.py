@@ -711,9 +711,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         entries.extend(self._extra_creation_inputs(db, task))
         applicable = decisions.decision_entries(db,task["episode_id"],task["stage"])
         entries.extend(applicable)
-        if task["stage"] in workflow.ORDER:
-            contract = prompts.DECISION_CONTRACT if applicable else "本阶段没有适用的导演决定。decisionNotes 留空数组 []；制作方案的取舍说明写在 notes。"
-            entries.append(dict(role="stage_contract", name="导演决定落点", text=contract))
+        if applicable:
+            entries.append(dict(role="stage_contract", name="适用导演决定", text=prompts.DECISION_CONTRACT))
         if task["stage"] == "stress":
             notice = stressrouting.pending_spec_notice(db, self._kickoff(db, task["episode_id"]))
             if notice:
@@ -743,7 +742,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if task['stage'] in ('asset_design','acting','plan','prompts'):
             from . import productionnotes
             entries.append(dict(role='production_note_assignments',name='制作提醒来源与分工.json',text=dumps(productionnotes.model_context(db,task['episode_id']))))
-            entries.append(dict(role='stage_contract',name='制作提醒回应契约',text=productionnotes.CONTRACT))
+            entries.append(dict(role='stage_contract',name='本阶段制作要求',text=productionnotes.CONTRACT))
         # Read every actual adopted dependency, not just the immediately previous
         # page. Skips are evidence, not invented adopted outputs.
         for stage in workflow.DEPENDENCIES.get(task["stage"], ()):
@@ -1316,6 +1315,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 entries = prompts.review_inputs(pack, settings_text, kickoff_text,
                                                 version["content"] if task["stage"]=="prompts" else render_stage(task["stage"], json.loads(version["content"])), profile, stage=task["stage"])
                 entries += self._extra_review_inputs(db, task, version)
+            if task['stage']=='plan':
+                from . import productionnotes
+                handoff=productionnotes.scoped_handoff(productionnotes.model_context(db,task['episode_id']),set())
+                if handoff['notes']:
+                    entries.append(dict(role='production_note_assignments',name='本场制作要求.json',text=dumps(handoff)))
         else:
             base_content = json.loads(self._version_of(db, base_version_id, task["artifact_id"])["content"]) \
                 if base_version_id else None
@@ -1571,6 +1575,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         "SELECT 1 FROM story_candidate WHERE run_id=?", (run_id,)).fetchone():
                     raise Conflict("这份候选稿已经发起重试")
                 task = _row(db, "SELECT * FROM task WHERE id=?", old["task_id"])
+                if (segmented and task["stage"] == "prompts" and old["purpose"] in ("create", "revise", "parallel")
+                        and not resubmission and not header.get("promptNotesOnly")):
+                    from .segmentwriting import refresh_retry_inputs
+                    entries = refresh_retry_inputs(self, db, task, header, entries)
                 shot_patch = (header.get('localEdit') or {}).get('field') == 'shots'
                 if format_retry and not segmented:
                     directory = self.store.run_dir(run_id)
@@ -1854,8 +1862,6 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                             '只交确实改动的行，每行写原 id 和需要变更的字段，系统合并其余内容。')
             else:
                 trailer += '\n只交 '+scope['field']+' 数组的一条完整记录，id 为 '+scope['id']+'。其余字段由工作台沿用。'
-            if scope['field'] == 'assets':
-                trailer += '本卡落实了尚未登记的导演决定或改变原引文时，另附相应 decisionNotes 行。'
             if scope['field'] == localrevision.NOTES:
                 if scope.get('expectedResponse'):
                     trailer += '专家已确定以下登记参数，逐项原样遵照，不得自由改写或更换；如发现事实冲突，明确反馈依据：'+dumps(scope['expectedResponse'])
@@ -2598,6 +2604,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 bind_windows(updates['cues'],json.loads(self.store.read_blob(source['sha256'])).get('segments'))
         if task['stage']=='asset_design':
             bind_library(db, self, run, manifest, updates.get('assets'))
+            self._derive_asset_sources(db, task['episode_id'], updates.get('assets'))
         if task["stage"] == "plan" and base and (manifest.get("planShotFields") or manifest.get("planSegmentFields") or manifest.get("planSegmentDurations")):
             from .planwriting import duration_repair_scope, patch_segment_fields, patch_shot_fields, shooting_segments
             segment_fields = manifest.get("planSegmentFields", {})
@@ -2708,17 +2715,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     dict(item, reportVersionId=report) if isinstance(item, dict) and item not in inherited else item
                     for item in responses]
         if task["stage"] in supplements.STAGES:
-            known = {r["subject"]: r for r in supplements.active(db, task["episode_id"])}
-            if "supplements" in updates and isinstance(updates["supplements"], list):
-                for item in updates["supplements"]:
-                    subject = item.get("subject") if isinstance(item, dict) else None
-                    if isinstance(subject, str) and subject in known:
-                        if item.get('statement')!=known[subject]['statement'] and self._continuous_owns_run(db,task['episode_id'],run['id']):
-                            continue
-                        raise ValueError(f"制作补充 {known[subject]['code']}（{subject}）已登记，supplements 只写本稿新增项")
-            elif isinstance(content.get("supplements"), list):
-                content["supplements"] = [item for item in content["supplements"] if not (
-                    isinstance(item, dict) and isinstance(item.get("subject"), str) and item["subject"] in known)]
+            supplements.prepare_draft(updates)
         if task['stage']=='prompts' and isinstance(updates.get('segments'),dict):
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
             frozen=next((e for e in self.store.manifest_texts(manifest) if e['role']=='prompt_scaffold'),None)
@@ -2736,6 +2733,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     updates['decisionNotes']=revised_segment_notes(content.get('decisionNotes',[]),updates['decisionNotes'],set(updates['segments']),plan_ids)
                 updates['segments']={**{sid:entry for sid,entry in previous.items() if sid in plan_ids},**updates['segments']}
         content.update(updates)
+        if "decisionNotes" in updates:
+            sources = decisions.applicable_decisions(db, task["episode_id"], task["stage"])
+            plan = content if task["stage"] == "plan" else self._adopted_content(db, task["episode_id"], "plan")
+            content["decisionNotes"] = decisions.valid_notes(sources, task["stage"], content, plan)
         return content
 
     def _precheck(self, run, task, kind, result) -> list[str]:
@@ -3159,7 +3160,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 reference_cache[cache_key]=tuple(errors[error_start:])
         return errors
 
-    def _content_gate(self, db, art, content,check_supplement_conflicts=True):
+    def _content_gate(self, db, art, content,check_supplement_conflicts=True, *, version_id=None):
         plan = self._adopted_plan(db, art["episode_id"])
         if art['stage']=='prompts':
             from .promptbindings import prompt_plan
@@ -3180,8 +3181,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             for asset in content.get('assets',[]):
                 if isinstance(asset,dict) and asset.get('keyVisual') and asset.get('kind') in ('character','identity') and str(asset.get('roleId','')).casefold() in fixed:
                     gate['formatErrors'].append('固定角色身份图不能标为关键视觉')
-        if art["stage"] in supplements.STAGES:
-            gate["formatErrors"].extend(supplements.errors(db,art["episode_id"],content,check_registered=check_supplement_conflicts))
+        # 09 inherits editorial facts. Pending claims stay in the registry for the original decision-maker.
+        if art["stage"] in supplements.STAGES and art["stage"] != "prompts":
+            gate["formatErrors"].extend(supplements.errors(db,art["episode_id"],content,check_registered=check_supplement_conflicts,version_id=version_id))
         if art["stage"]=="script":
             kickoff = self._kickoff(db,art["episode_id"])
             if kickoff["sourceIntent"]=="locked_screenplay":
@@ -3195,7 +3197,6 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     source_errors.append("生产拆解的引文须逐字摘自对应场次")
                 gate.update(sourceRemainder=remainder,sourceVerified=not source_errors)
                 gate["formatErrors"].extend(source_errors)
-        gate["formatErrors"].extend(decisions.decision_errors(db, art, content, content if art["stage"]=="plan" else plan))
         if art["stage"] == "plan" and not gate["formatErrors"] and any(s.get("dialogueCues") for s in content["shots"]):
             production = json.loads(_row(db, "SELECT production FROM project WHERE id=?", art["project_id"])["production"])
             silent = {name.casefold() for name in production.get("silentRoles", [])}
@@ -3210,7 +3211,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             version = _row(db, "SELECT * FROM version WHERE id=?", version_id, missing="版本不存在")
             art = _row(db, "SELECT * FROM artifact WHERE id=?", version["artifact_id"])
             content = json.loads(version["content"])
-            gate = self._content_gate(db, art, content)
+            gate = self._content_gate(db, art, content, version_id=version_id)
             gate.update(versionId=version_id, review=None, blocking=[], unresolved=[], reviewRequired=False)
             if art["stage"] == "publish" and not gate["formatErrors"]:
                 try:
@@ -3257,6 +3258,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         result = self._adopt(artifact_id, version_id, expected_adopted_version_id, command_id, and_continue)
         with connect(self.db_path) as db:
             art = _row(db, "SELECT episode_id,stage FROM artifact WHERE id=?", artifact_id)
+        if art['stage'] == 'asset_design':
+            from . import assetnoteexpert
+            warnings = assetnoteexpert.verify_manual(self, art['episode_id'], design_version=version_id)
+            if warnings:
+                result = dict(result, noteWarnings=warnings)
         if art['stage'] == 'publish':
             problems, _ = self.delivery_problems(art['episode_id'], 'full')
             if not problems:
@@ -3264,6 +3270,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         return result
 
     def _adopt(self, artifact_id, version_id, expected_adopted_version_id, command_id, and_continue, actor="user", continuous_id=None):
+        from . import assetnoteexpert
+        assetnoteexpert.prepare_adoption(self, artifact_id, version_id, expected_adopted_version_id, command_id, continuous_id)
         payload = dict(artifact_id=artifact_id, version_id=version_id, expected=expected_adopted_version_id,
                        cont=and_continue)
         with transaction(self.db_path) as db:
@@ -3300,6 +3308,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     if gate["blocking"]:
                         raise Rejected("存在必守设定冲突或硬错误，不能采用")
                     raise Rejected("仍有普通意见未处理")
+                if art["stage"] == "asset_design":
+                    assetnoteexpert.assert_prepared(db, art, version_id)
                 changed = db.execute("UPDATE artifact SET adopted_version_id=?, revision=revision+1 WHERE id=? AND "
                                      "adopted_version_id IS ?", (version_id, artifact_id, expected_adopted_version_id))
                 if changed.rowcount != 1:
@@ -3738,6 +3748,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         raw = self.store.read_blob(sha256)
         return {"image": True} if entry.get("binary") else {"text": raw.decode("utf-8")}
 
+    def production_note_status(self, episode_id, version_id=None):
+        from .productiontracking import read_status
+        with connect(self.db_path) as db:
+            return read_status(self, db, episode_id, version_id)
+
     def version_inputs(self, version_id):
         with connect(self.db_path) as db:
             v = _row(db, "SELECT v.*,a.stage,a.episode_id FROM version v JOIN artifact a ON a.id=v.artifact_id WHERE v.id=?", version_id)
@@ -3878,6 +3893,10 @@ def _scoped_draft_changes(wb, task, manifest, changes):
     from .replyformat import scoped_changes
 
     stage = task["stage"]
+    if stage == "asset_design" and (manifest.get('localEdit') or {}).get('field') != localrevision.NOTES:
+        # An in-flight old writer may still send a registration alongside real cards.
+        # Only an existing scoped expert order can update a legacy registration.
+        changes = [c for c in changes if not isinstance(c, dict) or c.get('field') != localrevision.NOTES]
     if manifest.get("manuscriptScope"):
         from .manuscriptscope import NON_BODY_REGISTRATION_KEYS
         scope_keys = set(manifest["manuscriptScope"])

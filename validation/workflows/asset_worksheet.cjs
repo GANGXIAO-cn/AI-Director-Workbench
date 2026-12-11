@@ -15,7 +15,8 @@ const {chromium} = require("playwright");
     await page.goto(base+"/#/e/"+eid+"/asset_design?v="+version);
     await page.getByRole("button",{name:"成果文档",exact:true}).click();
     await page.getByRole("button",{name:"采用清单并去备图"}).click();
-    await page.getByRole("heading",{name:"备图工作单"}).waitFor();
+    await page.locator(".asset-worksheet").getByRole("heading",{name:"07 素材生成",exact:true}).waitFor();
+    await page.getByText(/备图工作单 · 本集已采用素材清单/).waitFor();
     for(const key of ["room","bell"]) {
       const prepared=page.waitForResponse(r=>r.url().endsWith("/api/cmd/prepare_asset_batch"));
       await page.locator('[data-need="'+key+'"]').getByRole("button",{name:"出新图",exact:true}).click();
@@ -25,7 +26,7 @@ const {chromium} = require("playwright");
     }
     await page.getByRole("button",{name:"批量批准并生成 2 张",exact:true}).click();
     for(const key of ["room","bell"]) await page.locator('[data-need="'+key+'"]').getByRole("button",{name:"采用",exact:true}).click();
-    await page.getByRole("link",{name:"进入 08 表演"}).waitFor();
+    await page.getByRole("link",{name:"进入 08 分镜制作"}).waitFor();
     const batches=await query("episode_batches",{episode_id:eid});
     assert.equal(batches.reduce((n,b)=>n+b.count,0),2);
     assert.ok(batches.every(b=>b.authorization && b.state==="completed"));

@@ -118,11 +118,104 @@ def test_asset_supplement_reason_checked_before_saving(tmp_path, corrected):
     incomplete = {k:v for k,v in new_item.items() if k!="reason"}
     def reply(req, supplement):
         return draft(req, strategy="lightweight", assets=json.dumps([dict(id="phone",kind="prop",description="手机",imagePrompt="黑色手机")]), supplements=json.dumps([supplement]))
-    env.codex.script = [lambda req: reply(req, incomplete), lambda req: reply(req, new_item if corrected else item)]
+    incomplete["subject"] = " 手机 . 颜色 "
+    if not corrected:
+        incomplete["scenes"] = ["并不存在的场次"]
+    env.codex.script = [lambda req: reply(req, incomplete)] * 2
     env.drain(task["runId"])
     versions = env.art(eid, "asset_design")["versions"]
     assert len(versions) == int(corrected)
     with env.db() as db:
         run = db.execute("SELECT * FROM run WHERE id=?", (task["runId"],)).fetchone()
-        assert run["format_attempts"] == 1
+        assert run["format_attempts"] == (0 if corrected else 1)
         assert run["status"] == ("succeeded" if corrected else "failed")
+    if corrected:
+        saved, = versions[0]["content"]["supplements"]
+        assert saved == dict(incomplete, subject="手机.颜色")
+        wb.adopt(task["artifactId"],versions[0]["id"],None,"use-fact")
+        fact = wb.production_supplements(eid)[-1]
+        assert fact["reason"] == "" and fact["state"] == "proposed"
+        assert fact["origin_version_id"] == versions[0]["id"]
+    else:
+        assert "场号" in run["diagnostic"]
+        assert len(wb.production_supplements(eid)) == 1
+
+
+@pytest.mark.parametrize("missing", ["statement", "scenes"])
+def test_incomplete_prompt_fact_stays_pending_without_rewriting_or_automatic_confirmation(tmp_path, missing):
+    from test_continuous_finishing import finishing_fixture
+    env, case, cid, vid = finishing_fixture(tmp_path)
+    wb, eid = env.wb, case["eid"]
+    fact = dict(subject="手机.位置", statement="手机放进左口袋", scenes=["场01"])
+    fact[missing] = "" if missing == "statement" else ["场99"]
+    before = len(env.codex.calls)
+    art = env.art(eid, "prompts")
+    candidate = wb.save_manual(art["id"], vid, {"supplements":[fact]}, "incomplete")["versionId"]
+    assert not wb.adoption_gate(candidate)["formatErrors"]
+    wb.adopt(art["id"], candidate, art["adopted_version_id"], "use-original")
+    wb._continuous_confirm_supplements(cid, "prompts")
+    row, = wb.production_supplements(eid)
+    assert row["state"] == "proposed" and row["origin_version_id"] == candidate
+    assert row[missing] == fact[missing]
+    assert wb._continuous_version(candidate)["segments"] == wb._continuous_version(vid)["segments"]
+    assert any("未经导演确认" in p["problem"] for p in wb.delivery_problems(eid)[0])
+    assert len(env.codex.calls) == before
+
+
+@pytest.mark.parametrize("decision", ["confirm", "pending", "bad-quote"])
+def test_delivery_expert_can_only_resolve_missing_scope_with_a_real_quote(tmp_path, decision):
+    from test_continuous_wake import run_record
+    env = Env(tmp_path)
+    case = env.full_episode(segments={"G01":[8000]},deliver=False)
+    wb, eid = env.wb, case["eid"]
+    content = wb._continuous_version(case["prompts"])
+    content["supplements"] = [dict(subject="阿福.动作", statement="阿福推回抽屉", scenes=[])]
+    version,_ = env.save_adopt(eid,"prompts",content,"no-scene")
+    cid = run_record(env,eid,stage="delivery")
+    before = len(env.codex.calls)
+    with env.db() as db:
+        tasks = db.execute("SELECT count(*) FROM task").fetchone()[0]
+    def expert(req):
+        assert req.purpose == "delivery_check"
+        assert "阿福推回抽屉" in req.prompt
+        if decision == "bad-quote" and len(env.codex.calls)==before+1:
+            return {"reply":json.dumps(dict(action="confirm",location="G01",scene="场02",quote="从未出现的句子",reason="声称看过"))}
+        if decision != "confirm":
+            return {"reply":json.dumps(dict(action="pending",reason="不能唯一确定场次"))}
+        return {"reply":json.dumps(dict(action="confirm",location="G01",scene="场02",quote="阿福推回抽屉",reason="本段原句写明"))}
+    env.codex.script = [expert,expert]
+    pending = wb._continuous_confirm_supplements(cid,"delivery")
+    record, = wb.production_supplements(eid)
+    assert record["state"] == ("confirmed" if decision=="confirm" else "proposed")
+    assert record["scenes"] == (["场02"] if decision=="confirm" else [])
+    assert bool(pending) == (decision!="confirm")
+    assert wb._continuous_confirm_supplements(cid,"delivery") == pending
+    assert len(env.codex.calls) == before + (2 if decision=="bad-quote" else 1)
+    assert wb._continuous_version(version) == content
+    with env.db() as db:
+        assert db.execute("SELECT count(*) FROM task").fetchone()[0] == tasks
+        event, = db.execute("SELECT stage,detail FROM ai_decision WHERE ref=?", (record["id"],))
+        assert event["stage"] == "delivery"
+        assert json.loads(event["detail"])["evidence"]["action"] == ("confirm" if decision=="confirm" else "pending")
+
+
+def test_normalizing_a_supplement_name_keeps_the_package_but_scope_change_invalidates_it(tmp_path):
+    env = Env(tmp_path)
+    case = env.full_episode(deliver=False)
+    wb, eid = env.wb, case["eid"]
+    source = wb._continuous_version(env.art(eid, "script")["adopted_version_id"])
+    fact = dict(subject="手机 . 位置", statement="手机在左侧口袋", scenes=["场01"])
+    env.save_adopt(eid,"script",dict(source, supplements=[fact]),"with-space")
+    record, = wb.production_supplements(eid)
+    wb.decide_supplement(record["id"],"confirm",command_id="approve")
+    package = wb.deliver(eid,"full","before-spelling")
+    before = len(env.codex.calls)
+    normalized = dict(fact,subject="手机.位置")
+    env.save_adopt(eid,"script",dict(source, supplements=[normalized]),"change-spelling")
+    assert wb.delivery_view(package["deliveryId"])["state"] == "deliverable"
+    assert wb.verify_delivery(package["deliveryId"])["ok"]
+    assert [r["id"] for r in wb.production_supplements(eid)] == [record["id"]]
+    env.save_adopt(eid,"script",dict(source,supplements=[dict(normalized, scenes=["场02"])]),"change-scope")
+    assert wb.delivery_view(package["deliveryId"])["state"] == "needs_recheck"
+    assert [r["state"] for r in wb.production_supplements(eid)] == ["confirmed","proposed"]
+    assert len(env.codex.calls) == before

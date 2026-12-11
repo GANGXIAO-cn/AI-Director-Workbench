@@ -285,10 +285,13 @@ class ProjectLibraryMixin:
                     affectedVersions=affected_versions,
                     affectedSegments=affected_segments,
                 )
-            return self._command(
+            result = self._command(
                 db, command_id, "use_uploaded_product",
                 dict(episode=episode_id, needKey=need_key, versionIds=deduped_ids, code=code), run,
             )
+        from .assetnoteexpert import verify_manual
+        warnings = verify_manual(self, episode_id, [result['needKey']])
+        return dict(result, noteWarnings=warnings) if warnings else result
 
     def _register_product_reference(self, db, episode_id, code):
         ep = self._episode_in(db, episode_id)

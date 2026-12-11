@@ -47,9 +47,13 @@ def normalize(stage, field, value):
             fenced = re.fullmatch(r"\s*```(?:json)?\s*([\[{].*[\]}])\s*```\s*", value, re.S|re.I)
             value = json.loads(fenced[1] if fenced else value)
         except ValueError:
+            if field in ("decisionNotes", "productionNoteResponses"):
+                return []
             if (stage, field) == ("script", "scenes"):
                 return [dict(id="全文", action=value)]
             raise
+    if field in ("decisionNotes", "productionNoteResponses"):
+        return [r for r in value if isinstance(r,dict)] if isinstance(value,list) else []
     boolean_fields = {('characters','characters'): 'identityRequired',
                       ('asset_design','assets'): 'keyVisual', ('stress','options'): 'changesCore'}
     key = boolean_fields.get((stage,field))
