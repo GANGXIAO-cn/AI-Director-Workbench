@@ -979,17 +979,22 @@ def write_local(wb, run, task, manifest, entries):
                 request.prompt = wb._format_repair_prompt(
                     prompt, repair.get("previousResponse"), [repair["error"]]
                 )
-            for attempt in (1, 2):
+            last_attempt = 1 if manifest.get("_savedUnit") else 2
+            for attempt in range(1,last_attempt+1):
                 request.attempt = attempt
-                record_dispatch_breakdown(
-                    work,
-                    f"{sid}-a{attempt}",
-                    scoped,
-                    prompt=request.prompt,
-                    images=[],
-                    is_format_repair=attempt > 1,
-                )
-                outcome = wb._send_run_request(run, task, manifest, request)
+                from .savedreply import take_unit
+                replaying = "_savedUnit" in manifest
+                outcome = take_unit(manifest,basis,sid)
+                if outcome is None:
+                    record_dispatch_breakdown(
+                        work,
+                        f"{sid}-a{attempt}",
+                        scoped,
+                        prompt=request.prompt,
+                        images=[],
+                        is_format_repair=attempt > 1,
+                    )
+                    outcome = wb._send_run_request(run, task, manifest, request)
                 if not outcome.ok and outcome.error_class != "schema":
                     return wb._finish(
                         run["id"],
@@ -1004,7 +1009,7 @@ def write_local(wb, run, task, manifest, entries):
                     body = outcome.structured
                     reply = (
                         document_to_internal(run, task, body, writable=("shots", "segments", lr.NOTES))
-                        if document and "changes" not in body
+                        if (document or replaying) and "changes" not in body
                         else bind_writing_reply(run, task, body)
                     )
                     changes = scoped_changes(reply["changes"], writable)
@@ -1055,7 +1060,7 @@ def write_local(wb, run, task, manifest, entries):
                     TypeError,
                     AttributeError,
                 ) as exc:
-                    if attempt == 2:
+                    if attempt == last_attempt:
                         previous = outcome.structured
                         raw = work.parent / f"raw-response-{attempt}.txt"
                         if previous is None and raw.is_file():

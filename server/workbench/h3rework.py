@@ -20,6 +20,8 @@ def shot_ranges(text):
         start, end = ("【镜头与动作】", "【声音与文字】") if "【镜头与动作】" in text else ("镜头描述：", "运镜边界：")
         ends = (end,)
         marker = "^" + WINDOW.pattern
+    if start not in text:
+        raise ValueError(f"本段提示词缺少镜头正文标题 {start}")
     left = text.index(start) + len(start)
     positions = [pos for marker_end in ends if (pos := text.find(marker_end, left)) != -1]
     right = min(positions) if positions else len(text)
@@ -30,6 +32,12 @@ def shot_ranges(text):
     for i, mark in enumerate(marks):
         number = int(mark[1]) if official else i + 1
         stop = left + marks[i + 1].start() if i + 1 < len(marks) else right
+        if number in ranges:
+            raise ValueError(f"提示词镜头编号重复：{number}")
+        if official and number != i + 1:
+            raise ValueError(f"本段按播放顺序应为第 {i + 1} 镜，实收第 {number} 镜")
+        if not text[left + mark.end():stop].strip():
+            raise ValueError(f"提示词第 {number} 镜缺少正文")
         ranges[number] = (left + mark.end(), stop)
     return ranges
 
@@ -41,7 +49,7 @@ class WriterRevisionError(ValueError):
     """The writer must correct its reply before this round can be submitted."""
 
 
-def writer_changes(source, windows, changes):
+def shot_window_mapping(source, windows):
     # Review numbers follow the frozen board array. H3 numbers follow playback order.
     numbers = list(shot_ranges(source))
     ordered = sorted(enumerate(windows, 1), key=lambda pair: pair[1].get("order", 0))
@@ -55,6 +63,11 @@ def writer_changes(source, windows, changes):
         mapping[index] = numbers[group]
     if group + 1 != len(numbers):
         raise ValueError("交付提示词的镜头与分镜窗口无法对应")
+    return mapping
+
+
+def writer_changes(source, windows, changes):
+    mapping = shot_window_mapping(source, windows)
     result = []
     for change in changes:
         prefix = review_prefix.match(change)
@@ -269,6 +282,9 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
                 unknown_message="本段提示词局部改写请求结果未知，已停止自动重试；手动恢复可重新提交未完成改写",
             )
             try:
+                from .structure import bind_edit_shots
+                if isinstance(result.structured,dict):
+                    bind_edit_shots(result.structured.get('edits'),targets)
                 validate(result.structured, SCHEMA)
                 edits = result.structured["edits"]
                 revised = checked(edits)
@@ -361,6 +377,9 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
     allowed = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", review_prefix.match(instructions[0])[0])))
     attempt = 1
     if last.get("basis") == basis:
+        if last["attempt"] >= 3:
+            shot_window_mapping(last["candidate"], windows)
+            return last["candidate"]
         attempt = last["attempt"] + 1
         if "repairShots" not in last:
             last["repairShots"] = feedback_shots(data, delivery, out, last, last.get("allowedShots", allowed))
@@ -382,16 +401,16 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
     if item:
         expertrules.check_media_hold(data, delivery)
         version_note = f"当前成果为{item['label']} R{item['number']:02d}。"
-        if item['released']:
-            version_note += "导演已明确放行当前这版，请继续确认词稿。"
-        else:
-            choices.append("按版号暂停")
-            version_note += "先按随附规则判断是否需要暂停。需要时选按版号暂停，并说明对象、依据和恢复条件。"
+    if attempt >= 3:
+        shot_window_mapping(candidate, windows)
+        write_atomic(feedback_path, canonical(dict(basis=basis, attempt=attempt, candidate=candidate,
+                     reason="第三份有效返工词稿按上限采用", allowedShots=allowed)))
+        return candidate
     review_base = "上一版实际提交稿" if attempt == 1 else "你上次退回的词稿"
     prompt = (f"你是本集专家。提交 H3 前，对照{review_base}、本轮点名窗口和你的返工决定，"
               "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。按本次提供的选项裁决；"
               "选退回补修时，必须在 repairShots 从本轮允许镜头中勾选仍需补修的镜号，并在 shotEdits 逐镜写清要改的动作或窗口；"
-              "选确认提交或按版号暂停时无需填写 repairShots 与 shotEdits。\n" +
+              "选确认提交时无需填写 repairShots 与 shotEdits。\n" +
               json.dumps(dict(segment=segment, round=number, board=windows, allowedShots=allowed,
                               instruction=instructions[0], expertReason=decision.get("reason",""),
                               lastFeedback=work.get("expertFeedback"),

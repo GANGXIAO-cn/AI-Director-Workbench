@@ -335,6 +335,7 @@ def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, m
     from workbench.db import transaction
 
     segments = {f'SEG0{i}': [4000] for i in range(1, 10)}
+    segments['SEG09'] = [1000,1000,1000,1000]
     env = Env(tmp_path)
     wb = env.wb
     case = env.full_episode(segments=segments, deliver=False)
@@ -388,12 +389,18 @@ def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, m
     assert pre['verified'] == 0 and pre['records'][0]['issue'] == '关联镜头已变动，须复核入景位置'
 
     if resume_stopped:
-        # Build the actual ninth candidate, preserving the adopted base and image bindings.
-        for number in range(2, 9):
-            prior = wb.save_manual(env.art(eid, 'prompts')['id'], case['prompts'],
-                                   dict(prompts_doc, notes=f'第 {number} 版'), f'prior-{number}')['versionId']
-            wb._continuous_internal_version(cid, prior)
-    cand_vid = wb.save_manual(env.art(eid, 'prompts')['id'], case['prompts'], prompts_doc, 'cand-09')['versionId']
+        art = env.art(eid, 'prompts')
+        previous = wb.save_manual(art['id'], case['prompts'], prompts_doc, 'director-start-round')['versionId']
+        for number in range(3, 10):
+            # Reconstitute old completed runs with their own task and saved prompt file.
+            job = wb.create_task(eid, 'prompts', '历史独立稿', base_version_id=previous, prompt_segments=['SEG01'])
+            with transaction(wb.db_path) as db:
+                previous = wb._new_version(db, art['id'], previous, 'ai', dict(prompts_doc, notes=f'第 {number} 版'),
+                                           run_id=job['runId'], continuous_id=cid)
+                wb._finish(job['runId'], 'succeeded', db=db)
+        cand_vid = previous
+    else:
+        cand_vid = wb.save_manual(env.art(eid, 'prompts')['id'], case['prompts'], prompts_doc, 'cand-09')['versionId']
     env.review_segments(cand_vid, list(segments), cid='cand-rev')
 
     wb._continuous_internal_version(cid, cand_vid)
@@ -407,11 +414,10 @@ def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, m
             db.execute("UPDATE artifact SET adopted_version_id=NULL WHERE episode_id=? AND stage IN ('prompts','publish')", (eid,))
             base = adopted(db, eid)
         wb._continuous_cursor(cid, base=base)
-        with pytest.raises(Halt):
-            wb._continuous_checkpoint(cid)
-        hold = wb._continuous_record(cid)['cursor']['expertRuleHold']
-        with transaction(wb.db_path) as db:
-            wb._claim_resume(db, cid, expected_hold=hold)
+        # Automatic R09 holds no longer apply. The later director pause is independent.
+        with env.db() as db:
+            stamp = wb._continuous_user_stamp(db,eid,wb._continuous_record(cid)['cursor']['ownedRuns'])
+        wb._continuous_cursor(cid,pendingUserChange=False,userStamp=stamp)
     wb._continuous_checkpoint(cid)
     if resume_stopped:
         job = wb.create_task(eid, 'plan', '仅复核已变动镜头的商品落点是否仍成立。',
@@ -447,7 +453,12 @@ def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, m
             assert cursor['stage'] == 'prompts' and not cursor.get('judgmentKind')
             assert stopped not in cursor['queue']
             assert finish(run) is True
+            return True
+        def enter_publication(run, stage):
+            assert stage == 'publish'
+            assert env.art(eid,'prompts')['adopted_version_id']==cand_vid
             raise PromptAccepted()
+        monkeypatch.setattr(wb,'_continuous_stage',enter_publication)
 
         monkeypatch.setattr(wb, '_continuous_finish_stages', finish_through_adoption)
         with pytest.raises(PromptAccepted):
@@ -476,6 +487,13 @@ def test_e50_adopted_product_shot_never_returns_from_prompts_to_plan(tmp_path, m
     assert wb.product_placements(eid)['verified'] == 1
 
     if resume_stopped:
+        receipt = wb.adoption_gate(cand_vid)['effectiveRelease']
+        assert receipt['effectiveCount'] == 7 and receipt['versionId'] == cand_vid
+        from workbench.h3rework import shot_window_mapping
+        assert sum(len(shot_window_mapping(entry['txt'],[s for s in plan_r02['shots'] if s['segment']==sid]))
+                   for sid,entry in wb._continuous_version(cand_vid)['segments'].items()) == 12
+        assert finish(cid) is True
+        assert before_calls == {provider: len(ex.calls) for provider, ex in wb.executors.items()}
         return
 
     # Part 2: Genuine missing product reference in SEG03 -> ONLY SEG03 may be targeted for prompt repair!

@@ -115,7 +115,7 @@ def test_role_revision_uses_bound_cast_and_keeps_other_fields(tmp_path):
     path.write_text(json.dumps({"roles":{"clerk":role}}))
     with transaction(wb.db_path) as db:
         db.execute("UPDATE project SET production=? WHERE id=?",(json.dumps({"assetRoot":str(tmp_path),"characterStandard":path.name}),pid))
-    seed=env.full_episode(project_id=pid,segments={"G01":[8000],"G02":[8000]},deliver=False)
+    seed=env.full_episode(project_id=pid,segments={"G01":[8000],"G02":[8000]},deliver=False,through_plan=True)
     vid=seed["img"]["versionId"]
     wb.set_cast(seed["eid"],"G01","售票员","ok",vid)
     base=sha256_bytes(path.read_bytes())

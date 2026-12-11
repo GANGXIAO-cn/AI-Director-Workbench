@@ -124,7 +124,7 @@ def shot_reference_drifts(old: dict | None, new: dict | None, *, segment_ids=Non
     return drifts
 
 def shooting_contract():
-    return (f"剧本同时提供顶层 shootingSegments 数组：每项 id、sceneId、order、duration_ms、action、dialogue、sound、startState、endState。"
+    return (f"剧本同时按播放顺序提供顶层 shootingSegments 数组：每项 sceneId、duration_ms、action、dialogue、sound、startState、endState。新段号和段序由系统生成，局部修订沿用指定目标。"
             f"当前提交入口每拍摄段 {MIN_SEGMENT_MS//1000}–{MAX_SEGMENT_MS//1000} 秒、{SEGMENT_STEP_MS//1000} 秒步长，不要求用满。"
             "完整 scenes 保留；按动作结果与对白语义先拆拍摄段，段落覆盖原剧情，不新增故事。短动作可合段，不加无效等待。"
             "分镜继承该段号和预算，再在段内展开观看窗口；提示词照分镜表达。锁定原文时仅补顶层制作拆分，不改 scenes 或准确对白。")

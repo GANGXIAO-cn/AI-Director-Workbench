@@ -501,9 +501,12 @@ def test_17_split_overlong_segment(env):
     env.adopt_story(eid)
     env.script(eid)
     plan = env.plan86(segs)
-    v17, _ = env.save_adopt(eid, "plan", plan)
-    problems, _ = wb.delivery_problems(eid, "trial", ["G01", "G02"])
-    assert any("超过 15 秒" in p["problem"] for p in problems)                  # 首次被阻断
+    prior, _ = env.save_adopt(eid, "plan", env.plan86({"G01": [6000, 7000], "G02": [7000, 8000]}))
+    art = env.art(eid, "plan")
+    v17 = wb.save_manual(art["id"], prior, plan, "overlong-candidate")["versionId"]
+    with pytest.raises(Rejected, match="15 秒"):
+        wb.adopt(art["id"], v17, prior, "adopt-overlong")
+    assert env.art(eid, "plan")["adopted_version_id"] == prior
     split = wb.split_segment(v17, "G02", "S04", "split")
     pre = wb.plan_preview(split["versionId"])
     assert split["mapping"] == {"G02": ["G02a", "G02b"]} and pre["problems"] == []
@@ -511,7 +514,7 @@ def test_17_split_overlong_segment(env):
     assert [(s["id"], s["start_ms"], s["end_ms"]) for s in lay["segments"]] == \
         [("G01", 0, 13000), ("G02a", 13000, 21000), ("G02b", 21000, 30000)]   # 时间连续
     plan_art = env.art(eid, "plan")
-    res = wb.adopt(plan_art["id"], split["versionId"], v17, "adopt-split")
+    res = wb.adopt(plan_art["id"], split["versionId"], prior, "adopt-split")
     targets = {i["target"] for i in res["impacts"]}
     assert {"prompts:G02a", "prompts:G02b"} <= targets and any(t.startswith("joint:") for t in targets)
     assert env.art(eid, "plan")["adopted_version_id"] == split["versionId"]   # 只有新方案有效
@@ -590,16 +593,22 @@ def test_20_candidate_local_redraw(env):
     wb = env.wb
     r = env.full_episode(deliver=False)
     eid, pid = r["eid"], r["pid"]
-    a = env.image(pid, eid, name="G03 九宫格", category="grid", grid=True, rgb=(1, 1, 1))
-    b_ = env.image(pid, eid, name="G03 九宫格 B", category="grid", grid=True, rgb=(2, 2, 2))
+    a = env.image(pid, eid, name="G03 九宫格", category="grid", grid=True, size=(864, 1536), rgb=(1, 1, 1))
+    b_ = env.image(pid, eid, name="G03 九宫格 B", category="grid", grid=True, size=(864, 1536), rgb=(2, 2, 2))
     wb.mark_image(eid, a["versionId"], "required")
-    batch = wb.redraw_cells(eid, a["versionId"], [5], [b_["versionId"]], "修 A 第 5 格", "fake-image", "64x64", budget_cents=50)
+    provider = wb.image_providers_map["fake-image"]
+    before = provider.sent
+    count = len(wb.episode_batches(eid))
+    with pytest.raises(Rejected, match="画幅"):
+        wb.redraw_cells(eid, a["versionId"], [5], [b_["versionId"]], "修 A 第 5 格", "fake-image", "64x64")
+    assert len(wb.episode_batches(eid)) == count and provider.sent == before
+    batch = wb.redraw_cells(eid, a["versionId"], [5], [b_["versionId"]], "修 A 第 5 格", "fake-image", "864x1536", budget_cents=50)
     wb.authorize_batch(batch["batchId"], batch["summaryHash"], "auth")
     new_v = wb.execute_batch(batch["batchId"])["requests"][0]["asset_version_id"]
     cmp_ = wb.compare_cells(new_v)
     assert cmp_["base"] == a["versionId"] and cmp_["requested"] == [5]
-    # Fake provider replaced the whole image; all nine returned cells really changed.
-    assert cmp_["comparable"] and cmp_["changed"] == list(range(1, 10)) and cmp_["unchanged"] == []
+    assert provider.sent == before + 1 and len(wb.episode_batches(eid)) == count + 1
+    assert cmp_["comparable"] and cmp_["changed"] == [5] and cmp_["unchanged"] == [1,2,3,4,6,7,8,9]
     av = wb.asset_version(new_v)
     assert av["asset_id"] == a["assetId"] and av["version_no"] == 2          # B 仅用于绘图
     # 把 A 放进 G03 并采用，再采用新图 → 复审真实引用者
@@ -736,10 +745,15 @@ def test_25_local_packager_and_generic_role(env):
 def test_26_partial_delivery_g03(env):
     wb = env.wb
     r = env.full_episode(deliver=False)
+    state_before = wb.project_view(r["pid"])["episodes"][0]["state"]
+    with env.db() as db:
+        full_before = db.execute("SELECT id FROM delivery WHERE episode_id=? AND scope='full'", (r["eid"],)).fetchall()
     trial = wb.deliver(r["eid"], "trial", "trial", segments=["G03"])
     episode = json.loads((Path(trial["path"]) / "episode.json").read_text())
     assert [s["id"] for s in episode["segments"]] == ["G03"] and episode["segments"][0]["start"] == "00:00.000"
-    assert wb.project_view(r["pid"])["episodes"][0]["state"] == "in_production"   # 试验不更新整集完成状态
+    assert wb.project_view(r["pid"])["episodes"][0]["state"] == state_before
+    with env.db() as db:
+        assert db.execute("SELECT id FROM delivery WHERE episode_id=? AND scope='full'", (r["eid"],)).fetchall() == full_before
     out = wb.package(trial["deliveryId"], ["G03"], "pkg")
     with zipfile.ZipFile(out["path"]) as z:
         names = z.namelist()
@@ -748,6 +762,19 @@ def test_26_partial_delivery_g03(env):
     assert project["episodeId"] == "E01" and [s["id"] for s in project["segments"]] == ["G03"]
     assert sorted(names) == sorted(["project.json", *[a["path"] for a in project["assets"]]])
     assert wb.verify_delivery(trial["deliveryId"])["ok"]
+    root=Path(trial['path'])
+    html=root/'00_图文对照.html'
+    untouched=(root/'episode.json').stat().st_mtime_ns
+    before=len(env.codex.calls),len(env.ag.calls),env.images.sent
+    html.rename(root.parent/'saved-trial-page.html')
+    for cmd in ('trial','trial-after-restart'):
+        assert wb.deliver(r['eid'],'trial',cmd,segments=['G03'])['deliveryId']==trial['deliveryId']
+        assert wb.verify_delivery(trial['deliveryId'])['ok']
+    assert html.read_bytes()==(root.parent/'saved-trial-page.html').read_bytes()
+    assert (root/'episode.json').stat().st_mtime_ns==untouched
+    assert before==(len(env.codex.calls),len(env.ag.calls),env.images.sent)
+    with env.db() as db:
+        assert db.execute("SELECT count(*) FROM delivery WHERE episode_id=? AND scope='trial'",(r['eid'],)).fetchone()[0]==1
 
 
 # 27 ---------------------------------------------------------------------------------------------
@@ -835,7 +862,7 @@ def test_30_local_restore(tmp_path):
     ok = wb.restore(backup["backupId"], tmp_path / "restored")
     from workbench.service import Workbench
     wb2 = Workbench(Path(ok["restoredTo"]), wb.executors, image_providers=wb.image_providers_map)
-    assert wb2.batch_view(b["batchId"])["requests"][0]["state"] == "failed"
+    assert wb2.batch_view(b["batchId"])["requests"][0]["state"] == "unknown"
     with pytest.raises(Rejected):
         wb2.execute_batch(b["batchId"])                                       # 不会自动重发原付费请求
     assert env.images.sent == 1
@@ -855,7 +882,9 @@ def test_31_knowledge_and_dedup(env):
     wb.add_topic(r["pid"], "T1", "阿福三次失败后用警报赶跑偷猫粮的浣熊")
     t2 = wb.add_topic(r["pid"], "T2", "阿福让鹦鹉的假提示音引走浣熊")["topicId"]
     topics = wb.topics(r["pid"])
-    assert topics[0]["similar"] and topics[0]["similar"][0]["episode"] == "E01"   # 看得到相似位置与差异
+    assert [hit["title"] for hit in topics[0]["similar"]] == ["T2"]
+    hits = wb.similar(r["pid"], topics[0]["premise"])
+    assert any(hit["episode"] == "E01" and hit["source"] == "E01 结尾" and hit["overlap"] for hit in hits)
     e2 = wb.create_episode(r["pid"], "E02")["episodeId"]
     wb.start_episode(e2, "topic", {}, topic_id=t2)
     t = wb.create_task(e2, "story", "按选题写")

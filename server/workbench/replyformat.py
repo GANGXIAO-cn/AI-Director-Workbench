@@ -46,14 +46,24 @@ def bind_writing_reply(run, task, reply, *, selectable_kind=False):
     """Bind the result of this executor invocation to the frozen draft target."""
     if not isinstance(reply, dict):
         return reply
+    if list(reply)==["result"] and isinstance(reply["result"],dict):
+        reply = reply["result"]
     result = dict(reply, schemaVersion=1, runId=run["id"], inputFingerprint=run["input_hash"])
     if not selectable_kind:
         result.setdefault("kind", "draft")
     if result.get("kind") in ("draft", "discussion"):
         result["baseVersionId"] = run["base_version_id"]
         if isinstance(result.get("changes"), list):
-            result["changes"] = [dict(change, targetId=task["artifact_id"]) if isinstance(change, dict) else change
-                                 for change in result["changes"]]
+            def bind(change):
+                if not isinstance(change,dict):
+                    return change
+                change = dict(change, targetId=task["artifact_id"])
+                if isinstance(change.get("value"), (dict,list)):
+                    from .stages import JSON_FIELDS
+                    if (task["stage"],change.get("field")) in JSON_FIELDS or change.get("field")=="notes":
+                        change["value"] = json.dumps(change["value"],ensure_ascii=False)
+                return change
+            result["changes"] = [bind(change) for change in result["changes"]]
     return result
 
 

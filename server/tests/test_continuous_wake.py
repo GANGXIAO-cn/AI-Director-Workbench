@@ -86,18 +86,18 @@ def test_one_image_rule_timeout_resumes_candidate_without_blocking_other_images(
     assert len(wb.episode_batches(eid))==2
 
 
-def test_ninth_image_still_holds_episode_before_adoption(tmp_path):
+def test_historical_display_number_does_not_block_valid_image(tmp_path):
     from workbench import expertrules
     env,eid,_=fixture(tmp_path);wb=env.wb;cid=run_record(env,eid)
     with transaction(wb.db_path) as db:
         expertrules.register(db,eid,'assets','bell','previous','门铃',number=8)
     env.codex.rule_verdict=lambda req:dict(action='pause',reason='门铃已到第九版')
-    with pytest.raises(Halt):
-        wb._continuous_images(cid)
-    current=wb._continuous_record(cid)
-    assert current['state']=='paused' and 'R09' in current['reason']
-    need=wb._need(eid,'bell')
-    assert len(need['candidates'])==1 and not need['adopted_version_id']
+    assert wb._continuous_images(cid)
+    need = wb._need(eid, 'bell')
+    assert len(need['candidates']) == 1 and need['adopted_version_id'] == need['candidates'][0]
+    assert wb._continuous_record(cid)['state'] == 'running'
+    assert wb._continuous_images(cid)
+    assert env.images.sent == 1 and not any(req.purpose == 'expert_rule' for req in env.codex.calls)
     assert wb.changed_continuous_runs(wb.clock()+61)==[]
 
 

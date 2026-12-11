@@ -81,23 +81,18 @@ def test_K_T1_K_T3_prompt_change_preserves_other_segments_scoped_decision_and_ol
         quote='The dog gives a cold glance.'
         with env.db() as db:
             code=db.execute('SELECT code FROM director_decision WHERE episode_id=? ORDER BY rowid DESC',(eid,)).fetchone()[0]
-        return draft(req,segments=json.dumps({'G07':dict(txt='Shot 1: '+quote)}),
+        from workbench.executors.fake import official_segment_text, sections
+        shots=json.loads(sections(req.prompt)['plan_layout'])['shots']
+        return draft(req,segments=json.dumps({'G07':dict(txt=official_segment_text(shots,quote),sound={})}),
                      decisionNotes=json.dumps([dict(decision=code,status='applied',where='G07',quote=quote)]))
     env.codex.script=[reply(dict(kind='change',earliestStage='prompts',instruction=text,segments=['G07'],reason='结尾反应')),reply([task]),rewrite,correct,reply(dict(needsRevision=False,reason='本次只改反应，发布与配乐仍适用',quote='First Night Shift'))]
     if hold:
         from workbench.db import transaction
         with transaction(wb.db_path) as db:
             db.execute('UPDATE expert_rule_item SET number=8 WHERE ref=?',(case['prompts'],))
-        def decide(req):
-            facts=json.loads(req.prompt.split('\n',1)[1])['current']
-            pause=facts['stage']=='prompts' and facts['version']=='R09'
-            return dict(action='pause' if pause else 'continue',reason='核对指定末段的新版')
-        env.codex.rule_verdict=decide
+        env.codex.rule_verdict=lambda req:pytest.fail('不得询问旧版号是否暂停')
     result=wb.fix_after_delivery(eid,text,'change')
     if hold:
-        assert result['state']=='paused' and 'R09' in result['reason']
-        assert env.art(eid,'prompts')['adopted_version_id']==case['prompts']
-        result=wb.resume_continuous(result['id'],'release-specific-prompt',expected_hold=result['cursor']['expertRuleHold'])
         assert max(v['display_no'] for v in env.art(eid,'prompts')['versions'])==9
     assert result['state']=='done',result['reason']
     assert result['mode']=='fix' and result['choice'] is None
@@ -296,7 +291,12 @@ def test_K_T4_packaged_prompt_and_image_edits_preserve_old_outputs(tmp_path):
             content=wb._continuous_version(env.art(eid,stage)['adopted_version_id']);new=wb._need(eid,case['needKey'])['adopted_version_id']
             for shot in content['shots']:
                 if shot.get('startAssetId')==case['scene']:shot['startAssetId']=new
-            content['decisionNotes']=notes(env,eid,'G06、G07',new)
+            from workbench.executors.fake import sections
+            batch = json.loads(sections(req.prompt)['plan_batch'])
+            ids = {s['id'] for s in batch['segments']}
+            content['segments'] = [s for s in content['segments'] if s['id'] in ids]
+            content['shots'] = [s for s in content['shots'] if s['segment'] in ids]
+            content['decisionNotes']=notes(env,eid,'、'.join(sorted(ids)),new)
         else:
             content=assembled_english_prompts(req)
             sid,=content['segments']

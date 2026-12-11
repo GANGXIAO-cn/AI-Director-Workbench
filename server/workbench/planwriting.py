@@ -68,6 +68,15 @@ def patch_segment_fields(original, submitted, fields):
     return dict(original, **patch)
 
 
+def estimated_retime(reason, shot_fields, segment_fields=None):
+    """A duration-only order cannot demand fractional shots or use textual timing as evidence."""
+    if not isinstance(shot_fields, dict) or not shot_fields or segment_fields:
+        return False
+    if any(fields != ["duration_ms"] for fields in shot_fields.values()):
+        return False
+    return bool(re.search(r"(?<![\d.])\d+\.\d*[1-9]\d*\s*(?:秒|s\b)|文字估时|按字数估|凭文字估", reason or "", re.I))
+
+
 def duration_order_errors(plan, segment_fields, shot_fields, specs=None, segment_durations=None):
     """Reject impossible 08 duration repair orders before dispatching or retrying writers."""
     errors = []
@@ -1114,7 +1123,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
         repair_format_only = False
         per_seg_result = None
         batch_meta: dict = {}
-        for attempt in (1, 2):
+        last_attempt = 1 if manifest.get("_savedUnit") or manifest.get("segmentRepair", {}).get("segment") == batch_label else 2
+        for attempt in range(1, last_attempt + 1):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
@@ -1198,13 +1208,17 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 else:
                     request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error], patch_only=bool(writable))
             request.attempt = attempt
-            from .usageaccounting import record_dispatch_breakdown
-            record_dispatch_breakdown(
-                work, f"{batch_label}-a{attempt}", scoped,
-                prompt=request.prompt, images=request.images,
-                is_format_repair=bool(repair_error is not None or repair.get("segment") == batch_label),
-            )
-            outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
+            from .savedreply import take_unit
+            replaying = "_savedUnit" in manifest
+            outcome = take_unit(manifest,basis,batch_label)
+            if outcome is None:
+                from .usageaccounting import record_dispatch_breakdown
+                record_dispatch_breakdown(
+                    work, f"{batch_label}-a{attempt}", scoped,
+                    prompt=request.prompt, images=request.images,
+                    is_format_repair=bool(repair_error is not None or repair.get("segment") == batch_label),
+                )
+                outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(
                     rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
@@ -1215,6 +1229,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
                 result = outcome.structured
+                if replaying:
+                    document = isinstance(result,dict) and "changes" not in result
                 if document:
                     result = document_to_internal(run, task, result, None, WRITABLE["plan"])
                 else:
@@ -1232,6 +1248,11 @@ def write_plan_segments(wb, run, task, manifest, entries):
                 if writable:
                     sid = batch_ids[0]
                     segment = next(s for s in base_plan["segments"] if s["id"] == sid)
+                    from .structure import bind_unique
+                    if isinstance(fields.get("segments"),list) and len(fields["segments"]) == 1:
+                        bind_unique(fields["segments"], "id", [sid])
+                    if isinstance(fields.get("shots"),list) and len(fields["shots"]) == 1:
+                        bind_unique(fields["shots"], "id", editable_shots or {})
                     if editable_segment:
                         segment = patch_segment_fields(segment, fields.get("segments"), editable_segment)
                     if sid in durations:
@@ -1284,7 +1305,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     batch_specs=unsaved_batch,
                     writable=WRITABLE["plan"],
                 )
-                if attempt == 2:
+                if attempt == last_attempt:
                     receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(

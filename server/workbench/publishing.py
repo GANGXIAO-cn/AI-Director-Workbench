@@ -499,7 +499,7 @@ def four_platform_prompt_rules(*, aspect_ratio="9:16", website=None, is_tiktok_s
         "2. **Facebook**:\n"
         "   - `title`: <= 255 characters (for regular video; Reels ignores title).\n"
         "   - `description`: Pure engaging 2–4 sentence story copy + CTA (NO `#` hashtags inside description — SocialPublisher appends them automatically).\n"
-        "   - `topics`: 3 to 5 BARE topic words separated by spaces WITHOUT `#` (e.g. `PuggyRoom MiloAndLeo FunnyCats CatCooking`).\n"
+        "   - `topics`: 3 to 5 BARE topic words separated by spaces WITHOUT `#` (e.g. `NightShift StoreClerk ClosingTime`).\n"
         "3. **Instagram**:\n"
         "   - NO title field.\n"
         "   - `description` (Caption): Concise 2–3 sentence aesthetic caption with line breaks + CTA (NO `#` inside caption; total with appended topics <= 2200 chars).\n"
@@ -616,6 +616,9 @@ def unified_draft_schema(cfg):
 def unified_draft_fields(reply, schema, cfg, *, aspect_ratio="9:16", chapters=None):
     """Validate and convert unified 4-platform draft reply into publish artifact content."""
     from jsonschema import Draft202012Validator
+    from .structure import bind_windows
+    if isinstance(reply, dict):
+        bind_windows(reply.get("cues"), (cfg or {}).get("_segmentWindows"))
     errors = []
     for problem in Draft202012Validator(schema).iter_errors(reply):
         path = ".".join(map(str, problem.absolute_path))

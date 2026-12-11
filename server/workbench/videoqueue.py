@@ -953,6 +953,24 @@ class VideoQueue:
     def decide_final_version(self, job, reason):
         from .videoreview import media_verdict
         delivery, segment = job["delivery"], job["segment"]
+        # A legacy cursor may still point at the pre-upgrade final-choice step.
+        with self.db() as db:
+            budget=videobudget.limits(db,delivery)
+            if budget and budget['counts'].get(segment,0)>=1+videobudget.MAX_REWORKS_PER_SEGMENT:
+                latest=db.execute("""SELECT round FROM video_round_state WHERE delivery=? AND segment=?
+                    AND state='success' ORDER BY round DESC LIMIT 1""",(delivery,segment)).fetchone()
+                if not latest:
+                    raise ValueError("本段已满额，须核对原交付的采用视频")
+                current=db.execute("SELECT state,adopted FROM job WHERE delivery=? AND segment=?",
+                                   (delivery,segment)).fetchone()
+                if current and current['state']=='已采用' and current['adopted']:
+                    return
+            else:
+                latest=None
+        if latest:
+            folder=self.directory(delivery,segment,latest[0])
+            chosen=videosegment.release_video(self.data,delivery,segment,folder)
+            return self.finish(job,folder,chosen,[])
         versions={}
         for number in range(job["round"]+1):
             folder=self.directory(delivery,segment,number)
@@ -1115,6 +1133,12 @@ class VideoQueue:
                     return
             from .expertrules import check_media_hold
             check_media_hold(self.data,delivery)
+            with self.db() as db:
+                budget = videobudget.limits(db, delivery)
+            if budget and budget["counts"].get(segment, 0) >= 1 + videobudget.MAX_REWORKS_PER_SEGMENT:
+                review = videosegment.release_video(self.data, delivery, segment, out)
+                self.finish(job, out, review, self.future_refs(delivery, segment))
+                return
             images, continuity = [], []
             for binding in bindings:
                 folder = sources[binding["source"]]

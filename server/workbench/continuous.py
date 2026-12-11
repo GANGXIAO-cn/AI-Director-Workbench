@@ -370,6 +370,23 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if requested_base and requested_base not in valid_ids:
             requested_base=None
         base=requested_base or (art['versions'][-1]['id'] if art and art['versions'] else None)
+        if self._release_effective_manuscript(cid, art, candidate=base):
+            return
+        scene_edits = []
+        if stage == 'plan' and base and r.get('repairDecision'):
+            from .planwriting import estimated_retime
+            with connect(self.db_path) as db:
+                order = db.execute("SELECT reason,detail FROM ai_decision WHERE id=? AND ref=? AND reverted_at IS NULL",
+                                   (r['repairDecision'], base)).fetchone()
+            if order:
+                detail = json.loads(order['detail'])
+                scene_edits = detail.get('sceneNoteEdits') or []
+                mixed = scene_edits or any(detail.get(k) for k in ('referenceOps', 'localEdit', 'reminderEdits', 'wholeSegments'))
+                if not mixed and estimated_retime(order['reason'], detail.get('shotFields'), detail.get('segmentFields')):
+                    self._continuous_log(cid, stage, 'decide_skip', base, '文字估时或非整秒要求，保留原镜长',
+                                         dict(orderId=r['repairDecision']))
+                    self._continuous_cursor(cid, nextRepair=None)
+                    return
         if r.get('noteKey') and base:
             version=localrevision.route_note(self,cid,stage,base,r['noteKey'],r['reason'])
             self._continuous_cursor(cid,nextRepair=None)
@@ -462,7 +479,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 self._continuous_cursor(cid,stage=stage,phase='repair')
             if not r.get('notesOnly'):
                 promptbindings.check_current(self,cid,eid,segments=r.get('segments'))
-            scope=set(r.get('segments') or ([] if r.get('notesOnly') else self._prompt_problem_segments(cid,base,r['reason'])))
+            saved_order = self._continuous_record(cid)['cursor'].get('nextRepair') or r
+            scope=set(saved_order.get('segments') or ([] if r.get('notesOnly') else self._prompt_problem_segments(cid,base,r['reason'])))
             version=self._continuous_prompt_revision(cid,base,scope,r['reason'],**({'notes_only':True} if r.get('notesOnly') else {}))
             self._continuous_adopt(cid,stage,version)
             self._continuous_cursor(cid,nextRepair=None,finishingReceipt=None,promptCandidate=version)
@@ -502,6 +520,26 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             pending_reminders and stage in ('asset_design', 'plan')
             and not effective_local_edit and not asset_ids and not plan_segments
         )
+        registrations = list(pending_reminders)
+        if effective_local_edit and effective_local_edit.get('field') == localrevision.NOTES:
+            registrations.insert(0, effective_local_edit)
+        if (stage in ('asset_design','plan') and registrations and not asset_ids and not plan_segments and
+                (not effective_local_edit or effective_local_edit.get('field') == localrevision.NOTES)):
+            version = base
+            confirmed = [edit for edit in registrations if edit.get('expectedResponse')]
+            if scene_edits:
+                # The local edit is only the first entry of the full per-scene decision.
+                version = localrevision.register_confirmed(self, cid, art, version, scene_edits, per_scene=True)
+            elif confirmed:
+                version = localrevision.register_confirmed(self, cid, art, version, confirmed)
+            for edit in registrations:
+                if not edit.get('expectedResponse'):
+                    version = localrevision.route_note(self, cid, stage, version, edit['id'], r['reason'],
+                                                       edit.get('whereIds'))
+            if version != art['adopted_version_id']:
+                self._continuous_adopt(cid, stage, version, registration_only=True)
+            self._continuous_cursor(cid, nextRepair=None)
+            return
         if r.get('bodyCompletedVersion') and pending_reminders:
             # Resume directly at the reminder step without rewriting already-completed body segments/cards.
             version = r['bodyCompletedVersion']
@@ -553,16 +591,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 except Exception:
                     curr_doc = None
                 rem_scope = rem if pure_multi_reminders else localrevision.merge_untouched_reminder_where_ids(stage, orig_doc, curr_doc, rem)
-                rem_note = (
-                    f"仅按专家要求更新提醒 {rem_scope['id']} 的登记、落点与说明，不改正文。原专家要求：{r['reason']}"
-                    if pure_multi_reminders else
-                    f"正文已按本轮要求修改完成，请基于最新正文完整更新提醒 {rem_scope['id']} 的登记、落点与真实引文（保留未修改段/卡的有效依据）。原专家要求：{r['reason']}"
-                )
-                rem_job = self._continuous_create(
-                    cid, stage, rem_note, base=version, format_repair=True,
-                    repair_decision=r.get("repairDecision"), local_edit=rem_scope,
-                )
-                version = self._written_candidate(rem_job)
+                if rem_scope.get('expectedResponse'):
+                    version = localrevision.register_confirmed(self, cid, art, version, [rem_scope])
+                else:
+                    version = localrevision.route_note(self, cid, stage, version, rem_scope['id'], r['reason'],
+                                                       rem_scope.get('whereIds'))
                 completed_reminders.append(rem_scope['id'])
                 self._continuous_cursor(cid, nextRepair=dict(
                     r, originalBaseVersionId=original_base, baseVersionId=version,
@@ -801,24 +834,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if changed:raise UserChange()
         from . import expertrules
         with connect(self.db_path) as db:
-            # In 07 each current candidate is checked by its own worker before
-            # adoption. Other workers still observe episode holds and R09+ here.
-            pending = [dict(r) for r in db.execute("""SELECT i.* FROM expert_rule_item i
-                WHERE i.cid=? AND i.action IS NULL AND i.inherited IS NULL AND NOT (
-                    ?='images' AND i.stage='assets' AND i.number<9 AND EXISTS (
-                        SELECT 1 FROM asset_need n JOIN asset_need_candidate c ON c.need_id=n.id
-                        WHERE n.episode_id=i.episode_id AND n.need_key=i.subject AND c.version_id=i.ref
-                        AND n.removed=0 AND n.decision!='text_only' AND n.adopted_version_id IS NULL))
-                ORDER BY i.rowid""",(cid,cursor.get('phase') or ''))]
             hold = expertrules.active_hold(db,value['episode_id'])
         if hold:
             self._expert_rule_stop(cid,dict(hold))
-        for item in pending:
-            self._expert_rule_inspect(cid,item)
-        if pending:
-            latest = self._continuous_record(cid)
-            if latest['state']!='running' or latest['pause_requested']:
-                return self._continuous_checkpoint(cid)
         return value
 
     def _expert_rule_result(self, cid, stage, subject, ref, label, *, number=None, material_need=False):
@@ -892,6 +910,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             return cursor
 
     def _continuous_execute(self,cid,rid=None):
+        from . import savedreply
+        local_rechecks = set()
         requested_run = rid
         cursor=self._continuous_record(cid)['cursor']
         if rid:
@@ -905,6 +925,27 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_update(cid,cursor=cursor)
             with connect(self.db_path) as db:
                 run=dict(row(db,'SELECT r.*,t.stage AS task_stage,t.goal AS task_goal FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?',rid))
+            if (
+                run['task_stage'] == 'asset_design'
+                and run['purpose'] in ('create', 'revise')
+                and run['status'] == 'queued'
+                and any(tok in (run.get('task_goal') or '') for tok in ('具体问题：图片评估格式重试后仍不合格：', '具体问题：空间锁定选图回复格式不合格'))
+            ):
+                with transaction(self.db_path) as db:
+                    self._finish(rid, 'stopped', reason='旧版图片评估格式错误误派的素材改稿任务已取消，沿用当前已采用版本继续', db=db)
+                self._continuous_cursor(cid, queue=[item for item in cursor['queue'] if item != rid], runId=None)
+                continue
+            if run['status']=='queued' and run['purpose'] in ('create','revise','parallel'):
+                manifest,_=self.store.load_manifest(run['manifest_relpath'])
+                if not any(manifest.get(k) for k in ('discussionOnly','judgmentKind','stageDialogue','contextProfile')):
+                    art=self._continuous_art(value['episode_id'],run['task_stage'])
+                    if self._release_effective_manuscript(cid,art):
+                        with transaction(self.db_path) as db:
+                            if db.execute('SELECT status FROM run WHERE id=?',(rid,)).fetchone()[0]=='queued':
+                                self._finish(rid,'stopped',reason='本轮已有有效放行记录',db=db)
+                        self._continuous_cursor(cid,queue=[other for other in cursor['queue'] if other!=rid],
+                                                runId=None,waitingRun=None)
+                        raise UserChange()
             if (production_position(cursor)==PROGRESS.index('plan') and run['task_stage']=='plan'
                     and run['purpose']=='revise' and run['base_version_id']
                     and run['status'] in ('queued','failed','stopped')):
@@ -921,6 +962,18 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     raise UserChange()
                 if manifest.get('planSegmentFields') or manifest.get('planShotFields') or manifest.get('planSegmentDurations'):
                     from .planwriting import duration_order_errors, shooting_segments
+                    from .planwriting import estimated_retime
+                    with connect(self.db_path) as db:
+                        decision = db.execute("SELECT reason FROM ai_decision WHERE id=? AND ref=?",
+                                              (manifest.get('repairDecision'),run['base_version_id'])).fetchone()
+                    if estimated_retime(decision[0] if decision else run['task_goal'],
+                                        manifest.get('planShotFields'),manifest.get('planSegmentFields')):
+                        with transaction(self.db_path) as db:
+                            if run['status'] == 'queued':
+                                self._finish(rid,'stopped',reason='文字估时或非整秒要求，保留原镜长',db=db)
+                        self._continuous_cursor(cid,queue=[i for i in cursor['queue'] if i != rid],
+                                                runId=None,waitingRun=None,nextRepair=None)
+                        raise UserChange()
                     base_doc = self._continuous_version(run['base_version_id'])
                     with connect(self.db_path) as db:
                         script_doc = self._adopted_content(db, value['episode_id'], 'script')
@@ -975,16 +1028,6 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     with transaction(self.db_path) as db:
                         self._finish(rid,'stopped',reason='旧09总体独审已退出流程，由提示词本步检查接续',db=db)
                 self._continuous_cursor(cid,queue=[item for item in cursor['queue'] if item!=rid],runId=None)
-                continue
-            if (
-                run['task_stage'] == 'asset_design'
-                and run['purpose'] in ('create', 'revise')
-                and run['status'] == 'queued'
-                and any(tok in (run.get('task_goal') or '') for tok in ('具体问题：图片评估格式重试后仍不合格：', '具体问题：空间锁定选图回复格式不合格'))
-            ):
-                with transaction(self.db_path) as db:
-                    self._finish(rid, 'stopped', reason='旧版图片评估格式错误误派的素材改稿任务已取消，沿用当前已采用版本继续', db=db)
-                self._continuous_cursor(cid, queue=[item for item in cursor['queue'] if item != rid], runId=None)
                 continue
             if (
                 run['task_stage'] == 'plan'
@@ -1046,6 +1089,31 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     resumePlanBase=run['base_version_id'],
                 )
                 raise UserChange()
+            if run['status']=='failed' and savedreply.local_only(run.get('reason')):
+                # Re-open only the retained response. Never pass a storage fault to
+                # the ordinary model retry, provider-switch or creative repair paths.
+                if rid not in local_rechecks:
+                    local_rechecks.add(rid)
+                    with transaction(self.db_path) as db:
+                        recovered = savedreply.queue(self,db,rid,segmented=True)
+                    if recovered:
+                        continue
+                    if (run['purpose'] in ('create','revise','parallel') and run['base_version_id']
+                            and not (run['reason'] or '').startswith(savedreply.MARK)):
+                        try:
+                            manifest,digest=self.store.load_manifest(run['manifest_relpath'])
+                        except (OSError,ValueError,KeyError,TypeError,Rejected,Conflict):
+                            manifest,digest={},None
+                        if (digest and digest==run['input_hash'] and not any(manifest.get(k) for k in
+                                ('stageDialogue','contextProfile','judgmentKind','discussionOnly','storyComparisonSource'))
+                                and self._release_effective_manuscript(cid,self._continuous_art(value['episode_id'],run['task_stage']),failed=rid)):
+                            self._continuous_cursor(cid,queue=cursor['queue'][1:],runId=None,waitingRun=None)
+                            raise UserChange()
+                block=self._recovery_block('local-receipt:'+rid,'transient')
+                cursor.update(blocks=[block],autoScope=None)
+                self._continuous_update(cid,state='waiting_external',cursor=cursor,
+                    reason='系统正在原任务内自动恢复收稿，保留已有回包，不重新派单')
+                raise Halt()
             restart=self._restart_retry(cid,run)
             if restart:
                 cursor=self._continuous_record(cid)['cursor']
@@ -1082,30 +1150,34 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     self._continuous_update(cid, state='failed', cursor=cursor,
                                             reason='08 分镜已保存，汇总校验未通过：' + (run.get('diagnostic') or run['reason']))
                     raise Halt()
-                if failure in ('分段提示词校验失败', '分段分镜校验失败', '分段独审校验失败'):
-                    segment, _, problem = (run.get('diagnostic') or '').partition('：')
-                    previous = cursor.get('retried',{}).get(rid)
-                    diagnostics = previous.get('errors',[]) if isinstance(previous,dict) and previous.get('segment')==segment else []
-                    if run['task_stage'] == 'prompts':
-                        manifest, _ = self.store.load_manifest(run['manifest_relpath'])
-                        repair = manifest.get('segmentRepair') or {}
-                        repeated = (repair.get('segment') == segment and repair.get('error') == problem
-                                    or run['diagnostic'] in diagnostics)
-                        if repeated and cursor.pop('recheckPromptRun', None) != rid:
-                            self._continuous_update(cid, state='failed',
-                                reason=PROMPT_REPEAT_ERROR+'：'+run['diagnostic'])
-                            raise Halt()
-                    elif isinstance(previous,dict) and previous.get('segment')==segment:
-                        if run['diagnostic'] in diagnostics:
-                            role='独审 AI' if run['purpose']=='review' else '写稿 AI'
-                            self._continuous_problem(cid,role+' 再次收到同一段校验问题：'+run['diagnostic'],stage=run['task_stage'],repair_base=run.get('base_version_id'),segments=[segment],retry_run=rid)
-                    if isinstance(previous,dict) and previous.get('segment')==segment:
-                        diagnostics = [*diagnostics,run['diagnostic']]
-                    retry = self.retry_run(rid, **self._continuous_retry_slot(cid,run), command_id=f'{cid}:segment-repair:{rid}')
-                    cursor['queue'][0] = retry['runId']
-                    cursor.setdefault('retried',{})[retry['runId']] = dict(segment=segment,errors=diagnostics)
-                    self._continuous_update(cid, cursor=cursor)
-                    continue
+                writer = run['purpose'] in ('create', 'revise', 'parallel')
+                exhausted = failure in ('分段提示词校验失败', '分段分镜校验失败', '分段独审校验失败')
+                if writer and failure in FORMAT_REASONS:
+                    with connect(self.db_path) as db:
+                        exhausted = bool(db.execute(
+                            """SELECT 1 FROM run WHERE task_id=? AND purpose=? AND
+                               (format_attempts>0 OR reason LIKE '回包两次不符合契约%' OR EXISTS (
+                                   SELECT 1 FROM command c WHERE c.kind='retry_run'
+                                   AND (instr(c.command_id,':format-switch:')>0 OR instr(c.command_id,':manual-prompt-repair:')>0)
+                                   AND json_extract(c.result,'$.runId')=run.id)) LIMIT 1""",
+                            (run['task_id'], run['purpose'])).fetchone())
+                if exhausted:
+                    art = self._continuous_art(value['episode_id'], run['task_stage'])
+                    if writer and self._release_effective_manuscript(cid, art, failed=rid):
+                        self._continuous_cursor(cid, queue=[entry for entry in cursor['queue'] if entry != rid],
+                                                runId=None, waitingRun=None)
+                        raise UserChange()
+                    manual = cursor.pop('recheckPromptRun', None) == rid
+                    slot = self._continuous_retry_slot(cid, run) if manual else {}
+                    if slot and (slot['provider'], slot.get('model')) != (run['provider'], run['requested_model']):
+                        retry = self.retry_run(rid, **slot, command_id=f'{cid}:manual-prompt-repair:{rid}')
+                        cursor['queue'][0] = retry['runId']
+                        self._continuous_update(cid, cursor=cursor)
+                        continue
+                    message = PROMPT_REPEAT_ERROR if run['task_stage'] == 'prompts' else '原任务已补正一次，仍未通过'
+                    self._continuous_update(cid, state='failed', cursor=cursor,
+                                            reason=message+'：'+(run.get('diagnostic') or failure))
+                    raise Halt()
                 if run['purpose'] in ('create','revise','parallel') and (run.get('reason') or '').split(' → 已重试为 ')[0] in FORMAT_REASONS:
                     retry=self._format_retry(cid,run,cursor)
                     cursor['queue'][0]=retry
@@ -1138,6 +1210,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 self._continuous_problem(cid,run.get('reason') or '运行尚未完成')
             cursor=self._continuous_record(cid)['cursor']
             cursor.pop('waitingRun',None)
+            local_scope='local-receipt:'+rid
+            if any(b['scope']==local_scope for b in cursor.get('blocks',[])):
+                cursor['blocks']=[b for b in cursor['blocks'] if b['scope']!=local_scope]
+                cursor['autoScope']=None
             cursor['queue']=[*cursor['queue'][1:],*follow]
             self._continuous_update(cid,cursor=cursor)
             self._continuous_checkpoint(cid)
@@ -1331,6 +1407,16 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     result[key] = [normalize_reminder_item(item) for item in result[key]]
             if 'reminderEdit' in result:
                 result['reminderEdit'] = normalize_reminder_item(result['reminderEdit'])
+            reminders = result.get('reminderEdits') or []
+            if (stage == 'asset_design' and reminders and not result.get('localEdit')
+                    and not result.get('manuscriptScope') and isinstance(result.get('assetIds'), list)
+                    and all(isinstance(e, dict) and isinstance(e.get('whereIds'), list)
+                            and all(isinstance(k, str) for k in e['whereIds']) for e in reminders)
+                    and all(isinstance(k, str) for k in result['assetIds'])
+                    and set(result['assetIds']) <= {k for e in reminders for k in e['whereIds']}
+                    and re.search(r'(?:仅修改提醒登记|不涉及正文)', result.get('reason', ''))
+                    and '除' not in result['reason']):
+                result.pop('assetIds')
             return result
 
         def validate(answer):
@@ -1587,7 +1673,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if stage=='stress':
             actions={'adopt','revise_report'}
             instruction=stressrouting.INSTRUCTION + ' reply 提交含 action、reason 的 JSON；仅 revise_report 另填 reportFields。'
-            material['reportLimitReached']=self._continuous_record(cid)['cursor'].get('stressReports',0)>=stressrouting.REPORT_LIMIT
+            from .effectiveversions import manuscripts
+            report_art = self._continuous_art(self._continuous_record(cid)['episode_id'], 'stress')
+            with connect(self.db_path) as db:
+                material['reportLimitReached'] = len(manuscripts(self, db, report_art)[1]) >= stressrouting.REPORT_LIMIT
             if material['reportLimitReached']:
                 instruction+=' 已达到整份报告上限，请作最终取舍。报告本身确有硬伤时，只允许点名字段的局部勘误。'
         if revision:
@@ -1651,6 +1740,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             acceptance['localReview']=opinions
 
         answer = normalize_reminder_edits(answer)
+        if stage == 'plan' and answer['action'] == 'revise':
+            from .planwriting import estimated_retime
+            if not any(answer.get(k) for k in ('referenceOps','localEdit','reminderEdits','wholeSegments')) and estimated_retime(
+                    answer['reason'],answer.get('shotFields'),answer.get('segmentFields')):
+                answer = dict(action='adopt',reason='沿用已采用镜长，排除文字估时或非整秒要求：'+answer['reason'])
         reason=publishreview.repair_reason(answer) if stage=='publish' and answer['action']=='revise' else answer['reason']
         detail=dict(versionId=vid,review=review,decision=answer['action'],segments=answer.get('segments',[]))
         if stage == 'plan' and answer.get('sceneNoteEdits'):
@@ -1795,8 +1889,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     self._continuous_problem(cid,f"{segment} · {ref.get('label',vid)} · {exc}",repair_base=version,segments=[segment])
                 checked.add(vid)
 
-    def _continuous_adopt(self,cid,stage,vid):
+    def _continuous_adopt(self,cid,stage,vid,*,registration_only=False):
         self._continuous_checkpoint(cid)
+        art = self._continuous_art(self._continuous_record(cid)['episode_id'], stage)
+        if not registration_only and self._release_effective_manuscript(cid, art, candidate=vid):
+            return
         self._inspect_manuscript(cid,vid)
         original=vid
         if stage=='plan':
@@ -1908,9 +2005,14 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     manifest,_=self.store.load_manifest(step[0])
                     review_item=manifest.get('repairStep')
         within_diagnosis=bool(review_item and review_item.get('action')=='revise' and review_item.get('planId')==cursor.get('planId'))
-        if revision:
+        if (revision and registration_only and not revision[0].get('sourceOnly') and
+                not revision[0].get('manuscriptChanged') and not revision[0].get('referenceDrifts') and
+                revision[1].get('orderId','').startswith(cid + ':registration:')):
+            self._continuous_log(cid,stage,'expert_judgment',vid,'登记已按原裁决完成，沿用原首审',
+                                 dict(decision='adopt',acceptance=revision[1]))
+        elif revision:
             self._stage_ruling(cid,stage,version,gate,revision)
-        elif not within_diagnosis and not gate.get('revisionAcceptance') and (stage!='prompts' or gate['blocking'] or gate['unresolved']):
+        elif not registration_only and not within_diagnosis and not gate.get('revisionAcceptance') and (stage!='prompts' or gate['blocking'] or gate['unresolved']):
             self._stage_ruling(cid,stage,version,gate)
         cursor=self._continuous_checkpoint(cid)['cursor']
         user_change=stage in cursor.get('userDrafts',{})
@@ -2021,15 +2123,14 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if prompt_order and prompt_order['stage']!='prompts':prompt_order=None
         prior_job=None
         if prompt_order and not command_id:
-            command_id=f'{cid}:prompt-repair:'+fingerprint([prompt_order,instruction,base,prompt_segments,prompt_notes_only,
-                                                           value['cursor'].get('formatRound',0)])
+            command_id=f'{cid}:prompt-repair:'+fingerprint([prompt_order,instruction,base,prompt_segments,prompt_notes_only])
             with connect(self.db_path) as db:
                 receipt=db.execute("SELECT result FROM command WHERE command_id=? AND kind='create_task'",(command_id,)).fetchone()
                 if receipt:prior_job=json.loads(receipt['result'])
         if base and not readonly and not command_id:
             command_id=f'{cid}:local:'+fingerprint([stage,base,instruction,local_edit,manuscript_scope,plan_segments,
-                                                     prompt_segments,prompt_notes_only,value['cursor'].get('formatRound',0)])
-        submit=partial(self.create_task,eid,stage,instruction,continuous_report=cid if stage=='stress' and not readonly and not base else None,auto_revise=auto,executor=executor,
+                                                     prompt_segments,prompt_notes_only])
+        submit=partial(self.create_task,eid,stage,instruction,automatic_run=cid,continuous_report=cid if stage=='stress' and not readonly and not base else None,auto_revise=auto,executor=executor,
                              repair_decision=repair_decision,**({'manuscript_scope':manuscript_scope} if manuscript_scope else {}),**({'local_edit':local_edit} if local_edit else {}),creation_role='expert' if readonly and stage=='stress' else 'review' if stage=='stress' else None,
                              base_version_id=base,**({"prompt_segments":prompt_segments,"prompt_notes_only":prompt_notes_only} if prompt_segments or prompt_notes_only else {}),**({"plan_segments":plan_segments} if plan_segments else {}),prompt_images=((not readonly) if prompt_images is None else prompt_images) if stage=='prompts' else None,discussion_only=readonly,workspace_revision=art['revision'] if art and readonly else None,
                              command_id=command_id or f'{cid}:create:{new_id()}',**({'rebuild':True} if rebuild else {}))
@@ -2042,6 +2143,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             self._continuous_checkpoint(cid)
             self._continuous_cursor(cid,promptBindingRecovery=None,stage=stage,phase='readonly' if readonly else 'draft')
             job=submit()
+        if job.get('effectiveLimit'):
+            self._release_effective_manuscript(cid, self._continuous_art(eid, stage))
+            raise UserChange()
         if prompt_order:
             queue=self._continuous_record(cid)['cursor']['queue']
             self._continuous_cursor(cid,taskId=job['taskId'],nextRepair=None,queue=list(dict.fromkeys([*queue,job['runId']])))
@@ -2083,6 +2187,22 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             vid=self._written_candidate(job)
         return vid
 
+    def _release_effective_manuscript(self, cid, art, *, candidate=None, failed=None):
+        if not art:
+            return False
+        from . import effectiveversions
+        with transaction(self.db_path) as db:
+            selected = effectiveversions.release(self, db, cid, art, candidate=candidate, failed=failed)
+        if not selected:
+            return False
+        if selected != art['adopted_version_id']:
+            value = self._continuous_checkpoint(cid)
+            self._adopt(art['id'], selected, value['cursor']['base'].get(art['stage']),
+                        f'{cid}:adopt-effective:{selected}', False, actor='ai', continuous_id=cid)
+        cursor = self._continuous_record(cid)['cursor']
+        self._continuous_cursor(cid, base=dict(cursor['base'], **{art['stage']:selected}), nextRepair=None)
+        return True
+
     def _continuous_stage(self,cid,stage):
         value=self._continuous_record(cid); eid=value['episode_id']; cursor=value['cursor']
         art=self._continuous_art(eid,stage)
@@ -2099,6 +2219,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             pending=next(v for v in art['versions'] if v['id']==cursor['userDrafts'][stage])
         if not pending and stage=='plan' and cursor.get('resumePlanBase') and art and not art['adopted_version_id']:
             pending=art['versions'][-1] if art['versions'] else None
+        if self._release_effective_manuscript(cid, art, candidate=pending['id'] if pending else None):
+            return
         if not pending and art and art['adopted_version_id']:
             return
         if not pending:
@@ -2260,7 +2382,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                             skip=db.execute("SELECT reason FROM optional_stage_choice WHERE episode_id=? AND stage='stress'",(eid,)).fetchone()
                         vid=art['adopted_version_id']
                         gate=self.adoption_gate(vid)
-                        if skip and skip[0] and not (gate['review'] or gate.get('revisionAcceptance')):
+                        if skip and skip[0] and not (gate['review'] or gate.get('revisionAcceptance') or gate.get('effectiveRelease')):
                             self._continuous_cursor(cid,stage=stage,phase='review')
                             self._continuous_submit_review(cid,vid,f'{cid}:adoption-review:{vid}')
                             self._stage_ruling(cid,stage,next(v for v in art['versions'] if v['id']==vid),self.adoption_gate(vid))
@@ -2399,7 +2521,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 saved=db.execute("SELECT id,detail FROM ai_decision WHERE continuous_id=? AND ref=? AND kind='choose_option' AND reverted_at IS NULL ORDER BY created_at DESC LIMIT 1",(cid,report['id'])).fetchone()
             cached=json.loads(saved['detail']).get('choices') if saved and all(cursor['attempts'].get(k) and cursor['attempts'][k][-1]['result']=='待复核' for k in keys) else None
             legacy_choice=saved['id'] if cached and not validate(cached) else None
-            if legacy_choice:answer=cached
+            script = self._continuous_art(eid, 'script')
+            if self._release_effective_manuscript(cid, script):
+                answer = [dict(issueId=key, waive=True, reason='剧本已按有效版本上限采用，保留原审查意见')
+                          for key in sorted(keys)]
+                legacy_choice = None
+            elif legacy_choice:answer=cached
             elif initial_choices and prior_detail.get('basis')==basis and not any(cursor['rounds'].get(k) for k in keys) and not validate(initial_choices):
                 answer=initial_choices
             else:

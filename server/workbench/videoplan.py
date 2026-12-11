@@ -122,6 +122,8 @@ def decision_schema():
 
 
 def checked_decisions(slots, context, decisions):
+    from .structure import bind_decisions
+    decisions = bind_decisions(slots, decisions)
     valid, errors = {}, []
     item_schema = decision_schema()["properties"]["decisions"]["items"]
     for item in decisions:

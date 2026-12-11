@@ -91,8 +91,6 @@ def register_dispatch(db, cid, eid, rid):
     cursor = json.loads(record['cursor'])
     if record['state'] != 'running' or record['pause_requested'] or cursor.get('pendingUserChange'):
         raise Conflict('连续制作状态已变化，请从当前进度接续')
-    if cursor.get('stressReports', 0) >= REPORT_LIMIT:
-        raise ReportLimitReached('整份故事审查已到本轮上限，请接续专家裁决')
     cursor['stressRouting'] = 1
     cursor['stressReports'] = cursor.get('stressReports', 0) + 1
     cursor['nextRepair'] = None

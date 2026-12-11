@@ -13,7 +13,7 @@ from .stages import WRITABLE, check_segment_prompt, normalize, render
 from .storage import canonical, sha256_bytes
 
 PROMPT_INPUT_ERROR = "分段提示词输入校验失败"
-PROMPT_REPEAT_ERROR = "09 同一段校验问题在补正后仍存在，已保留已完成段"
+PROMPT_REPEAT_ERROR = "09 原段补正后仍未通过，已保留已完成段"
 
 
 def scope_outline(plan):
@@ -117,13 +117,8 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
 
 
 def segment_map(value, sid):
-    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
-        item = value[0]
-        if item.get("id") == sid:
-            value = {sid: {key: field for key, field in item.items() if key != "id"}}
-    if not isinstance(value, dict) or list(value) != [sid] or not isinstance(value[sid], dict):
-        raise ValueError("仅提交本段 " + sid + "，用段号作键，或在唯一条目中填写 id")
-    return value
+    from .structure import segment_entry
+    return segment_entry(value, sid)
 
 
 def segment_decision_errors(fields, sid, scaffold, decisions, plan):
@@ -259,7 +254,8 @@ def write_segments(wb, run, task, manifest, entries):
             load_segment_images()
         repair_error = None
         repair_format_only = False
-        for attempt in (1,2):
+        last_attempt = 1 if manifest.get("_savedUnit") or repair.get("segment") == sid else 2
+        for attempt in range(1, last_attempt + 1):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
@@ -267,7 +263,7 @@ def write_segments(wb, run, task, manifest, entries):
             document = wb._document_mode(run, task, slot)
             trailer = prompts.draft_trailer("prompts",scoped,
                                             mode="document" if document else "changes")
-            trailer += f"\n本次只起草 {sid}，segments 只含这一段。txt 为完整官方 H3 英文正文，原语言对白和画面文字用引号。按本段冻结的镜头、时间和图片顺序编写。素材限制和审查意见是写作依据，把它们落实到对应画面，不把评语或修改要求写进正文。"
+            trailer += f"\n仅提交本段 {sid}，segments 只含这一段，系统自动绑定段号。txt 为完整官方 H3 英文正文，从 subject_definitions: 起笔，在 detailed_description: 下按播放顺序逐镜另起一行，用 [Shot 1]、[Shot 2] 等连续编号并写出对应动作。保留冻结分镜的连续镜头关系。原语言对白和画面文字用引号。按本段冻结的镜头、时间和图片顺序编写。素材限制和审查意见是写作依据，把它们落实到对应画面，不把评语或修改要求写进正文。"
             if notes_only:
                 trailer = prompts.draft_trailer("prompts",scoped,mode="document" if document else "changes")
                 trailer += f"\n本次只修 {sid} 的备注。只提交 notes，包含本段完整修正备注。"
@@ -296,13 +292,17 @@ def write_segments(wb, run, task, manifest, entries):
                     request.images = list(images)
                     request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             request.attempt = attempt
-            from .usageaccounting import record_dispatch_breakdown
-            record_dispatch_breakdown(
-                work, f"{sid}-a{attempt}", scoped,
-                prompt=request.prompt, images=request.images,
-                is_format_repair=bool(repair_error is not None or repair.get("segment") == sid),
-            )
-            outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
+            from .savedreply import take_unit
+            replaying = "_savedUnit" in manifest
+            outcome = take_unit(manifest,basis,sid)
+            if outcome is None:
+                from .usageaccounting import record_dispatch_breakdown
+                record_dispatch_breakdown(
+                    work, f"{sid}-a{attempt}", scoped,
+                    prompt=request.prompt, images=request.images,
+                    is_format_repair=bool(repair_error is not None or repair.get("segment") == sid),
+                )
+                outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
                                   reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
@@ -311,6 +311,8 @@ def write_segments(wb, run, task, manifest, entries):
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
                 result = outcome.structured
+                if replaying:
+                    document = isinstance(result,dict) and "changes" not in result
                 if document:
                     result = document_to_internal(run,task,result,None,WRITABLE["prompts"])
                 else:
@@ -350,7 +352,7 @@ def write_segments(wb, run, task, manifest, entries):
                     break
                 fields["segments"] = segment_map(fields.get("segments"), sid)
                 entry = assemble(fields["segments"][sid], scaffold[sid])
-                errors = [p["problem"] for p in check_segment_prompt(sid,entry,layout["duration_ms"],layout["strategy"],layout["shots"])]
+                errors = [p["problem"] for p in check_segment_prompt(sid,entry,layout["duration_ms"],layout["strategy"],layout["shots"],windows=shots)]
                 errors.extend(segment_decision_errors(fields, sid, scaffold[sid], decisions, plan))
                 if has_unquoted_chinese(entry.get("txt","")):
                     errors.append("正文须为英文，仅原语言对白和画面文字可保留中文")
@@ -374,8 +376,8 @@ def write_segments(wb, run, task, manifest, entries):
                     notes_only=notes_only,
                     writable=WRITABLE["prompts"],
                 )
-                if attempt == 2:
-                    receipt = dict(segment=sid, error=str(exc), previousResponse=previous, formatOnly=format_ok)
+                if attempt == last_attempt:
+                    receipt = dict(segment=sid, error=str(exc), initialError=repair_error or repair.get("error"), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(rid,"failed",reason="分段提示词校验失败",diagnostic=f"{sid}：{exc}",outcome=outcome)
                 repair_error = str(exc)

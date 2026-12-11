@@ -225,7 +225,7 @@ def original_basis(wb, run_id, units):
     return source_basis(units, refs, values.get("adopted_script") or {})
 
 
-def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis):
+def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis, *, registration_locations=None):
     before, after = plan_units(old), plan_units(new)
     refs = wb._plan_review_refs(db, eid, new)
     script = wb._adopted_content(db, eid, "script") or {}
@@ -237,6 +237,11 @@ def plan_changes(wb, db, eid, old, new, requested, first_run, previous_basis):
         for s in order
         if s in requested or before.get(s) != after.get(s) or basis.get(s) != previous_basis.get(s)
     ]
+    # Registration locations describe the receipt only. A changed source
+    # requires verification solely where it actually changed.
+    if registration_locations and not checked:
+        requested = registration_locations
+        checked = [s for s in order if s in requested]
     from . import planscenes
     resolved_after = planscenes.resolve_plan_scenes(new, script)
     resolved_before = planscenes.resolve_plan_scenes(old, script)
@@ -326,6 +331,58 @@ def target_fragments(doc, anchors):
     return fragments
 
 
+def registration_review(wb, db, eid, version):
+    if version['origin'] != 'combined' or not version['base_id']:
+        return None
+    registration = db.execute(
+        "SELECT command_id FROM command WHERE kind='registration' AND result=? ORDER BY rowid LIMIT 1",
+        (json.dumps(version['id']),)).fetchone()
+    if not registration:
+        return None
+    base = wb._version_of(db, version['base_id'], version['artifact_id'])
+    old, new = json.loads(base['content']), json.loads(version['content'])
+    field = 'productionNoteResponses'
+    if any(old.get(key) != new.get(key) for key in old.keys() | new.keys() if key != field):
+        return None
+    # A later registration order is a new decision on the same base. It does
+    # not invalidate the last accepted review or its frozen reference inputs.
+    accepted = db.execute(
+        """SELECT detail FROM ai_decision
+           WHERE episode_id=? AND stage='plan' AND ref=? AND kind='expert_judgment'
+           AND reverted_at IS NULL AND json_extract(detail,'$.decision')='adopt'
+           AND json_extract(detail,'$.acceptance.firstReviewId') IS NOT NULL
+           ORDER BY rowid DESC LIMIT 1""", (eid, base['id'])).fetchone()
+    prior = json.loads(accepted['detail'])['acceptance'] if accepted else {}
+    first = db.execute(
+        """SELECT r.*, v.display_no FROM review r JOIN version v ON v.id=r.version_id
+           WHERE v.artifact_id=? AND r.pass='plan' AND coalesce(r.scope,'')=''
+           AND (r.version_id=? OR r.id=?) ORDER BY (r.version_id=?) DESC, r.pass_no DESC LIMIT 1""",
+        (base['artifact_id'], base['id'], prior.get('firstReviewId'), base['id'])).fetchone()
+    if not first:
+        return None
+    before = indexed(old.get(field, []))
+    after = indexed(new.get(field, []))
+    locations = set()
+    for key in before.keys() | after.keys():
+        if before.get(key) != after.get(key):
+            for item in (before.get(key), after.get(key)):
+                if item:
+                    locations.update(item.get('whereIds') or [item.get('where')])
+    requested = {s['segment'] for s in new['shots'] if s['id'] in locations}
+    requested.update(s['id'] for s in new['segments'] if s['id'] in locations)
+    previous = prior.get('sourceBasis') if first['id'] == prior.get('firstReviewId') else None
+    payload, record = plan_changes(wb, db, eid, old, new, set(), first['run_id'], previous,
+                                   registration_locations=requested)
+    instruction = '核对此次登记涉及的位置，沿用原分镜首审。'
+    payload.update(version=version['id'], stage='plan', repairInstruction=instruction,
+                   directorDecisions=[json.loads(e['text']) for e in decision_entries(db,eid,'plan')],
+                   requirements=wb._kickoff(db,eid).get('settings_snapshot'))
+    record.update(baseVersionId=base['id'], baseNumber=base['display_no'], orderId=registration[0],
+                  firstReviewId=first['id'], firstNumber=first['display_no'], firstVersionId=first['version_id'],
+                  instruction=instruction)
+    return payload, record
+
+
 def prepare(wb, cid, stage, vid):
     run = wb._continuous_record(cid)
     eid = run["episode_id"]
@@ -369,6 +426,9 @@ def prepare(wb, cid, stage, vid):
                                   firstNumber=first['display_no'],firstVersionId=first['version_id'],instruction=order['reason'],
                                   bindingExecution=binding['execution'],bindingBasis=referenceops.binding_basis(db,eid,new,record['checked']))
                     return payload,record
+            registration = registration_review(wb, db, eid, version)
+            if registration:
+                return registration
         order_info = repair_order(wb, db, version, run["cursor"])
         if not order_info:
             return None

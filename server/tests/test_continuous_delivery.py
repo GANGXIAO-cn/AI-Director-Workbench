@@ -377,3 +377,32 @@ def test_legacy_pending_recheck_next_repair_is_cleared_instead_of_rewriting_asse
     monkeypatch.setattr(wb,'_continuous_create',unexpected)
     wb._expert_repair_step(cid)
     assert wb._continuous_record(cid)['cursor'].get('nextRepair') is None
+
+
+def test_three_verified_trial_packets_reuse_latest_without_fourth_write(tmp_path,monkeypatch):
+    from helpers import Env
+    from workbench.storage import sha256_bytes
+    env=Env(tmp_path)
+    case=env.full_episode(deliver=False)
+    wb,eid=env.wb,case['eid']
+    original=wb._write_delivery
+    stamps=[]
+    def write(root,did,scope,ctx):
+        files=original(root,did,scope,ctx)
+        data=str(len(stamps)).encode()
+        (root/'核验说明.txt').write_bytes(data)
+        files['核验说明.txt']=sha256_bytes(data)
+        stamps.append(did)
+        return files
+    monkeypatch.setattr(wb,'_write_delivery',write)
+    history=[]
+    for i in range(3):
+        result=wb.deliver(eid,'trial','trial-v'+str(i),['G01'])
+        assert wb.verify_delivery(result['deliveryId'])['ok']
+        history.append(result['deliveryId'])
+    assert len(set(history))==3
+    count=len(stamps)
+    for cmd in ('recover','recover','recover-again'):
+        assert wb.deliver(eid,'trial',cmd,['G01'])['deliveryId']==history[-1]
+    assert len(stamps)==count
+    assert wb.deliver(eid,'trial','other-range',['G02'])['deliveryId'] not in history

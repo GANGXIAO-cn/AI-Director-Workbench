@@ -76,6 +76,11 @@ def test_fixed_and_episode_roles_and_verified_state_inputs(tmp_path):
     assert wb.cast_matrix(eid)["roster"]["milo"]["appearance"]==bound["appearance"]
     env.adopt_story(eid)
     env.script(eid)
+    with env.db() as db:
+        db.execute("""UPDATE version SET content=json_insert(content,'$.characters[#]',json(?))
+            WHERE id=(SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='characters')""",
+            (json.dumps(dict(id="visitor",name="访客",identity="访客",goal="到店",behavior="推门",identityRequired=True)),eid))
+        db.commit()
     design=dict(strategy="lightweight", assets=[
         dict(id="milo-wet",roleId="milo",stateId="wet",kind="state",description="卫衣袖口被雨水打湿",imagePrompt="湿袖口"),
         dict(id="visitor",roleId="visitor",kind="identity",description="访客穿灰外套",imagePrompt="灰外套")])

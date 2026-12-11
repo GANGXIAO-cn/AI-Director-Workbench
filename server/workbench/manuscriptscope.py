@@ -144,8 +144,8 @@ def merge(stage, doc, scope, updates, decision_codes=(), removed=()):
             merged[field]=patch
             continue
         key=row_key(stage,field)
-        if key == '_row' and len(scope[field]) == 1 and isinstance(patch,list) and len(patch)==1 and isinstance(patch[0],dict) and key not in patch[0]:
-            patch=[dict(patch[0],_row=scope[field][0])]
+        if isinstance(scope[field],list) and len(scope[field]) == 1 and isinstance(patch,list) and len(patch)==1 and isinstance(patch[0],dict) and key not in patch[0]:
+            patch=[dict(patch[0], **{key:scope[field][0]})]
         if not isinstance(patch,list) or any(not isinstance(r,dict) or key not in r for r in patch):
             raise ValueError('只提交本轮点名的条目')
         if scope[field]=={'add':'scene'}:

@@ -31,7 +31,12 @@ def test_story_revisions_inherit_only_after_expert_order(tmp_path):
             materials = json.loads(sections(req.prompt)["judgment_materials"])
             seen.append((kind, materials))
             if kind == "采用决定" or (kind == "返修验收" and sum(k == kind for k, _ in seen) == 1):
-                return discussion(req, action="revise", reason="让观众看清收银员亲手交钥匙，交接动作清楚即可采用。")
+                return discussion(req, action="revise", manuscriptScope={"synopsis": None},
+                                  reason="让观众看清收银员亲手交钥匙，交接动作清楚即可采用。")
+        if header.get("manuscriptScope") == {"synopsis": None}:
+            from workbench.executors.fake import STORY
+            action = "收银员拿出钥匙交给阿福。" if len(seen) == 1 else "收银员把钥匙放进阿福伸出的爪子里。"
+            return draft(req, synopsis=STORY["synopsis"] + action)
         return directed(req, "codex")
 
     env.codex.script = [answer] * 70
@@ -39,18 +44,20 @@ def test_story_revisions_inherit_only_after_expert_order(tmp_path):
     assert result["state"] == "done", result["reason"]
     story = env.art(eid, "story")
     versions = story["versions"]
-    assert [kind for kind, _ in seen if kind in ("采用决定", "返修验收")] == ["采用决定", "返修验收", "返修验收"]
+    assert [kind for kind, _ in seen if kind in ("采用决定", "返修验收")] == ["采用决定", "返修验收"]
     assert [len(v["reviews"]) for v in versions] == [1, 0, 0]
     assert versions[1]["gate"]["revisionAssessment"]["decision"] == "revise"
     assert not versions[1]["gate"].get("revisionAcceptance")
     assert all("content" not in m and "issues" not in m for k, m in seen if k == "返修验收")
     last = story["adopted_version_id"]
-    receipt = wb.adoption_gate(last)["revisionAcceptance"]
+    receipt = wb.adoption_gate(last)["effectiveRelease"]
+    assert receipt["validVersions"] == [v["id"] for v in versions]
+    assert receipt["effectiveCount"] == 3 and last == versions[-1]["id"]
     assert receipt["firstReviewId"] == versions[0]["gate"]["review"]["id"]
     assert receipt["baseVersionId"] == versions[-2]["id"]
     with env.db() as db:
         rec = next(r for r in wb._role_receipts(db, eid) if r["stage"] == "story")
-    assert rec["review"] is None and rec["revisionAcceptance"] == receipt
+    assert rec["review"] is None and rec["effectiveRelease"] == receipt
     manual = wb.save_manual(story["id"], last, {"notes": "导演发起另一稿"}, "manual")["versionId"]
     assert revisionreview.prepare(wb, result["id"], "story", manual) is None
     assert not wb.adoption_gate(manual).get("revisionAcceptance")
@@ -114,7 +121,10 @@ def test_skipped_stress_script_only_rechecks_expert_order(tmp_path):
         if kind:
             seen.append(kind)
         if kind == "采用决定":
-            return discussion(req, action="revise", reason="仅补第一场交接动作，让交接看得懂。")
+            material = json.loads(sections(req.prompt)["judgment_materials"])
+            scene = next(iter(material["writableLocations"]["scenes"]))
+            return discussion(req, action="revise", manuscriptScope={"scenes": [scene]},
+                              reason="仅补第一场交接动作，让交接看得懂。")
         return directed(req, "codex")
 
     env.codex.script = [answer] * 20
@@ -222,3 +232,39 @@ def test_plan_repair_consult_uses_separate_reviewer_and_survives_handoff(tmp_pat
     reopened.deliver = package_entry
     with pytest.raises(ReachedPrompts):
         reopened._continuous_delivery(cid)
+
+
+def test_concurrent_third_story_dispatch_recovers_one_task(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from workbench.db import transaction
+    from workbench.executors.fake import STORY
+    from workbench.effectiveversions import manuscripts
+
+    env = Env(tmp_path)
+    _, eid = env.new_episode()
+    wb = env.wb
+    cid = run_record(env, eid)
+    aid = env.art(eid, "story")["id"]
+    previous = None
+    for number in (1, 2):
+        job = wb.create_task(eid, "story", "历史独立稿", base_version_id=previous)
+        with transaction(wb.db_path) as db:
+            previous = wb._new_version(db, aid, previous, "ai", dict(STORY, title=f"夜班{number}"),
+                                       run_id=job["runId"], continuous_id=cid)
+            wb._finish(job["runId"], "succeeded", db=db)
+    with env.db() as db:
+        assert len(manuscripts(wb, db, dict(id=aid, stage="story", episode_id=eid))[1]) == 2
+
+    def submit(key):
+        return wb.create_task(eid, "story", "交接动作", base_version_id=previous, automatic_run=cid,
+                              manuscript_scope={"synopsis": None}, command_id=key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(submit, ["third-one", "third-two"])
+    assert first == second
+    env.codex.script = [lambda req: draft(req, synopsis=STORY["synopsis"] + "阿福接过钥匙。")]
+    wb.execute_run(first["runId"])
+    assert submit("after-restart") == {"effectiveLimit": True}
+    with env.db() as db:
+        assert db.execute("SELECT count(*) FROM task WHERE episode_id=?", (eid,)).fetchone()[0] == 3
+    assert len(env.codex.calls) == 1

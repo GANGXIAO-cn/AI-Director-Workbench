@@ -37,6 +37,26 @@ def png_bytes(width: int, height: int, rgb=(200, 120, 40)) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def grid_cell_box(cell, size):
+    width, height = size
+    y, x = divmod(cell - 1, 3)
+    return (x * width // 3, y * height // 3, (x + 1) * width // 3, (y + 1) * height // 3)
+
+
+def merge_grid_cells(base, returned, cells):
+    with Image.open(BytesIO(base)) as original, Image.open(BytesIO(returned)) as edited:
+        if original.size != edited.size:
+            raise ValueError("局部重画的尺寸须与底图一致")
+        result = original.convert("RGBA")
+        candidate = edited.convert("RGBA")
+        for cell in cells:
+            box = grid_cell_box(cell, result.size)
+            result.paste(candidate.crop(box), box)
+        output = BytesIO()
+        result.save(output, format="PNG")
+        return output.getvalue()
+
+
 def image_attachment(name, data):
     suffix = ".jpg" if data.startswith(b"\xff\xd8") else ".png"
     return dict(role="image", name=name + suffix, data=data)
@@ -54,6 +74,7 @@ def image_size(data: bytes):
 
 
 # ---------------------------------------------------------------- providers
+INVALID_GRID = "九宫格原件验收失败："
 TRANSPORT_FAILURE = "出图连接中断或超时，本次未收到图片（服务端执行情况未知）"
 INTERRUPTED_IMAGE = '服务重启或连接中断，未取得图片，可重出'
 IMAGE_TIMEOUT_MULTIPLIER = 3
@@ -629,6 +650,12 @@ class ImagesMixin:
         if any(len(it.get("inputs", [])) > 16 or (operation == "edit" and not it.get("inputs")) for it in items):
             raise Rejected("带图请求须提供 1–16 张有序输入")
         ep = self._episode_in(db, episode_id)
+        if any(item.get("target", {}).get("grid") for item in items):
+            from .specs import aspect_matches
+            width, height = map(int, size.split("x"))
+            aspect = self._kickoff(db, episode_id)["spec"]["aspectRatio"]
+            if not aspect_matches(width, height, aspect):
+                raise Rejected(f"九宫格订单须符合本集 {aspect} 画幅，当前为 {size}")
         locks = self._space_locks(db, episode_id)
         inputs = []
         scene_inputs = []
@@ -641,6 +668,13 @@ class ImagesMixin:
                 if target["project_id"] != ep["project_id"] or target["episode_id"] not in (None, episode_id) or target["kind"] != "image":
                     raise Rejected("本批次只能为本项目、本集可用的图像生成新版本")
             ordered = [self.asset_version(i, db) for i in item.get("inputs", [])]
+            if item.get("target", {}).get("grid") and item.get("cells"):
+                if not ordered or not ordered[0]["grid"]:
+                    raise Rejected("局部重画须提供原九宫格底图")
+                if any(type(c) is not int or not 1 <= c <= 9 for c in item["cells"]):
+                    raise Rejected("格号须为 1–9")
+                if (ordered[0]["width"], ordered[0]["height"]) != (width, height):
+                    raise Rejected("局部重画的订单尺寸须与底图一致")
             if provider == "gemini-image-api":
                 categories = [version["category"] for version in ordered]
                 prov.validate_inputs(model, ordered, categories)
@@ -926,6 +960,37 @@ class ImagesMixin:
         return request["ordinal"]
 
     def _land(self, batch_id, request_id, out, b, item):
+        grid_size = None
+        if out.state == "succeeded" and item.get("target", {}).get("grid"):
+            from .specs import grid_dimensions
+            with connect(self.db_path) as db:
+                req = row(db, "SELECT state,local_request_id FROM image_request WHERE id=? AND batch_id=?", request_id,batch_id)
+                if req["state"] not in ("submitted","unknown"):
+                    return False
+                aspect = self._kickoff(db,b["episode_id"])["spec"].get("aspectRatio")
+            want = tuple(map(int,b["size"].split("x")))
+            # Never hold a database write lock while fetching the same receipt.
+            for attempt in range(2):
+                try:
+                    grid_size = grid_dimensions(out.data or b"",aspect)
+                    if grid_size != want:
+                        raise ValueError(f"尺寸不符：{grid_size}≠{want}")
+                    break
+                except ValueError as exc:
+                    recovered = None
+                    if not attempt:
+                        try:
+                            recovered = self.image_providers_map[b["provider"]].inspect(req["local_request_id"])
+                        except Exception:
+                            pass
+                    if recovered and recovered.state=="succeeded" and (
+                        not out.provider_request_id or not recovered.provider_request_id or
+                        recovered.provider_request_id == out.provider_request_id
+                    ):
+                        out = recovered
+                        continue
+                    out = ImageOutcome("failed",provider_request_id=out.provider_request_id,error=INVALID_GRID+str(exc))
+                    break
         with transaction(self.db_path) as db:
             # A late original result must not overwrite a replacement's candidate.
             if db.execute('SELECT 1 FROM image_request WHERE replaces_id=?',(request_id,)).fetchone():
@@ -934,15 +999,22 @@ class ImagesMixin:
             if current["state"] not in ("submitted", "unknown"):
                 return False
             if out.state == "succeeded":
-                size = image_size(out.data)
+                target = item.get("target", {})
                 want = tuple(map(int, b["size"].split("x")))
-                if size != want:
+                try:
+                    size = grid_size if target.get("grid") else image_size(out.data)
+                    if size != want:
+                        raise ValueError(f"尺寸不符：{size}≠{want}")
+                    data = out.data
+                    if target.get("grid") and item.get("cells"):
+                        source = self.asset_version(item["inputs"][0], db)
+                        data = merge_grid_cells(self.store.read_blob(source["sha256"]), data, item["cells"])
+                except ValueError as exc:
                     db.execute("UPDATE image_request SET state='failed', error=?, ended_at=? WHERE id=?",
-                               (f"尺寸不符：{size}≠{want}", self.clock(), request_id))
+                               (str(exc), self.clock(), request_id))
                 else:
-                    target = item.get("target", {})
                     ep = row(db, "SELECT project_id FROM episode WHERE id=?", b["episode_id"])
-                    res = self.register_asset(ep["project_id"], target.get("name", "候选图"), out.data,
+                    res = self.register_asset(ep["project_id"], target.get("name", "候选图"), data,
                                               target.get("category", "state"), "image", b["episode_id"],
                                               target.get("roles", []), origin="generated", grid=bool(target.get("grid")),
                                               cells=target.get("cellsMeta"), asset_id=target.get("assetId"),
@@ -1310,10 +1382,8 @@ class ImagesMixin:
             if original.size != candidate.size:
                 return result
             before, after = original.convert("RGBA"), candidate.convert("RGBA")
-            width, height = before.size
             for index in range(9):
-                y, x = divmod(index, 3)
-                box = (x * width // 3, y * height // 3, (x + 1) * width // 3, (y + 1) * height // 3)
+                box = grid_cell_box(index + 1, before.size)
                 changed = before.crop(box).tobytes() != after.crop(box).tobytes()
                 result["changed" if changed else "unchanged"].append(index + 1)
         result["comparable"] = True

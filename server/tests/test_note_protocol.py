@@ -148,12 +148,13 @@ def test_evidence_to_locked_writer_and_restart_reuses_receipts(episode):
         return draft(req,productionNoteResponses=json.dumps([dict(expected,evidence=[dict(whereId='lobster_platter',quote='金属盘上的大龙虾')])]))
     env.codex.script=[respond]*3
     candidate=lr.route_note(wb,cid,'asset_design',vid,'P01','核对')
-    assert wb._continuous_version(candidate)['productionNoteResponses'][0]['reason']==expected['reason']
-    calls=len(env.codex.calls)
-    # The persisted judgment and writer command are reused after re-entering the step.
-    assert lr.route_note(wb,cid,'asset_design',vid,'P01','核对')==candidate
-    assert len(env.codex.calls)==calls
-    assert sum('===== local_material' in req.prompt for req in env.codex.calls)==1
+    row = wb._continuous_version(candidate)['productionNoteResponses'][0]
+    assert row['status'] == 'applied' and row['reason'] == expected['reason']
+    assert row['evidence'] == [dict(whereId='lobster_platter', quote='金属盘上的大龙虾')]
+    assert len(env.codex.calls) == 2
+    assert lr.route_note(wb,cid,'asset_design',vid,'P01','核对') == candidate
+    assert len(env.codex.calls) == 2
+    assert all('===== local_material' not in req.prompt for req in env.codex.calls)
     assert env.art(eid,'asset_design')['adopted_version_id']==vid
 
 
@@ -325,7 +326,8 @@ def test_resume_preupgrade_paid_repair_before_asking_for_any_new_work(episode,mo
     assert len(wb.episode_batches(eid)) == 1
 
 
-def test_board_grid_repair_reviews_only_its_named_shot_and_resumes(tmp_path,monkeypatch):
+@pytest.mark.parametrize('repairs',[1,2])
+def test_board_grid_repair_reviews_only_its_named_shot_and_resumes(tmp_path,monkeypatch,repairs):
     from test_continuous_finishing import finishing_fixture
     from workbench import imagenotes
     from workbench.executors.fake import directed
@@ -348,7 +350,7 @@ def test_board_grid_repair_reviews_only_its_named_shot_and_resumes(tmp_path,monk
     def expert(req):
         material=json.loads(sections(req.prompt)['judgment_materials'])
         reviews.append([s['id'] for s in material['shots']])
-        if len(reviews)==1:
+        if len(reviews)<=repairs:
             return discussion(req,I1=dict(action='repair',shotIds=shots[:1],reason='只修第一镜遮挡，柜体沿用原布局'))
         return discussion(req,I1=dict(action='use',reason='修改处已与该镜头相符'))
     def dispatch(req):
@@ -360,7 +362,10 @@ def test_board_grid_repair_reviews_only_its_named_shot_and_resumes(tmp_path,monk
     current=wb._continuous_record(cid)['cursor']['gridArtwork']
     assert current['G01']['versionId']!=grids['G01']['versionId']
     wb._review_board_grids(cid,eid,plan_id,current)
-    assert reviews==[shots,shots[:1]] and env.images.sent==before+1
+    assert reviews==[shots,shots[:1]] and env.images.sent==before+repairs
+    from workbench.effectiveversions import grid_locked
+    with env.db() as db:
+        assert grid_locked(wb,db,eid,'G01',current['G01']['versionId']) is (repairs==2)
     with env.db() as db:
         for req in env.codex.calls:
             if '第一张是本段九宫格' in req.prompt or req.purpose=='image_assess' and '只核对以下镜头' in req.prompt:
@@ -414,22 +419,22 @@ def test_07_card_conflict_rejected_and_batch_reminders_update_without_body_rewri
     env, _, eid = episode
     wb = env.wb
     # Create a stress report with two production notes (P01, P02) and an asset_design with two cards.
-    env.save_adopt(eid, 'stress', dict(
+    report_id, _ = env.save_adopt(eid, 'stress', dict(
         scope='01–05', retelling='复述', diagnosis='诊断', issues=[], options=[],
         productionNotes=[
-            dict(id='P01', sceneIds=['场01'], note='检查第一张卡实图'),
-            dict(id='P02', sceneIds=['场01'], note='检查第二张卡实图'),
+            dict(id='P01', sceneIds=['S01'], note='检查第一张卡实图'),
+            dict(id='P02', sceneIds=['S01'], note='检查第二张卡实图'),
         ],
     ), 'stress-two-notes')
     base_doc = dict(
         strategy='lightweight',
         assets=[
-            dict(id='card-a', title='卡A', kind='prop', sceneIds=['场01'], description='道具A', imagePrompt='prop A', evidenceStatus='planned', dependsOn=[]),
-            dict(id='card-b', title='卡B', kind='prop', sceneIds=['场01'], description='道具B', imagePrompt='prop B', evidenceStatus='planned', dependsOn=[]),
+            dict(id='card-a', title='卡A', kind='prop', sceneIds=['S01'], description='道具A', imagePrompt='prop A', evidenceStatus='planned', dependsOn=[]),
+            dict(id='card-b', title='卡B', kind='prop', sceneIds=['S01'], description='道具B', imagePrompt='prop B', evidenceStatus='planned', dependsOn=[]),
         ],
         productionNoteResponses=[
-            dict(id='P01', owner='asset_design', status='applied', whereIds=['card-a'], reason='已登记A'),
-            dict(id='P02', owner='asset_design', status='applied', whereIds=['card-b'], reason='已登记B'),
+            dict(id='P01', owner='asset_design', status='applied', whereIds=['card-a'], reason='已登记A', reportVersionId=report_id),
+            dict(id='P02', owner='asset_design', status='applied', whereIds=['card-b'], reason='已登记B', reportVersionId=report_id),
         ],
         notes='',
     )
@@ -486,11 +491,8 @@ def test_07_card_conflict_rejected_and_batch_reminders_update_without_body_rewri
         wb._continuous_adopt(cid, 'asset_design', vid)
     done = wb._advance_continuous(cid)
     assert done['state'] == 'done', done['reason']
-    # Attempt 1 was rejected (card conflict), attempt 2 accepted (batch reminders), attempt 3 adopted.
-    assert len(ruling_calls) == 3
-    # Zero asset card body rewrites; batch P01 and P02 reminder updates ran first without touching assets.
-    assert writer_scopes[:2] == [('productionNoteResponses', 'P01'), ('productionNoteResponses', 'P02')]
-    assert all(field == 'productionNoteResponses' for field, _ in writer_scopes)
+    assert len(ruling_calls) == 2  # Conflicting scope rejected, corrected registration accepted.
+    assert writer_scopes == []
     adopted = wb._continuous_version(env.art(eid, 'asset_design')['adopted_version_id'])
     assert adopted['assets'] == base_doc['assets']
     by_note = {r['id']: r for r in adopted['productionNoteResponses']}
@@ -618,21 +620,28 @@ def test_e51_case1_reminder_only_mentioning_seven_cards_dispatches_zero_asset_wr
 
     for executor in wb.executors.values():
         executor.script = [respond] * 25
+    before=len(env.codex.calls)+len(env.ag.calls),env.images.sent
     with pytest.raises(UserChange):
         wb._continuous_adopt(cid, 'asset_design', vid)
     done = wb._advance_continuous(cid)
     assert done['state'] == 'done', done['reason']
-    assert len(ruling_calls) == 3
-    assert writer_scopes[:3] == [
-        ('productionNoteResponses', 'P02'),
-        ('productionNoteResponses', 'P05'),
-        ('productionNoteResponses', 'P09'),
-    ]
-    assert all(field == 'productionNoteResponses' for field, _ in writer_scopes)
+    assert len(ruling_calls) == 1
+    assert (len(env.codex.calls)+len(env.ag.calls),env.images.sent)==(before[0]+1,before[1])
+    assert writer_scopes == []
     adopted = wb._continuous_version(env.art(eid, 'asset_design')['adopted_version_id'])
     assert adopted['assets'] == base_doc['assets']
     by_note = {r['id']: r for r in adopted['productionNoteResponses']}
     assert all(by_note[k]['status'] == 'pending' for k in ('P02', 'P05', 'P09'))
+    for expected in (p02_resp,p05_resp,p09_resp):
+        original = by_note[expected['id']]
+        assert all(original[k]==expected[k] for k in ('owner','whereIds','reason'))
+    def counters():
+        with env.db() as db:
+            return (db.execute('SELECT count(*) FROM task').fetchone()[0],len(env.codex.calls),
+                    len(env.ag.calls),env.images.sent,len(env.art(eid,'asset_design')['versions']))
+    saved=counters()
+    wb._expert_repair_step(cid)
+    assert counters()==saved
 
 
 def test_e51_case2_misplaced_asset_in_reminder_list_never_spills_to_unrelated_scene_cards(tmp_path):
@@ -696,3 +705,102 @@ def test_e51_case2_misplaced_asset_in_reminder_list_never_spills_to_unrelated_sc
     assert locator_calls == []
     assert writer_scopes == []
     assert len(env.art(eid, 'asset_design')['versions']) == before_versions
+
+
+def test_e51_window_seventh_candidate_excluded_from_mixed_and_locked_reviews(tmp_path):
+    from workbench import imagenotes
+
+    env, wb, eid, cid, base, cards, doc = _e51_fixture(tmp_path)
+    window = 'scene_bird_window'
+    remaining = [k for k in cards if k != window][:5]
+    responses = [dict(r) for r in doc['productionNoteResponses']]
+    for r in responses:
+        if r['id'] in ('P09', 'P02'):
+            r.update(status='pending', whereIds=[window, *remaining] if r['id']=='P09' else [window],
+                     reason='只核对可见英文文字')
+    art = env.art(eid,'asset_design')
+    vid = wb.save_manual(art['id'], None, dict(doc, productionNoteResponses=responses), 'mixed-note')['versionId']
+    wb.adopt(art['id'],vid,None,'select-mixed')
+    selected = {}
+    history = []
+    for key in [window]*7 + remaining:
+        n = len(history)
+        target = dict(name=key, category='scene' if key==window else 'prop')
+        if key in selected:
+            target['assetId'] = wb.asset_version(selected[key])['asset_id']
+        order = wb.create_batch(eid,'fake-image','generate',[dict(prompt=f'{key} {n}',target=target)],'64x64')
+        wb.authorize_batch(order['batchId'],order['summaryHash'],f'authorize-{n}')
+        receipt = wb.execute_batch(order['batchId'])['requests'][0]
+        image = receipt['asset_version_id']
+        need = wb._need(eid,key)
+        with env.db() as db:
+            db.execute('INSERT INTO asset_need_candidate VALUES(?,?)',(need['id'],image))
+        if n != 6:
+            selected[key] = image
+            wb.adopt_asset_needs(eid,{key:dict(versionId=image,revision=need['revision'])},f'choose-{n}',continuous_id=cid)
+        history.append(image)
+
+    seen = []
+    def inspect(req):
+        packet = json.loads(sections(req.prompt)['judgment_materials'])
+        seen.append(packet['note']['id'])
+        assert packet['imageIds'] == [selected[key] for key in remaining]
+        assert [item['card']['id'] for item in packet['cards']] == remaining
+        assert history[6] not in req.prompt and 'returnedCandidate' not in packet
+        return discussion(req, action='verified',reason='五张采用图均未见违规文字')
+    env.codex.script = [inspect]
+    sent = env.images.sent
+    calls = len(env.codex.calls)
+    # Consume the director edit made while constructing the historical fixture.
+    with pytest.raises(UserChange):
+        wb._continuous_checkpoint(cid)
+    imagenotes.verify(wb,cid,eid)
+    assert seen == ['P09'] and len(env.codex.calls)==calls+1
+    imagenotes.verify(wb,cid,eid)
+    assert len(env.codex.calls)==calls+1 and env.images.sent==sent
+    assert wb._need(eid,window)['adopted_version_id']==history[5]
+
+
+@pytest.mark.parametrize('director', [False, True])
+@pytest.mark.parametrize('long_history',[False,True])
+def test_e51_same_history_director_save_opens_only_one_new_round(tmp_path, director, long_history):
+    from workbench.db import transaction
+    from workbench.effectiveversions import manuscripts
+    env,wb,eid,cid,base,cards,doc=_e51_fixture(tmp_path)
+    art=env.art(eid,'asset_design')
+    def historic_ai(parent, number):
+        job=wb.create_task(eid,'asset_design','只改托盘卡',base_version_id=parent,
+                           local_edit=dict(field='assets',id='prop_tray'))
+        with transaction(wb.db_path) as db:
+            result=wb._new_version(db,art['id'],parent,'ai',dict(doc,notes=str(number)),
+                                   run_id=job['runId'],continuous_id=cid)
+            wb._finish(job['runId'],'succeeded',db=db)
+        return result
+    before=[]
+    with env.db() as db:
+        base_no=db.execute('SELECT display_no FROM version WHERE id=?',(base,)).fetchone()[0]
+    for number in range(8-base_no if long_history else 3):
+        before.append(historic_ai(before[-1] if before else base,number))
+    if director:
+        manual=wb.save_manual(art['id'],before[-1],dict(notes='恢复完整稿'),'director-restored')['versionId']
+    else:
+        with transaction(wb.db_path) as db:
+            manual=wb._new_version(db,art['id'],before[-1],'manual',dict(doc,notes='恢复完整稿'))
+    after=[]
+    for number in range(10,15 if long_history else 11):
+        after.append(historic_ai(after[-1] if after else manual,number))
+    calls=sum(len(e.calls) for e in wb.executors.values() if hasattr(e,'calls'))
+    with env.db() as db:
+        start,valid=manuscripts(wb,db,art)
+    assert start==(manual if director else base)
+    assert valid==(after if director else before+after)
+    assert (len(valid)>=3) is (long_history or not director)
+    if long_history:
+        with env.db() as db:
+            assert [db.execute('SELECT display_no FROM version WHERE id=?',(v,)).fetchone()[0] for v in (manual,after[-1])]==[9,14]
+        with transaction(wb.db_path) as db:
+            db.execute('UPDATE artifact SET adopted_version_id=? WHERE id=?',(after[-1],art['id']))
+        for _ in range(2):
+            assert wb._release_effective_manuscript(cid,env.art(eid,'asset_design'))
+        assert wb.adoption_gate(after[-1])['effectiveRelease']['validVersions']==valid
+    assert calls==sum(len(e.calls) for e in wb.executors.values() if hasattr(e,'calls'))

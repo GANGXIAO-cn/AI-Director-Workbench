@@ -7,9 +7,10 @@ from .db import connect,transaction,dumps,new_id
 from .errors import Rejected,Conflict,row
 from .worksheet import CATEGORIES, asset_product_code
 from . import imagenotes
+from .effectiveversions import grid_locked
 from .progress_expert import ProgressExpert
 from .storage import canonical, sha256_bytes
-from .images import INTERRUPTED_IMAGE, TRANSPORT_FAILURE
+from .images import INTERRUPTED_IMAGE, TRANSPORT_FAILURE, INVALID_GRID
 
 
 local=threading.local()
@@ -392,7 +393,7 @@ class ContinuousImages(ProgressExpert):
             if (saved and saved['kind']=='set_asset_need'
                     and saved['payload_hash']==sha256_bytes(canonical(previous))):
                 revision-=1
-            self.set_asset_need(eid,key,revision,'generate',command,prompt=prompt,version_id=base)
+            self.set_asset_need(eid,key,revision,'generate',command,prompt=prompt,version_id=base,continuous_id=cid)
             need=self._need(eid,key)
             with connect(self.db_path) as db:
                 design=json.loads(row(db,'SELECT content FROM version WHERE id=?',need['source_version_id'])['content'])
@@ -511,6 +512,11 @@ class ContinuousImages(ProgressExpert):
 
     def _replacement_image_batch(self, cid, eid, batch, request):
         """Keep the original batch receipt, reroute only an explicitly failed item."""
+        error = request.get('error') or ''
+        if request['state'] == 'failed' and error.startswith(INVALID_GRID):
+            from .continuous import Halt
+            self._continuous_update(cid, state='failed', reason=error)
+            raise Halt()
         command = f"{cid}:image-replacement:{request['id']}"
         with connect(self.db_path) as db:
             saved = db.execute("SELECT result FROM command WHERE command_id=?", (command,)).fetchone()
@@ -569,6 +575,14 @@ class ContinuousImages(ProgressExpert):
         prior_counts=previous.get('wakeCounts',{})
         try:
             self._continuous_checkpoint(cid)
+            from .effectiveversions import image_choice
+            with connect(self.db_path) as db:
+                locked = image_choice(self, db, eid, key)
+            if locked:
+                if need['adopted_version_id'] != locked:
+                    self.adopt_asset_needs(eid, {key:dict(versionId=locked,revision=need['revision'])},
+                                           f'{cid}:image-limit:{key}:{locked}', continuous_id=cid)
+                return None
             parked=self._image_state(cid,key).get('parkedQueue',[])
             if parked:
                 if parallel:
@@ -728,6 +742,8 @@ class ContinuousImages(ProgressExpert):
             if prior.get('prompt')==prompt and {replacements.get(v,v) for v in original_inputs}==set(inputs):continue
             basis=sha256_bytes(canonical([sid,prompt,inputs]))
             if owned.get(sid,{}).get('basis')==basis:continue
+            with connect(self.db_path) as db:
+                if grid_locked(self,db,eid,sid,prior.get("versionId")):continue
             keys[sid]=basis
             items.append(dict(prompt=prompt,inputs=inputs,segments=[sid],basis=basis,target=dict(name=sid+' 九宫格',category='grid',grid=True,roles=sorted(roles))))
         if items:
@@ -842,6 +858,8 @@ class ContinuousImages(ProgressExpert):
             board=initial
             while True:
                 vid=board['versionId']
+                with connect(self.db_path) as db:
+                    if grid_locked(self,db,eid,segment,vid):break
                 repaired=board.get('reviewShotScope',{})
                 ids=repaired.get('shots') if repaired.get('basis')==shot_basis else list(shot_basis)
                 shots=[s for s in group if s['id'] in ids]
@@ -928,6 +946,11 @@ class ContinuousImages(ProgressExpert):
                 self._review_board_grids(cid,eid,plan_id,grids)
             return
         review=cursor.get('episodeImageReview',{})
+        from .effectiveversions import image_choice
+        with connect(self.db_path) as db:
+            rows = [n for n in rows if not image_choice(self, db, eid, n['need_key'])]
+        if set(review.get('selected', {})) - ({n['need_key'] for n in rows} | {'grid:'+sid for sid in grids or {}}):
+            review = {}
         signature={n['need_key']:n['adopted_version_id'] for n in rows if n['adopted_version_id']}
         signature.update({'grid:'+sid:g['versionId'] for sid,g in (grids or {}).items()})
         purpose_signature=sha256_bytes(canonical([{k:n.get(k) for k in ('need_key','description','kind','role_id','state_id')} for n in rows]))
@@ -1162,6 +1185,14 @@ class ContinuousImages(ProgressExpert):
         cursor=self._continuous_record(cid)['cursor']
         if original in cursor.get('reviewReplacements',{}) and not review.get('noteCheck'):return
         grid=key.startswith('grid:')
+        if grid:
+            with connect(self.db_path) as db:
+                if grid_locked(self,db,eid,key[5:],original):return
+        else:
+            from .effectiveversions import image_choice
+            with connect(self.db_path) as db:
+                if image_choice(self, db, eid, key):
+                    return
         decision=review.get('decisions',{}).get(original,{})
         if not review.get('actionProtocol'):
             material=self._image_choice_material(eid,[dict(versionId=original,expertInstruction=decision.get('reason'),issues=issues)])
@@ -1246,6 +1277,8 @@ class ContinuousImages(ProgressExpert):
                         labels = '、'.join(f'{card} 为第{item["inputs"].index(version)+1}张' for card,version in reference_cards.items())
                         item['prompt'] = f'只修第一张（{key}），其余为本次核验的比例和空间参照。{labels}。' + revised
                     if review.get('reviewShotScope'):
+                        item['cells']=sorted({cell for issue in issues for cell in issue.get('cells',[])})
+                        if not item['cells']:return key,'未找到点名镜头对应的格子'
                         item['prompt']+=' 只调整这些镜头对应的格子：'+dumps(review['reviewShotScope']['shots'])+'。保持其他格和参考图的既定场景布局。'
                     opts=self._image_options(eid,self._image_channel(cid,eid))
                     if operation not in self.image_providers_map[opts['provider']].capabilities['operations']:continue

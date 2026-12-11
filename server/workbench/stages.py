@@ -32,9 +32,20 @@ for _stage in ("asset_design","acting","plan","prompts"):
     JSON_FIELDS.add((_stage,"productionNoteResponses"))
 
 def normalize(stage, field, value):
+    if field == "notes" and isinstance(value,list) and all(isinstance(s,str) for s in value):
+        return "\n".join(value)
+    if field == "notes" and isinstance(value,str) and value.lstrip().startswith("["):
+        try:
+            parts = json.loads(value)
+        except ValueError:
+            pass
+        else:
+            if isinstance(parts,list) and all(isinstance(s,str) for s in parts):
+                return "\n".join(parts)
     if (stage, field) in JSON_FIELDS and isinstance(value, str):
         try:
-            value = json.loads(value)
+            fenced = re.fullmatch(r"\s*```(?:json)?\s*([\[{].*[\]}])\s*```\s*", value, re.S|re.I)
+            value = json.loads(fenced[1] if fenced else value)
         except ValueError:
             if (stage, field) == ("script", "scenes"):
                 return [dict(id="全文", action=value)]
@@ -83,7 +94,7 @@ def expected_labels(refs: list[dict]) -> list[str]:
     return out
 
 
-def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=()) -> list[dict]:
+def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=(), *, windows=None) -> list[dict]:
     problems = []
     refs = entry.get("refs", [])
     txt = entry.get("txt", "")
@@ -113,6 +124,20 @@ def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: s
         problems.append(dict(segment=seg_id, problem="grid 段的交付输入只能是本段一张九宫格"))
     if len({r.get("assetVersionId") for r in refs}) != len(refs):
         problems.append(dict(segment=seg_id, problem="同段参考重复"))
+    if entry.get("prompt_format") in ("h3_official", "readable_v3"):
+        from .h3rework import shot_ranges, shot_window_mapping
+        from .officialh3 import package_text
+        official = entry["prompt_format"] == "h3_official"
+        packed = package_text(txt) if official else txt
+        try:
+            if official and not packed.startswith("subject_definitions:"):
+                raise ValueError("本段官方提示词缺少开头 subject_definitions:")
+            if windows is None:
+                shot_ranges(packed)
+            else:
+                shot_window_mapping(packed, windows)
+        except ValueError as exc:
+            problems.append(dict(segment=seg_id, problem=str(exc)))
     if entry.get("prompt_format") == "readable_v3":
         try:
             readable.validate(entry, strategy, duration_ms)
@@ -173,7 +198,7 @@ def check_content(stage: str, content: dict, plan: dict | None = None) -> list[s
                 errors.append(f"{seg_id}：缺少提示词")
                 continue
             errors += [f"{p['segment']}：{p['problem']}" for p in check_segment_prompt(seg_id, entry, seg["duration_ms"],
-                                                                                       seg["strategy"], seg["shots"])]
+                                                                                       seg["strategy"], seg["shots"], windows=[s for s in plan["shots"] if s["segment"] == seg_id])]
         if not errors:
             try:
                 rhythm.check(plan,content["segments"])

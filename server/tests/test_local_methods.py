@@ -15,12 +15,19 @@ def test_local_story_methods_have_audited_sources():
         path = unifiedmethods.LOCAL / (stage + ".md")
         key = stage + "_contract"
         assert key in pack["stages"][stage] and pack["files"][key]["sha256"] == sha256(path.read_bytes()).hexdigest()
-        assert f"文件为 {path.stat().st_size} 字节" in (unifiedmethods.LOCAL / "SOURCES.md").read_text()
+        assert f"{path.name} 文件为 {path.stat().st_size} 字节" in (unifiedmethods.LOCAL / "SOURCES.md").read_text()
     for path in unifiedmethods.LOCAL.glob("*.md"):
         if path.name == "SOURCES.md":
             continue
-        assert path.stat().st_size <= (14336 if path.stem in ("plan", "prompts") else 12288 if path.stem == "asset_design" else 8192)
-        assert not any(word in path.read_text() for word in ("MILO","LEO","LUCI","PUGGY","女主人","猫","橘","爪","Fourthwall","Suno","笑","喜剧","本领"))
+        if path.name == "prompt-format.md":
+            # This archived project reference contains brand names and must never enter generic inputs.
+            digest = sha256(path.read_bytes()).hexdigest()
+            assert digest == "dc9a0f8c9788c6e920b8ee83a89f8b71124a5341117e02ce76fa4fa7d3fc9b83"
+            assert digest not in {item["sha256"] for item in pack["files"].values()}
+            assert path.read_text() not in pack["texts"].values()
+        else:
+            assert path.stat().st_size <= (14336 if path.stem in ("plan", "prompts") else 12288 if path.stem == "asset_design" else 8192)
+            assert not any(word in path.read_text() for word in ("MILO","LEO","LUCI","PUGGY","女主人","猫","橘","爪","Fourthwall","Suno","笑","喜剧","本领"))
 
 
 def test_creation_and_review_freeze_story_methods(tmp_path):
@@ -74,7 +81,7 @@ def test_post_plan_assets_and_solo_acting(tmp_path):
     assert not any(i["role"]=="adopted_plan" for i in entries)
     batch = wb.create_batch(eid, "fake-image", "generate", [
         dict(prompt="湿雨衣的站台", segments=["G01"], target=dict(name="雨中站台", category="grid", grid=True))
-    ], "64x64", budget_cents=100)
+    ], "864x1536", budget_cents=100)
     wb.authorize_batch(batch["batchId"], batch["summaryHash"], "approve-grid")
     wb.execute_batch(batch["batchId"])
     assert wb.episode_view(eid)["pendingShotImages"] == ["afu · wet 状态图待出或待对图确认"]
@@ -102,7 +109,7 @@ def test_project_method_sync_is_pinned_and_deduplicated(tmp_path):
     env.drain(earlier)
     wb.sync_project_methods(pid, "initial-sync")
     assert all(item["synced"] for item in wb.custom_methods(pid)["configured"])
-    stages = ("story", "script", "asset_design", "acting", "prompts")
+    stages = ("story", "script", "asset_design", "plan", "prompts")
     for stage in stages:
         info = wb.custom_methods(pid, stage, eid)
         assert not info["selected"] and info["projectSelected"]
@@ -112,7 +119,8 @@ def test_project_method_sync_is_pinned_and_deduplicated(tmp_path):
     for stage in stages:
         vid, = wb.custom_methods(pid, stage, eid)["selected"]
         expected[stage] = vid
-        raw = (CONFIGS / "puggy-methods" / (stage + ".md")).read_bytes()
+        method = "acting" if stage == "plan" else stage
+        raw = (CONFIGS / "puggy-methods" / (method + ".md")).read_bytes()
         assert wb.custom_method_text(pid, vid)["sha256"] == sha256(raw).hexdigest()
         assert len(raw) <= (14336 if stage == "prompts" else 12288 if stage == "asset_design" else 8192)
     wb.set_custom_methods(pid, "story", [], [expected["story"]])
@@ -164,7 +172,8 @@ def test_fixed_character_standard_reaches_early_stage_runs(tmp_path):
 def test_H_image_assess_director_approved_method_and_source_bytes():
     path=unifiedmethods.LOCAL/'image_assess.md'
     raw=path.read_bytes();text=raw.decode()
-    assert len(raw)==6399
+    assert len(raw)==7341
+    assert sha256(raw).hexdigest() == 'd00a634f861a0b81867e2f4bc1b2f89ce9d19d5f2d8bf03e6ada70115ce7518a'
     assert text.startswith('# 图片评估方法\n\n## 在工作台中的用法\n')
     assert 'accepted_image_issue' in text
     assert all(value in text for value in ('critical.type=identity','critical.type=anatomy','critical.type=usage','minor'))

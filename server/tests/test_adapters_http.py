@@ -97,7 +97,7 @@ def test_paid_tools_receive_authorized_inputs_over_one_session(tmp_path, monkeyp
     env = Env(tmp_path)
     wb = env.wb
     pid, eid = env.new_episode()
-    base = env.image(pid, eid, name="基础图", grid=True)
+    base = env.image(pid, eid, name="基础图", grid=True, size=(864, 1536))
     ref = env.image(pid, eid, name="参考图", rgb=(70, 80, 90))
     provider = OpenAIImageMCPProvider(root=tmp_path / "mcp", poll_seconds=0)
     wb.image_providers_map[provider.name] = provider
@@ -120,6 +120,14 @@ def test_paid_tools_receive_authorized_inputs_over_one_session(tmp_path, monkeyp
         yield call
 
     monkeypatch.setattr(provider, "_session", session)
+    # This offline channel has no connected account. Supply one explicit enabled model.
+    capabilities = wb._image_capabilities
+    def enabled(name):
+        caps = capabilities(name)
+        if name == provider.name:
+            caps.update(models=["gpt-image-2"], defaultModel="gpt-image-2")
+        return caps
+    monkeypatch.setattr(wb, "_image_capabilities", enabled)
     for operation, inputs in [("generate", []), ("generate", [ref["versionId"]]),
                               ("edit", [base["versionId"], ref["versionId"]])]:
         if operation == "edit":

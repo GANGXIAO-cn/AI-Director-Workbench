@@ -13,7 +13,7 @@ def test_expert_runs_from_story_to_registered_film_without_opening_pages(tmp_pat
     wb = env.wb
     roles = {role: dict(provider="codex", model=name) for role, name in
              (("create", "writer"), ("review", "reader"), ("expert", "director"))}
-    _, eid = env.new_episode(plan=roles)
+    _, eid = env.new_episode(plan=roles, spec_overrides=dict(targetDuration="story_driven"))
     wb.set_cooperation_mode(eid, "expert", "advanced")
     value = wb.start_continuous(eid, target_stage="delivery", command_id="start")
     assert value["state"] == "done", value["reason"]
@@ -33,8 +33,7 @@ def test_expert_runs_from_story_to_registered_film_without_opening_pages(tmp_pat
     assert any(r.model == "writer" and r.purpose=="create" for r in env.codex.calls)
     verdicts = [r for r in env.codex.calls if "退回写稿人" in r.prompt]
     assert verdicts and all(r.model == "director" for r in verdicts)
-    from workbench.expertrules import SECTION
-    assert any(r.model=="director" and r.purpose=="expert_rule" and SECTION in r.prompt for r in env.codex.calls)
+    assert not any(r.purpose=="expert_rule" for r in env.codex.calls)
     before=len(env.codex.calls)
     first=wb.delivery_checklist(eid)
     assert first == wb.delivery_checklist(eid) and not first["problems"]
@@ -61,8 +60,12 @@ def test_expert_runs_from_story_to_registered_film_without_opening_pages(tmp_pat
     if pause_before_encoding:
         film_writer, video_reader, cut_reader = "cut-writer", "clip-reviewer", "cut-reviewer"
         wb.save_film_executor(eid, "package", "review", "codex", video_reader)
+        assert wb.film_executors(eid, "finecut")["review"]["model"] == video_reader
         wb.save_film_executor(eid, "finecut", "review", "codex", cut_reader)
         wb.save_film_executor(eid, "finecut", "create", "codex", film_writer)
+    # Both stages use the most recently saved episode reviewer.
+    for stage in ("package", "finecut"):
+        assert wb.film_executors(eid, stage)["review"]["model"] == cut_reader
     expert=env.codex
     native=expert.start
     retry_final=[True]

@@ -135,7 +135,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             db.execute("UPDATE free_turn SET status='failed',reason='服务重启时中断，可核对后重试' WHERE status IN ('running','queued')")
             for run in db.execute("SELECT * FROM run WHERE status='running'").fetchall():
                 reason, detail = self._interrupted_result(db, run)
-                self._finish(run["id"], "failed", reason=reason, diagnostic=detail, db=db)
+                self._finish(run["id"], "failed", reason=reason, diagnostic=detail, attempts=run["format_attempts"], db=db)
                 db.execute("UPDATE closure SET state='failed' WHERE run_id=? AND state='proposing'", (run["id"],))
             db.execute("UPDATE task SET state='failed' WHERE state='running' AND "
                        "EXISTS(SELECT 1 FROM run WHERE task_id=task.id AND reason='服务重启时中断') AND "
@@ -147,6 +147,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         directory = self.store.run_dir(run["id"])
         if unresolved_dispatch(directory):
             return "submission_unknown", UNKNOWN_REPLY
+        from . import savedreply
+        if (run['reason'] or '').startswith(savedreply.MARK):
+            return run['reason'], '重启后继续本地复核'
         if (directory/"local-reply.json").is_file():
             return "已收到回包，入库完成前服务中断", None
         output = directory / "result.json"
@@ -793,7 +796,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ tasks, threads, runs
     def create_task(self, episode_id, stage, goal, auto_revise=False, executor=None, command_id=None, selection=None,
-                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None):
+                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None):
         payload = dict(episode_id=episode_id, stage=stage, goal=goal, auto=auto_revise, ex=executor, sel=selection)
         if local_edit is not None:
             if not base_version_id or stage not in ('asset_design','plan') or discussion_only or rebuild:
@@ -885,6 +888,27 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     extra.append(dict(role="trial_reference", name="导演选用的试写 · "+trial_turn_id,
                                       text="试写依据："+dumps(manifest["stageBasis"])+"\n输入指纹："+digest+"\n"+turn["reply"]))
                 aid = db.execute("SELECT id FROM artifact WHERE episode_id=? AND stage=?", (episode_id, stage)).fetchone()[0]
+                if automatic_run and not discussion_only:
+                    from . import effectiveversions
+                    art = _row(db, "SELECT * FROM artifact WHERE id=?", aid)
+                    if command_id and command_id.startswith(f'{automatic_run}:fix:') and db.execute(
+                            "SELECT 1 FROM continuous_run WHERE id=? AND episode_id=? AND mode='fix'",
+                            (automatic_run,episode_id)).fetchone():
+                        self._command(db, f'{automatic_run}:director-round:{aid}', 'director_round', [aid],
+                            lambda: dict(artifact=aid, afterVersion=db.execute(
+                                'SELECT coalesce(max(rowid),0) FROM version WHERE artifact_id=?',(aid,)).fetchone()[0]))
+                    start, valid = effectiveversions.manuscripts(self, db, art)
+                    if len(valid) >= effectiveversions.LIMIT or effectiveversions.prior_fallback(db,start,valid):
+                        return dict(effectiveLimit=True)
+                    if len(valid) == effectiveversions.LIMIT - 1:
+                        pending = db.execute(
+                            """SELECT r.id AS runId,t.id AS taskId,t.artifact_id AS artifactId,h.id AS threadId
+                               FROM task t JOIN run r ON r.task_id=t.id JOIN thread h ON h.task_id=t.id
+                               WHERE t.artifact_id=? AND r.purpose IN ('create','revise','parallel')
+                               AND r.status IN ('queued','preparing','running','waiting_quota')
+                               ORDER BY r.rowid DESC LIMIT 1""", (aid,)).fetchone()
+                        if pending:
+                            return dict(pending)
                 tid, thread = self._draft_thread(db, ep["project_id"], episode_id, aid, stage, goal, plan, auto_revise, selection, refs)
                 if bounded_judgment is not None:
                     db.execute("UPDATE message SET payload=json_set(COALESCE(payload,'{}'),'$.internalJudgment',?) WHERE thread_id=? AND role='user'",(bounded_judgment['kind'],thread))
@@ -930,10 +954,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                 if fields:
                                     extra_header["reportFields"] = fields
                         if stage in ('asset_design','plan'):
-                            order = db.execute("SELECT detail FROM ai_decision WHERE id=? AND ref=? AND stage=?",
+                            order = db.execute("SELECT detail,reason FROM ai_decision WHERE id=? AND ref=? AND stage=?",
                                                (repair_decision,base,stage)).fetchone()
                             if order:
                                 detail = json.loads(order[0])
+                                if stage == 'plan':
+                                    from .planwriting import estimated_retime
+                                    if estimated_retime(order['reason'], detail.get('shotFields'), detail.get('segmentFields')):
+                                        raise Rejected('文字估时或非整秒镜长不构成可执行返修，保留原镜长')
                                 if stage == 'plan' and detail.get('sceneNoteEdits'):
                                     extra_header['sceneNoteEdits'] = detail['sceneNoteEdits']
                                 if scope := detail.get('localEdit'):
@@ -1491,6 +1519,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         header['planSegmentFields'] = fields
                 if self._superseded_first_draft(db, old, header):
                     raise Conflict('本阶段首稿已完成，旧首稿任务已结束')
+                from . import savedreply
+                if not resubmission and savedreply.queue(self,db,run_id):
+                    return dict(runId=run_id)
                 if header.get('localEdit') and localrevision.recover_reply(self,db,old):
                     # Resume ingestion under the original identity. The saved raw reply is
                     # decoded and validated again, even if result.json was partly written.
@@ -1499,6 +1530,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     db.execute("UPDATE run SET status='queued',ended_at=NULL,reason=NULL WHERE id=?",(run_id,))
                     db.execute("UPDATE task SET state='queued' WHERE id=?",(old['task_id'],))
                     return dict(runId=run_id)
+                if savedreply.local_only(old['reason']) and not resubmission:
+                    raise Conflict('原任务正在等待本地恢复，不能重新提交生成')
                 if resubmission:
                     header['unknownResubmission'] = dict(resubmission, confirmedAt=self.clock())
                 if old["purpose"]=="review" and header["stage"]=="prompts":
@@ -1517,6 +1550,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     elif command_id and ":segment-repair:" in command_id:
                         header["segmentRepair"]["role"] = "review" if old["purpose"] == "review" else "create"
                 format_retry = bool(command_id and ":format-switch:" in command_id)
+                if format_retry or (command_id and ':manual-prompt-repair:' in command_id):
+                    header['singleCorrection'] = True
                 if (old['purpose'] == 'create' and header['stage'] == 'publish' and not old['base_version_id']
                         and not header.get('stageDialogue') and old['reason'] in ('schema', '回包两次不符合契约')):
                     # Manual resumption of a failed publication draft needs its latest actual reply too.
@@ -1694,14 +1729,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         return []
                     result=self._advance_repair(db,plan[0])
                     return [result['runId']] if result.get('runId') else []
-            if run['provider']=='claude':
+            from . import savedreply
+            if run['provider']=='claude' and not (run['reason'] or '').startswith(savedreply.MARK):
                 db.execute("UPDATE run SET status='stopped',reason='独立 Claude CLI 已停用，自动转交当前执行器' WHERE id=?",(run_id,))
                 retired=True
             else:
                 retired=False
             task = _row(db, "SELECT * FROM task WHERE id=?", run["task_id"])
             if not retired:
-                db.execute("UPDATE run SET status='running', started_at=? WHERE id=?", (self.clock(), run_id))
+                started = run['started_at'] if (run['reason'] or '').startswith(savedreply.MARK) else None
+                db.execute("UPDATE run SET status='running', started_at=? WHERE id=?", (started or self.clock(), run_id))
                 db.execute("UPDATE task SET state='running' WHERE id=?", (task["id"],))
         if retired:
             return [self.retry_run(run_id,command_id='retired-cli:'+run_id)['runId']]
@@ -1715,8 +1752,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         except Exception as exc:
             with transaction(self.db_path) as db:
                 if _row(db,"SELECT status FROM run WHERE id=?",run_id)["status"] == "running":
-                    reason = "局部修订依据已变化" if isinstance(exc,Conflict) and self.store.load_manifest(run["manifest_relpath"])[0].get("localEdit") else "运行未完成"
-                    self._finish(run_id,"failed",reason=reason,diagnostic=redact(str(exc),500),db=db)
+                    reason = '运行未完成'
+                    if (run['reason'] or '').startswith(savedreply.MARK):
+                        reason = run['reason']
+                    elif isinstance(exc,Conflict) and self.store.load_manifest(run["manifest_relpath"])[0].get("localEdit"):
+                        reason = '局部修订依据已变化'
+                    self._finish(run_id,"failed",reason=reason,diagnostic=redact(str(exc),500),
+                                 attempts=run['format_attempts'],db=db)
                     db.execute("UPDATE closure SET state='failed' WHERE run_id=? AND state='proposing'",(run_id,))
             return []
 
@@ -1828,7 +1870,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 aspect_ratio = str(basis.get("aspectRatio") or "9:16").strip() or "9:16"
                 chapters = publishing.chapters_from_basis(basis)
                 publish_schema = publishing.unified_draft_schema(cfg)
-                publish_config = {**cfg, "_aspectRatio": aspect_ratio, "_chapters": chapters}
+                publish_config = {**cfg, "_aspectRatio": aspect_ratio, "_chapters": chapters, "_segmentWindows": basis.get("segments", [])}
                 # The frozen publishing basis already has the synopsis, actions, sound flags and timeline.
                 # Keep older snapshots usable if their basis does not include the segment breakdown.
                 entries = [e for e in entries
@@ -1850,7 +1892,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     ) + "\n"
                     + music_hint
                     + "music 指后期独立配乐，通常填 enabled；只有导演明确要求后期也不加音乐时填 backup。"
-                    "cues 中每行填写 segment、at、action。段号和时间窗照录发布依据，action 写该段配乐动作。"
+                    "cues 中每行填写 segment、at、action。按发布依据选段，已选段的缺省时间窗由系统回填，action 写该段配乐动作。"
                 )
                 if any(e["role"] == "format_repair_source" for e in entries):
                     trailer += publishing.DRAFT_REPAIR_INSTRUCTION
@@ -1892,6 +1934,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _send_run_request(self, run, task, manifest, request, *, slot=None):
         from dataclasses import replace
         from .executors.base import ExecOutcome
+        if manifest.get('_savedUnit'):
+            raise Conflict('留存分段尚未复核，不能另行派单')
         if slot is None:
             slot = self._current_run_slot(run, task, manifest)
         provider = run["provider"]
@@ -1923,7 +1967,20 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 return ExecOutcome(False, error_class="stopped", diagnostic="本次派工已停止")
             self._record_dispatch(db, run["id"], provider, request)
             record(db, self.store, task["project_id"], run["id"], request)
-        return executor.start(prepared)
+        # A retry may reuse the directory. Never take a stale response from it.
+        raw = prepared.workdir.parent / f'raw-response-{prepared.attempt}.txt'
+        fresh = not raw.exists()
+        outcome = executor.start(prepared)
+        if (not outcome.ok and outcome.error_class == 'schema' and fresh and raw.is_file()
+                and prepared.kind in ('draft','review') and not prepared.independent_review
+                and run['purpose'] in ('create','revise','parallel',*REVIEW_PASSES)):
+            from .structure import complete_reply
+            payload = complete_reply(raw.read_text(encoding='utf-8',errors='replace'), prepared.kind,
+                                     WRITABLE.get(task['stage'], ()))
+            if payload is not None:
+                # Re-enter the normal validators. This is not an adoption or a new attempt.
+                return replace(outcome,ok=True,structured=payload,error_class=None,diagnostic='')
+        return outcome
 
     def _record_dispatch(self, db, run_id, provider, request):
         db.execute("INSERT INTO event(run_id,seq,payload) SELECT ?,coalesce(max(seq),0)+1,? FROM event WHERE run_id=?",
@@ -1939,6 +1996,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             superseded=self._superseded_first_draft(db,run,manifest)
         if superseded:
             return self._finish(run_id,'stopped',reason='本阶段首稿已完成，旧首稿任务已结束')
+        from . import savedreply
+        if (run['reason'] or '').startswith(savedreply.MARK):
+            with connect(self.db_path) as db:
+                saved = savedreply.load(self,db,run,task,manifest)
+            if saved['kind'] != 'unit':
+                return savedreply.ingest(self,run,saved)
+            manifest = dict(manifest,_savedUnit=saved)
+            scope_path = self.store.run_dir(run_id)/'prompt-scope.json'
+            if task['stage']=='prompts' and scope_path.is_file():
+                manifest['promptSegments'] = json.loads(scope_path.read_bytes())
         if manifest.get('localEdit'):
             with connect(self.db_path) as db:
                 head = localrevision.head_for_reply(self,db,task,manifest)
@@ -2271,7 +2338,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems, patch_only=shot_patch)
             return format_ok
 
-        if not outcome.ok and outcome.error_class == "schema":
+        if not outcome.ok and outcome.error_class == "schema" and not manifest.get('singleCorrection'):
             # 实测 143：执行器回了文字却没有按要求的格式，先请它按格式重回一次，与预检不合格的处理相同。
             with connect(self.db_path) as db:
                 if _row(db, "SELECT status FROM run WHERE id=?", run_id)["status"] == "stopped":
@@ -2357,7 +2424,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             record_validation(problems, format_only=can_fmt)
             if not problems:
                 break
-            if attempts >= 1:
+            if attempts >= 1 or manifest.get('singleCorrection'):
                 self._save_failed_output(run_id, outcome)
                 return self._finish(run_id, "failed", reason="回包两次不符合契约", diagnostic=failure_diagnostic(),
                                     outcome=outcome, attempts=attempts)
@@ -2389,9 +2456,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         (self.store.run_dir(run_id) / "result.json").write_text(json.dumps(outcome.structured, ensure_ascii=False, indent=2))
         try:
             return self._ingest(run_id, kind, outcome, attempts, dialogue)
-        except (Rejected, ValueError, TypeError) as exc:
+        except Conflict:
+            raise
+        except Exception as exc:
             self._save_failed_output(run_id, outcome)
-            record_validation([str(exc)], 'ingest')
+            record_validation([redact(str(exc),500)], 'ingest')
             return self._finish(run_id, "failed", reason="回包无法入库", diagnostic=failure_diagnostic(), outcome=outcome, attempts=attempts)
 
     def _capture_attempt_reply(self, run_id, outcome, attempt):
@@ -2511,6 +2580,24 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if set(fields) != {c["field"] for c in changes}:
                     raise ValueError("须提交专家点名的报告字段：" + "、".join(fields))
         updates = {c["field"]: normalize(task["stage"], c["field"], c["value"]) for c in changes}
+        from .structure import normalize_draft, bind_library
+        if task['stage']=='script' and not base and any(isinstance(r,dict) and not r.get('id') for r in (updates.get('scenes') or [])):
+            frozen = self.store.load_manifest(run['manifest_relpath'])[0]
+            treatment = next((e for e in frozen['inputs'] if e['role']=='adopted_treatment'),None)
+            if treatment:
+                original = db.execute('SELECT content FROM version WHERE id=?',(treatment['name'].partition(':')[2],)).fetchone()
+                if original:
+                    from .structure import inherit_scenes
+                    inherit_scenes(updates['scenes'],json.loads(original[0]).get('scenes'))
+        normalize_draft(task['stage'], updates, content, manifest)
+        if task['stage']=='publish' and 'cues' in updates:
+            from .structure import bind_windows
+            frozen = manifest or self.store.load_manifest(run['manifest_relpath'])[0]
+            source = next((e for e in frozen['inputs'] if e['role']=='publish_basis'),None)
+            if source:
+                bind_windows(updates['cues'],json.loads(self.store.read_blob(source['sha256'])).get('segments'))
+        if task['stage']=='asset_design':
+            bind_library(db, self, run, manifest, updates.get('assets'))
         if task["stage"] == "plan" and base and (manifest.get("planShotFields") or manifest.get("planSegmentFields") or manifest.get("planSegmentDurations")):
             from .planwriting import duration_repair_scope, patch_segment_fields, patch_shot_fields, shooting_segments
             segment_fields = manifest.get("planSegmentFields", {})
@@ -3156,6 +3243,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 gate['bindingPending']=bool(binding_edit and not gate.get('revisionAcceptance'))
             gate["adoptable"] = (not gate.get('bindingPending') and not gate["formatErrors"] and not gate["blocking"] and not gate["unresolved"]
                                  and (gate["review"] is not None or gate.get("revisionAcceptance") is not None or not gate["reviewRequired"]))
+            from .effectiveversions import receipt
+            released = receipt(db, version_id)
+            if released and not gate['formatErrors'] and not gate.get('bindingPending'):
+                gate.update(effectiveRelease=released, adoptable=True)
             return gate
         if db is not None:
             return compute(db)
@@ -3790,6 +3881,9 @@ def _scoped_draft_changes(wb, task, manifest, changes):
     if manifest.get("manuscriptScope"):
         from .manuscriptscope import NON_BODY_REGISTRATION_KEYS
         scope_keys = set(manifest["manuscriptScope"])
+        if manifest.get("scopeDecisionCodes"):
+            # merge() verifies the decision code and quote against the selected rows.
+            scope_keys.add("decisionNotes")
         changes = [c for c in changes if not (c.get("field") in NON_BODY_REGISTRATION_KEYS and c.get("field") not in scope_keys)]
     if stage == "script" and manifest.get("repairSceneIds"):
         return scoped_changes(changes, {"scenes", "shootingSegments"})
@@ -3840,9 +3934,8 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                     base = wb._version_of(db, run["base_version_id"], task["artifact_id"])
                 if change["value"] == json.loads(base["content"]).get("notes", ""):
                     return ["须提交顶层备注的实际修改"], False
-            # _draft_content copies the frozen base verbatim for this one-field edit.
-            # The normal adoption and delivery gates still check the complete version.
-            return [], False
+            # A notes edit inherits the base prose and its actual media dependencies.
+            return wb.adoption_gate(run["base_version_id"])["formatErrors"], False
         scoped_inputs = _scoped_draft_changes(wb, task, manifest, result["changes"])
         fields = [c["field"] for c in scoped_inputs]
         if len(set(fields)) != len(fields):

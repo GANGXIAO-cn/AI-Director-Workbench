@@ -738,7 +738,19 @@ def test_handoff_enters_08_expert_acceptance_with_existing_first_review(episode,
     if wrong_image:
         with env.db() as db:
             assert wrong not in wb._plan_review_refs(db, eid, wb._continuous_version(revised))
+            bindings = db.execute(
+                """SELECT detail FROM ai_decision WHERE episode_id=? AND stage='plan'
+                   AND json_extract(detail,'$.recordKind')='reference_edit'""", (eid,)).fetchall()
+            assert [json.loads(r[0])['execution']['shots'] for r in bindings] == [['S01']]
+            checks = db.execute(
+                """SELECT detail FROM ai_decision WHERE ref=? AND reverted_at IS NULL
+                   AND json_extract(detail,'$.acceptance.bindingExecution') IS NOT NULL""", (plan_vid,)).fetchall()
+            assert checks and all(json.loads(r[0])['acceptance']['checked'] == ['G01'] for r in checks)
     assert impact['id'] not in {i['id'] for i in wb.impacts(eid)}
+    calls = len(env.codex.calls)
+    assert wb._continuous_delivery_problem(cid, dict(stage='plan', problem=impact['reason'], localImpact=impact['id']))
+    assert len(env.codex.calls) == calls
+
 
 
 @pytest.mark.parametrize('stage', ['asset_design', 'plan'])
@@ -1160,7 +1172,11 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
     with pytest.raises(UserChange):
         wb._stage_ruling(cid, 'plan', next(v for v in art['versions'] if v['id'] == pvid), wb.adoption_gate(pvid))
     wb._expert_repair_step(cid)
-    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False), ('返修验收', False)]
+    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False)]
+    wb._expert_repair_step(cid)
+    assert len(prompts_seen) == 1
+    saved = wb._continuous_version(env.art(eid,'plan')['adopted_version_id'])
+    assert saved['shots'] == plan['shots'] and saved['productionNoteResponses'][0]['reason'] == '核实S01动作'
 
 
 def test_recover_fenced_json_raw_reply_after_interrupted_save(episode, monkeypatch):
@@ -1202,3 +1218,61 @@ def test_recover_fenced_json_raw_reply_after_interrupted_save(episode, monkeypat
     v = version(env, job)
     assert json.loads(v['content'])['assets'][0]['description'] == '青花瓷盘'
     assert len(env.codex.calls) == 1
+
+
+@pytest.mark.parametrize('missing_quote',[False,True])
+def test_e35_frozen_registration_orders_leave_other_scene_and_resume_alone(episode,missing_quote):
+    from test_continuous_wake import run_record
+    env,_,eid=episode
+    wb=env.wb
+    _,report,_=note_setup(env,eid)
+    notes=[dict(id=k,note='查看餐盘动作',sceneIds=['S01']) for k in ('P01','P02')]
+    report_id,_=env.save_adopt(eid,'stress',dict(report,productionNotes=notes),'r35')
+    assignments=[dict(id=n['id'],owner='plan',status='assigned',reason='由分镜负责',reportVersionId=report_id) for n in notes]
+    env.save_adopt(eid,'asset_design',dict(productionNoteResponses=assignments),'handoff35')
+    plan=env.plan86({'G01':[5000],'G02':[5000]})
+    for shot, action, scene in zip(plan['shots'], ['抬起龙虾盘','搭车离开'], ['S01','S02']):
+        shot.update(action=action,visibleRoles=[],propStates={},origin=dict(scene=scene,line='动作'))
+    reference=env.image(env.art(eid,'asset_design')['project_id'],eid,'餐盘参考','prop')['versionId']
+    wb.mark_image(eid,reference,'required',[s['id'] for s in plan['shots']],command_id='bind35')
+    def response(k,status,reason):
+        return dict(id=k,owner='plan',status=status,whereIds=['S01'],reason=reason)
+    old=[dict(response(k,'pending','待核实'),reportVersionId=report_id) for k in ('P01','P02')]
+    vid,_=env.save_adopt(eid,'plan',dict(plan,productionNoteResponses=old),'board35')
+    initial=len(env.codex.calls)+len(env.ag.calls)
+    env.drain(wb.submit_review(vid,'first35')['runId'])
+    assert len(env.codex.calls)+len(env.ag.calls)==initial+2
+    first = wb.adoption_gate(vid)['review']['id']
+    cid=run_record(env,eid,stage='plan',progressStage='plan')
+    def counts():
+        with env.db() as db:
+            return db.execute("SELECT count(*) FROM task WHERE episode_id=?",(eid,)).fetchone()[0],sum(
+                len(ex.calls) for ex in wb.executors.values() if hasattr(ex,'calls'))
+    for key,status,reason in [('P01','applied','端盘动作已落实'),('P02','pending','交由08等待核实')]:
+        scope=dict(field='productionNoteResponses',id=key,whereIds=['S01'],expectedResponse=response(key,status,reason))
+        if status=='applied':
+            scope['confirmedEvidence']=[dict(whereId='S01',quote='冻结稿无此句' if missing_quote else '抬起龙虾盘')]
+        decision=wb._continuous_log(cid,'plan','expert_judgment',vid,reason,dict(decision='revise',localEdit=scope))
+        wb._continuous_cursor(cid,nextRepair=dict(stage='plan',method='expert',reason=reason,
+                              baseVersionId=vid,repairDecision=decision,localEdit=scope))
+        before=counts()
+        wb._expert_repair_step(cid)
+        assert counts()==before
+        registered = env.art(eid,'plan')['adopted_version_id']
+        assert registered != vid
+        wb._expert_repair_step(cid)
+        assert counts()==before
+        vid=env.art(eid,'plan')['adopted_version_id']
+        assert vid == registered
+        inherited = wb.adoption_gate(vid)['revisionAcceptance']
+        assert inherited['firstReviewId'] == first
+        assert inherited['inherited'] == ['G02']
+        saved=wb._continuous_version(vid)
+        assert saved['shots']==plan['shots']
+        rows={r['id']:r for r in saved['productionNoteResponses']}
+        if key=='P01':
+            assert rows['P02']==old[1]
+        assert rows['P01']['status']==('pending' if missing_quote else 'applied')
+        if not missing_quote:
+            assert rows['P01']['evidence']==[dict(whereId='S01',quote='抬起龙虾盘')]
+    assert rows['P02']['owner']=='plan' and rows['P02']['reason']=='交由08等待核实'

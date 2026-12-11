@@ -3,7 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 
-MAX_REWORKS_PER_SEGMENT = 3
+MAX_REWORKS_PER_SEGMENT = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS video_round_state(delivery TEXT,segment TEXT,round INTEGER,state TEXT NOT NULL,PRIMARY KEY(delivery,segment,round));
@@ -91,8 +91,22 @@ def reconcile(queue, db):
         receipt = json.loads(path.read_bytes()) if path.is_file() else {}
         state = receipt.get("status")
         result = "reserved"
-        if state == "downloaded" and (folder/"result.mp4").is_file():
-            result = "success"
+        if state == "downloaded":
+            from .filmedit import probe
+            from .storage import file_sha256
+            import subprocess
+            clip = folder/"result.mp4"
+            try:
+                if not clip.is_file() or (receipt.get("sha256") and file_sha256(clip)!=receipt["sha256"]):
+                    raise ValueError("历史视频缺失或摘要不符")
+                info=probe(clip)
+                if not any(s.get("codec_type")=="video" for s in info.get("streams",[])) or not float(info["format"]["duration"])>0:
+                    raise ValueError("历史视频没有有效画面或片长")
+                result="success"
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                result="failed"
+            except subprocess.TimeoutExpired:
+                continue
         elif state in ("rejected","cloud_failed","capacity"):
             result = "failed"
         mark(db,d,s,n,result)
@@ -107,8 +121,10 @@ def reserve(db, delivery, segment, round_no):
         return ""
     budget = limits(db, delivery)
     count = budget["counts"].get(segment, 0) + budget["held"].get(segment, 0)
-    if round_no > MAX_REWORKS_PER_SEGMENT or count >= 1 + MAX_REWORKS_PER_SEGMENT:
-        return "本段已用完首发和三次返工名额"
+    if budget["held"].get(segment, 0):
+        return "本段已有在途请求，须先核对原回执"
+    if count >= 1 + MAX_REWORKS_PER_SEGMENT:
+        return "本段已用完首发和两次返工名额"
     if budget["used"] + budget["reserved"] + 1 + budget["firstRemaining"] - int(count == 0) > budget["limit"]:
         return "本集返工名额已用完，保留其余分段的首发名额"
     db.execute("INSERT OR IGNORE INTO video_round VALUES(?,?,?)", (delivery, segment, round_no))

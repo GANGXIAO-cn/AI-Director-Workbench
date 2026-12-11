@@ -73,7 +73,9 @@ class WorksheetMixin:
     def _asset_library_sources(self, db, episode_id, assets):
         """Resolve declared originals, including version references in pre-ID drafts."""
         wanted = [a for a in assets if a.get('libraryEntryId') is not None or
-                  (a.get('evidenceStatus') == 'candidate' and not a.get('imagePrompt'))]
+                  (a.get('evidenceStatus') == 'candidate' and not a.get('imagePrompt')
+                   and not (a.get('kind') in ('prop','product') and
+                            (asset_product_code(a) or a.get('sourceVersionIds'))))]
         if not wanted:
             return {}, []
         entries = db.execute("""SELECT l.id,l.usage,a.category,a.roles FROM library_entry l
@@ -114,7 +116,16 @@ class WorksheetMixin:
         ep = self._episode_in(db, episode_id)
         _, catalog = self._project_resources(db, ep['project_id'], episode_id)
         codes = {p['code'] for p in catalog['products']}
+        script = self._adopted_content(db, episode_id, 'script') or {}
+        scenes = {scene['id'] for scene in script.get('scenes', [])}
         for item in assets:
+            scene_ids = item.get('sceneIds', [])
+            if not isinstance(scene_ids, list):
+                errors.append(f"{item['id']} 的 sceneIds 须为场号数组")
+            else:
+                for position, scene_id in enumerate(scene_ids):
+                    if not isinstance(scene_id, str) or scene_id not in scenes:
+                        errors.append(f"{item['id']} 的 sceneIds[{position}] 须为采用剧本内的场号，实收 {scene_id!r}")
             code = asset_product_code(item)
             if code is not None and (not isinstance(code, str) or code not in codes):
                 errors.append(item['id'] + ' 的商品编号不在本集目录中')
@@ -334,6 +345,9 @@ class WorksheetMixin:
                 assignments = ",".join(k+"=?" for k in changes)
                 db.execute(f"UPDATE asset_need SET {assignments},revision=revision+1,updated_at=? WHERE id=?",
                            (*changes.values(),self.clock(),need["id"]))
+                if action == 'generate' and not continuous_id:
+                    return dict(needKey=need_key, directorImageRound=need["id"],
+                                afterBatch=db.execute("SELECT coalesce(max(rowid),0) FROM image_batch").fetchone()[0])
                 return dict(needKey=need_key)
             return self._command(db, command_id, "set_asset_need", [episode_id,need_key,revision,action,prompt,reason,entry_id,version_id] + ([product_code] if product_code is not None else []), apply)
 

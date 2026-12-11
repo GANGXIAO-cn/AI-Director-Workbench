@@ -110,7 +110,7 @@ def test_changed_storyboard_regenerates_only_affected_segment(tmp_path):
     assert wb.asset_bytes(grids['G01']['versionId'])
 
 
-def test_prompt_repair_resolves_grid_bindings_before_request(tmp_path):
+def test_prompt_repair_resolves_grid_bindings_before_request(tmp_path, monkeypatch):
     import json
     import pytest
     from test_image_assess import reply
@@ -133,25 +133,33 @@ def test_prompt_repair_resolves_grid_bindings_before_request(tmp_path):
         promptdraft.draft(wb, case['eid'], bindings_only=True)
     wb.save_episode_expert(case['eid'], 'codex')
     wb._continuous_cursor(cid, nextRepair=dict(stage='prompts', method='patch', reason='图片绑定冲突', baseVersionId=base))
-    def locate(req):
-        bindings = promptdraft.draft(wb, case['eid'], bindings_only=True)['segments']
-        assert all([ref['assetVersionId'] for ref in bindings[sid]['refs']] == [grid['versionId']] for sid, grid in grids.items())
-        calls.append('located')
-        return reply({'segments':['G02']})(req)
+    from workbench import promptbindings
+    from workbench.executors.fake import official_segment_text
+    check = promptbindings.check_current
+    def interrupt_after_reconciliation(*args, **kwargs):
+        check(*args, **kwargs)
+        raise Halt()
+
     def revise(req):
-        scope = json.loads(sections(req.prompt)['prompt_scaffold'])
-        assert '图片绑定冲突' in req.prompt
+        packet = sections(req.prompt)
+        scope = json.loads(packet['prompt_scaffold'])
+        assert '图片绑定冲突' in req.prompt and list(scope) == ['G02']
+        assert [ref['assetVersionId'] for ref in scope['G02']['refs']] == [grids['G02']['versionId']]
         calls.append(list(scope))
-        return draft(req, segments=json.dumps({'G02':{'txt':'Shot 1: The dog steps back.', 'sound':{}}}))
-    env.codex.script = [reply({}), reply({}), locate, revise]
-    with pytest.raises(Halt):
-        wb._expert_repair_step(cid)
-    waiting = wb._continuous_record(cid)
-    assert waiting['state'] == 'waiting_external' and waiting['cursor']['nextRepair']['reason'] == '图片绑定冲突'
-    assert not calls
-    assert cid in wb.changed_continuous_runs(now=wb.clock()+61)
+        shots = json.loads(packet['plan_layout'])['shots']
+        return draft(req, segments=json.dumps({'G02':{'txt':official_segment_text(shots, 'The dog steps back.'), 'sound':{}}}))
+
+    baseline = len(env.codex.calls)
+    env.codex.script = [revise]
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(promptbindings, 'check_current', interrupt_after_reconciliation)
+        with pytest.raises(Halt):
+            wb._expert_repair_step(cid)
+    assert wb._continuous_record(cid)['cursor']['nextRepair']['segments'] == ['G02']
     wb._expert_repair_step(cid)
-    assert calls == ['located', ['G02']]
+    wb._expert_repair_step(cid)
+    assert calls == [['G02']]
+    assert not any('仅定位有具体内容依据的问题段' in req.prompt for req in env.codex.calls[baseline:])
     result = wb._continuous_version(env.art(case['eid'], 'prompts')['adopted_version_id'])
     assert result['segments']['G01'] == prompts['segments']['G01']
     assert 'The dog steps back.' in result['segments']['G02']['txt']

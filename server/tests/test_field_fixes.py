@@ -33,14 +33,14 @@ def test_field_117_attention_lists_latest_blocked_and_waiting_runs(tmp_path):
     eids = [env.wb.create_episode(pid, code)['episodeId'] for code in ('E01', 'E02', 'E03')]
     with connect(env.wb.db_path) as db:
         rows = [('old', eids[0], 'cancelled', '旧原因', 1), ('new', eids[0], 'running', '', 2),
-                ('b', eids[1], 'blocked', '本集角色表须含角色ID', 3), ('w', eids[2], 'waiting_choice', '请选择故事方向', 4)]
+                ('b', eids[1], 'waiting_external', '起草通道暂时不可用', 3), ('w', eids[2], 'waiting_external', '等待图片通道回执', 4)]
         for rid, eid, state, reason, stamp in rows:
             db.execute("INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,created_at,updated_at) VALUES(?,?,'delivery',?,?,?,?,?)",
                        (rid, eid, state, '{"stage":"story","phase":"draft"}', reason, stamp, stamp))
         db.commit()
     items = env.wb.attention_episodes()
-    assert [(i['displayCode'], i['state']) for i in items] == [('E03', 'waiting_choice'), ('E02', 'blocked')]
-    assert items[1]['reason'] == '本集角色表须含角色ID' and items[1]['stage'] == 'story' and items[1]['projectName'] == '提示验收'
+    assert [(i['displayCode'], i['state']) for i in items] == [('E03', 'waiting_external'), ('E02', 'waiting_external')]
+    assert items[1]['reason'] == '起草通道暂时不可用' and items[1]['stage'] == 'story' and items[1]['projectName'] == '提示验收'
 
 
 def _fixed_role_episode(tmp_path, preuse):
@@ -84,13 +84,13 @@ def test_field_124_project_overview_cover_oneline_stage_and_attention_todo(tmp_p
     env, eid = _fixed_role_episode(tmp_path, preuse=False)
     pid = env.wb.episode_view(eid)["episode"]["project_id"]
     with transaction(env.wb.db_path) as db:
-        db.execute("INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,created_at,updated_at) VALUES('c1',?,'delivery','blocked',?,?,1,1)",
+        db.execute("INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,reason,created_at,updated_at) VALUES('c1',?,'delivery','waiting_external',?,?,1,1)",
                    (eid, '{"stage":"assets","phase":"images"}', '素材「门」没有出图提示词，AI 无法为它出图。'))
     overview = env.wb.project_overview(pid)
     ep = next(e for e in overview["episodes"] if e["id"] == eid)
     assert ep["aiStage"] == "assets" and ep["cover"] is None and isinstance(ep["oneline"], str)
     todo = next(t for t in overview["todos"] if t["kind"] == "continuous")
-    assert todo["episodeId"] == eid and todo["state"] == "blocked" and todo["stage"] == "assets"
+    assert todo["episodeId"] == eid and todo["state"] == "waiting_external" and todo["stage"] == "assets"
     env.wb._continuous_cursor("c1", stage="script")
     cursor = env.wb._continuous_record("c1")["cursor"]
     assert cursor["stageStartedAt"] and cursor["stage"] == "script"

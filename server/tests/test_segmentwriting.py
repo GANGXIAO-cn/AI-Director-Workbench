@@ -3,8 +3,13 @@ import json
 import pytest
 
 from test_continuous_finishing import finishing_fixture
-from workbench.executors.fake import draft, sections
+from workbench.executors.fake import draft, official_segment_text, sections
 from workbench.executors.base import ExecOutcome
+
+
+def segment_text(req, action):
+    shots = json.loads(sections(req.prompt)["plan_layout"])["shots"]
+    return official_segment_text(shots, action)
 
 
 def test_repeated_storyboard_times_reach_writer_without_stopping(tmp_path):
@@ -24,7 +29,7 @@ def test_repeated_storyboard_times_reach_writer_without_stopping(tmp_path):
             assert json.loads(packet['plan_layout'])['shots'][0]['action'] == note
             assert json.loads(packet['prompt_scaffold'])[sid]['refs']
             assert '不在正文内另起时间线' in req.prompt
-        return draft(req, segments=json.dumps({sid:dict(txt='Shot 1: The camera tilts down to the trough.',sound={})}))
+        return draft(req, segments=json.dumps({sid:dict(txt=segment_text(req, "The camera tilts down to the trough."),sound={})}))
     env.codex.script = [write,write]
     env.drain(job['runId'])
     assert seen == ['G01','G02']
@@ -43,7 +48,7 @@ def test_retry_starts_at_unfinished_segment(tmp_path):
         sid, = json.loads(packet["prompt_scaffold"])
         seen.append(sid)
         assert {s["segment"] for s in json.loads(packet["plan_layout"])["shots"]} == {sid}
-        return draft(req, segments=json.dumps([{"id":sid, "txt":"Shot 1: The dog steps forward.", "sound":{}}]))
+        return draft(req, segments=json.dumps([{"id":sid, "txt":segment_text(req, "The dog steps forward."), "sound":{}}]))
     env.codex.script = [write, lambda req: ExecOutcome(False,error_class="timeout")]
     env.drain(job["runId"])
     with env.db() as db:
@@ -93,7 +98,7 @@ def test_resume_synchronizes_background_cast_without_discarding_the_first_segmen
         if sid == "G02":
             cell = json.loads(packet["cast_bindings"])["rows"][0]["cells"]["cafe-patrons"]
             assert cell["status"] == "ok" and cell["assetVersionId"] is None
-        return draft(req, segments=json.dumps({sid: {"txt": "Shot 1: The camera holds on the cup."}}))
+        return draft(req, segments=json.dumps({sid: {"txt": segment_text(req, "The camera holds on the cup.")}}))
 
     def stop(req):
         wb.stop_run(req.run_id)
@@ -143,7 +148,7 @@ def test_continuous_prompt_validation_does_not_repeat_indefinitely(tmp_path, mon
     def write(req):
         sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
         sent.append(sid)
-        text = "正文含中文描述" if sid == "G02" and not fixed_input else "Shot 1: The dog steps forward."
+        text = "正文含中文描述" if sid == "G02" and not fixed_input else segment_text(req, "The dog steps forward.")
         return draft(req, segments=json.dumps({sid: {"txt": text}}))
 
     monkeypatch.setattr(wb, "_prompt_reference_errors", check)
@@ -153,7 +158,7 @@ def test_continuous_prompt_validation_does_not_repeat_indefinitely(tmp_path, mon
         wb._continuous_execute(cid, job["runId"])
     record = wb._continuous_record(cid)
     assert record["state"] == "failed"
-    assert sent == (["G01"] if fixed_input else ["G01", "G02", "G02", "G02", "G02"])
+    assert sent == (["G01"] if fixed_input else ["G01", "G02", "G02"])
     assert wb.continuous_view(eid)["execution"]["segmentProgress"]["done"] == 1
     if fixed_input:
         assert "09 输入校验未通过" in record["reason"]
@@ -163,7 +168,7 @@ def test_continuous_prompt_validation_does_not_repeat_indefinitely(tmp_path, mon
         wb.resume_continuous(cid)
         assert sent == ["G01", "G02"]
     else:
-        assert "09 同一段校验问题在补正后仍存在" in record["reason"]
+        assert "09 原段补正后仍未通过" in record["reason"]
 
 
 def test_stopped_prompt_request_offers_explicit_resume_from_saved_segments(tmp_path, monkeypatch):
@@ -179,7 +184,7 @@ def test_stopped_prompt_request_offers_explicit_resume_from_saved_segments(tmp_p
     def write(req):
         sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
         written.append(sid)
-        return draft(req, segments=json.dumps({sid: {"txt": "Shot 1: The dog steps forward."}}))
+        return draft(req, segments=json.dumps({sid: {"txt": segment_text(req, "The dog steps forward.")}}))
 
     def stopped(req):
         assert list(json.loads(sections(req.prompt)["prompt_scaffold"])) == ["G02"]
@@ -244,7 +249,7 @@ def test_decision_quotes_are_checked_and_repaired_per_segment(tmp_path):
         seen.append(sid)
         quote = lines["G01"] if len(seen) < 4 else lines[sid]
         note = dict(decision=code,status="applied",where=sid,quote=quote)
-        return draft(req,segments=json.dumps({sid:dict(txt="Shot 1: "+lines[sid],sound={})}),
+        return draft(req,segments=json.dumps({sid:dict(txt=segment_text(req, lines[sid]),sound={})}),
                      decisionNotes=json.dumps([note]))
 
     env.codex.script = [writer]*3
@@ -286,21 +291,24 @@ def test_writer_repairs_only_failed_segment_with_previous_reply(tmp_path):
     before=(len(env.codex.calls),len(env.ag.calls))
     def good(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
-        return draft(req,segments=json.dumps({sid:{'txt':'Shot 1: The dog steps forward.','sound':{}}}))
+        return draft(req,segments=json.dumps({sid:{'txt':segment_text(req, "The dog steps forward."),'sound':{}}}))
     def broken(req):
         return draft(req,segments=json.dumps({'WRONG':{'txt':'A red umbrella.','sound':{}}}))
     def different_error(req):
         assert req.model!='chosen-expert' and 'A red umbrella.' in req.prompt
         return draft(req,segments=json.dumps({'G02':{'txt':'','sound':{}}}))
-    def fixed(req):
-        assert req.model!='chosen-expert' and 'previousResponse' in req.prompt
-        assert list(json.loads(sections(req.prompt)['prompt_scaffold']))==['G02']
-        return good(req)
-    env.codex.script=[good,broken,broken,different_error,different_error,fixed]
-    wb._continuous_execute(cid,job['runId'])
-    assert len(env.codex.calls)-before[0]==6 and all(r.purpose=="expert_rule" for r in env.ag.calls[before[1]:])
-    assert wb._continuous_record(cid)['state']=='running'
-    assert set(env.art(eid,'prompts')['versions'][-1]['content']['segments'])=={'G01','G02'}
+    from workbench.continuous import Halt
+    env.codex.script=[good,broken,different_error]
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid,job['runId'])
+    receipt = json.loads((wb.store.run_dir(job['runId'])/'segment-repair.json').read_text())
+    assert receipt['segment'] == 'G02' and receipt['initialError'] != receipt['error']
+    assert wb._continuous_record(cid)['state']=='failed'
+    assert wb.restart_continuous_runs() == []
+    assert len(env.codex.calls)-before[0] == 3
+    assert len(env.ag.calls) == before[1]
+    assert not env.art(eid,'prompts')['versions']
+
 
 
 def test_notes_only_revision_preserves_prompt_and_sibling_notes(tmp_path):
@@ -312,7 +320,7 @@ def test_notes_only_revision_preserves_prompt_and_sibling_notes(tmp_path):
     initial = wb.create_task(eid,'prompts','写两段',prompt_images=False,executor=writer)
     def first(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
-        return draft(req,segments=json.dumps({sid:{'txt':'Shot 1: The dog pauses.','sound':{}}}),
+        return draft(req,segments=json.dumps({sid:{'txt':segment_text(req, "The dog pauses."),'sound':{}}}),
                      notes=sid+' 服装见图6')
     env.codex.script=[first,first]
     env.drain(initial['runId'])
@@ -369,7 +377,7 @@ def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path)
     initial = wb.create_task(eid, 'prompts', '写两段',  prompt_images=False)
     def create(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
-        return draft(req, segments=json.dumps({sid: {'txt': 'Shot 1: The dog pauses at '+sid+'.'}}))
+        return draft(req, segments=json.dumps({sid: {'txt': segment_text(req, f"The dog pauses at {sid}.")}}))
     env.codex.script = [create, create]
     env.drain(initial['runId'])
     base = env.art(eid, 'prompts')['versions'][-1]
@@ -386,7 +394,7 @@ def test_unscoped_prompt_revision_selects_and_resumes_only_one_segment(tmp_path)
         packet = sections(req.prompt)
         assert set(json.loads(packet['base_version'])['segments']) == {'G02'}
         assert set(json.loads(packet['prompt_scaffold'])) == {'G02'}
-        return draft(req, segments=json.dumps({'G02': {'txt':'Shot 1: The dog turns around.'}}))
+        return draft(req, segments=json.dumps({'G02': {'txt':segment_text(req, "The dog turns around.")}}))
     env.codex.script = [amend]
     env.drain(retry['runId'])
     revised = env.art(eid, 'prompts')['versions'][-1]
@@ -437,3 +445,34 @@ def test_locator_can_keep_all_segments(tmp_path, monkeypatch):
     assert wb._prompt_problem_segments(cid, vid, 'G01 回包 JSON 格式错误') == set()
     assert wb._prompt_problem_segments(cid, vid, "G01：Expecting ',' delimiter: line 4") == set()
     assert wb._prompt_problem_segments(cid, vid, 'G02 镜头方向写反') == {'G02'}
+
+
+def test_e36_four_a_receipt_requires_third_shot_before_h3_reads_it(tmp_path):
+    from helpers import Env
+    from test_continuous_wake import run_record
+    from workbench.h3rework import shot_window_mapping
+    from workbench.officialh3 import package_text
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'SEG04a':[2000,2000,2000]},through_plan=True,deliver=False)
+    wb,eid=env.wb,case['eid']
+    cid=run_record(env,eid,stage='prompts')
+    job=wb.create_task(eid,'prompts','本段提示词',prompt_images=False,executor={'create':{'provider':'codex'}})
+    calls=[]
+    def respond(req):
+        packet=sections(req.prompt)
+        assert list(json.loads(packet['prompt_scaffold']))==['SEG04a']
+        windows=json.loads(packet['plan_layout'])['shots']
+        txt=official_segment_text(windows, 'The dog follows the bird.')
+        if not calls:
+            txt=txt.replace('[Shot 3]','')
+        calls.append(req.run_id)
+        return draft(req,segments=json.dumps({'SEG04a':dict(txt=txt,sound={})}))
+    env.codex.script=[respond,respond]
+    wb._continuous_execute(cid,job['runId'])
+    versions=env.art(eid,'prompts')['versions']
+    assert len(versions)==1 and len(calls)==2
+    txt=package_text(versions[0]['content']['segments']['SEG04a']['txt'])
+    assert shot_window_mapping(txt,case['plan']['shots'])=={1:1,2:2,3:3}
+    wb._continuous_execute(cid,job['runId'])
+    assert len(calls)==2 and len(env.art(eid,'prompts')['versions'])==1

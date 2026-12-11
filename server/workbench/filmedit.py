@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import production_steps
+from . import production_steps, cuthistory
 from .cloudtask import PollInterrupted
 from .db import connect
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
@@ -428,6 +428,7 @@ def _advance_delivery(wb, queue, delivery, source):
         write_atomic(folder/"render.json", canonical(dict(revision=revision,state=state,startedAt=started,
             endedAt=None if state=="渲染中" else time.time(),hasUserChanges=bool(changes),recoveryVersion=2,**extra)))
     last=previous.get("published")
+    cuthistory.preserve_existing(folder)
     record("渲染中", published=last, action="工作台正在准备精剪素材")
     try:
         def report(label):
@@ -504,6 +505,9 @@ def _advance_delivery(wb, queue, delivery, source):
                         candidate = folder/"rendering.mp4"
                         stamp = sha256_bytes(canonical([revision, edits, sorted(dialogue)]))
                         from .expertrules import media_item
+                        from .effectiveversions import cut_edition
+                        timeline(inputs, [dict(edits=edits), *changes])
+                        cut_edition(folder, revision, 'plan', stamp)
                         media_item(queue.data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')
                         receipt = folder/"encoded.json"
                         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
@@ -512,7 +516,13 @@ def _advance_delivery(wb, queue, delivery, source):
                             render(queue.data,inputs,[dict(text=answer["reply"],edits=edits),*changes],candidate,dialogue,
                                    **({'copy_picture':folder/'final.mp4'} if audio_only else {}))
                             write_atomic(receipt, canonical(dict(plan=stamp, sha256=file_sha256(candidate))))
+                        cuthistory.save(folder, candidate)
+                        from .bundledfinecut import episode_min_final_seconds
+                        minimum = episode_min_final_seconds(queue.data, delivery)
                         if audio_only:
+                            from .videoreview import validate_movie_delivery
+                            validate_movie_delivery(candidate, minimum, True)
+                            cut_edition(folder, revision, 'movie', file_sha256(candidate))
                             finding=dict(inheritedFrom=last,videoStream='copy',audio='已核验音轨及片长，未试听')
                             write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                             break
@@ -530,13 +540,14 @@ def _advance_delivery(wb, queue, delivery, source):
                             folder/"成片复核",
                             dict(
                                 context,
-                                editingPlan=answer,
+                                editingPlan=answer, cutRevision=revision, minFinalSeconds=minimum, requireAudio=True,
                                 protectedDialogue=sorted(dialogue),
                             ),
                         )
                         write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                         break
                     except FeedbackMismatch as exc:
+                        cuthistory.save(folder, candidate, "需返修", str(exc))
                         feedback = {"上版具体修改意见": str(exc), "上版剪辑表": answer}
                         if exc.revisions:
                             feedback["revisions"] = exc.revisions
@@ -544,6 +555,7 @@ def _advance_delivery(wb, queue, delivery, source):
                         if attempt:
                             raise FinecutRevisionPending(str(exc)) from exc
                         context.update(feedback)
+            cuthistory.save(folder, folder/"rendering.mp4", "待交片", cuthistory.note_for(finding))
             queue.check_dispatch(delivery)
             review = {"finalReview":finding} if isinstance(finding,dict) else {"feedbackReview":finding} if finding else {}
             work = folder/media.WORK
@@ -555,6 +567,7 @@ def _advance_delivery(wb, queue, delivery, source):
                 media.finish_cleanup(folder)
             else:
                 (folder/"rendering.mp4").replace(folder/"final.mp4")
+                cuthistory.save(folder, folder/"final.mp4", "已交片", cuthistory.note_for(finding))
                 record("已出片", published=revision, **review)
     except FinecutRevisionPending as exc:
         record("按专家意见继续返修", published=last, action=str(exc))

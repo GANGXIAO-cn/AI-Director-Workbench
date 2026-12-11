@@ -78,7 +78,7 @@ def test_batch_validation_is_atomic(setup):
         assert q.view("d")["jobs"] == []
 
 
-def test_three_local_reworks_and_one_adoption(setup, monkeypatch):
+def test_two_local_reworks_and_third_video_automatic_adoption(setup, monkeypatch):
     q = setup
     account(q, "only", 1)
     q.enqueue_batch(
@@ -92,8 +92,20 @@ def test_three_local_reworks_and_one_adoption(setup, monkeypatch):
         return (), []
 
     monkeypatch.setattr(videosegment, "prepare", prepare)
-    monkeypatch.setattr(videosegment, "generate", lambda *a, **k: None)
+    import subprocess
+    from workbench.storage import file_sha256
+    from workbench.videoreview import state_frame
+
+    def generate(data, delivery, segment, out, *args, **kwargs):
+        path = out / "result.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color=c=0x00330{len(changes)}:s=64x64:r=12:d=2", str(path)], check=True)
+        (out / "trial.json").write_text(json.dumps(dict(status="downloaded", sha256=file_sha256(path))))
+
+    monkeypatch.setattr(videosegment, "generate", generate)
+    reviews = []
     def review(data, delivery, segment, out, *args):
+        reviews.append(segment)
         record = dict(visualReview=dict(decision="局部返工", reason="落点不连贯", localChange="lower the ramp",
                                         usableStart=0, usableEnd=1))
         (out / "expert").mkdir()
@@ -101,16 +113,29 @@ def test_three_local_reworks_and_one_adoption(setup, monkeypatch):
         return record
 
     monkeypatch.setattr(videosegment, "review", review)
-    for i in range(4):
+    for i in range(3):
         q.dispatch()
-        for t in q.running.values():
-            t.join(2)
+        for thread in q.running.values():
+            thread.join(5)
     jobs = q.view("d")["jobs"]
     history = jobs[0]["reworks"]
-    assert [r["number"] for r in history] == [1, 2, 3]
+    assert [r["number"] for r in history] == [1, 2]
     assert all(r["review"]["reason"] == "落点不连贯" and r["change"] == "lower the ramp" for r in history)
-    assert [len(f) for f in changes] == [0, 1, 2, 3]
-    assert [(j["state"], j["round"]) for j in jobs] == [("已止损", 3), ("排队中", 0)]
+    assert [len(f) for f in changes] == [0, 1, 2]
+    assert reviews == ["A", "A"]
+    assert [(j["state"], j["round"]) for j in jobs] == [("已采用", 2), ("排队中", 0)]
+    source = q.directory("d", "A", 2)
+    receipt = json.loads((source / "expert/visual-review.json").read_bytes())
+    assert receipt["effectiveCount"] == 3 and receipt["frameTimes"]
+    assert state_frame(source / "result.mp4", source, 1, 0, 2) is not None
+    resumed=VideoQueue(q.data)
+    assert resumed.view("d")["budget"]["counts"] == {"A": 3}
+    with resumed.db() as db:
+        db.execute("UPDATE job SET state='排队中',adopted=NULL WHERE delivery='d' AND segment='A'")
+    for _ in range(2):
+        resumed.decide_final_version(dict(delivery="d",segment="A",round=2),"历史待选")
+    assert resumed.view("d")["jobs"][0]["state"]=="已采用"
+    assert len(changes)==3 and reviews==["A","A"]
 
 
 def test_unknown_submission_reserves_slot(setup, monkeypatch):
@@ -398,7 +423,7 @@ def test_suno_uses_published_fields_and_fetches_audio(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("count", [1, 2, 7])
-def test_concurrent_rounds_allow_one_first_and_three_reworks_per_segment(tmp_path, count):
+def test_concurrent_rounds_allow_one_first_and_two_reworks_per_segment(tmp_path, count):
     from concurrent.futures import ThreadPoolExecutor
     from workbench import videobudget
 
@@ -417,24 +442,23 @@ def test_concurrent_rounds_allow_one_first_and_three_reworks_per_segment(tmp_pat
     for seg in segments:
         assert spend("first", seg, 0) == ""
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for n in range(1, 4):
+        for n in (1, 2):
+            assert all(pool.map(lambda seg: spend("alternate", seg, n), segments))
+            with queue.db() as db:
+                for seg in segments:
+                    videobudget.mark(db, "first", seg, n - 1, "success")
             assert list(pool.map(lambda seg: spend("first", seg, n), segments)) == [""] * count
     with VideoQueue(tmp_path).db() as db:
         budget = videobudget.limits(db, "alternate")
-        assert budget["used"] == 0
-        assert budget["reserved"] == budget["limit"] == count * 4
-        assert budget["reworkLimit"] == count * 3
-        assert budget["reworkUsed"] == 0
-        assert videobudget.reserve(db, "first", segments[0], 4)
-        assert videobudget.reserve(db, "alternate", segments[0], 0)
-        assert not videobudget.reserve(db, "first", segments[0], 0)
-        assert videobudget.limits(db, "first") == budget
+        assert budget["used"] == count * 2 and budget["reserved"] == count
+        assert budget["limit"] == count * 3 and budget["reworkLimit"] == count * 2
         for seg in segments:
-            for n in range(4):
-                videobudget.mark(db, "first", seg, n, "success")
+            videobudget.mark(db, "first", seg, 2, "success")
+            assert videobudget.reserve(db, "alternate", seg, 3)
+            assert not videobudget.reserve(db, "first", seg, 2)
         completed = videobudget.limits(db, "alternate")
-        assert completed["used"] == count * 4
-        assert completed["reworkUsed"] == count * 3
+        assert completed["used"] == count * 3
+        assert completed["reworkUsed"] == count * 2
         assert completed["reserved"] == 0
 
 
@@ -633,8 +657,11 @@ def test_only_successful_rounds_count_and_unknown_submissions_keep_their_slot(tm
         assert budget.limits(db, "d")["used"] == 1
         assert budget.limits(db, "d")["reserved"] == 0
         assert budget.reserve(db, "d", "A", 1) == ""
+        assert budget.reserve(db, "d", "A", 2)
+        budget.mark(db, "d", "A", 1, "success")
         assert budget.reserve(db, "d", "A", 2) == ""
-        assert budget.reserve(db, "d", "A", 3) == ""
+        budget.mark(db, "d", "A", 2, "success")
+        assert budget.reserve(db, "d", "A", 3)
         assert budget.reserve(db, "d", "A", 4)
         assert budget.reserve(db, "d", "B", 0) == ""
 

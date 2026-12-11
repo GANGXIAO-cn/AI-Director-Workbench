@@ -28,7 +28,7 @@ def test_adopted_version_inputs(plan):
     result = wb.version_inputs(v["id"])
     items = next(g["items"] for g in result["groups"] if g["key"] == "upstream")
     sources = {i["role"]: i["upstreamVersion"]["display_no"] for i in items if i["role"].startswith("adopted_")}
-    assert sources == dict(adopted_script=1, adopted_asset_design=1, adopted_acting=1, adopted_characters=1)
+    assert sources == dict(adopted_script=1, adopted_asset_design=1, adopted_characters=1)
     assert result["runs"] == [run]
     assert all("text" not in i for g in result["groups"] for i in g["items"])
 

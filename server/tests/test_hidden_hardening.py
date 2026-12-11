@@ -58,7 +58,14 @@ def test_format_wake_restores_last_failure_and_reuses_success(tmp_path,legacy):
     with pytest.raises(Halt):execute(wb)
     assert wb._continuous_record(cid)['state']=='waiting_external'
     wb=restart(wb)
-    with transaction(wb.db_path) as db:wb._claim_resume(db,cid,auto=[b['id'] for b in wb._continuous_record(cid)['cursor']['blocks']])
+    before = len(env.codex.calls)
+    with transaction(wb.db_path) as db:
+        wb._claim_resume(db,cid,auto=[b['id'] for b in wb._continuous_record(cid)['cursor']['blocks']])
+    with pytest.raises(Halt):execute(wb)
+    assert len(env.codex.calls) == before
+    wb._continuous_update(cid,state='paused')
+    with transaction(wb.db_path) as db:
+        wb._claim_resume(db,cid)
     env.codex.script=[reply({'value':1})]
     assert execute(wb)=={'value':1}
     assert 'value 必须为 1' in env.codex.calls[-1].prompt
@@ -90,11 +97,14 @@ def test_format_auto_wake_uses_existing_three_wake_limit(tmp_path):
     def execute():
         with pytest.raises(Halt):
             wb._continuous_json(cid,'plan','填写 value',lambda a:[] if a=={'value':1} else ['value 必须为 1'])
+    before = len(env.codex.calls)
     execute();now=wb.clock()
+    assert len(env.codex.calls) == before + 2
+    assert 'value 必须为 1' in env.codex.calls[-1].prompt
     for i in range(3):
         assert cid in wb.changed_continuous_runs(now+31*(i+1))
         execute()
-        assert 'value 必须为 1' in env.codex.calls[-2].prompt
+        assert len(env.codex.calls) == before + 2
     assert cid not in wb.changed_continuous_runs(now+200)
     assert wb._continuous_record(cid)['state']=='failed'
     assert list(wb._continuous_record(cid)['cursor']['wakeCounts'].values())==[3]
@@ -266,6 +276,11 @@ def test_unmatched_role_reference_requires_expert_before_action(tmp_path,monkeyp
 def test_owned_prop_remains_eligible_when_owner_is_offscreen(tmp_path,monkeypatch):
     from test_reference_corrections import fixture
     env,eid,cid,vid,plan,old,new=fixture(tmp_path);wb=env.wb
+    with env.db() as db:
+        db.execute("""UPDATE version SET content=json_insert(content,'$.characters[#]',json(?))
+            WHERE id=(SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='characters')""",
+            (json.dumps(dict(id="owner",name="船主",identity="船主",goal="到店",behavior="推门",identityRequired=True)),eid))
+        db.commit()
     env.save_adopt(eid,'asset_design',dict(strategy='lightweight',assets=[dict(id='boat',kind='prop',roleId='owner',description='小船结构',imagePrompt='小船')]),'prop-design')
     wb.mark_image(eid,new,'required',requirement=dict(reason='小船结构',targetSegments=['G01']))
     with transaction(wb.db_path) as db:

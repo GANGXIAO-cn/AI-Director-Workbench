@@ -849,3 +849,142 @@ def test_manual_revision_reviews_each_changed_segment_and_inherits_rest(tmp_path
     assert seen==[["SEG01","SEG03"]]
     assert wb.run_manifest(job["runId"])["manifest"]["firstReviewId"]==first
     assert wb.adoption_gate(vid)["review"]["decision"]=="pass"
+
+
+def test_e46_frozen_duration_order_and_queued_recovery(tmp_path):
+    from test_continuous_wake import run_record
+    from workbench.continuous import UserChange
+    from workbench.errors import Rejected
+
+    env = Env(tmp_path)
+    case = env.full_episode(segments={'SEG04':[2000,2000,2000]},through_plan=True,deliver=False)
+    wb, eid = env.wb, case['eid']
+    vid = env.art(eid,'plan')['adopted_version_id']
+    cid = run_record(env,eid,stage='plan',progressStage='plan')
+    fields = {s['id']:['duration_ms'] for s in case['plan']['shots']}
+    reason = '凭文字估时，将三镜调整为 3＋1.5＋1.5 秒'
+    detail = dict(decision='revise',segments=['SEG04'],shotFields=fields)
+    decision = wb._continuous_log(cid,'plan','expert_judgment',vid,reason,detail)
+    def counts():
+        with env.db() as db:
+            return db.execute('SELECT count(*) FROM task WHERE episode_id=?',(eid,)).fetchone()[0], sum(
+                len(ex.calls) for ex in wb.executors.values() if hasattr(ex,'calls'))
+    before = counts()
+    with pytest.raises(Rejected,match='文字估时'):
+        wb.create_task(eid,'plan',reason,base_version_id=vid,plan_segments=['SEG04'],repair_decision=decision)
+    assert counts() == before
+    # Reconstitute a pre-upgrade, already queued task using the original decision and frozen input.
+    with env.db() as db:
+        db.execute("UPDATE ai_decision SET reason='合法整秒重排' WHERE id=?",(decision,))
+    job = wb.create_task(eid,'plan',reason,base_version_id=vid,plan_segments=['SEG04'],repair_decision=decision)
+    with env.db() as db:
+        db.execute("UPDATE ai_decision SET reason=? WHERE id=?",(reason,decision))
+    wb._continuous_cursor(cid,queue=[job['runId']])
+    queued = counts()
+    with pytest.raises(UserChange):
+        wb._continuous_execute(cid)
+    wb._continuous_execute(cid)
+    assert counts()==queued
+    assert wb._continuous_record(cid)['cursor']['queue']==[]
+    assert wb._continuous_version(vid)['shots']==case['plan']['shots']
+    with env.db() as db:
+        assert db.execute('SELECT status FROM run WHERE id=?',(job['runId'],)).fetchone()[0]=='stopped'
+
+
+def test_plan_changed_error_cannot_dispatch_third_request(tmp_path, monkeypatch):
+    from test_continuous_wake import run_record
+    from workbench.continuous import Halt
+
+    specs = [dict(id="SEG04", order=1, sceneId="S01", duration_ms=5000, action="交接")]
+    env, _, eid = make_shooting_episode(tmp_path, specs, strict_schema=False)
+    wb = env.wb
+    cid = run_record(env, eid, stage="plan", progressStage="plan")
+    job = wb.create_task(eid, "plan", "第四段分镜")
+    env.codex.script = [lambda req: dict(segments=[], shots=[]),
+                        lambda req: dict(segments=[dict(id="SEG04", strategy="flex")],
+                                         shots=[dict(segment="SEG04", duration_ms=1500)])]
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid, job["runId"])
+    assert len(env.codex.calls) == 2
+    assert wb._continuous_record(cid)["state"] == "failed"
+    assert not env.art(eid, "plan")["versions"]
+    monkeypatch.setattr(wb, "_advance_continuous", wb._continuous_execute)
+    with pytest.raises(Halt):
+        wb.resume_continuous(cid)
+    assert len(env.codex.calls) == 2
+    with env.db() as db:
+        assert db.execute("SELECT count(*) FROM run WHERE task_id=?", (job["taskId"],)).fetchone()[0] == 1
+
+
+def test_e46_locked_speaker_order_writes_one_shot_only(tmp_path):
+    from test_continuous_wake import run_record
+    env=Env(tmp_path)
+    case=env.full_episode(segments={'SEG04':[2000,2000,2000]},through_plan=True,deliver=False)
+    wb,eid=env.wb,case['eid']
+    plan=case['plan']
+    shot=plan['shots'][0]
+    cue=dict(speaker='MILO',text='Wait!',mode='reading',read_ms=1000)
+    shot['dialogueCues']=[cue]
+    vid,_=env.save_adopt(eid,'plan',plan,'freeze-wrong-speaker')
+    cid=run_record(env,eid,stage='plan',progressStage='plan')
+    reason='锁定台词 Wait! 应由女主人说，第一镜误写为 MILO，仅更正说话人'
+    detail=dict(decision='revise',segments=['SEG04'],shotFields={shot['id']:['dialogueCues']})
+    decision=wb._continuous_log(cid,'plan','expert_judgment',vid,reason,detail)
+    job=wb.create_task(eid,'plan',reason,base_version_id=vid,plan_segments=['SEG04'],repair_decision=decision)
+    corrected=[dict(cue,speaker='woman')]
+    def answer(req):
+        return draft(req,shots=json.dumps([dict(id=shot['id'],dialogueCues=corrected)]))
+    env.codex.script=[answer]
+    before=len(env.codex.calls),len(env.ag.calls)
+    wb._continuous_execute(cid,job['runId'])
+    wb._continuous_execute(cid,job['runId'])
+    assert (len(env.codex.calls),len(env.ag.calls))==(before[0]+1,before[1])
+    result=env.art(eid,'plan')['versions'][-1]['content']
+    assert result['shots']==[dict(shot,dialogueCues=corrected),*plan['shots'][1:]]
+
+
+def test_second_valid_plan_survives_failed_third_and_supplies_first_prompt(tmp_path):
+    from test_continuous_wake import run_record
+    from workbench.continuous import UserChange
+    from workbench.db import transaction
+    from workbench.executors.fake import official_segment_text
+    env=Env(tmp_path)
+    case=env.full_episode(segments={'SEG04':[2000,2000,2000]},through_plan=True,deliver=False)
+    wb,eid=env.wb,case['eid']
+    art=env.art(eid,'plan')
+    base=art['adopted_version_id']
+    history=[]
+    for number in (1,2):
+        job=wb.create_task(eid,'plan','历史稿',base_version_id=base,plan_segments=['SEG04'])
+        with transaction(wb.db_path) as db:
+            base=wb._new_version(db,art['id'],base,'ai',dict(case['plan'],notes=f'历史有效稿{number}'),run_id=job['runId'])
+            wb._finish(job['runId'],'succeeded',db=db)
+            history.append(base)
+    wb.adopt(art['id'],base,art['adopted_version_id'],'freeze-second')
+    cid=run_record(env,eid,stage='plan',progressStage='plan')
+    reason='锁定台词错给了另一角色，修第一镜的说话人'
+    fields={case['plan']['shots'][0]['id']:['dialogueCues']}
+    decision=wb._continuous_log(cid,'plan','expert_judgment',base,reason,dict(decision='revise',segments=['SEG04'],shotFields=fields))
+    order=dict(stage='plan',method='expert',baseVersionId=base,reason=reason,repairDecision=decision)
+    third=wb.create_task(eid,'plan',reason,base_version_id=base,plan_segments=['SEG04'],repair_decision=decision)
+    before=(len(env.codex.calls),len(env.ag.calls))
+    env.codex.script=[lambda req:draft(req,shots='[]'),lambda req:draft(req,shots='[{"id":"wrong"}]')]
+    with pytest.raises(UserChange):
+        wb._continuous_execute(cid,third['runId'])
+    receipt=wb.adoption_gate(base)['effectiveRelease']
+    assert receipt['validVersions']==history and receipt['effectiveCount']==2
+    assert receipt['failedOrder']['scope']['shotFields']==fields and receipt['diagnostic']
+    assert (len(env.codex.calls),len(env.ag.calls))==(before[0]+2,before[1])
+    wb._continuous_cursor(cid,nextRepair=order)
+    wb._expert_repair_step(cid)
+    assert not wb._continuous_record(cid)['cursor']['nextRepair']
+    def first(req):
+        shots=json.loads(sections(req.prompt)['plan_layout'])['shots']
+        return draft(req,segments=json.dumps({'SEG04':dict(txt=official_segment_text(shots,'The dog stops.'),sound={})}))
+    env.codex.script=[first]
+    job=wb.create_task(eid,'prompts','正常首稿',prompt_images=False,automatic_run=cid,command_id=cid+':first-09')
+    wb._continuous_cursor(cid,stage='prompts')
+    wb._continuous_execute(cid,job['runId'])
+    wb._continuous_execute(cid,job['runId'])
+    assert len(env.art(eid,'prompts')['versions'])==1 and env.art(eid,'plan')['adopted_version_id']==base
+    assert (len(env.codex.calls),len(env.ag.calls))==(before[0]+3,before[1])

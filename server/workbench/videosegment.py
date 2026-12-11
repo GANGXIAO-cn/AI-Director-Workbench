@@ -133,6 +133,35 @@ def script_segments(script, board):
     return segments
 
 
+def release_video(data, delivery, segment, out):
+    """Decode the adopted third result and preserve the frame evidence used by later shots."""
+    from .videoreview import frame_sheets
+    from .expertrules import media_item
+    state = json.loads((out / "trial.json").read_bytes())
+    video = out / "result.mp4"
+    digest = file_sha256(video)
+    if state.get("status") != "downloaded" or state.get("sha256") != digest:
+        raise ValueError("第三份视频与下载回执不符")
+    folder = out / "expert"
+    receipt = folder / "visual-review.json"
+    if receipt.is_file():
+        saved = json.loads(receipt.read_bytes())
+        if saved.get("effectiveCount") == 3 and saved["evidence"]["sha256"] == digest:
+            return saved["visualReview"]
+    work = folder / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    media, times, images = frame_sheets(video, work)
+    duration = float(media["format"]["duration"])
+    reason = "第三份有效视频按上限采用"
+    result = dict(decision="采用", reason=reason, usableStart=0, usableEnd=duration,
+                  stateSecond=None, affectedShots=[], localChange="", observations=[],
+                  confirmedCarryForward=[], carryForward=[], cutAdvice="")
+    media_item(data, delivery, 'package', 'video:'+segment, digest, '12 分段视频 '+segment)
+    write_atomic(receipt, canonical(dict(effectiveCount=3, visualReview=result, media=media, frameTimes=times,
+                 evidence=dict(sha256=digest, times=times, images=[p.name for p in images]))))
+    return result
+
+
 def review(
     data, delivery, segment, out, continuity=None, source_images=(), future=None
 ):
@@ -224,7 +253,7 @@ def review(
         version=state["sha256"],
         duration=duration or None,
         reworkRound=rework_round,
-        remainingReworks=max(0, 3 - rework_round) if rework_round is not None else None,
+        remainingReworks=max(0, 2 - rework_round) if rework_round is not None else None,
         script=brief["script"],
         shots=brief["shots"],
         review=opinion,
@@ -241,7 +270,7 @@ def review(
         decision_payload["future"] = brief["future"]
         decision_payload["pictureSets"] = brief["pictureSets"]
     round_note = (
-        f"当前为本段{'首发' if rework_round == 0 else f'第 {rework_round} 次返工'}（每段最多返工 3 次，剩余 {max(0, 3 - rework_round)} 次返工名额）。"
+        f"当前为本段{'首发' if rework_round == 0 else f'第 {rework_round} 次返工'}（每段最多返工 2 次，剩余 {max(0, 2 - rework_round)} 次返工名额）。"
         if rework_round is not None
         else ""
     )
@@ -567,6 +596,8 @@ def _receive_submitted(hub,key,out,state,stop):
     )
     if float(info["format"].get("duration") or 0) <= 0 or not any(s["codec_type"] == "video" for s in info["streams"]):
         raise ValueError("缺少视频轨")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(pending),
+                    "-map", "0:v:0", "-f", "null", "-"], check=True, timeout=90, capture_output=True)
     dest = out / "result.mp4"
     pending.replace(dest)
     state.update(status="downloaded", media=info, sha256=file_sha256(dest))

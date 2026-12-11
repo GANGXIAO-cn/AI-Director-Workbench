@@ -30,8 +30,8 @@ def test_batch_freezes_scene_evidence_and_retries_the_same_ordered_inputs(tmp_pa
     bid = pending["batchId"]
     record = wb.batch_view(bid)["spec"]["sceneLocks"][0][0]
     assert record["positions"] == [2] and record["sha256"] == ref["sha256"]
-    grid=env.image(pid,eid,name="站台九宫格",category="grid",grid=True,rgb=(34,44,55))
-    edit=wb.redraw_cells(eid,grid["versionId"],[4],[ref["versionId"]],"只改雨量","fake-image","64x64",segments=["G01"])
+    grid=env.image(pid,eid,name="站台九宫格",category="grid",grid=True,size=(864,1536),rgb=(34,44,55))
+    edit=wb.redraw_cells(eid,grid["versionId"],[4],[ref["versionId"]],"只改雨量","fake-image","864x1536",segments=["G01"])
     assert wb.batch_view(edit["batchId"])["spec"]["sceneLocks"][0][0]["positions"]==[2]
     # A materialized copy with identical bytes is valid, including in a different input slot.
     duplicate=env.image(pid,eid,name="锁定原图的副本",category="scene")

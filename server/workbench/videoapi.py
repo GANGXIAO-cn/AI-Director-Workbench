@@ -78,6 +78,11 @@ def router(queue, external, wb=None, worker=None):
     def status(delivery: str, conversation: Literal["package", "finecut"] | None = None):
         from .db import connect
         view=call(queue.view, delivery)
+        if view.get("music") and view["music"].get("handoff"):
+            from .cuthistory import listing
+            history = call(listing, queue.root / call(safe_id, delivery) / "finecut", view["cut"])
+            if history:
+                view["cut"]["history"] = history
         if wb and not view["music"]:
             with connect(wb.db_path) as db:
                 row=db.execute("SELECT f.state,f.error FROM film_start f JOIN delivery d ON d.episode_id=f.episode_id "
@@ -166,6 +171,14 @@ def router(queue, external, wb=None, worker=None):
     def continue_episode(delivery: str):
         from .filmauto import resume_delivery
         return call(resume_delivery, wb, delivery)
+
+    @api.get("/{delivery}/history/{digest}")
+    def history_movie(delivery: str, digest: str):
+        from .cuthistory import playback
+        movie = call(playback, queue.root / call(safe_id, delivery) / "finecut", digest)
+        if movie is None:
+            raise NotFound("此版精剪文件已不在本机")
+        return FileResponse(movie, media_type="video/mp4")
 
     @api.get("/{delivery}/final")
     def movie(delivery: str):

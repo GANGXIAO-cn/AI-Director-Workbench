@@ -34,11 +34,10 @@ def claim(wb,cid,auto=None):
 def test_format_retry_keeps_selected_writer_and_settings(tmp_path):
     env,eid,cid,rid=make_run(tmp_path);wb=env.wb
     env.codex.script=[lambda req:ExecOutcome(False,error_class='schema',diagnostic='bad JSON')]*2
-    wb._continuous_execute(cid)
-    records=decisions(env,cid)
-    assert len([r for r in env.codex.calls if r.purpose!='expert_rule'])==3 and len(records)==1 and not env.ag.calls
-    assert json.loads(records[0]['detail'])['to']=='codex'
-    assert not wb._continuous_record(cid)['cursor']['queue']
+    with pytest.raises(Halt):wb._continuous_execute(cid)
+    assert len(env.codex.calls)==2 and not decisions(env,cid) and not env.ag.calls
+    assert wb._continuous_record(cid)['state']=='failed'
+    assert wb.changed_continuous_runs(now=wb.clock()+600)==[]
     with env.db() as db:
         plan=json.loads(db.execute('SELECT executor_plan FROM kickoff WHERE episode_id=?',(eid,)).fetchone()[0])
         assert plan['create']['provider']=='codex' and plan['review']['provider']=='antigravity'
@@ -143,7 +142,7 @@ def test_no_candidate_or_second_format_failure_stops(tmp_path,single_provider):
     env.codex.script=[lambda req:ExecOutcome(False,error_class='schema')]*2
     with pytest.raises(Halt):wb._continuous_execute(cid)
     reason=wb._continuous_record(cid)['reason']
-    assert '重试过一次' in reason and not env.ag.calls
+    assert '已补正一次' in reason and not env.ag.calls and len(env.codex.calls)==1
     assert len(decisions(env,cid))==1
 
 
@@ -159,12 +158,9 @@ def test_auto_descendant_inherits_budget_but_director_can_retry(tmp_path,recover
     if boundary=='continue':claim(wb,cid)
     elif boundary=='manual':
         m=wb.retry_run(c,command_id='director-retry')['runId'];fail(wb,m)
-    if boundary=='auto':
-        with pytest.raises(Halt):wb._continuous_execute(cid)
-        assert len(decisions(env,cid))==1
-    else:
-        wb._continuous_execute(cid)
-        assert len(decisions(env,cid))==2
+    with pytest.raises(Halt):wb._continuous_execute(cid)
+    assert len(decisions(env,cid))==1
+    assert not env.ag.calls and not env.codex.calls
 
 
 def test_crash_after_switch_command_recovers_receipt_once(tmp_path):
@@ -229,14 +225,26 @@ def test_invalid_reviewer_does_not_change_writer(tmp_path):
 @pytest.mark.parametrize('reason',['回包两次不符合契约','已收到回包，未通过入库校验'])
 def test_explicit_contract_reasons_switch(tmp_path,reason):
     env,eid,cid,rid=make_run(tmp_path);fail(env.wb,rid,reason)
+    if reason.startswith('回包两次'):
+        with pytest.raises(Halt):env.wb._continuous_execute(cid)
+        assert not decisions(env,cid) and not env.codex.calls and not env.ag.calls
+        return
     env.wb._continuous_execute(cid)
     assert len(decisions(env,cid))==1
 
 
 def test_ingest_failure_does_not_switch(tmp_path):
     env,eid,cid,rid=make_run(tmp_path);fail(env.wb,rid,'回包无法入库')
-    env.wb._continuous_execute(cid)
-    assert not decisions(env,cid) and env.codex.calls and not env.ag.calls
+    with pytest.raises(Halt):
+        env.wb._continuous_execute(cid)
+    assert not decisions(env,cid) and not env.codex.calls and not env.ag.calls
+    record=env.wb._continuous_record(cid)
+    assert record['cursor']['queue']==[rid] and record['state']=='waiting_external'
+    assert env.wb.changed_continuous_runs(now=env.wb.clock()+2)==[]
+    assert env.wb.changed_continuous_runs(now=env.wb.clock()+90)==[cid]
+    with pytest.raises(Halt):
+        env.wb._continuous_execute(cid)
+    assert not env.codex.calls and not env.ag.calls
 
 
 def test_pause_while_waiting_prevents_auto_wake(tmp_path):
@@ -260,24 +268,26 @@ def test_repeated_invalid_json_resumes_original_task_with_previous_reply(tmp_pat
     def invalid(req):
         (req.workdir.parent / f'raw-response-{req.attempt}.txt').write_text(bad)
         return ExecOutcome(False,error_class='schema',diagnostic='Expecting value')
-    for attempt in range(3):
-        env.codex.script=[invalid,invalid]
-        with pytest.raises(Halt):wb._continuous_execute(cid)
-        state=wb._continuous_record(cid)
-        assert state['state']=='waiting_external' and not state['cursor'].get('nextRepair')
-        assert len(state['cursor']['queue'])==1
-        assert wb.changed_continuous_runs(now=wb.clock()+61*(attempt+1))==[cid]
-    env.codex.script=[lambda req:draft(req,notes='补正后的备注')]
-    wb._continuous_execute(cid)
-    assert json.dumps(bad,ensure_ascii=False) in [r for r in env.codex.calls if r.purpose!='expert_rule'][-1].prompt
+    (wb.store.run_dir(rid)/'raw-response-1.txt').write_text(bad)
+    before=len(env.codex.calls)
+    env.codex.script=[invalid]
+    with pytest.raises(Halt):wb._continuous_execute(cid)
+    state=wb._continuous_record(cid)
+    assert state['state']=='failed' and not state['cursor'].get('nextRepair')
+    assert len(state['cursor']['queue'])==1
+    assert wb.changed_continuous_runs(now=wb.clock()+600)==[]
+    assert len(env.codex.calls)==before+1
+    assert json.dumps(bad,ensure_ascii=False) in env.codex.calls[-1].prompt
+    claim(wb,cid)
+    with pytest.raises(Halt):wb._continuous_execute(cid)
+    assert len(env.codex.calls)==before+1
     cursor=wb._continuous_record(cid)['cursor']
     with env.db() as db:
         attempts=db.execute('SELECT id,task_id,base_version_id FROM run WHERE task_id=?',(job['taskId'],)).fetchall()
         assert {r['id'] for r in attempts}==set(cursor['ownedRuns'])
         assert all(r['base_version_id']==base for r in attempts)
-        reply=json.loads(db.execute('SELECT content FROM version WHERE source_run_id=?',(cursor['runId'],)).fetchone()[0])
-    assert reply['notes']=='补正后的备注' and reply['segments']==wb._continuous_version(base)['segments']
-    assert not cursor['queue'] and env.art(eid,'prompts')['adopted_version_id']==base
+        assert not db.execute("SELECT 1 FROM version WHERE source_run_id IN (SELECT id FROM run WHERE task_id=?)",(job['taskId'],)).fetchone()
+    assert env.art(eid,'prompts')['adopted_version_id']==base
 
 
 def test_saved_format_failure_resumes_task_without_dispatching_content_repair(tmp_path,monkeypatch):

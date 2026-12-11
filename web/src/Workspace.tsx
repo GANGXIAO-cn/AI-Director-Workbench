@@ -2190,7 +2190,24 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
       {problems.error ? <ErrorLine error={{message:problems.error}}/> : !choosingSegments && !problems.data ? <p>正在核验本次材料…</p> : problems.data && <div className="card"><b>本次核验 · {purpose}</b>{problems.data.groups.map((g:any)=><p className="small" key={g.title}>{g.title} · {g.state}</p>)}{problems.data.evidence?.segments && <p>本次核对 {problems.data.evidence.segments.join("、")} · {problems.data.evidence.shots} 镜 · 共 {problems.data.evidence.durationMs/1000} 秒</p>}
         {problems.data.roleReceipts?.filter((r:any)=>["plan","prompts"].includes(r.stage)).map((r:any)=><a key={r.stage} className="btn ghost" href={`#/e/${ctx.eid}/${r.stage}?v=${r.version}`}>{r.stage==="plan"?"分镜":"提示词"} · 第 {r.number} 版</a>)}
         {problems.data.evidence?.promptSegments && <p className="small">已核对 {problems.data.evidence.promptSegments.length} 段提示词，成功读取 {problems.data.evidence.readableImages} 张不同版本的参考图。{problems.data.evidence.requiredImages.map((r:any)=>r.name+" · "+(r.used.join("、") || "尚未落实到输入段")).join("；")}</p>}
-        {problems.data.roleReceipts?.length>0 && <details><summary>查看采用稿的评审与决定</summary>{problems.data.roleReceipts.map((r:any)=><p className="small" key={r.stage}>{({story:"故事",script:"剧本",stress:"故事诊断",plan:"分镜",prompts:"分段提示词",publish:"发布文案"} as Record<string,string>)[r.stage]} · {r.stage==="prompts" ? "按段写作与校验" : r.revisionAcceptance ? "沿用首审，专家已验收返修" : r.review ? "有本版独审" : r.stage==="stress" ? "诊断稿" : "无单独独审记录"} · {r.stage==="prompts" ? "已采用" : r.ruling || "无专家决定记录"}</p>)}</details>}</div>}
+        {problems.data.roleReceipts?.length>0 && <details>
+          <summary>查看采用稿的评审与决定</summary>
+          {problems.data.roleReceipts.map((r:any) => {
+            const stage = ({story:"故事",script:"剧本",stress:"故事诊断",plan:"分镜",prompts:"分段提示词",publish:"发布文案"} as Record<string,string>)[r.stage];
+            const release = r.effectiveRelease;
+            if (release) {
+              const scope = release.failedOrder?.scope;
+              const locations = [...(scope?.segments ?? []), ...Object.keys(scope?.shotFields ?? {})];
+              return <div key={r.stage} className="small">
+                <p>{stage} · 采用第 {r.number} 版 · 本轮 {release.effectiveCount} 份有效稿 · {release.failedRun ? "补正失败，沿用上一有效版" : "按三版上限采用"}</p>
+                {release.failedOrder && <p>原返修要求 {locations.join("、")} {release.failedOrder.reason}</p>}
+                {release.remainingIssues?.map((issue:any, index:number) => <p key={index}>遗留意见 {issue.reason}</p>)}
+                {release.diagnostic && <p>补正记录 {release.diagnostic}</p>}
+              </div>;
+            }
+            return <p className="small" key={r.stage}>{stage} · {r.stage==="prompts" ? "按段写作与校验" : r.revisionAcceptance ? "沿用首审，专家已验收返修" : r.review ? "有本版独审" : r.stage==="stress" ? "诊断稿" : "无单独独审记录"} · {r.stage==="prompts" ? "已采用" : r.ruling || "无专家决定记录"}</p>;
+          })}
+        </details>}</div>}
       {showMissingFrames && missingFrames.length > 0 && <Modal onClose={() => setShowMissingFrames(false)} width={620}>
         <div className="spread" style={{ marginBottom: 10 }}>
           <h2 style={{ margin: 0 }}>未单独绑定起落幅 · {missingFrames.length} 个动作窗口（可选）</h2>

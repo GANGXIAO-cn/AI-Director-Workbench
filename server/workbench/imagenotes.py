@@ -95,6 +95,15 @@ def verify(wb, cid, eid, selected=None):
             return
 
         wb._continuous_checkpoint(cid)
+        from .effectiveversions import image_choice
+        with connect(wb.db_path) as db:
+            locked = {k for k in keys if image_choice(wb, db, eid, k)}
+        cards = [item for item in cards if item['card']['id'] not in locked]
+        keys -= locked
+        if not cards:
+            wb._continuous_log(cid,'assets','fill_observation',check['signature'],'本条所涉图片均已满三版，沿用采用图',
+                               dict(recordKind='image_note_disposition',noteId=check['id'],lockedCards=sorted(locked)))
+            continue
         images = {item['card']['id']: item['versionId'] for item in cards}
         signature = check['signature']
         protected = {k for k, vid in images.items() if wb._director_adopted(eid, k, vid)}
@@ -102,7 +111,7 @@ def verify(wb, cid, eid, selected=None):
             fixed = {row[0] for row in db.execute('SELECT asset_version_id FROM episode_role_baseline WHERE episode_id=?', (eid,))}
             fixed.update(r['versionId'] for r in raw_requirements(db, eid) if r.get('selectedBy') == 'user')
         protected.update(k for k, vid in images.items() if vid in fixed)
-        material = dict(check['material'], imageIds=list(dict.fromkeys(images.values())),
+        material = dict(check['material'], cards=cards, imageIds=list(dict.fromkeys(images.values())),
                         protectedCards=sorted(protected))
         with connect(wb.db_path) as db:
             evidence = db.execute("""SELECT reason,json_extract(detail,'$.versionId') FROM ai_decision
@@ -114,8 +123,8 @@ def verify(wb, cid, eid, selected=None):
         old = receipts.get('素材提醒实图核验:'+signature,{})
         decision_only = bool(evidence) or (old.get('result') or {}).get('action') == 'supplement'
         candidate = _returned_repair(wb,cid,signature,images,old)
-        review_key = signature+':visible-review'
-        material['previousCardRepairs'] = _repair_history(wb,cursor,check['id'],review_key)
+        review_key = signature+':visible-review' + (':'+','.join(sorted(keys)) if locked else '')
+        material['previousCardRepairs'] = [r for r in _repair_history(wb,cursor,check['id'],review_key) if r['cardId'] in keys]
         if evidence:
             material['previousAssessment'] = evidence[-1][0]
             latest = receipts.get('素材提醒实图核验:'+signature+':'+str(evidence[-1][1]),{})
@@ -129,7 +138,7 @@ def verify(wb, cid, eid, selected=None):
                 material['imageIds'].append(candidate['versionId'])
         else:
             job = wb.prepare_image_assess(eid,material['imageIds'],f'{cid}:note-images:{review_key}',
-                                          context=dict(visualReminder=check['material']),episode_review=True)
+                                          context=dict(visualReminder=material),episode_review=True)
             wb._continuous_execute(cid,job['runId'])
             material['visualReview'] = wb.finish_image_assess(wb._continuous_record(cid)['cursor']['runId'])
             if candidate:

@@ -439,6 +439,75 @@ def merge(content, updates, scope, data, report, stage):
     return dict(content, **{field: result})
 
 
+def _registration_evidence(doc, response, scope, report):
+    """Resolve each citation inside its named object in the frozen manuscript."""
+    prior = index(doc.get(NOTES, [])).get(response['id'], {})
+    same_report = prior.get('reportVersionId') == report
+    saved = prior.get('evidence', []) if same_report else []
+    cards = index(doc.get('assets', []))
+    shots = index(doc.get('shots', []))
+    segments = index(doc.get('segments', []))
+    evidence = []
+    for loc in pn.normalize_where_ids(response):
+        rows = [row for mapping in (cards, shots, segments) if (row := mapping.get(loc))]
+        if loc in segments:
+            rows.extend(shot for shot in shots.values() if shot.get('segment') == loc)
+        sources = {row['id']: list(prose(row)) for row in rows}
+        def citations(items):
+            return [item for item in items if isinstance(item, dict)
+                    and item.get('whereId') in sources and isinstance(item.get('quote'), str)
+                    and item['quote'].strip()]
+        quotes = citations(scope.get('confirmedEvidence', [])) or citations(saved)
+        if not quotes and same_report and prior.get('status') == 'applied' and loc in pn.normalize_where_ids(prior):
+            # Older records name the card/shot but omit its quoted description/action.
+            fields = [row.get('description') if row['id'] in cards else row.get('action') for row in rows]
+            lines = [(row['id'], line.strip()) for row, field in zip(rows, fields)
+                     if isinstance(field, str) for line in field.splitlines() if line.strip()]
+            if len(lines) == 1:
+                quotes = [dict(whereId=lines[0][0], quote=lines[0][1])]
+        if not quotes:
+            return []
+        for item in quotes:
+            quote = item['quote']
+            if sum(text.count(quote) for text in sources[item['whereId']]) != 1:
+                return []
+            if item not in evidence:
+                evidence.append(item)
+    return evidence
+
+
+def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False):
+    """Apply the expert's exact registration in one receipt before creating a writer task."""
+    from .db import transaction
+    with transaction(wb.db_path) as db:
+        doc = json.loads(wb._version_of(db, base, art['id'])['content'])
+        basis = pn.context(db, art['episode_id'])
+        def apply():
+            merged = doc
+            if per_scene:
+                from . import boardnotes
+                prior = boardnotes.with_saved_parts(db, base, doc.get(NOTES, []))
+                merged = boardnotes.apply_edits(prior, doc, scopes, basis)
+            for scope in ([] if per_scene else scopes):
+                data, report = material(wb, db, art, scope, merged)
+                response = dict(scope['expectedResponse'])
+                if response['status'] == 'applied':
+                    response['evidence'] = _registration_evidence(doc, response, scope, report)
+                    if not response['evidence']:
+                        response.update(status='pending', reason='本稿缺少可唯一定位的落实引文')
+                        scope = dict(scope, expectedResponse={k:v for k,v in response.items() if k!='evidence'})
+                        response.pop('evidence')
+                merged = merge(merged, {NOTES:[response]}, scope, data, report, art['stage'])
+            if merged == doc:
+                return base
+            return wb._new_version(db, art['id'], base, 'combined', merged,
+                                   note='按专家裁决登记制作提醒', same_edition=True, continuous_id=cid)
+        payload = [base, basis['reportVersionId'], scopes]
+        if per_scene:
+            payload.append('sceneNoteEdits')
+        return wb._command(db, cid+':registration:'+digest(payload), 'registration', payload, apply)
+
+
 def local_manifest(wb, db, vid):
     r = db.execute(
         'SELECT r.manifest_relpath FROM version v JOIN run r ON r.id=v.source_run_id WHERE v.id=? AND v.note=?',
@@ -680,7 +749,6 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources
                 return ['whereIds 须包含登记 response 的全部落点以便提供准确正文']
         return []
 
-    original_data = data
     note_instruction = (
         '只判断这一条制作提醒。依据实际正文、图片用途和导演要求判断。reply 提交 {mode,whereIds,reason,stage}。'
         '正文已落实或仅须登记转交用 record，点名准确位置与依据。只有旧登记指错动作时另填 obsoleteWhereIds 并解释。正文有错用 body，点名位置、错误和改法。08 正文正确、仅错绑图片用 reference。'
@@ -740,18 +808,12 @@ def route_note(wb, cid, stage, vid, key, reason, inspected=(), inspected_sources
         scope['expectedResponse'] = answer['response']
     if answer.get('obsoleteWhereIds'):
         scope['obsoleteWhereIds'] = answer['obsoleteWhereIds']
-    if stage == 'plan' and answer.get('mode') == 'record' and answer['response']['status'] == 'applied':
+    if answer.get('mode') == 'record' and answer['response']['status'] == 'applied':
         evidence = [e for r in data.get('segmentFindings', []) for e in r.get('evidence', [])]
-        if isinstance(answer.get('evidence'),list):
+        if isinstance(answer.get('evidence'), list):
             evidence.extend(answer['evidence'])
-        evidence = [e for e in evidence if isinstance(e,dict) and e.get('whereId') in answer['response']['whereIds'] and isinstance(e.get('quote'),str)]
         if evidence:
-            try:
-                merge(doc,{NOTES:[dict(answer['response'],evidence=evidence)]},scope,original_data,basis_notes['reportVersionId'],stage)
-            except ValueError:
-                pass  # Older or incomplete quotations go through the scoped writer.
-            else:
-                scope['confirmedEvidence'] = evidence
+            scope['confirmedEvidence'] = evidence
     segments = sorted(
         {s['segment'] for s in doc.get('shots', []) if s['id'] in ids}
         | {s['id'] for s in doc.get('segments', []) if s['id'] in ids}
@@ -847,6 +909,8 @@ def ordered_revision(wb, cid, eid, stage, vid, reason, segments, scope, token):
         order = wb._command(
             db, f'{cid}:local-order:{vid}:{token}', 'local_order', [vid, reason, segments, scope], record
         )
+    if scope and scope.get('field') == NOTES and scope.get('expectedResponse'):
+        return register_confirmed(wb, cid, wb._continuous_art(eid, stage), vid, [scope])
     job = wb._continuous_create(
         cid,
         stage,

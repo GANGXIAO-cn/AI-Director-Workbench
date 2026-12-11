@@ -119,6 +119,13 @@ class ContinuousRecovery:
                 return None
             raise Conflict('当前状态不能继续')
         cursor = json.loads(value['cursor'])
+        if cursor.get('expertRuleHold'):
+            from .expertrules import obsolete_limit
+            item = db.execute("SELECT * FROM expert_rule_item WHERE id=? AND episode_id=?",
+                              (cursor['expertRuleHold'], value['episode_id'])).fetchone()
+            if obsolete_limit(item) and expected_hold in (None, item['id']):
+                cursor.pop('expertRuleHold')
+                expected_hold = None
         if cursor.get('expertRuleHold') or expected_hold:
             if auto is not None:
                 return None
@@ -204,11 +211,16 @@ class ContinuousRecovery:
                       autoScope=auto if auto else None)
         cursor.pop('resumeAfterRestart',None)
         cursor.pop('pendingBlocks',None)
+        if cursor.get('queue') and not cursor.get('pendingUserChange'):
+            # Recheck under the same claim as resume, after reconciling director changes.
+            from . import savedreply
+            savedreply.queue(self,db,cursor['queue'][0],segmented=True)
         if auto is None:
             from .segmentwriting import PROMPT_INPUT_ERROR, PROMPT_REPEAT_ERROR
 
-            if cursor.get('queue') and ((value['reason'] or '').startswith(PROMPT_REPEAT_ERROR) or db.execute(
-                "SELECT 1 FROM run WHERE id=? AND status='failed' AND reason=?",
+            if cursor.get('queue') and ((value['reason'] or '').startswith((PROMPT_REPEAT_ERROR, '原任务已补正一次，仍未通过')) or db.execute(
+                """SELECT 1 FROM run WHERE id=? AND status='failed'
+                   AND reason IN (?, '分段独审校验失败', '分段分镜校验失败', '分段提示词校验失败')""",
                 (cursor['queue'][0], PROMPT_INPUT_ERROR),
             ).fetchone()):
                 cursor['recheckPromptRun'] = cursor['queue'][0]
@@ -234,9 +246,91 @@ class ContinuousRecovery:
                    (dumps(cursor),self.clock(),cid))
         return cid
 
+    def _retire_missing_approval(self, db, item, cursor):
+        """Retire only the old expert gate, never create a director decision."""
+        why = item["reason"] or ""
+        version = f"R{item['number']:02d}"
+        history = cursor.get("pauseHistory") or []
+        if (item["cid"] != item["run_id"] or item["stage"] != cursor.get("stage")
+                or not history or history[-1].get("actor") != "expert"
+                or history[-1].get("reason") != item["stop_reason"]
+                or cursor.get("pendingUserChange") or cursor.get("runId") not in cursor.get("ownedRuns", [])
+                or "releasedByDirector=false" not in why or "releasedEditions=[]" not in why
+                or "directorDecisions=[]" not in why or version+"尚无导演放行/采用记录" not in why
+                or "项目授权暂停" in why or "商品规格" in why):
+            return False
+        current = db.execute("""SELECT 1 FROM version v JOIN artifact a ON a.id=v.artifact_id
+            JOIN run r ON r.id=v.source_run_id WHERE a.episode_id=? AND a.stage=? AND a.id=?
+            AND v.id=? AND v.display_no=? AND r.id=? AND r.status='succeeded' AND v.origin='ai'
+            AND a.adopted_version_id IS NULL AND NOT EXISTS
+            (SELECT 1 FROM version n WHERE n.artifact_id=a.id AND n.rowid>v.rowid)""",
+            (item["episode_id"],item["stage"],item["subject"],item["ref"],item["number"],cursor["runId"])).fetchone()
+        if not current or db.execute("""SELECT 1 FROM expert_rule_item WHERE episode_id=? AND id<>?
+                AND action='pause' AND released=0""", (item["episode_id"],item["id"])).fetchone():
+            return False
+        db.execute("UPDATE expert_rule_item SET action='obsolete' WHERE id=?", (item["id"],))
+        return True
+
+    def _claim_late_receipts(self, db, now):
+        """The original worker exited before its queued task was recovered.
+
+        Claim under the caller's write transaction. Only the normal worker may
+        consume the queue, rule on the manuscript and advance the episode.
+        """
+        from .expertrules import active_hold
+        ready = []
+        candidates = db.execute("""
+            SELECT c.*, r.id AS seed FROM continuous_run c
+            JOIN run r ON r.id=json_extract(c.cursor,'$.queue[0]')
+            JOIN task t ON t.id=r.task_id AND t.episode_id=c.episode_id
+            WHERE c.state='failed' AND c.pause_requested=0 AND c.choice IS NULL
+              AND r.id=json_extract(c.cursor,'$.runId')
+              AND (r.status='succeeded' OR instr(r.reason,' → 已重试为 ')>0)
+              AND NOT EXISTS (SELECT 1 FROM continuous_run n WHERE n.episode_id=c.episode_id
+                  AND n.id<>c.id AND (n.rowid>c.rowid OR n.state IN ('running','paused','waiting_external')))
+        """).fetchall()
+        for record in candidates:
+            cursor = json.loads(record['cursor'])
+            eid = record['episode_id']
+            owned = cursor.get('ownedRuns', [])
+            if (record['seed'] not in owned or cursor.get('pendingUserChange')
+                    or cursor.get('waitingRun') not in (None,record['seed'])
+                    or any(cursor.get(key) is not None for key in
+                           ('expertRuleHold','productHold','unknownExpertRequest'))):
+                continue
+            result = self._completed_queue_head(db,cursor)
+            if not result or (result['ended_at'] or 0) <= record['updated_at']:
+                continue
+            if active_hold(db,eid) or adopted(db,eid) != cursor.get('base'):
+                continue
+            if self._continuous_user_stamp(db,eid,[*owned,result['id']]) != cursor.get('userStamp'):
+                continue
+            # Unlike a manual resume, preserve correction rounds and repair history.
+            # The next checkpoint reconciles linked attempts under the same owner.
+            db.execute("""UPDATE continuous_run SET state='running',reason=NULL,
+                          cursor=json_remove(cursor,'$.waitingRun'),updated_at=? WHERE id=?""",
+                       (now,record['id']))
+            ready.append(record['id'])
+        return ready
+
     def restart_continuous_runs(self):
         ready=[]
         with transaction(self.db_path) as db:
+            from .expertrules import active_hold, obsolete_limit, stop_message
+            old = db.execute("""SELECT i.*, c.id AS run_id, c.reason AS stop_reason, c.cursor AS saved_cursor FROM continuous_run c
+                JOIN expert_rule_item i ON i.id=json_extract(c.cursor,'$.expertRuleHold')
+                AND i.episode_id=c.episode_id WHERE c.state='paused' AND i.action='pause' AND i.released=0
+                AND NOT EXISTS (SELECT 1 FROM continuous_run n WHERE n.episode_id=c.episode_id AND n.rowid>c.rowid)
+                """).fetchall()
+            for item in old:
+                cursor = json.loads(item['saved_cursor'])
+                if item['stop_reason'] != stop_message(item) or 'productHold' in cursor:
+                    continue
+                if ((obsolete_limit(item) or self._retire_missing_approval(db, item, cursor))
+                        and not active_hold(db, item['episode_id'])):
+                    db.execute("UPDATE continuous_run SET state='running',pause_requested=0,"
+                               "cursor=json_set(json_remove(cursor,'$.expertRuleHold'),'$.resumeAfterRestart',1) WHERE id=?",
+                               (item['run_id'],))
             for r in db.execute("SELECT id,cursor FROM continuous_run WHERE state='running' AND pause_requested=0").fetchall():
                 if json.loads(r['cursor']).get('resumeAfterRestart') and self._claim_resume(db,r['id'],auto=[]):
                     ready.append(r['id'])
@@ -251,6 +345,7 @@ class ContinuousRecovery:
                 cursor=json.loads(r['cursor'])
                 if retained_writer_notes(db,cursor) and self._claim_resume(db,r['id']):
                     ready.append(r['id'])
+            ready.extend(self._claim_late_receipts(db,self.clock()))
         return ready
 
     def _block_ready(self, b, now, probes, counts):
@@ -268,6 +363,9 @@ class ContinuousRecovery:
         return bool(b.get('batchIds')) and all(probes.get('batches',{}).get(bid,False) for bid in b['batchIds'])
 
     def _blocked_run_succeeded(self, db, cursor):
+        return bool(self._completed_queue_head(db,cursor))
+
+    def _completed_queue_head(self, db, cursor):
         queue = cursor.get('queue') or []
         if not queue:
             return False
@@ -275,7 +373,7 @@ class ContinuousRecovery:
         start = db.execute('SELECT task_id FROM run WHERE id=?', (seed,)).fetchone()
         if not start:
             return False
-        runs = [dict(r) for r in db.execute('SELECT id,status,reason FROM run WHERE task_id=? ORDER BY created_at,rowid', (start['task_id'],))]
+        runs = [dict(r) for r in db.execute('SELECT id,status,reason,ended_at FROM run WHERE task_id=? ORDER BY created_at,rowid', (start['task_id'],))]
         order = {r['id']: i for i, r in enumerate(runs)}
         if seed not in order:
             return False
@@ -286,7 +384,7 @@ class ContinuousRecovery:
             linked.update(child for child in (run['reason'] or '').split(' → 已重试为 ')[1:] if order.get(child, -1) > index)
         latest_id = max(linked, key=order.__getitem__)
         latest = runs[order[latest_id]]
-        return latest['status'] == 'succeeded'
+        return latest if latest['status'] == 'succeeded' else None
 
     def _retry_unretrievable_images(self, snapshots, now):
         """Director-authorised replacement, never a claim that the old call did not execute."""
@@ -504,6 +602,7 @@ class ContinuousRecovery:
         probes=self._recovery_probes(snapshots,now)
         ready=[]
         with transaction(self.db_path) as db:
+            ready.extend(self._claim_late_receipts(db,now))
             for snapshot in snapshots:
                 r=dict(row(db,'SELECT * FROM continuous_run WHERE id=?',snapshot['id']))
                 cursor=json.loads(r['cursor']);r['cursor']=cursor
@@ -538,6 +637,12 @@ class ContinuousRecovery:
                     counts=cursor.get('wakeCounts',{})
                     for block in blocks:
                         kind=block['kind']
+                        if block['scope'].startswith('local-receipt:'):
+                            # Local work does not consume provider probes or correction attempts.
+                            delay=min(300,30 * (1 + counts.get(block['id'],0)))
+                            if now - (block.get('lastTry') or block['at']) >= delay:
+                                ids.append(block['id'])
+                            continue
                         past_limit=now>=block['at']+deadlines[kind] or counts.get(block['id'],0)>=LIMIT[kind]
                         if block['scope'].endswith(':format'):
                             # Same-error format retries stay bounded unless the provider/model changed.

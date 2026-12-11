@@ -39,7 +39,7 @@ from workbench import (
 )
 from workbench.db import dumps, transaction
 from workbench.executors.base import ExecOutcome
-from workbench.executors.fake import draft, review, sections
+from workbench.executors.fake import official_segment_text, draft, review, sections
 from workbench.imageassess import assess_attachment
 from workbench.service import Workbench
 from workbench.storage import canonical, sha256_bytes
@@ -298,7 +298,7 @@ def test_row2_production_notes_dedup_and_07_08_09_handoff(tmp_path):
         assignments = json.loads(parsed["production_note_assignments"])
         assert "reportVersionId" not in assignments
         sid, = json.loads(parsed["prompt_scaffold"])
-        fields = dict(segments=json.dumps({sid: dict(txt="Shot 1: The tray moves. Shot 2: The cup clinks.")}))
+        fields = dict(segments=json.dumps({sid: dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "The tray moves. The cup clinks."), sound={})}))
         if sid == "SEG02":
             fields["productionNoteResponses"] = json.dumps([
                 dict(id="P03", owner="prompts", status="applied", whereIds=["SEG02"], reason="提示词已标注杯底轻响"),
@@ -330,7 +330,13 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
         rid = task["runId"]
         executor = env.wb.executors[run_row(env, rid)["provider"]]
         executor.script = list(handlers)
+        before = len(executor.calls)
         env.wb.execute_run(rid)
+        if handlers[-1].__name__ in ("rev_wrong_id", "pr_bad_env", "sw_s2_bad_base"):
+            sent = executor.calls[before:]
+            assert sent and all(req.attempt == 1 for req in sent)
+            assert not any("完整修正版" in req.prompt for req in sent)
+            assert run_row(env, rid)["format_attempts"] == 0
         result = run_row(env, rid)
         assert result["status"] == "succeeded", result["diagnostic"]
         assert not executor.script, "Injected failure or recovery never ran"
@@ -345,15 +351,6 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
         value = review(req, "pass")
         value["runId"] = "wrong-run"
         return invalid_envelope(req, value)
-
-    def rev_fixed(req):
-        assert req.attempt == 2 and req.images == []
-        assert "完整修正版" in req.prompt
-        previous = json.loads(json.loads(req.prompt.splitlines()[-1])["previousResponse"])
-        fixed = review(req, "pass")
-        assert previous["observations"] == fixed["observations"]
-        assert previous["decision"] == fixed["decision"]
-        return fixed
 
     def rev_missing_obs(req):
         value = review(req, "pass")
@@ -377,7 +374,7 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
         assert "只把上一轮完整回包" not in req.prompt
         return review(req, "pass")
 
-    for number, (label, handlers) in enumerate([("ok", [rev_wrong_id, rev_fixed]),
+    for number, (label, handlers) in enumerate([("ok", [rev_wrong_id]),
                              ("missing", [rev_missing_obs, rev_full_fallback]),
                              ("undecided", [rev_missing_decision, rev_full_fallback]),
                              ("conflicting", [rev_conflicting_replies, rev_full_fallback])],1):
@@ -471,17 +468,14 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
     ref_img = env4.image(pid4, eid4, "参照", rgb=(40, 50, 60))["versionId"]
     wb4.mark_image(eid4, ref_img, "required", shot_ids=["SEG01_S01"], requirement=dict(reason="参照"))
 
-    # planreview: complete review with wrong runId -> format-only with images == []; missing observations -> keeps images!
+    # planreview: complete fenced review -> local validation; missing observations -> keeps images!
     def pr_bad_env(req):
         assert len(req.images) == 1
         raw = json.dumps(review(req, "pass"), ensure_ascii=False)
         (req.workdir.parent / "raw-response-1.txt").write_text("```json\n" + raw + "\n```")
         return ExecOutcome(False, error_class="schema", diagnostic="invalid outer envelope")
-    def pr_fmt_only(req):
-        assert req.attempt == 2 and req.images == [] and "完整修正版" in req.prompt
-        return review(req, "pass")
     prv = wb4.submit_review(plan_vid, "pr-r3")
-    exercise(env4, prv, [pr_bad_env, pr_fmt_only])
+    exercise(env4, prv, [pr_bad_env])
 
     # Negative check on planreview: missing observations retains real images on retry
     env4_neg, pid4n, eid4n = make_shooting_episode(tmp_path / "pr_miss", [dict(id="SEG01", order=1, sceneId="S01", duration_ms=5000, action="动作")])
@@ -493,23 +487,22 @@ def test_row3_format_only_vs_content_missing_all_entrypoints(tmp_path):
     prv_missing = env4_neg.wb.submit_review(pvid_n, "pr-miss")
     exercise(env4_neg, prv_missing, [rev_missing_obs, rev_full_fallback])
 
-    # segmentwriting: complete reply with wrong baseVersionId -> formatOnly with images==[]; missing txt -> loads image!
+    # segmentwriting: complete reply with wrong baseVersionId -> local binding; missing txt -> loads image!
     wb4.adopt(env4.art(eid4, "plan")["id"], plan_vid, None, "adopt-p4")
     wb4.open_stage(eid4, "prompts")
     base_pr = env4.prompts_for(json.loads(wb4.store.read_blob(env4.art(eid4, "plan")["versions"][-1]["blob_hash"])), ref_img)
     base_pr_vid = wb4.save_manual(env4.art(eid4, "prompts")["id"], None, base_pr, "bp4")["versionId"]
 
     def sw_s1_ok(req):
-        return draft(req, segments=json.dumps(dict(SEG01=dict(txt="Shot 1: Afu enters."))))
+        return draft(req, segments=json.dumps(dict(SEG01=dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "Afu enters."), sound={}))))
+    returned = {}
     def sw_s2_bad_base(req):
-        out = draft(req, segments=json.dumps(dict(SEG02=dict(txt="Shot 1: Afu holds tray."))))
+        returned["SEG02"] = dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "Afu holds tray."), sound={})
+        out = draft(req, segments=json.dumps(returned))
         out["baseVersionId"] = "wrong-base"
         return invalid_envelope(req, out)
-    def sw_s2_fmt_only(req):
-        assert req.attempt == 2 and req.images == [] and "完整修正版" in req.prompt
-        return draft(req, segments=json.dumps(dict(SEG02=dict(txt="Shot 1: Afu holds tray."))))
     t_sw = wb4.create_task(eid4, "prompts", "逐段重写", base_version_id=base_pr_vid, prompt_segments=["SEG01","SEG02"], prompt_images=True, command_id="t-sw")
-    exercise(env4, t_sw, [sw_s1_ok, sw_s2_bad_base, sw_s2_fmt_only])
+    exercise(env4, t_sw, [sw_s1_ok, sw_s2_bad_base])
 
 
 # ---------------------------------------------------------------------------

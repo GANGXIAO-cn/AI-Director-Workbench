@@ -43,12 +43,12 @@ def test_old_judgment_resume_keeps_evidence_and_candidate(tmp_path):
     env,case,cid,vid=finishing_fixture(tmp_path,True);wb=env.wb
     receipts={'引用用途核对:G01:v':dict(result={'mode':'unresolved'})}
     wb._continuous_cursor(cid,phase='judgment',judgmentKind='引用用途核对',promptCandidate=vid,judgmentReceipts=receipts)
-    wb._continuous_update(cid,state='blocked',reason='旧门槛')
+    wb._continuous_update(cid,state='paused',reason='旧门槛')
     with env.db() as db:wb._claim_resume(db,cid)
     cursor=wb._continuous_record(cid)['cursor']
     assert cursor['promptCandidate']==vid and cursor['judgmentReceipts']==receipts
     assert cursor['retiredGates']['prompt-material-v1']['status']=='no_longer_required'
-    wb._continuous_update(cid,state='blocked')
+    wb._continuous_update(cid,state='paused')
     with env.db() as db:
         wb._claim_resume(db,cid)
         logs=db.execute("SELECT detail FROM ai_decision WHERE continuous_id=? AND kind='decide_skip'",(cid,)).fetchall()
@@ -102,6 +102,9 @@ def test_role_summary_mismatch_full_delivery_without_retired_receipt(tmp_path, m
         return packet
 
     monkeypatch.setattr(shotrefs, 'segment_packet', stale_summary)
+    before=len(env.codex.calls),len(env.ag.calls),env.images.sent
+    with env.db() as db:
+        tasks=db.execute('SELECT count(*) FROM task').fetchone()[0]
     assert not wb.adoption_gate(vid)['formatErrors']
     wb._continuous_adopt(cid, 'prompts', vid)
     assert env.art(eid, 'prompts')['adopted_version_id'] == vid
@@ -109,6 +112,10 @@ def test_role_summary_mismatch_full_delivery_without_retired_receipt(tmp_path, m
     delivery = wb.deliver(eid, 'full', 'role-summary-delivery')
     verification = wb.verify_delivery(delivery['deliveryId'])
     assert verification['ok'], verification
+    assert wb.verify_delivery(delivery['deliveryId'])['ok']
+    assert (len(env.codex.calls),len(env.ag.calls),env.images.sent)==before
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM task').fetchone()[0]==tasks
     root = Path(delivery['path'])
     episode = json.loads((root / 'episode.json').read_bytes())
     assert episode['scope'] == 'full'

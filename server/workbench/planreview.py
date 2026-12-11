@@ -492,13 +492,17 @@ def review_plan_segments(wb, run, task, manifest, entries):
         )
 
         normalized = None
-        for attempt in (1, 2):
+        last_attempt = 1 if manifest.get("_savedUnit") or manifest.get("segmentRepair", {}).get("segment") == batch_label else 2
+        for attempt in range(1, last_attempt + 1):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
             request.attempt = attempt
-            _log_scene_event(dict(kind="retry" if attempt > 1 else "first_review", sceneId=scene_id, runId=rid, attempt=attempt))
-            outcome = wb._send_run_request(run, task, manifest, request)
+            from .savedreply import take_unit
+            outcome = take_unit(manifest,basis,batch_label)
+            if outcome is None:
+                _log_scene_event(dict(kind="retry" if attempt > 1 else "first_review", sceneId=scene_id, runId=rid, attempt=attempt))
+                outcome = wb._send_run_request(run, task, manifest, request)
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(
                     rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
@@ -533,7 +537,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 format_ok = formatrepair.can_repair_format_only(
                     previous, failure_origin=failure_origin, kind="review"
                 )
-                if attempt == 2:
+                if attempt == last_attempt:
                     receipt = dict(segment=batch_label, error=err_text, previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(

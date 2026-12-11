@@ -140,11 +140,13 @@ def test_expert_finishes_publication_without_repeating_images(tmp_path):
     with env.db() as db:
         db.execute("UPDATE artifact SET adopted_version_id=NULL WHERE episode_id=? AND stage='publish'",(eid,))
         db.execute('UPDATE episode_completion SET completed_at=NULL WHERE episode_id=?',(eid,));db.commit()
-    cid=run_record(env,eid)
+    cid=run_record(env,eid,stage='publish',progressStage='publish')
     sent=env.images.sent
-    assert wb._continuous_delivery(cid)
-    assert wb._continuous_record(cid)['state']=='done'
-    assert wb._continuous_record(cid)['cursor']['stage']=='publish'
+    result=wb._advance_continuous(cid)
+    assert result['state']=='done', result['reason']
+    assert result['cursor']['stage']=='delivery'
+    assert wb.verify_delivery(result['cursor']['deliveryId'])['ok']
+    assert env.art(eid,'publish')['adopted_version_id']
     assert wb.episode_view(eid)['filmStart']['state']=='待开工'
     assert not wb.episode_view(eid)['completion']['completed']
     assert env.images.sent==sent

@@ -449,21 +449,26 @@ A2 无声可读归第四批项目 script.md，第六节机制判断归项目 sto
 ## 实际加载文件大小
 
 - SKILL.md 文件为 5656 字节。
-- acting.md 文件为 3832 字节。
-- asset_design.md 文件为 11833 字节。
+- acting.md 文件为 3787 字节。
+- asset_design.md 文件为 12240 字节。
 - characters.md 文件为 1504 字节。
 - cold_read.md 文件为 1083 字节。
 - comparison.md 文件为 1761 字节。
 - group.md 文件为 2843 字节。
-- plan.md 文件为 8436 字节。
-- prompts.md 文件为 10167 字节。
+- image_assess.md 文件为 7341 字节。
+- plan.md 文件为 13726 字节。
+- plan_review.md 文件为 974 字节。
+- product_placement.md 文件为 1602 字节。
+- prompts.md 文件为 791 字节。
 - script.md 文件为 3279 字节。
 - story.md 文件为 5529 字节。
 - story_review.md 文件为 4847 字节。
 - stress.md 文件为 5851 字节。
-- topic.md 文件为 3079 字节。
+- topic.md 文件为 3711 字节。
 - treatment.md 文件为 3414 字节。
 - world.md 文件为 1455 字节。
+
+prompt-format.md 为项目参考原稿，不装入通用制作方法。下方各次历史记录保留当时的字节数。
 
 ## 2026-11-11 第 0 步：执行规则与审查装配（导演确认 v2）
 

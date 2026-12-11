@@ -153,7 +153,9 @@ def release(folder, *, work_name=WORK):
 
 
 def finish_cleanup(folder):
+    from .cuthistory import preserve_existing
     try:
+        preserve_existing(folder)
         release(folder)
     except (OSError, ValueError, KeyError) as exc:
         logging.getLogger(__name__).warning("精剪已交付，临时文件留待下次核对 %s: %s", folder, exc)
@@ -206,6 +208,8 @@ def close_comparison(folder):
     saved = folder/WORK/"上一版记录.json"
     if (saved.is_file() and previous.is_file() and previous.resolve() == previous.absolute()
             and file_sha256(previous) == read(saved).get("movieSha256")):
+        from .cuthistory import save
+        save(folder, previous, "已交片")
         previous.unlink()
 
 
@@ -232,11 +236,15 @@ def finish_publication(folder):
         raise ValueError("精剪交片记录中的候选片路径不符")
     final = folder/"final.mp4"
     if candidate.is_file() and file_sha256(candidate) == record["sha256"]:
+        from .cuthistory import preserve_existing
+        preserve_existing(folder)
         remember_previous(folder, final, record.get("prior"))
         os.replace(candidate, final)
     elif not final.is_file() or file_sha256(final) != record["sha256"]:
         raise ValueError("精剪交片记录与成片不符")
     work = folder/WORK
+    from .cuthistory import save, note_for
+    save(folder, final, "已交片", note_for(record["status"].get("finalReview")), digest=record["sha256"])
     frozen = record["recipe"]
     write_atomic(work/RECIPE, canonical(frozen))
     write_atomic(work/"timeline.json", canonical(frozen["timeline"]))

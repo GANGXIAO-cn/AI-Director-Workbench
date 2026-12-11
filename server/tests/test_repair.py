@@ -150,7 +150,7 @@ def test_duration_rules_check_selected_segments_and_full_length(tmp_path):
     assert any("严格超过 60" in p["problem"] for p in problems)
     scoped,_=wb.delivery_problems(eid,"trial",["G01"])
     assert not any("上限" in p["problem"] or "严格超过 60" in p["problem"] for p in scoped)
-    assert wb.episode_view(eid)["productionStatus"] == dict(materialsConfirmed=False,space=False,cast=False,assets=False,review=False,package=False)
+    assert wb.episode_view(eid)["productionStatus"] == dict(materialsConfirmed=False,space=False,cast=False,assets=False,review=False,delivery=False,package=False,finecut=False)
 
 
 def test_historical_pack_cannot_restore_parallel_workflow(tmp_path):

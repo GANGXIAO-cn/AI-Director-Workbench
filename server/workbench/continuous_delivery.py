@@ -171,7 +171,7 @@ class ContinuousDelivery:
                 missing=[]
                 for rec in receipts:
                     owned=db.execute("SELECT 1 FROM adoption a JOIN ai_decision d ON d.ref=a.id AND d.kind='adopt' WHERE d.continuous_id=? AND a.version_id=?",(cid,rec['version'])).fetchone()
-                    if not owned:continue
+                    if not owned or rec.get('effectiveRelease'):continue
                     stage=rec['stage']
                     review_needed=needs_manuscript_review(stage,skips_diagnosis=not any(r['stage']=='stress' for r in receipts))
                     missing_review=review_needed and not (rec['review'] or rec.get('revisionAcceptance'))

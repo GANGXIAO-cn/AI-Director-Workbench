@@ -352,6 +352,8 @@ class ProjectLibraryMixin:
                 shot = get_item(plan.get("shots", []), "id", shot_id)
                 if not isinstance(intent, str) or not intent.strip():
                     raise Rejected("请填写使用理由、位置与朝向、需保留的识别特征")
+                if scene_version == product["version_id"] and scene_version and observation:
+                    raise Rejected("商品主图只能作为直接参考，实图观察须选本集的场面图、场景图或九宫格")
                 if scene_version and scene_version != product["version_id"]:
                     asset = self.asset_version(scene_version, db)
                     if asset["episode_id"] != episode_id or asset["kind"] != "image" or asset["category"] not in ("state","scene","grid"):

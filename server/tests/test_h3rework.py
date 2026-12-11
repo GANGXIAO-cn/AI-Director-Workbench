@@ -379,7 +379,6 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
     changes = ["[Shot 1] 第一轮调整开门", "[Shot 4] 第二轮调整走位", "[Shot 6] 第三轮调整收尾"]
     first = base.replace("The door opens.", "The red door opens.")
     second = first.replace("Three.", "Three steps forward.")
-    final = second.replace("Five.", "Five steps back.")
     submissions, approvals, events = [], [], []
     rejected = []
     def writer(req):
@@ -387,27 +386,26 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
         material = json.JSONDecoder().raw_decode(req.prompt.split("以下为原稿及工作台记录。\n")[1])[0]
         task = material["本轮返工任务"]
         n = task["round"]
-        assert material["source"] == (submissions[-1].replace("Five.", "Five stays still.") if rejected else submissions[-1])
+        assert material["source"] == (submissions[-1].replace("Three.", "Three stays still.") if rejected else submissions[-1])
         assert len(material["reviews"]) == 1 and material["reviews"][0].startswith(f"[Shot {[1,3,5][n-1]}]")
         assert all(c not in material["reviews"][0] for c in changes[:n-1])
-        # In round three, first try to rewrite a previously approved shot too.
+        # In round two, first try to rewrite a previously approved shot too.
         edits = [dict(shot=1,before="The door opens.",after="The red door opens.")] if n==1 else [
-            dict(shot=3,before="Three.",after="Three steps forward.")] if n==2 else [
-            dict(shot=5,before="Five stays still." if rejected else "Five.",after="Five steps back." if rejected else "Five stays still.")]
-        if n==3 and not rejected and "上次答复" not in req.prompt:
+            dict(shot=3,before="Three stays still." if rejected else "Three.",after="Three steps forward." if rejected else "Three stays still.")]
+        if n==2 and not rejected and "上次答复" not in req.prompt:
             edits.append(dict(shot=1,before="red",after="blue"))
         if rejected:
-            assert task["expertFeedback"]=="收尾要后退" and task["submittedReference"] == submissions[-1]
+            assert task["expertFeedback"]=="走位要向前" and task["submittedReference"] == submissions[-1]
         events.append(("write",n))
         return ExecOutcome(ok=True, structured=dict(edits=edits))
     def expert(req):
         assert req.purpose=="prompt_confirmation"
         task = json.loads(req.prompt.split("\n",1)[1])
-        assert task["source"]==(submissions[-1].replace("Five.", "Five stays still.") if rejected else submissions[-1])
+        assert task["source"]==(submissions[-1].replace("Three.", "Three stays still.") if rejected else submissions[-1])
         assert task["expertReason"] == f"本轮仅修指定窗口 {task['round']}"
-        if "Five stays still." in task["candidate"]:
+        if "Three stays still." in task["candidate"]:
             rejected.append(True)
-            return ExecOutcome(ok=True, structured=dict(action="退回补修", reason="收尾要后退"))
+            return ExecOutcome(ok=True, structured=dict(action="退回补修", reason="走位要向前"))
         approvals.append(task["candidate"])
         events.append(("approve",task["round"]))
         return ExecOutcome(ok=True, structured=dict(action="确认提交", reason="已落实且其余镜头沿用"))
@@ -426,11 +424,14 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
         submissions.append(text)
         return dict(code=0,data=dict(taskId=f"fake-{len(submissions)}"))
     monkeypatch.setattr(RunningHub,"submit",submit)
+    import subprocess
+    clip = subprocess.check_output(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                                    "-i", "color=c=gray:s=64x64:r=12:d=2", "-an", "-movflags",
+                                    "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
     def fetch(hub, task, path, *args, **kwargs):
-        path.write_bytes(b"local test")
+        path.write_bytes(clip)
         return {"code":0}
     monkeypatch.setattr(videosegment,"fetch_output",fetch)
-    monkeypatch.setattr(videosegment.subprocess,"check_output",lambda *_:b'{"format":{"duration":1},"streams":[{"codec_type":"video"}]}')
     def review(data,delivery,segment,out,*args):
         n=int(out.name.split("-")[1])
         verdict=dict(decision="局部返工" if n<3 else "采用", reason=f"本轮仅修指定窗口 {n+1}",
@@ -444,18 +445,18 @@ def test_seg01_consecutive_retakes_only_submit_the_current_expert_approved_edit(
         queue.dispatch()
         for t in queue.running.values():
             t.join(5)
-        if rejected and len(submissions)==3:
+        if rejected and len(submissions)==2:
             with queue.db() as db:
-                assert db.execute("SELECT state,round FROM job").fetchone()[:] == ("排队中",3)
+                assert db.execute("SELECT state,round FROM job").fetchone()[:] == ("排队中",2)
                 db.execute("UPDATE media_retry SET until=0")  # Advance the local retry clock.
-    assert submissions == [base, first, second, final]
+    assert submissions == [base, first, second]
     assert approvals == submissions[1:]
-    assert events.count(("write",3)) == 3
+    assert events.count(("write",2)) == 3 and events.count(("write",3)) == 0
     assert queue.view(delivery)["jobs"][0]["state"] == "已采用"
     # Recovering an already submitted task reads its request, without another model call.
     before=list(events)
-    recovered,_=videosegment.prepare(tmp_path,delivery,segment,[],{},queue.directory(delivery,segment,3),changes)
-    assert recovered[0]["prompt"] == final and events==before
+    recovered,_=videosegment.prepare(tmp_path,delivery,segment,[],{},queue.directory(delivery,segment,2),changes[:2])
+    assert recovered[0]["prompt"] == second and events==before
 
 
 @pytest.mark.parametrize("legacy", [False, True])

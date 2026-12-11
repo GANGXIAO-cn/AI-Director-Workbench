@@ -86,12 +86,9 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
             assert 'synopsis' in material['changes']
             story_acceptances.append(req.run_id)
         if kind=='采用决定' and m['stage']=='stress':
-            answer=dict(action='adopt',reason='诊断可用，I2 的钥匙交接同步04场01和05场01')
-            if decide_now:
-                answer['issueDecisions']=choices
-            return discussion(req,answer)
+            pytest.fail('历史报告已满额，不再派采用决定')
         if kind=='故事审查处理决定':
-            assert '同步04场01' in req.prompt
+            assert json.loads(sections(req.prompt)['judgment_materials'])['adoptionReason']==''
             separate.append(kind)
             return discussion(req,choices)
         step=m.get('repairStep',{})
@@ -129,7 +126,7 @@ def test_legacy_paused_writer_returns_to_manuscripts(tmp_path,decide_now):
     result=wb.resume_continuous(cid,'resume')
     assert result['state']=='done',result['reason']
     assert scopes==[('script','revise'),('stress','verify')]
-    assert len(separate)==(0 if decide_now else 1)
+    assert len(separate)==1
     assert len(env.art(eid,'story')['versions'])==1 and not story_acceptances
     assert result['cursor']['stressReports']==9  # eight drafts plus the stopped dispatch
     assert len(env.art(eid,'stress')['versions'])==8
@@ -170,7 +167,8 @@ def test_report_errors_stay_with_reviewer(tmp_path,returns):
         executor.script = [respond]*50
     result=wb._advance_continuous(cid)
     assert result['state']=='done',result['reason']
-    assert seen==[1]*(returns+1)
+    assert seen==[1]*min(returns+1,2)
+    assert len(env.art(eid,"stress")["versions"])==min(returns+1,3)
     assert result['cursor']['stressReports']==1
     assert not wb.stress_worklist(eid)['plans']
     old,*revisions=env.art(eid,'stress')['versions']

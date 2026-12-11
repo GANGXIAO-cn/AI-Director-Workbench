@@ -172,7 +172,7 @@ def test_mixed_revision_note_merge_combines_current_batches_without_report_versi
     assert "第6段依据" in p03["reason"] and "第7段依据" in p03["reason"]
 
 
-def test_mixed_revision_plan_and_resume_skip_completed_body(tmp_path):
+def test_mixed_revision_plan_and_resume_skip_completed_body(tmp_path, monkeypatch):
     from helpers import Env
 
     env = Env(tmp_path)
@@ -207,6 +207,13 @@ def test_mixed_revision_plan_and_resume_skip_completed_body(tmp_path):
     wb._written_candidate = lambda job: job["versionId"]
     wb._continuous_adopt = lambda *args, **kwargs: None
 
+    registrations = []
+    def register(workbench, run, stage, version, key, reason, locations):
+        assert workbench is wb and run == cid
+        registrations.append((stage, version, key, locations))
+        return version
+    monkeypatch.setattr("workbench.localrevision.route_note", register)
+
     # Case 1: Mixed revision (segments + reminder localEdit) executes body first, then reminder
     with connect(wb.db_path) as db:
         cursor = {
@@ -229,12 +236,10 @@ def test_mixed_revision_plan_and_resume_skip_completed_body(tmp_path):
         db.commit()
 
     wb._expert_repair_step(cid)
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert calls[0]["plan_segments"] == ["seg-02"]
     assert calls[0]["local_edit"] is None
-    assert calls[1]["base"] == "ver-1"
-    assert calls[1]["local_edit"]["field"] == "productionNoteResponses"
-    assert calls[1]["local_edit"]["id"] == "P03"
+    assert registrations == [("plan", "ver-1", "P03", ["seg-02"])]
 
     # Case 2: Resume when bodyCompletedVersion already recorded -> skips body, runs reminder only
     calls.clear()
@@ -251,9 +256,8 @@ def test_mixed_revision_plan_and_resume_skip_completed_body(tmp_path):
         },
     )
     wb._expert_repair_step(cid)
-    assert len(calls) == 1
-    assert calls[0]["base"] == "ver-body-done"
-    assert calls[0]["local_edit"]["id"] == "P03"
+    assert not calls
+    assert registrations[1:] == [("plan", "ver-body-done", "P03", ["seg-02"])]
 
 
 def test_independent_receipt_attempt_never_overwrites_and_preserves_submitted_block(tmp_path):
@@ -385,7 +389,7 @@ def test_mixed_revision_preserves_untouched_segment_reminder_where_ids():
     assert merged_obsolete["whereIds"] == ["seg-02"]
 
 
-def test_asset_design_multi_card_mixed_revision_and_resume(tmp_path):
+def test_asset_design_multi_card_mixed_revision_and_resume(tmp_path, monkeypatch):
     from helpers import Env
 
     env = Env(tmp_path)
@@ -423,6 +427,13 @@ def test_asset_design_multi_card_mixed_revision_and_resume(tmp_path):
     wb._written_candidate = lambda job: job["versionId"]
     wb._continuous_adopt = lambda *args, **kwargs: None
 
+    registrations = []
+    def register(workbench, run, stage, version, key, reason, locations):
+        assert workbench is wb and run == cid
+        registrations.append((stage, version, key, locations))
+        return version
+    monkeypatch.setattr("workbench.localrevision.route_note", register)
+
     # Multi-card 07 + reminder: runs card-a, then card-b, then reminder P01 (preserving untouched card-c)
     with connect(wb.db_path) as db:
         cursor = {
@@ -445,11 +456,11 @@ def test_asset_design_multi_card_mixed_revision_and_resume(tmp_path):
         db.commit()
 
     wb._expert_repair_step(cid)
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert calls[0]["local_edit"] == {"field": "assets", "id": "card-a"}
     assert calls[1]["local_edit"] == {"field": "assets", "id": "card-b"}
-    assert calls[2]["local_edit"]["field"] == "productionNoteResponses"
-    assert calls[2]["local_edit"]["whereIds"] == ["card-c", "card-a"]
+    expected = ("asset_design", v_base["versionId"], "P01", ["card-c", "card-a"])
+    assert registrations == [expected]
 
     # Resume when card-a already completed: skips card-a, runs card-b then reminder P01
     calls.clear()
@@ -467,9 +478,9 @@ def test_asset_design_multi_card_mixed_revision_and_resume(tmp_path):
         },
     )
     wb._expert_repair_step(cid)
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert calls[0]["local_edit"] == {"field": "assets", "id": "card-b"}
-    assert calls[1]["local_edit"]["field"] == "productionNoteResponses"
+    assert registrations == [expected, expected]
 
 
 def test_usage_accounting_merges_usage_from_recovery_without_double_counting(tmp_path):

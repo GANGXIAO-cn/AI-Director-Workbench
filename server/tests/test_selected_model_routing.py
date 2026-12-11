@@ -2,12 +2,13 @@
 import json
 
 import httpx
+import pytest
 
 from helpers import Env
 from test_continuous_wake import run_record
 from test_image_assess import fixture, assessment, reply
 from workbench.db import transaction
-from workbench.executors.fake import draft, STORY
+from workbench.executors.fake import official_segment_text, draft, STORY
 
 
 def test_production_page_and_worker_use_same_saved_roles(tmp_path):
@@ -34,7 +35,8 @@ def test_production_page_and_worker_use_same_saved_roles(tmp_path):
         assert wb._stage_executors(db, eid, "prompts")["create"]["model"] == "finecutcreate"
 
 
-def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
+@pytest.mark.parametrize("at_cap", [False, True])
+def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path, at_cap):
     env = Env(tmp_path)
     wb = env.wb
     _, eid = env.new_episode(plan=dict(create=dict(provider='codex'), review=dict(provider='antigravity',model='review-model')))
@@ -43,6 +45,8 @@ def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
     versions = []
     # Four independent legacy requests were queued before any draft existed.
     variants=[dict(title='A',synopsis='A'),dict(title='B',synopsis='B'),STORY,dict(synopsis='尚未起标题的恢复草稿')]
+    if not at_cap:
+        variants[1] = dict(synopsis="另一个缺标题草稿")
     jobs=[wb.create_task(eid,'story','历史草稿 '+str(i+1)) for i in range(len(variants))]
     for fields,job in zip(variants,jobs):
         env.codex.script = [lambda req, fields=fields: draft(req, **fields)]
@@ -57,6 +61,9 @@ def test_legacy_recovery_submits_complete_draft_to_selected_reviewer(tmp_path):
     wb._continuous_stage(cid,'story')
     art=env.art(eid,'story')
     assert art['adopted_version_id']==versions[2] and len(art['versions'])==4
+    if at_cap:
+        assert not env.ag.calls and len(env.codex.calls) == 4
+        return
     assert env.ag.calls[-1].model=='review-model' and env.ag.calls[-1].session_mode=='ephemeral'
     creative=[req for req in env.codex.calls if req.purpose!='expert_rule']
     assert len(creative)==5
@@ -147,7 +154,7 @@ def test_queued_and_mid_batch_writes_follow_episode_selection(tmp_path):
         seen.append((sid,req.model))
         if sid=='G01':
             wb.save_stage_executor(env.art(eid,'plan')['id'],'create','codex','second')
-        return draft(req,segments=json.dumps({sid:{'txt':'Shot 1: The dog turns around.'}}))
+        return draft(req,segments=json.dumps({sid:dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "The dog turns around."), sound={})}))
     env.ag.script=[write];env.codex.script=[write]
     env.drain(job['runId'])
     assert seen==[('G01','first'),('G02','second')]

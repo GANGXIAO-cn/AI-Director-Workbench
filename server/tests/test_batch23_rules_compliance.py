@@ -564,7 +564,7 @@ def test_expert_can_reject_rework_and_override_usable_window(tmp_path, monkeypat
     assert set(captured["options"]) == {"采用", "采用并附剪点", "局部返工"}
     assert "有权直接否定独立评审" in captured["prompt"]
     assert "整段重新抽卡生成" in captured["prompt"]
-    assert "剩余 1 次返工名额" in captured["prompt"]
+    assert "剩余 0 次返工名额" in captured["prompt"]
 
     vr = final["visualReview"]
     assert vr["decision"] == "采用并附剪点"

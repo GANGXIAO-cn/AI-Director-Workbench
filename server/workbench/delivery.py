@@ -397,6 +397,10 @@ class DeliveryMixin:
         receipts = []
         for rec in rows:
             item = dict(rec)
+            from .effectiveversions import receipt as effective_receipt
+            released = effective_receipt(db, rec['version'])
+            if released:
+                item['effectiveRelease'] = released
             if rec['stage']=='script' and not item.get('ruling'):
                 confirmed=db.execute("""SELECT verify.value FROM repair_plan p,json_each(p.steps) writing,json_each(p.steps) verify
                     WHERE p.episode_id=? AND p.state='done' AND json_extract(writing.value,'$.versionId')=?
@@ -648,6 +652,23 @@ class DeliveryMixin:
         path = self.store._inside(self.store.root/source["relpath"])
         return dict(prior, path=str(path), html=str(path/"00_图文对照.html"))
 
+    def _check_delivery_inputs(self, db, episode_id, scope, ctx):
+        """Recheck the frozen inputs inside the transaction that publishes or reuses a packet."""
+        current = {r[0]:r[1] for r in db.execute("SELECT stage,adopted_version_id FROM artifact WHERE episode_id=?", (episode_id,))}
+        if any(current.get(stage) != version for stage,version in ctx["adopted"].items()):
+            raise Rejected("写入交付期间采用版本发生变化，请重新核验")
+        from . import deliveryrepair
+        if deliveryrepair.snapshot(db,episode_id,current,ctx['spec'])!=ctx['packageState']:
+            raise Rejected('待交付段或引用已更新，请按当前文件重新核验')
+        if self._kickoff(db, episode_id)["spec"] != ctx["spec"]:
+            raise Rejected("写入交付期间本集规格发生变化，请重新核验")
+        if imagechoices.requirements(db, episode_id) != ctx["allRequirements"]:
+            raise Rejected("写入交付期间必用图发生变化，请重新核验")
+        if scope == "full" and finecut.directions(db, episode_id) != ctx["directions"]:
+            raise Rejected("写入交付期间交接要求发生变化，请重新核验")
+        if self._cast_matrix(db, episode_id) != ctx["cast"]:
+            raise Rejected("写入交付期间角色设定发生变化，请重新核验")
+
     def _deliver(self, episode_id, scope, command_id, segments=None, pre_publication=False):
         if type(pre_publication) is not bool:
             raise Rejected("交接模式须为布尔值")
@@ -656,18 +677,70 @@ class DeliveryMixin:
             payload['prePublication'] = True
         with connect(self.db_path) as db:
             prior = self._existing_command(db, command_id, "deliver", payload)
-            if prior:
+            if prior and self.verify_delivery(prior['deliveryId'])['ok']:
                 return self._local_output(db, prior)
         problems, ctx = self.delivery_problems(episode_id, scope, segments, require_publish=not pre_publication, _sync_products=(scope == "full"))
         if problems:
             raise Rejected("结构阻断：交付核验未通过", detail=problems)
         ep, segs = ctx["ep"], ctx["segs"]
-        did = new_id()
+        # Compare against the original packet using its own embedded delivery id.
+        # No historical file may be replaced or silently accepted after external edits.
+        with connect(self.db_path) as db:
+            candidates = [r for r in db.execute("""SELECT d.*,c.result FROM delivery d
+                JOIN command c ON c.command_id=d.command_id AND c.kind='deliver'
+                WHERE d.episode_id=? AND d.scope=? AND d.state='deliverable'
+                AND NOT EXISTS (SELECT 1 FROM storage_removed WHERE kind='delivery' AND owner=d.id)
+                ORDER BY d.rowid DESC""",(episode_id,scope))
+                if (not prior or prior['deliveryId']==r['id'])
+                and json.loads(r['versions'])==ctx['adopted']
+                and sorted(json.loads(r['segments']))==sorted(s['id'] for s in segs)]
+        previous = candidates[0] if candidates else None
+        from .effectiveversions import LIMIT
+        if not prior and len(candidates)>=LIMIT:
+            valid=[]
+            for packet in candidates:
+                if self.verify_delivery(packet['id'])['ok']:
+                    valid.append(packet)
+                if len(valid)==LIMIT:
+                    with transaction(self.db_path) as db:
+                        self._check_delivery_inputs(db, episode_id, scope, ctx)
+                        self._require_current_delivery(db,valid[0]['id'])
+                        saved=self._command(db,command_id,'deliver',payload,lambda:json.loads(valid[0]['result']))
+                        return self._local_output(db,saved)
+        if prior and not previous:
+            raise Rejected('原交付包无法核实，请按当前采用版重新核验')
+        did = previous['id'] if previous else new_id()
         parent = self.store.root / "projects" / ep["project_id"] / "episodes" / episode_id / "deliveries"
         parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent, prefix=".staging-") as work:
             staging = Path(work)
             files = self._write_delivery(staging, did, scope, ctx)
+            if previous:
+                expected = dict(deliveryId=did, scope=scope, files=files)
+                if sha256_bytes(canonical(expected)) == previous['manifest_hash']:
+                    root = self.store._inside(self.store.root / previous['relpath'])
+                    check = self.verify_delivery(did)
+                    if any(e['problem']!='缺失' or e['file'] not in files for e in check['errors']):
+                        raise Rejected('原交付包有外部改动，须重新核验',detail=check['errors'])
+                    with transaction(self.db_path) as db:
+                        self._check_delivery_inputs(db, episode_id, scope, ctx)
+                        self._require_current_delivery(db,did)
+                        for error in check['errors']:
+                            rel=error['file']
+                            dest=root/rel
+                            if root.resolve() not in dest.resolve().parents or dest.is_symlink():
+                                raise Rejected('交付文件路径已改变')
+                            if not dest.exists():
+                                dest.parent.mkdir(parents=True,exist_ok=True)
+                                os.link(staging/rel,dest)
+                        if check['errors'] and not self.verify_delivery(did)['ok']:
+                            raise Rejected('交付包补齐后校验失败')
+                        saved=self._command(db,command_id,'deliver',payload,lambda:json.loads(previous['result']))
+                        return self._local_output(db,saved)
+                if prior:
+                    raise Rejected('原交付包与当前输入不符，不能重放原请求')
+                did=new_id()
+                files=self._write_delivery(staging,did,scope,ctx)
             for rel, digest in files.items():          # verify by actually reading what was written
                 if sha256_bytes((staging / rel).read_bytes()) != digest:
                     raise Rejected(f"写入校验失败：{rel}")
@@ -678,23 +751,10 @@ class DeliveryMixin:
             result = dict(deliveryId=did, scope=scope, path=str(final), html=str(final / "00_图文对照.html"),
                           segments=[s["id"] for s in segs], manifestHash=manifest_hash)
             with transaction(self.db_path) as db:
+                self._check_delivery_inputs(db, episode_id, scope, ctx)
                 prior = self._existing_command(db, command_id, "deliver", payload)
                 if prior:
                     return self._local_output(db, prior)
-                current = {r[0]:r[1] for r in db.execute("SELECT stage,adopted_version_id FROM artifact WHERE episode_id=?", (episode_id,))}
-                if any(current.get(stage) != version for stage,version in ctx["adopted"].items()):
-                    raise Rejected("写入交付期间采用版本发生变化，请重新核验")
-                from . import deliveryrepair
-                if deliveryrepair.snapshot(db,episode_id,current,ctx['spec'])!=ctx['packageState']:
-                    raise Rejected('待交付段或引用已更新，请按当前文件重新核验')
-                if self._kickoff(db, episode_id)["spec"] != ctx["spec"]:
-                    raise Rejected("写入交付期间本集规格发生变化，请重新核验")
-                if imagechoices.requirements(db, episode_id) != ctx["allRequirements"]:
-                    raise Rejected("写入交付期间必用图发生变化，请重新核验")
-                if scope == "full" and finecut.directions(db, episode_id) != ctx["directions"]:
-                    raise Rejected("写入交付期间交接要求发生变化，请重新核验")
-                if self._cast_matrix(db, episode_id) != ctx["cast"]:
-                    raise Rejected("写入交付期间角色设定发生变化，请重新核验")
                 os.rename(staging, final)
                 db.execute("INSERT INTO delivery VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (did, episode_id, scope, dumps([s["id"] for s in segs]), manifest_hash,
@@ -941,7 +1001,7 @@ class DeliveryMixin:
             def scope_key(segments, versions):
                 if d["scope"] == "trial":
                     return ("trial", *sorted(set(segments)))
-                return ("full", "正式图文包" if versions.get("publish") else "材料交接包")
+                return ("full", "正式图文包" if versions.get("publish") else "材料交接包", *sorted(set(segments)))
             group = scope_key(d["segments"], d["versions"])
             history = db.execute("SELECT segments,versions FROM delivery WHERE episode_id=? AND scope=? "
                                  "AND rowid<=(SELECT rowid FROM delivery WHERE id=?)",

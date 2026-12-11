@@ -6,10 +6,7 @@ from pathlib import Path
 
 from . import workflow
 from .db import connect, transaction, dumps
-from .storage import canonical, sha256_bytes, write_atomic
-from .executors.base import ExecRequest
-from .mediarequests import request_lock, run_call
-from .videoreview import MediaCallError
+from .storage import canonical, sha256_bytes
 
 RULES = Path(__file__).resolve().parents[2] / "系统基本规则.md"
 SECTION = "### 1.2 专家模式不停顿与独立评定权（仅专家模式）"
@@ -88,11 +85,17 @@ def manuscript(db, vid, cid=None, *, inherit=False):
     )
 
 
+def obsolete_limit(item):
+    return bool(item and item["number"] >= 9 and item["reason"] ==
+                f"版号已达 R{item['number']:02d} 暂停线（未经导演放行，系统强制暂停），等待导演放行")
+
+
 def active_hold(db, eid):
-    return db.execute(
-        "SELECT * FROM expert_rule_item WHERE episode_id=? AND action='pause' AND released=0 ORDER BY rowid LIMIT 1",
+    holds = db.execute(
+        "SELECT * FROM expert_rule_item WHERE episode_id=? AND action='pause' AND released=0 ORDER BY rowid",
         (eid,),
-    ).fetchone()
+    )
+    return next((item for item in holds if not obsolete_limit(item)), None)
 
 
 def release(db, eid, ident, instruction=None):
@@ -113,125 +116,10 @@ def identity(item):
 
 
 def inspect_item(data, item, selection):
-    path = data / "workbench.sqlite"
-    if item["inherited"]:
-        with connect(path) as db:
-            item = dict(db.execute("SELECT * FROM expert_rule_item WHERE id=?", (item["inherited"],)).fetchone())
-    folder = data / "runs" / "expert-rules" / item["id"]
-    with request_lock(folder, "rule", wait=True):
-        with connect(path) as db:
-            held = active_hold(db, item["episode_id"])
-            if held:
-                return dict(held)
-            saved = db.execute("SELECT * FROM expert_rule_item WHERE id=?", (item["id"],)).fetchone()
-            if saved["released"]:
-                return None
-            material = context(db, item["episode_id"], item["stage"], ref=item["ref"])
-            material.update(current=identity(item), releasedByDirector=False)
-            basis = sha256_bytes(canonical(material))
-            # Returned music travels with the next fine-cut judgment.
-            others = []
-            if item["stage"] == "finecut":
-                others = [
-                    dict(r)
-                    for r in db.execute(
-                        "SELECT * FROM expert_rule_item WHERE episode_id=? AND "
-                        "stage='package' AND subject='music' AND action IS NULL ORDER BY rowid",
-                        (item["episode_id"],),
-                    )
-                ]
-            if not others and saved["action"] == "continue" and saved["basis"] == basis:
-                return None
-        schema = SCHEMA
-        instruction = INSTRUCTION
-        group = {v["id"]: v for v in [item, *others]}
-        if others:
-            material["currentResults"] = [dict(identity(v), key=v["id"]) for v in group.values()]
-            target = dict(type="string", enum=["", *group])
-            schema = dict(
-                SCHEMA,
-                properties=dict(SCHEMA["properties"], target=target),
-                required=["action", "reason", "target"],
-            )
-            instruction += " 同时核对列出的各项成果。需要暂停时 target 填具体成果 key，全部继续时填空。"
-        receipt = folder / sha256_bytes(canonical(material))
-        work = receipt / "work"
-        work.mkdir(parents=True, exist_ok=True)
-        executor, slot, conn = selection()
-        write_atomic(receipt / "input.json", canonical(material))
-        result_path = receipt / "result.json"
-        if result_path.is_file():
-            answer = json.loads(result_path.read_bytes())
-        else:
-            req = ExecRequest(
-                "rule-" + item["id"][:16] + "-" + receipt.name[:12],
-                "expert_rule",
-                "draft",
-                instruction + "\n" + dumps(material),
-                schema,
-                "ephemeral",
-                work,
-                slot.get("model"),
-                slot.get("effort"),
-                connection=conn,
-            )
-            from .videoreview import MediaSubmissionUnknown
-
-            started = time.monotonic()
-            try:
-                outcome, attempt = run_call(executor, req, error_prefix="专家兜底判断未完成：")
-            except MediaSubmissionUnknown as exc:
-                exc.rule_workdir = work
-                raise
-            write_atomic(
-                receipt / f"call-{attempt}.json",
-                canonical(
-                    dict(
-                        model=outcome.reported_model,
-                        requestedModel=slot.get("model"),
-                        elapsedSeconds=time.monotonic() - started,
-                        usage=[v for v in outcome.events if isinstance(v, dict) and v.get("usage")],
-                    )
-                ),
-            )
-            answer = outcome.structured
-        if (
-            not isinstance(answer, dict)
-            or answer.get("action") not in ("pause", "continue")
-            or not isinstance(answer.get("reason"), str)
-            or not answer["reason"].strip()
-        ):
-            raise MediaCallError("专家兜底判断回复无效，保留当前成果并补正原判断")
-        over_cap = [v for v in group.values() if v["number"] >= 9 and not v.get("released")]
-        if over_cap and answer["action"] == "continue":
-            hit = over_cap[0]
-            answer = dict(
-                answer,
-                action="pause",
-                reason=f"版号已达 R{hit['number']:02d} 暂停线（未经导演放行，系统强制暂停），等待导演放行",
-                **({"target": hit["id"]} if others else {}),
-            )
-        targets = (
-            list(group) if answer["action"] == "continue" else [answer.get("target") if others else item["id"]]
-        )
-        if any(key not in group for key in targets):
-            raise MediaCallError("专家未指明暂停哪一项成果")
-        write_atomic(result_path, canonical(answer))
-        with transaction(path) as db:
-            latest = context(db, item["episode_id"], item["stage"], ref=item["ref"])
-            if any(
-                latest[key] != material[key]
-                for key in ("ruleRevision", "releasedEditions", "directorDecisions", "projectPauseRule")
-                if key in latest
-            ):
-                raise MediaCallError("判断期间规则或导演决定已更新，请按新依据继续核对")
-            for key in targets:
-                db.execute(
-                    "UPDATE expert_rule_item SET action=?,reason=?,basis=? WHERE id=? AND released=0",
-                    (answer["action"], answer["reason"], basis, key),
-                )
-            hold = active_hold(db, item["episode_id"])
-            return dict(hold) if hold else None
+    """Historical holds are read-only here. New editions do not require a model verdict."""
+    with connect(data / "workbench.sqlite") as db:
+        held = active_hold(db, item["episode_id"])
+        return dict(held) if held else None
 
 
 def stop_message(item):
@@ -467,9 +355,9 @@ def held_deliveries(data):
                 return {
                     r[0]
                     for r in db.execute(
-                        "SELECT d.id FROM delivery d JOIN expert_rule_item i "
+                        "SELECT d.id,i.number,i.reason FROM delivery d JOIN expert_rule_item i "
                         "ON i.episode_id=d.episode_id WHERE i.action='pause' AND i.released=0"
-                    )
+                    ) if not obsolete_limit(r)
                 }
     return set()
 

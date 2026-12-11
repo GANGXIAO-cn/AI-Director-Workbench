@@ -45,24 +45,23 @@ def delivery(env, eid, did, segments=("G01",), scope="full", publish="publicatio
         )
 
 
+def historical_pause(env, eid, cid, ref):
+    with transaction(env.wb.db_path) as db:
+        item = expertrules.register(db, eid, "stress", "report", ref, "06 报告", number=9, cid=cid)
+        db.execute("UPDATE expert_rule_item SET action='pause',reason='项目授权暂停，需导演核对' WHERE id=?",
+                   (item['id'],))
+    with pytest.raises(Halt):
+        env.wb._expert_rule_stop(cid, item)
+    return item['id']
+
+
 def test_stop_restart_release_and_next_edition(tmp_path, monkeypatch):
     env, eid = make_expert(tmp_path)
     wb = env.wb
     cid = run_record(env, eid)
-    calls = []
-
-    def expert(req):
-        facts = json.loads(req.prompt.split("\n", 1)[1])
-        assert facts["rule"] == expertrules.rule_text() and facts["episode"]["display_code"] == "E01"
-        calls.append(facts)
-        return dict(action="continue" if len(calls) == 1 else "pause", reason="请导演核对当前报告")
-
-    env.codex.rule_verdict = expert
     wb._expert_rule_result(cid, "stress", "report", "a", "06 报告", number=8)
-    with pytest.raises(Halt):
-        wb._expert_rule_result(cid, "stress", "report", "b", "06 报告", number=9)
+    ident = historical_pause(env, eid, cid, "b")
     stopped = wb._continuous_record(cid)
-    ident = stopped["cursor"]["expertRuleHold"]
     assert stopped["state"] == "paused" and "R09" in stopped["reason"]
     delivery(env, eid, "film")
     queue = VideoQueue(wb.store.root)
@@ -75,21 +74,26 @@ def test_stop_restart_release_and_next_edition(tmp_path, monkeypatch):
     wb.resume_continuous(cid, "release", expected_hold=ident)
     wb._expert_rule_result(cid, "stress", "report", "b", "06 报告", number=9)
     queue.check_dispatch("film")
-    with pytest.raises(Halt):
-        wb._expert_rule_result(cid, "stress", "report", "c", "06 报告", number=10)
-    assert [f["current"]["version"] for f in calls] == ["R08", "R09", "R10"]
-    assert calls[-1]["releasedEditions"][0]["ref"] == "b"
+    wb._expert_rule_result(cid, "stress", "report", "c", "06 报告", number=10)
+    assert not any(req.purpose == "expert_rule" for req in env.codex.calls)
+    with env.db() as db:
+        assert expertrules.context(db, eid, "stress")["releasedEditions"][0]["ref"] == "b"
 
 
-def test_r09_hard_enforces_pause_even_if_model_returns_continue(tmp_path):
+def test_only_obsolete_version_pause_resumes_once(tmp_path):
     env, eid = make_expert(tmp_path)
     wb = env.wb
     cid = run_record(env, eid)
-    env.codex.rule_verdict = lambda req: dict(action="continue", reason="模型误判继续")
-    with pytest.raises(Halt):
-        wb._expert_rule_result(cid, "stress", "report", "v9", "06 报告", number=9)
-    stopped = wb._continuous_record(cid)
-    assert stopped["state"] == "paused" and "R09" in stopped["reason"]
+    ident = historical_pause(env, eid, cid, "v9")
+    with transaction(wb.db_path) as db:
+        reason = "版号已达 R09 暂停线（未经导演放行，系统强制暂停），等待导演放行"
+        db.execute("UPDATE expert_rule_item SET reason=? WHERE id=?", (reason, ident))
+        item = db.execute("SELECT * FROM expert_rule_item WHERE id=?", (ident,)).fetchone()
+        db.execute("UPDATE continuous_run SET reason=? WHERE id=?", (expertrules.stop_message(item), cid))
+    assert wb.restart_continuous_runs() == [cid]
+    assert wb.restart_continuous_runs() == []
+    assert wb._continuous_record(cid)["state"] == "running"
+    assert not any(req.purpose == "expert_rule" for req in env.codex.calls)
 
 
 def test_same_edition_and_independent_delivery_ranges(tmp_path):
@@ -116,7 +120,7 @@ def test_same_edition_and_independent_delivery_ranges(tmp_path):
         assert wb.delivery_view(did)["revision"] == no
 
 
-def test_prompt_ninth_candidate_uses_original_confirmation_and_budget(tmp_path, monkeypatch):
+def test_third_prompt_reuses_original_confirmation_and_budget(tmp_path, monkeypatch):
     env, eid = make_expert(tmp_path)
     delivery(env, eid, "film")
     data = env.wb.store.root
@@ -152,21 +156,16 @@ def test_prompt_ninth_candidate_uses_original_confirmation_and_budget(tmp_path, 
 
     monkeypatch.setattr(env.codex, "start", start)
     args = (data, "film", "G01", out, "[Shot 2] 请修正动作", [])
-    for _ in range(8):
+    for _ in range(2):
         with pytest.raises(h3rework.WriterRevisionError):
             h3rework.confirmed_rework(*args)
-    with pytest.raises(PollInterrupted):
-        h3rework.confirmed_rework(*args)
-    with pytest.raises(PollInterrupted):
-        h3rework.confirmed_rework(*args)
+    expected = ORIGINAL.replace(EDIT["before"], EDIT["after"] + " Pass 3.")
+    assert h3rework.confirmed_rework(*args) == expected
+    assert h3rework.confirmed_rework(*args) == expected
     status = queue.view("film")
-    assert status["paused"] and "R09" in status["expertRuleHold"]["message"]
-    assert status["budget"] == before and status["editions"]["film:G01:round-1:prompt"] == "R09"
-    assert len(seen) == 9 and expertrules.SECTION in seen[-1] and "R09" in seen[-1]
-    queue.pause("film", False, status["expertRuleHold"]["id"])
-    assert h3rework.confirmed_rework(*args) == ORIGINAL.replace(EDIT["before"], EDIT["after"] + " Pass 9.")
-    assert "导演已明确放行当前这版" in seen[-1]
-    assert queue.view("film")["budget"] == before and not (out / "trial.json").exists()
+    assert not status["paused"] and len(seen) == 2
+    assert status["editions"]["film:G01:round-1:prompt"] == "R03"
+    assert status["budget"] == before and not (out / "trial.json").exists()
 
 
 def test_finecut_folder_rotation_preserves_actual_revisions(tmp_path):
@@ -296,9 +295,7 @@ def test_director_message_refers_to_displayed_stop_only(tmp_path, monkeypatch):
     env, eid = make_expert(tmp_path)
     wb = env.wb
     cid = run_record(env, eid)
-    env.codex.rule_verdict = lambda req: dict(action="pause", reason="等待导演核对")
-    with pytest.raises(Halt):
-        wb._expert_rule_result(cid, "stress", "report", "current", "06 报告", number=9)
+    historical_pause(env, eid, cid, "current")
     held = wb._continuous_record(cid)["cursor"]["expertRuleHold"]
     with pytest.raises(Conflict):
         wb.expert_release_instruction(eid, "previous", "可以继续")
@@ -338,9 +335,7 @@ def test_restarted_queue_receives_inflight_clip_during_hold_without_new_work(tmp
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "trial.json").write_text('{"task":"already-submitted","status":"submitted"}')
     cid = run_record(env, eid)
-    env.codex.rule_verdict = lambda req: dict(action="pause", reason="等待导演")
-    with pytest.raises(Halt):
-        env.wb._expert_rule_result(cid, "stress", "report", "r9", "06 报告", number=9)
+    historical_pause(env, eid, cid, "r9")
     received = []
 
     def receive(did, sid, out, *args):
@@ -357,3 +352,100 @@ def test_restarted_queue_receives_inflight_clip_during_hold_without_new_work(tmp
         states = dict(db.execute("SELECT segment,state FROM job WHERE delivery=?", ("film",)))
     assert received == [("film", "A")] and states == {"A": "审片中", "B": "排队中"}
     assert not queue.running and expertrules.media_hold(queue.data, "film")
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_third_decoded_movie_releases_once_after_bad_encoding(tmp_path, monkeypatch, restart):
+    import subprocess
+    from workbench import videoreview
+    from workbench.effectiveversions import cut_edition
+
+    folder = tmp_path / "review"
+    context = dict(cutRevision="round-1")
+    calls = []
+
+    def verdict(data, delivery, role, purpose, *args, **kwargs):
+        calls.append(purpose)
+        return dict(result=dict(action="pass" if role == "review" else "adopt", reason="已核实"))
+
+    monkeypatch.setattr(videoreview, "media_verdict", verdict)
+    monkeypatch.setattr(videosegment, "episode_expert", lambda *args: (None, {}, {}, tmp_path))
+    for n in (1, 2, 3):
+        assert cut_edition(tmp_path, "round-1", "plan", str(n)) == n
+        if n == 3:
+            broken = tmp_path / "broken.mp4"
+            broken.write_bytes(b"not a video")
+            with pytest.raises(subprocess.CalledProcessError):
+                videoreview.verify_movie(tmp_path, "film", broken, folder, context)
+            ledger = json.loads((tmp_path / "effective-cuts.json").read_bytes())
+            assert len(ledger["movie"]) == 2 and len(ledger["plan"]) == 3
+        path = tmp_path / f"{n}.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color=c=0x00{n}000:s=64x64:r=12:d=1", str(path)], check=True)
+        if restart:
+            folder = tmp_path / f"review-{n}"
+        result = videoreview.verify_movie(tmp_path, "film", path, folder, context)
+        assert result["decision"]["action"] == "adopt"
+        assert len(calls) == 2 * min(2, n)
+    assert result["effectiveCount"] == 3
+    assert videoreview.verify_movie(tmp_path, "film", path, folder, context) == result
+    assert calls == ["finecut_review", "finecut_decision"] * 2
+    assert cut_edition(tmp_path, "director-edit", "plan", "3") == 1
+
+
+def test_incomplete_save_preserves_effective_round(tmp_path):
+    from workbench.effectiveversions import manuscripts
+    env = Env(tmp_path)
+    _, eid = env.new_episode()
+    vid = env.adopt_story(eid)
+    art = env.art(eid, 'story')
+    with env.db() as db:
+        original = manuscripts(env.wb, db, art)
+    assert original[1] == [vid]
+    for i, patch in enumerate(({'synopsis': ''}, {})):
+        env.wb.save_manual(art['id'], vid, patch, f'draft-{i}')
+        with env.db() as db:
+            assert manuscripts(env.wb, db, art) == original
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_corrupted_board_retrieves_original_only(tmp_path, monkeypatch, recover):
+    from workbench.images import ImageOutcome, png_bytes
+    from test_continuous_finishing import finishing_fixture
+    env, case, old, _ = finishing_fixture(tmp_path, scoped=True)
+    wb, eid = env.wb, case['eid']
+    case['plan']['segments'][0]['strategy'] = 'grid'
+    plan, _ = env.save_adopt(eid, 'plan', case['plan'], 'board')
+    wb._continuous_update(old, state='failed')
+    cid = run_record(env, eid)
+    sent, queried = [], []
+    def submit(req):
+        sent.append(req['local_request_id'])
+        return ImageOutcome('succeeded', b'broken', 'original')
+    def inspect(key):
+        queried.append(key)
+        return ImageOutcome('succeeded', png_bytes(864,1536) if recover else b'broken', 'original')
+    monkeypatch.setattr(env.images, 'submit', submit)
+    monkeypatch.setattr(env.images, 'inspect', inspect)
+    if recover:
+        assert wb._grid_artwork(cid, eid, plan)['G01']['versionId']
+    else:
+        for _ in range(2):
+            with pytest.raises(Halt):
+                wb._grid_artwork(cid, eid, plan)
+        assert wb._continuous_record(cid)['state'] == 'failed'
+        assert env.art(eid,'plan')['adopted_version_id'] == plan
+    assert queried == sent and len(sent) == 1
+
+
+def test_movie_delivery_spec_precedes_registration(tmp_path, monkeypatch):
+    import subprocess
+    from workbench import videoreview
+    movie = tmp_path / 'silent.mp4'
+    subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','lavfi','-i',
+                    'color=s=64x64:r=12:d=1', str(movie)], check=True)
+    monkeypatch.setattr(videoreview, 'media_verdict', lambda *a,**kw: pytest.fail('不应创作复审'))
+    for spec, error in [({'minFinalSeconds':60},'片长'), ({'requireAudio':True},'音轨')]:
+        with pytest.raises(ValueError, match=error):
+            videoreview.verify_movie(tmp_path, 'film', movie, tmp_path/'review', dict(cutRevision='r1',**spec))
+        assert not (tmp_path/'effective-cuts.json').exists()

@@ -4,7 +4,7 @@ import json
 import pytest
 from workbench import readable, rhythm, promptdraft, productionnotes as pn
 from workbench.promptassembly import assemble
-from workbench.executors.fake import draft
+from workbench.executors.fake import official_segment_text, draft
 from test_continuous_finishing import finishing_fixture
 from test_production_notes import basis, response
 from test_image_assess import reply
@@ -67,7 +67,7 @@ def test_frozen_scaffold_round_trip_and_notes_real_service(tmp_path,provider):
         return emit(req, dict(segments=['G01','G02']))
     def write(req):
         sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
-        fields = dict(segments={sid:dict(txt='Shot 1: The dog follows the camera.')})
+        fields = dict(segments={sid:dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "The dog follows the camera."), sound={})})
         if sid == 'G01':
             fields['notes'] = '仅用于制作管理'
         return emit(req, fields)

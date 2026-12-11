@@ -386,11 +386,11 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             if gate.get('bindingPending'):
                 self._continuous_adopt(cid,'plan',plan_id)
                 gate=self.adoption_gate(plan_id)
-            if gate['review'] is None and not gate.get('revisionAcceptance'):
+            if gate['review'] is None and not gate.get('revisionAcceptance') and not gate.get('effectiveRelease'):
                 self._continuous_cursor(cid,stage='plan',phase='plan_review',judgmentKind=None)
                 self._continuous_submit_review(cid,plan_id,f'{cid}:plan-review:{plan_id}')
                 gate=self.adoption_gate(plan_id)
-            if gate['blocking'] or gate['unresolved']:
+            if not gate.get('effectiveRelease') and (gate['blocking'] or gate['unresolved']):
                 version=next(v for v in plan_art['versions'] if v['id']==plan_id)
                 self._stage_ruling(cid,'plan',version,gate)
             grids=self._grid_artwork(cid,eid,plan_id)
@@ -401,6 +401,12 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         if production_position(cursor) <= PROGRESS.index('prompts') and cursor.get('stage') != 'prompts':
             self._continuous_cursor(cid,stage='prompts',phase='draft',judgmentKind=None)
         cursor=self._continuous_record(cid)['cursor'];art=self._continuous_art(eid,'prompts')
+        if self._release_effective_manuscript(cid, art, candidate=cursor.get('promptCandidate')):
+            current = self._continuous_art(eid, 'prompts')['adopted_version_id']
+            self._verify_prompt_product_placements(cid, eid, self._continuous_version(current))
+            self._continuous_cursor(cid, promptCandidate=current, finishingReceipt=dict(
+                worksheetRefs=1, plan=self._continuous_art(eid, 'plan')['adopted_version_id'], prompts=current))
+            return True
         # Only a newer candidate can supersede an adopted draft, even if an old cursor lost its receipt.
         adopted_prompts=art['adopted_version_id'] if art else None
         candidate=cursor.get('userDrafts',{}).get('prompts') or cursor.get('promptCandidate')

@@ -44,6 +44,13 @@ def model_entries(entries):
     relevant = False
     for entry in entries:
         text = entry.get('text')
+        if entry.get('role') == 'asset_inventory' and isinstance(text, str):
+            from .structure import inventory_for_writer
+            inventory = inventory_for_writer(json.loads(text))
+            for row in inventory['library']:
+                row.pop('libraryEntryId', None)
+            text = json.dumps(inventory, ensure_ascii=False)
+            entry = dict(entry, text=text)
         if entry.get('role') == 'production_notes' and assigned_notes is not None and isinstance(text, str):
             try:
                 raw_notes = json.loads(text)
@@ -278,6 +285,13 @@ def coverage_status(stage,content,basis,coverage=False):
                         applied.add(key)
             except ValueError as exc:
                 error(key, 'location', '制作提醒 '+key+' '+str(exc))
+        elif status == 'pending' and stage == owner == 'plan':
+            if not isinstance(item.get('reason'), str) or not item['reason'].strip():
+                error(key,'assignment','待核验须记录本段缺少的依据')
+            try:
+                locations(item, stage, content)
+            except ValueError as exc:
+                error(key,'location',str(exc))
         elif status==('assigned' if stage=='asset_design' else 'reassign'):
             if STAGES.index(owner)<=STAGES.index(stage) or not isinstance(item.get('reason'),str) or not item['reason'].strip():
                 error(key,'assignment','制作提醒 '+key+' 转交须指定更后阶段及非空理由')

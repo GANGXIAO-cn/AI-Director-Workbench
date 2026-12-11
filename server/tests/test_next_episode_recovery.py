@@ -74,8 +74,10 @@ def test_role_matched_by_worksheet_title(tmp_path, title_match):
     _, eid = env.new_episode(config='puggy', code='E29')
     env.adopt_story(eid)
     env.script(eid)
-    # Seed the already-adopted 02 of this isolated fixture, before exercising actual 07.
-    characters = dict(characters=[dict(id='shopper', name='试鞋顾客', identity='女主人', goal='试鞋', behavior='整理鞋盒', appearance='红色卷发', identityRequired=True)])
+    # Explicit role names are authoritative. A title alone must never identify a character.
+    with env.db() as db:
+        assert wb._resolve_fixed_role_id(db,eid,'shopper','女主人固定身份图','女主人身份原图') is None
+    characters = dict(characters=[dict(id='shopper', name='女主人', identity='试鞋顾客', goal='试鞋', behavior='整理鞋盒', appearance='红色卷发', identityRequired=True)])
     with transaction(wb.db_path) as db:
         db.execute("UPDATE version SET content=? WHERE id=(SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='characters')", (dumps(characters),eid))
     item = dict(id='owner-ref', kind='character', title='女主人固定身份图', roleId='shopper', stateId='default', description='女主人身份原图', imagePrompt='复用女主人原图')

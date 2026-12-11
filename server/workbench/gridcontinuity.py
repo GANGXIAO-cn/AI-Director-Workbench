@@ -51,6 +51,14 @@ def reconcile(wb, cid, eid, plan_id, owned, segments=None):
     with connect(wb.db_path) as db:
         rules = imagechoices.requirements(db, eid)
     by_version = {r['versionId']: r for r in rules}
+    # Persist the scope before removing the very bindings that identify the conflict.
+    repair = wb._continuous_record(cid)['cursor'].get('nextRepair') or {}
+    if (repair.get('stage') == 'prompts' and not repair.get('segments')
+            and repair.get('reason') == '图片绑定冲突'):
+        conflicts = [sid for sid, chosen in selected.items()
+                     if any(r['versionId'] != chosen and active_source(r, 'grid:' + sid) for r in rules)]
+        if conflicts:
+            wb._continuous_cursor(cid, nextRepair=dict(repair, segments=conflicts))
     for segment in wb.cast_matrix(eid)['rows']:
         sid = segment['segment']
         chosen = selected.get(sid)

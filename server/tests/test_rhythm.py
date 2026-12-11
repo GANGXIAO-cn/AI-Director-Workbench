@@ -23,7 +23,7 @@ def test_adoption_and_scoped_delivery_check_real_prompt_against_plan(tmp_path):
     content = wb.draft_prompts(eid)
     for i, (old, new, error) in enumerate([
         ("同镜延续，", "切镜，", "表文接续标记"),
-        ("00:03.000", "00:04.000", "联合表与正文时间不同"),
+        ("00:03", "00:04", "联合表与正文时间不同"),
     ]):
         edited = deepcopy(content)
         entry = edited["segments"]["G01"]

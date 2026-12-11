@@ -57,7 +57,7 @@ SCRIPT_CONTRACT = ("把采用故事写成可见表演。scenes 是 JSON 数组�
 STAGE_CONTRACT = {
     **workflow.CONTRACTS,
     "script": SCRIPT_CONTRACT,
-    "plan": "依据采用剧本按动作和观众需要看到的信息设计镜头。shots 是 JSON 数组，每镜写 id、segment、order、"
+    "plan": "依据采用剧本按动作和观众需要看到的信息设计镜头。shots 是 JSON 数组，分批起草的镜号和顺序由系统编排，修订时沿用原镜号。每镜写 segment、"
             "duration_ms（整数毫秒）、action、camera、continuity、origin（scene 填真实场号，line 填原句）。"
             "按需填 attention（注意对象）、gaze（视线）、reaction（可见反应）、sound（声源）、cut（剪点）和 device（设备视点）。需要借镜时只引用提供的 bookmarkId，refs 逐项写 mode A/B/C/D 和 conditions。"
             "每个时间窗给出 attention（观看任务）、camera（构图、机位或运镜）、txtAnchor（动作中适合在 TXT 原样保留且在本段唯一的定位短句）。"
@@ -77,7 +77,7 @@ STAGE_CONTRACT = {
 STAGE_CONTRACT["script"] += "\n" + timeline.shooting_contract()
 SCRIPT_LOCKED_CONTRACT += "\n" + timeline.shooting_contract()
 STAGE_CONTRACT["plan"] += ("\n若采用剧本有 shootingSegments，segments 沿用其 id、order 和时长预算，不能重新按整场自由分段。"
-    "shots 每条表示段内一个观看窗口，每条 id 必须唯一，segment 填所属拍摄段号；同镜延续也使用不同窗口 id，用 continuation=same 连接，不重复 id。真实镜号由连续窗口关系推导，不需要另填一张镜号表。把动作、观看对象和摄影变化写清后再输出，不新增审核任务。"
+    "shots 每条表示段内一个观看窗口，分批起草时由系统分配唯一 id，segment 填所属拍摄段号；同镜延续也使用不同窗口 id，用 continuation=same 连接，不重复 id。真实镜号由连续窗口关系推导，不需要另填一张镜号表。把动作、观看对象和摄影变化写清后再输出，不新增审核任务。"
     "每个段内观看窗口为1–3秒整数，duration_ms只能为1000、2000或3000；同镜延续也按此平铺，不能用小数时间或一条整段动作代替。"
     "提示词应能逐窗照表写，不留到提示词或交付再补镜头设计。")
 

@@ -456,11 +456,29 @@ def finecut_decision_schema(options, segments=None):
     return dict(type="object", properties=fields, required=["action", "reason"], additionalProperties=False)
 
 
+def validate_movie_delivery(movie, minimum, require_audio):
+    """Check the encoded streams before recording an effective movie or inheriting a review."""
+    from .filmedit import probe
+    media = probe(movie)
+    streams = {s["codec_type"]:s for s in media["streams"]}
+    if "video" not in streams:
+        raise ValueError("成片缺少视频轨")
+    duration = float(streams["video"].get("duration") or media["format"]["duration"])
+    if not (duration > 0 and duration >= minimum):
+        raise ValueError(f"成片片长 {duration:.3f} 秒，未达到交付要求 {minimum} 秒")
+    if require_audio and "audio" not in streams:
+        raise ValueError("成片缺少交付所需的音轨")
+    maps = ["-map", "0:v:0"]
+    if require_audio:
+        maps.extend(["-map", "0:a:0"])
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(movie),
+                    *maps, "-f", "null", "-"], check=True, capture_output=True, timeout=600)
+
+
 def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
     from .expertrules import media_item
-    edition = media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
     evidence = folder / "frames.json"
     frames = json.loads(evidence.read_bytes()) if evidence.exists() else {}
     windows=context.get('reviewWindows') or []
@@ -476,6 +494,18 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
             media, times, paths = frame_sheets(movie, folder, whole_movie=True)
         frames = dict(video=digest, media=media, times=times, windows=windows,images=[p.name for p in paths])
         write_atomic(evidence, canonical(frames))
+    if not frames.get("images") or float(frames["media"]["format"]["duration"]) <= 0:
+        raise ValueError("成片缺少可读画面或有效片长")
+    revision = context.get("cutRevision")
+    if revision:
+        validate_movie_delivery(movie, context.get("minFinalSeconds", 0), context.get("requireAudio", False))
+        from .effectiveversions import cut_edition
+        number = cut_edition(folder.parent, revision, "movie", digest)
+    else:
+        number = None
+    edition = media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
+    if number == 3:
+        return dict(video=digest, effectiveCount=number, decision=dict(action="adopt", reason="第三份有效成片按上限采用"))
     material = dict(video=digest, duration=frames["media"]["format"]["duration"], context=context, audio="未试听音频")
     if edition:
         material["currentResult"] = edition

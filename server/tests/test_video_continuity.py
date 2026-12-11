@@ -303,7 +303,8 @@ def test_review_preserves_independent_suggestion_but_executes_expert_list(tmp_pa
     monkeypatch.setattr(videoreview, "visual_review", lambda *a, **kw: dict(visualReview=opinion))
     def verdict(data, delivery, role, purpose, out, prompt, schema, **kwargs):
         assert '"future"' in prompt and "后段门框参考" in prompt
-        assert "confirmedCarryForward" in schema["required"]
+        assert schema["properties"]["confirmedCarryForward"]["type"] == "array"
+        assert "confirmedCarryForward" not in schema["required"]
         return dict(result=dict(action="采用", reason="专家裁决", confirmedCarryForward=[suggestion] if keep else []))
     monkeypatch.setattr(videoreview, "media_verdict", verdict)
     future = {"B": dict(references=[dict(name="后段门框参考", protected=False)], planned=[])}

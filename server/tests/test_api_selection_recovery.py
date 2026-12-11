@@ -10,7 +10,7 @@ from test_kickoff_checks import setup_case, report
 from workbench.db import transaction
 from workbench.errors import Conflict
 from workbench.executors.base import ExecRequest
-from workbench.executors.fake import STORY, draft, review, sections
+from workbench.executors.fake import STORY, draft, review, sections, official_segment_text
 from workbench.apiimages import OpenAIImageAPIProvider
 
 
@@ -107,7 +107,7 @@ def test_mid_segment_cli_to_api_and_format_repair_keep_original_text(tmp_path, m
     def first(req):
         sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
         wb.save_stage_executor(aid,"create",api,"second")
-        return draft(req,segments=json.dumps({sid:{"txt":"Shot 1: The dog looks up."}}))
+        return draft(req,segments=json.dumps({sid:{"txt":official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"],"The dog looks up."),"sound":{}}}))
     env.codex.script = [first]
     sent = []
     def handle(req):
@@ -118,7 +118,7 @@ def test_mid_segment_cli_to_api_and_format_repair_keep_original_text(tmp_path, m
         if len(sent) == 1:
             return reply('{"segments": "独有的原回复')
         assert '独有的原回复' in body["messages"][0]["content"]
-        return reply(json.dumps({"segments":{"G02":{"txt":"Shot 1: The dog turns around."}}}))
+        return reply(json.dumps({"segments":{"G02":{"txt":official_segment_text([1],"The dog turns around."),"sound":{}}}}))
     transport(monkeypatch,handle)
     job=wb.create_task(eid,"prompts","逐段起草",rebuild=True,prompt_images=False)
     wb.execute_run(job["runId"])

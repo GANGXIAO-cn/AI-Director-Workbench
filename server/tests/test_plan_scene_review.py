@@ -833,7 +833,10 @@ def test_scene_registration_retains_other_scene_and_resumes(tmp_path, monkeypatc
         return draft(req, shots=json.dumps([dict(id=first, action="轻轻抬爪")]))
     env.codex.script = [write] if mixed else []
     finished = []
-    monkeypatch.setattr(wb, "_continuous_adopt", lambda c, s, v: finished.append(v))
+    def record_adoption(c, s, v, *, registration_only=False):
+        assert registration_only is (not mixed)
+        finished.append(v)
+    monkeypatch.setattr(wb, "_continuous_adopt", record_adoption)
     # Resume the same persisted expert order from its original pre-write cursor.
     wb._expert_repair_step(cid)
     before_replay = len(env.codex.calls)

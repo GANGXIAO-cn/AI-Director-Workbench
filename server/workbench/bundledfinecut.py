@@ -348,6 +348,10 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                 unknown_message="精剪拟表请求结果未知，已停止自动重试；手动恢复可重新提交未完成拟表，保留现有素材",
             )
             plan = result.structured
+            if isinstance(plan, dict):
+                from .structure import bind_unique
+                for field in ('cuts','cutaways','reframes','events','musicBreaks'):
+                    bind_unique(plan.get(field), 'segment', target_ids if baseline and target_ids else source_ids)
             try:
                 validate(plan, schema)
                 if baseline and target_ids:
@@ -628,6 +632,8 @@ def render(data, delivery, inputs, changes, output):
             render_inputs.append("preserveSourceFrame")
         stamp = sha256_bytes(canonical(render_inputs))
         from .expertrules import media_item
+        from .effectiveversions import cut_edition
+        cut_edition(work, revision, 'plan', stamp)
         media_item(data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')
         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
         movie = work/encoded.get("file", "")
@@ -635,11 +641,16 @@ def render(data, delivery, inputs, changes, output):
                 and movie.is_file() and file_sha256(movie)==encoded.get("sha256")):
             movie = render_plan(work, plan, changes, min_seconds)
             write_atomic(receipt, canonical(dict(plan=stamp, file=str(movie.relative_to(work)), sha256=file_sha256(movie))))
-        media_item(data, delivery, 'finecut', 'movie', file_sha256(movie), '13 候选成片')
+        from . import cuthistory
+        cuthistory.save(output.parent, movie)
         try:
             has_published = bool(published and output.with_name("final.mp4").is_file())
             feedback_result = verify_feedback(data, delivery, work, output.with_name("final.mp4"), movie, feedback, plan) if (feedback and has_published) else None
             if feedback_result:
+                from .videoreview import validate_movie_delivery
+                validate_movie_delivery(movie, min_seconds, True)
+                cut_edition(work, revision, 'movie', file_sha256(movie))
+                media_item(data, delivery, 'finecut', 'movie', file_sha256(movie), '13 候选成片')
                 finding=dict(video=file_sha256(movie),inheritedFrom=published,localAcceptance=feedback_result)
                 break
             from .videoreview import verify_movie
@@ -668,12 +679,13 @@ def render(data, delivery, inputs, changes, output):
                     projectEditingPolicy=policy,
                     feedback=feedback_result,
                     **({"已审核候选片的局部返修": hold_revision} if hold_revision else {}),
-                    reviewRound=state.get("round", 0) + 1,
+                    cutRevision=revision, minFinalSeconds=min_seconds, requireAudio=True,
                 ),
             )
 
             break
         except FeedbackMismatch as exc:
+            cuthistory.save(output.parent, movie, "需返修", str(exc))
             baseline=plan
             rejected = dict(验收意见=str(exc), 未通过的剪辑安排=executable(plan))
             if exc.revisions:
@@ -689,6 +701,7 @@ def render(data, delivery, inputs, changes, output):
             if attempt:
                 raise FinecutRevisionPending(str(exc)) from exc
 
+    cuthistory.save(output.parent, movie, "待交片", cuthistory.note_for(finding))
     from .finecutmedia import generating
     with generating(output):
         os.replace(movie, output)

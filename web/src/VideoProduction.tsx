@@ -34,7 +34,8 @@ type Profile = {name:string;site:string;instance:string;capacity:number;pool:str
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null};
 type CutInputs = {clips:{segment:string;review:{usableStart:number;usableEnd:number;cutAdvice?:string}}[]};
 export type FilmMessage = {id:string;at:number;role:string;title:string;text:string;provider?:string;requestedModel?:string};
-type Status = {editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review:{reason:string};decision:{reason:string};audio:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
+type CutVersion = {id:string;at:number;state:string;available:boolean;note:string};
+type Status = {editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
 
 const emptyStatus:Status={jobs:[],accounts:[],paused:false,ended:false};
 function useFilmStatus(delivery:string|null,conversation?:string) {
@@ -106,6 +107,38 @@ export function SharedFilmProgress() {
     await videoApi("POST",base+"/"+path);
     setStatus(await videoApi<Status>("GET",base));
   })}/>}<ErrorLine error={act.error || (error?{message:error}:null)}/></>;
+}
+
+export function CutHistory({base,versions}:{base:string;versions:CutVersion[]}) {
+  const [selected,setSelected]=useState("");
+  const [copied,setCopied]=useState("");
+  const [fallback,setFallback]=useState("");
+  const link=(id:string)=>`/api/video/${base}/history/${id}`;
+  async function copy(id:string) {
+    const url=new URL(link(id),window.location.href).href;
+    setCopied("");setFallback("");
+    try {await navigator.clipboard.writeText(url);setCopied(id);}
+    catch {setFallback(id);}
+  }
+  const current=versions.find(v=>v.id===selected && v.available);
+  return <section aria-label="历史剪辑">
+    <h3>历史剪辑 · {versions.length} 版</h3>
+    {current && <video key={current.id} controls playsInline preload="metadata" aria-label="历史剪辑预览"
+      style={{maxWidth:"100%",maxHeight:"60vh"}} src={link(current.id)}/>}
+    {versions.map(v=><div key={v.id}>
+      <div className="row">
+        <strong>{v.state}</strong><span className="small">{new Date(v.at*1000).toLocaleString()}</span>
+        {v.available ? <>
+          <button className="btn" onClick={()=>setSelected(selected===v.id?"":v.id)}>{selected===v.id?"收起预览":"查看此版"}</button>
+          <button className="btn" onClick={()=>void copy(v.id)}>{copied===v.id?"已复制":"复制播放链接"}</button>
+          <a href={link(v.id)} target="_blank" rel="noreferrer">单独打开</a>
+        </> : <span className="muted small">本机未保留此版视频，仅有记录</span>}
+      </div>
+      {fallback===v.id && <input aria-label="手动复制播放链接" readOnly value={new URL(link(v.id),window.location.href).href}
+         onFocus={e=>e.currentTarget.select()} autoFocus/>}
+      {v.note && <details><summary>查看审核意见</summary><p>{v.note}</p></details>}
+    </div>)}
+  </section>;
 }
 
 export function VideoProduction({delivery,episode,full=false,finecut=false,automatic=false,onProgress}:{delivery:string;episode:string;full?:boolean;finecut?:boolean;automatic?:boolean;onProgress?:()=>void}) {
@@ -188,9 +221,10 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   if(finecut) return <section className="card">
     {status.cut?.published && <video key={status.cut.published} controls playsInline preload="metadata"
       aria-label="本集精剪成片" style={{maxWidth:"100%",maxHeight:"65vh"}} src={`/api/video/${base}/final?v=${status.cut.published}`}/>}
+    {!!status.cut?.history?.length && <CutHistory key={base} base={base} versions={status.cut.history}/>}
     {(status.editions?.plan || status.editions?.movie) && <p className="small">{[status.editions.plan && "最近剪辑稿 "+status.editions.plan,status.editions.movie && "最近候选成片 "+status.editions.movie].filter(Boolean).join(" · ")}</p>}
     <TaskElapsed task={status.cut} local/>
-    {status.cut?.finalReview && <details><summary>成片复核与交片决定</summary><p>独立评审 · {status.cut.finalReview.review.reason}</p><p>专家 · {status.cut.finalReview.decision.reason}</p><p>{status.cut.finalReview.audio}</p></details>}
+    {status.cut?.finalReview && <details><summary>成片复核与交片决定</summary>{status.cut.finalReview.review?.reason && <p>独立评审 · {status.cut.finalReview.review.reason}</p>}{status.cut.finalReview.decision?.reason && <p>交片决定 · {status.cut.finalReview.decision.reason}</p>}<p>{status.cut.finalReview.audio}</p></details>}
     {status.cut?.feedbackReview && <p>修改验收 · {status.cut.feedbackReview}</p>}
     {cut ? <><h3>已接收精剪素材</h3><div className="small muted">本集配乐 · {status.music?.action || "音频文件已返回（AI 未试听）"}</div><audio controls src={`/api/video/${base}/bgm`}/>
       {cut.clips.map(c=><p key={c.segment}><a href={`/api/video/${base}/${encodeURIComponent(c.segment)}/video/adopted`}>{c.segment}</a> · 可用 {c.review.usableStart}–{c.review.usableEnd} 秒 {c.review.cutAdvice}</p>)}</>
@@ -212,7 +246,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
         {status.budget.reworkLimit != null && <span>返工 <strong>{status.budget.reworkUsed} / {status.budget.reworkLimit}</strong> 次</span>}
         {Boolean(status.budget.reserved) && <><span className="muted">·</span><span>已预留 {status.budget.reserved} 次</span></>}
         <span className="muted">·</span>
-        <span className="muted">每段最多返工 3 次</span>
+        <span className="muted">每段最多返工 2 次</span>
       </div>}
       {status.music && <div className="vp-bgm">
         <div className="vp-bgm-info">

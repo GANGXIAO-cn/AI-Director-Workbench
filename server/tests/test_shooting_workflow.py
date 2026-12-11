@@ -22,6 +22,8 @@ def test_expert_writing_feedback_keeps_camera_continuity_and_whole_seconds():
     assert not writing_problems('plan',plan,script)
     plan['shots'][0]['duration_ms']=2500
     assert any('1–3秒整秒' in e for e in writing_problems('plan',plan,script))
+    assert any('14500ms' in e for e in writing_problems('plan',plan,script))
+    plan['shots'][0]['duration_ms']=2000
     assert any('预算' in e for e in writing_problems('plan',plan,script))
     assert not writing_problems('plan',plan,{})  # old drafts are not invalidated
 

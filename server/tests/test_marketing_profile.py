@@ -64,7 +64,7 @@ def test_tiktok_publish_output_has_independent_caption_and_internal_posting_note
                    suno_title='Cozy Cave', suno_style='Instrumental; licensing status to be checked', suno_exclude='vocals',
                    extraFields=dict(posting_notes='开启商业内容及AI披露；核对同款挂载和音乐授权。'))
     pack = env.wb._compose_publish_content(content, cfg, dict(segments=[]), False)
-    assert set(pack['platforms']) == {'tiktok'}
+    assert set(pack['platforms']) == {'youtube', 'facebook', 'instagram', 'tiktok'}
     assert '发布操作' not in pack['platforms']['tiktok']['description']
     assert '开启商业内容' not in pack['platforms']['tiktok']['description']
     assert pack['fields']['posting_notes'] == content['extraFields']['posting_notes']

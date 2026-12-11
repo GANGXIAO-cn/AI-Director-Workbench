@@ -160,6 +160,14 @@ import json as _json
 MARK_RETURN, MARK_VIOLATION, MARK_CLARIFY, MARK_QUOTA = "【测试：退回】", "【测试：必守违规】", "【测试：澄清】", "【测试：额度用尽】"
 
 
+def official_segment_text(shots, action):
+    lines = ["subject_definitions:", "<Subject 1>: The subject in <Picture 1>.",
+             "summary:", action, "detailed_description:"]
+    lines.extend(f"[Shot {i}] {action}" for i, _ in enumerate(shots, 1))
+    lines.extend(["overall_soundscape: Footsteps.", "non_diegetic_music: N/A"])
+    return "\n".join(lines)
+
+
 def sections(prompt: str) -> dict:
     out, cur = {}, None
     for line in prompt.splitlines():
@@ -357,10 +365,24 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         plan=_json.loads(sec["plan_layout"])
         for sid,item in segments.items():
             shots=[shot for shot in plan["shots"] if shot["segment"]==sid]
-            item["txt"]="\n".join([*[f"Shot {n}: The subject moves into frame." for n,_ in enumerate(shots,1)],
-                                     "overall_soundscape: Footsteps.", "non_diegetic_music: N/A"])
+            item["txt"] = official_segment_text(shots, "The subject moves into frame.")
 
         return draft(req,segments=_json.dumps(segments,ensure_ascii=False))
+    props = (req.schema or {}).get("properties", {})
+    if "platforms" in props and "cues" in props:
+        basis = _json.loads(sec["publish_basis"])
+        title = "First Night Shift"
+        body = "Afu takes his first night shift."
+        topics = "NightShift StoreClerk ClosingTime"
+        result = dict(platforms=dict(
+            youtube=dict(title=title, description=body+"\n\n#NightShift #StoreClerk #ClosingTime", tags="night shift, store clerk, closing time"),
+            facebook=dict(title=title, description=body, topics=topics),
+            instagram=dict(description=body, topics=topics),
+            tiktok=dict(title=title, description=body, hashtags="#NightShift #StoreClerk #ClosingTime", tags="")),
+            music="enabled", cues=[dict(segment=s["segment"], at=s["at"], action="压低") for s in basis["segments"]])
+        if "tempoBpm" in props:
+            result.update(tempoBpm=90, suno_style="Instrumental, 90 BPM", suno_exclude="vocals")
+        return result
     if "tempoBpm" in (req.schema or {}).get("properties", {}):
         props = req.schema["properties"]
         result = dict(title="First Night Shift", body="Afu takes his first night shift.", tags=[],
