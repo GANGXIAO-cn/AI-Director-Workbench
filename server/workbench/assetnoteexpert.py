@@ -7,7 +7,7 @@ from .errors import Conflict, Rejected
 from .executors.base import supports_images
 from .storage import canonical, sha256_bytes
 
-INSTRUCTION = (
+MANUAL_INSTRUCTION = (
     ' 07素材待验安排：只判断本次给出的制作提醒在实际清单上如何落实。'
     '采用时在 reply 同一对象中附 noteAssignments 数组，同一提醒可有多项，不同职责分别保留。'
     '每项写 id、owner、status、whereIds、reason，分场有别时附 sceneIds。'
@@ -15,6 +15,11 @@ INSTRUCTION = (
     '单靠清单已经明确且无需看图时为 asset_design、applied，列实际卡号及依据。'
     '分镜动作或提示词表达另列 owner=plan 或 prompts、status=assigned，whereIds 留空数组，写明实际要求。'
     '不能让静态图证明动态动作，不能把候选图当作已经看过的图。'
+)
+INSTRUCTION = MANUAL_INSTRUCTION + (
+    ' 普通制作专家模式的画面文字仅在出图前核对实际提示词。纯文字要求登记在对应卡，'
+    '不派成图文字核验，不声称已核实图中文字。混合要求分开登记，'
+    'pending 的 reason 只写非文字关系，如窗扇开口位置、门牌本体或服装款式。'
 )
 VISUAL = (
     '手动素材实图核验：导演已选择图片，核对本项可见关系，不改变选图，不要求另出证明图。'
@@ -195,6 +200,7 @@ def _manual_judgment(wb, eid, kind, key, instruction, material, validate):
             job = wb.create_task(eid, 'asset_design', instruction + (' 本次只补正以下问题：' + '；'.join(problems) if problems else ''),
                                  discussion_only=True, workspace_revision=revision, creation_role='expert',
                                  executor=dict(create=wb.episode_expert(eid)), command_id=command,
+                                 correction_of=rid if attempt else None,
                                  bounded_judgment=dict(kind=kind, materials=payload))
         else:
             job = existing
@@ -212,7 +218,8 @@ def _manual_judgment(wb, eid, kind, key, instruction, material, validate):
         if not reply:
             raise Rejected(kind + '已返回，等候取回原回执。', system=True)
         try:
-            answer = json.loads(reply[0])
+            from .intake import unique_pairs
+            answer = json.loads(reply[0],object_pairs_hook=unique_pairs)
             problems = validate(answer)
         except (KeyError, TypeError, ValueError):
             problems = ['请返回符合要求的 JSON 对象']
@@ -303,7 +310,7 @@ def _prepare(wb, eid, version_id, doc, basis, continuous_id):
                                                 validate, stage='asset_design')
         wb._continuous_checkpoint(continuous_id)
     else:
-        answer, rid = _manual_judgment(wb, eid, kind, key, INSTRUCTION, material, validate)
+        answer, rid = _manual_judgment(wb, eid, kind, key, MANUAL_INSTRUCTION, material, validate)
     keep_assignments(wb, eid, version_id, answer['noteAssignments'], continuous_id,
                      expected_report=basis['reportVersionId'], run_id=rid)
 
@@ -360,6 +367,7 @@ def _save_check(wb, eid, sig, result):
 
 def verify_manual(wb, eid, selected=None, design_version=None):
     """Check a director's real choices, without changing the choice or initiating a repair."""
+    from .postimage import visual_part
     warnings = []
     with connect(wb.db_path) as db:
         if _past_07(db, eid) or not _report(db, eid)[1]:
@@ -379,10 +387,17 @@ def verify_manual(wb, eid, selected=None, design_version=None):
         checks = pn.context(db, eid)['imageChecks']
     for check in checks:
         cards = check['material']['cards']
-        if check['resolved'] or any(not c['versionId'] for c in cards):
+        if any(not c['versionId'] for c in cards):
             continue
         if selected is not None and not any(c['card']['id'] in selected for c in cards):
             continue
+        if check['resolved']:
+            # Expert 07 reviewed the physical clauses only. A manual check may
+            # inherit that finding only if it covers the complete reminder.
+            material = check['material']
+            clauses = (material['note'].get('note',''), material['requirement'])
+            if not check['detail'].get('textExcluded') or all(visual_part(s)==s for s in clauses):
+                continue
         with connect(wb.db_path) as db:
             saved = manual_result(db, eid, check['signature'])
         try:

@@ -163,12 +163,13 @@ def test_remake_5_step_end_to_end(tmp_path, monkeypatch):
     class Writer:
         def start(self, req):
             assert not req.images and not req.videos
-            if "promptText" in req.schema["properties"]:
+            if req.reply_format == "text-v2":
+                assert req.schema is None
                 text = ("subject_definitions: <Subject 1>: a tabby cat, defined by <Picture 1>.\n"
                         "summary: A cat watches.\nretention_analysis: The cat stays in view.\n"
                         "detailed_description: [Shot 1] The cat raises a paw.\n"
                         "overall_soundscape: Room tone.\nnon_diegetic_music: N/A")
-                return ExecOutcome(True, structured={"promptText":text})
+                return ExecOutcome(True, text=text)
             assert "youtube" in req.schema["properties"]
             common=dict(title="Cat",description="The cat watches.",tags="cat",topics="Cat",hashtags="#Cat")
             return ExecOutcome(True,structured={"storyTitle":"猫",**{k:{p:common[p] for p in req.schema["properties"][k]["properties"]}
@@ -760,7 +761,7 @@ def test_unified_adaptation_plan_states_consistency_and_resume(tmp_path, monkeyp
     class Writer:
         def start(self, req):
             assert not req.images and not req.videos
-            if "overallConcept" in req.schema["properties"]:
+            if "overallConcept" in (req.schema or {}).get("properties",{}):
                 detail = store.details("rmk_plan_test")["analysisProgress"]
                 assert detail["phase"] == "planning" and detail["status"] == "running"
                 assert detail["completed"] == detail["total"] == 4
@@ -786,7 +787,7 @@ def test_unified_adaptation_plan_states_consistency_and_resume(tmp_path, monkeyp
                         dict(origName="蚝油瓶", stateLabel="", targetName="意式香醋挤瓶", designNote="透明软挤瓶装意式香醋", imagePromptEn="Clear squeeze bottle of balsamic glaze on clean white studio background", segments=["S04"]),
                     ],
                 ))
-            assert "promptText" in req.schema["properties"]
+            assert (req.schema is None and req.reply_format == "text-v2") or "promptText" in req.schema["properties"]
             seg = next(s for s in ("S01", "S02", "S03", "S04") if f"Segment: {s} |" in req.prompt)
             prompt_calls.append((seg, req.prompt))
             text = ("subject_definitions: <Subject 1>: LEO, defined by <Picture 1>.\n"
@@ -909,7 +910,7 @@ def test_reconcile_step2_library_target_ref_selection_and_invalid_segments(tmp_p
 
     class RepairWriter:
         def start(self, req):
-            if "overallConcept" in req.schema["properties"]:
+            if "overallConcept" in (req.schema or {}).get("properties",{}):
                 plan_attempts.append(req.prompt)
                 if len(plan_attempts) == 1:
                     # Bad first reply: nonexistent S99 and missing S02 in segmentPlans
@@ -937,12 +938,12 @@ def test_reconcile_step2_library_target_ref_selection_and_invalid_segments(tmp_p
                         dict(origName="青壳蛋", stateLabel="裹粉后", targetName="裹粉蘑菇", designNote="裹粉蘑菇", imagePromptEn="Breaded mushroom", segments=["S02"]),
                     ],
                 ))
-            if "selectedIds" in req.schema["properties"]:
+            if "selectedIds" in (req.schema or {}).get("properties",{}):
                 # P1 #3: Pick late-listed key dish/adapted props over early generic clutter
                 return ExecOutcome(True, structured=dict(
                     selectedIds=["prop_mush", "prop_vinegar", "prop_plate", "prop_pan", "prop_herb", "prop_tongs"]
                 ))
-            assert "promptText" in req.schema["properties"]
+            assert (req.schema is None and req.reply_format == "text-v2") or "promptText" in req.schema["properties"]
             text = ("subject_definitions: <Subject 1>: LEO, defined by <Picture 1>.\n"
                     "summary: Plating dish.\nretention_analysis: Clear plating.\n"
                     "detailed_description: [Shot 1] LEO plates seared mushrooms with vinegar.\n"

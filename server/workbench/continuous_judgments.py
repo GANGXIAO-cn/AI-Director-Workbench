@@ -30,7 +30,8 @@ class ContinuousJudgments:
 
         def read_answer(raw):
             try:
-                answer = json.loads(raw)
+                from .intake import unique_pairs
+                answer = json.loads(raw, object_pairs_hook=unique_pairs)
                 if normalize is not None:
                     answer = normalize(answer)
                 return answer, validate(answer)
@@ -105,20 +106,27 @@ class ContinuousJudgments:
                     save_receipt()
                     return answer, basis
 
-        current_round=value['cursor'].get('formatRound',0)
-        repeated_same_error = (
-            len(receipt['attempts']) >= 2
-            and receipt['attempts'][-1].get('problems')
-            and receipt['attempts'][-1].get('problems') == receipt['attempts'][-2].get('problems')
-            and any(value['cursor'].get('wakeCounts', {}).values())
-        )
-        if 'result' not in receipt and len(receipt['attempts'])==2 and receipt['attempts'][-1].get('problems') and current_round>receipt.get('round',0) and not repeated_same_error:
-            receipt=dict(basisHash=basis,attempts=[],round=current_round,
-                         priorFailure={k:receipt['attempts'][-1].get(k) for k in ('reply','problems')})
-        instruction_now = instruction
-        for attempt in range(2):
-            attempts = receipt['attempts']
-            failure=attempts[attempt-1] if attempt and len(attempts)>=attempt else receipt.get('priorFailure',{})
+        # Each correction is a real child task. Its service-level retries belong
+        # to this same decision, including after a restart or a different error.
+        attempts = receipt['attempts']
+        problems = []
+        for attempt in range(3):
+            failure = attempts[attempt-1] if attempt else receipt.get('priorFailure', {})
+            if attempt and len(attempts) <= attempt:
+                prior = failure.get('actualRunId') or failure['runId']
+                with connect(self.db_path) as db:
+                    last_run = dict(db.execute("SELECT * FROM run WHERE id=?", (prior,)).fetchone())
+                exhausted = attempt >= 2 or last_run['format_attempts'] or receipt.get('priorFailure')
+                if exhausted:
+                    if (receipt.get('manualRetry') or value['cursor'].get('explicitResumeRun') != prior):
+                        break
+                    slot = self._continuous_retry_slot(cid, last_run)
+                    if not slot or (slot['provider'], slot.get('model')) == (last_run['provider'], last_run['requested_model']):
+                        break
+                    receipt['manualRetry'] = prior
+            if len(attempts) > attempt and attempts[attempt].get('problems'):
+                problems = attempts[attempt]['problems']
+                continue
             instruction_now=instruction
             if failure.get('problems'):
                 instruction_now+='\n前次业务回复：\n'+str(failure.get('reply',''))+'\n具体校验问题：'+dumps(failure['problems'])+'\n只修正上述问题，提交符合要求的业务对象。'
@@ -138,8 +146,10 @@ class ContinuousJudgments:
                     with connect(self.db_path) as db:
                         slots={**self._kickoff(db,eid)['executor_plan'],**self._stage_executors(db,eid,stage)}
                     options=dict(executor={k:slots[k] for k in ('create','review')},
-                                 base_version_id=legacy['base'],prompt_images=legacy['prompt_images'])
+                                 base_version_id=legacy['base'],prompt_images=legacy['prompt_images'],business_decision=True)
                     if stage=='stress':options.update(creation_role='expert',executor=dict(create=expert))
+                if attempt:
+                    options['correction_of'] = attempts[0]['runId']
                 job = self.create_task(eid, stage, instruction_now, discussion_only=True,
                     workspace_revision=art['revision'], **options,
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')

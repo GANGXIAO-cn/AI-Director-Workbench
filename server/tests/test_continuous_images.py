@@ -26,15 +26,15 @@ def fixture(tmp_path):
 def test_state_missing_observation_reads_adopted_image_once(tmp_path,monkeypatch):
     from helpers import Env
     wb=Env(tmp_path).wb
-    need=dict(kind='state',role_id='milo',state_id='hat',adopted_version_id='hat-image',need_key='hat')
-    state=dict(role='milo',stateId='hat',designHash='hat-design',confirmed=False)
+    need=dict(kind='state',role_id='milo',state_id='hat',adopted_version_id='hat-image',need_key='hat',revision=1)
+    state=dict(needKey='hat',role='milo',stateId='hat',designHash='hat-design',confirmed=False)
     reads=[]
     monkeypatch.setattr(wb,'_continuous_record',lambda cid:dict(episode_id='episode'))
     monkeypatch.setattr(wb,'asset_worksheet',lambda eid:dict(rows=[need]))
     monkeypatch.setattr(wb,'cast_matrix',lambda eid:dict(roleStates=[state]))
     monkeypatch.setattr(wb,'image_assessments',lambda *args:[dict(version_id='hat-image',body=dict(observation=' '))])
     monkeypatch.setattr(wb,'assess_images',lambda eid,ids,*args,**kwargs:reads.extend(ids) or [dict(observation='帽檐遮住左耳')])
-    def confirm(eid,role,sid,digest,vid,observation,command_id):
+    def confirm(eid,role,sid,digest,vid,observation,command_id,*,need_revision):
         assert observation=='帽檐遮住左耳'
         state.update(confirmed=True,imageId=vid)
     monkeypatch.setattr(wb,'confirm_role_state',confirm)
@@ -150,9 +150,14 @@ def test_H_T10_pause_after_receipt_resume_does_not_duplicate_batch(tmp_path,monk
 def test_H_T11_prompt_changed_during_submission_preserves_candidate_and_user_edit(tmp_path,monkeypatch):
     env,eid,_=fixture(tmp_path);env.codex.script=[image_reply]*12
     execute=env.wb.execute_batch
-    def edit_during_submission(batch_id):
+    # Edit after actual submission. The separate pre-send test requires zero stale sends.
+    submit=env.images.submit
+    def edit_in_flight(request):
         need=env.wb.asset_worksheet(eid)['rows'][0]
         env.wb.set_asset_need(eid,'bell',need['revision'],'edit_prompt','user-change',prompt='门铃必须在右边，按新用途重新核对')
+        return submit(request)
+    monkeypatch.setattr(env.images,'submit',edit_in_flight)
+    def edit_during_submission(batch_id):
         result=execute(batch_id)
         current=env.wb.asset_worksheet(eid)['rows'][0]
         assert current['candidates'] and not current['adopted_version_id']
@@ -550,7 +555,9 @@ def test_whole_review_fixes_serious_issue_without_reviewing_again(tmp_path):
     assert need['adopted_version_id']!=result['cursor']['episodeImageReview']['selected']['bell']
     with env.db() as db:
         spec=json.loads(db.execute("SELECT spec FROM image_batch WHERE episode_id=? ORDER BY rowid DESC LIMIT 1",(eid,)).fetchone()[0])
-    assert spec['items'][0]['prompt'].endswith(repaired)
+    item=spec['items'][0]
+    assert item['imageProof']['raw'].endswith(repaired)
+    assert item['prompt']==item['imageProof']['full']=='以第一张为底图。'+repaired+'\n全图无字。画面无任何文字。'
     assert '门铃主体缺失' not in spec['items'][0]['prompt']
 
 

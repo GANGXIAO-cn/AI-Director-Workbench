@@ -670,14 +670,15 @@ def test_image_review_expert_can_reject_repair_on_critical_item(tmp_path):
                     reply=json.dumps([dict(versionId=i, verdict="blocked", defect="独审挑刺：背景轻微偏暗") for i in ids], ensure_ascii=False),
                 ),
             )
-        if "reply 按每个 versionId" in req.prompt:
-            from workbench.executors.fake import draft, sections
+        if "按每个 versionId" in req.prompt:
+            assert req.reply_format=="fields-v2" and req.schema is None
+            from workbench.executors.fake import sections
             from workbench.executors.base import ExecOutcome
             rows = json.loads(sections(req.prompt)["judgment_materials"])['assessments']
             decisions = {r["versionId"]: dict(action="use", reason="经专家独立评定背景偏暗不影响识别，拒绝修图直接采用") for r in rows}
             return ExecOutcome(
                 ok=True,
-                structured=dict(draft(req), kind="discussion", changes=[], directorRequest="", reply=json.dumps(decisions, ensure_ascii=False)),
+                text=json.dumps(decisions,ensure_ascii=False),
             )
         return orig(req)
 

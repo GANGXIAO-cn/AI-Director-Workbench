@@ -67,7 +67,17 @@ def test_format_wake_restores_last_failure_and_reuses_success(tmp_path,legacy):
     with transaction(wb.db_path) as db:
         wb._claim_resume(db,cid)
     env.codex.script=[reply({'value':1})]
+    with pytest.raises(Halt):execute(wb)
+    assert len(env.codex.calls)==before
+    if legacy:
+        wb.save_stage_executor(env.art(case['eid'],'plan')['id'],'create','codex','changed-model')
+    else:
+        wb.save_episode_expert(case['eid'],'codex','changed-model')
+    wb._continuous_update(cid,state='paused')
+    with transaction(wb.db_path) as db:
+        wb._claim_resume(db,cid)
     assert execute(wb)=={'value':1}
+    assert len(env.codex.calls)==before+1 and env.codex.calls[-1].model=='changed-model'
     assert 'value 必须为 1' in env.codex.calls[-1].prompt
     assert '"value": 9' in env.codex.calls[-1].prompt
     calls=len(env.codex.calls)

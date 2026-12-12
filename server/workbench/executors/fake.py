@@ -88,6 +88,12 @@ class FakeExecutor(Executor):
             scope={selected:None if fields[selected] is None else list(fields[selected])[:1]}
             result=getattr(self,'scope_verdict',lambda _:dict(scope=_json.dumps(scope)))(req)
             return ExecOutcome(ok=True,structured=result)
+        if '07 付费前逐卡核对' in sections(req.prompt).get('judgment_instruction', ''):
+            queue = getattr(self, 'image_prompt_script', None)
+            verdict = queue.pop(0)(req) if queue else dict(action='approve',reason='逐卡核对了下单原文和依据')
+            if isinstance(verdict, ExecOutcome):
+                return verdict
+            return ExecOutcome(ok=True,structured=verdict)
         if req.purpose == 'expert_rule':
             verdict = getattr(self, 'rule_verdict', None)
             return ExecOutcome(ok=True, structured=verdict(req) if verdict else dict(action='continue',reason='隔离用例专家放行'))
@@ -241,7 +247,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
     if '仅含 prompt 字符串' in sec.get('judgment_instruction',''):
         material=_json.loads(sec['judgment_materials'])
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(prompt=material['source']+'，主体清楚完整。')))
-    if 'reply 按每个 versionId' in sec.get('judgment_instruction',''):
+    if '按每个 versionId' in sec.get('judgment_instruction',''):
         rows=_json.loads(sec['judgment_materials'])
         if isinstance(rows,dict):rows=rows['assessments']
         decisions={r['versionId']:dict(action='repair' if r['critical'] else 'use',reason=r['reason']) for r in rows}
@@ -256,10 +262,12 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(action='adopt',reason='已核对本版与本轮意见。')))
     if MARK_QUOTA in request and name == "codex":
         return quota_exhausted(req)
+    if req.purpose == 'image_assess' and req.reply_format == 'text-v2':
+        return ExecOutcome(True, text='图中角色正面站立，服装与发型可见，背面未展示。')
     if req.purpose=='image_assess' and '只有 blocked 须写 defect' in p:
         ids=[m[1] for image in req.images if (m:=re.search(r'候选-([a-f0-9-]+)',image.name))]
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps([dict(versionId=i,verdict='usable') for i in ids]))
-    if stage_reply and "reply" in req.schema.get("properties", {}):
+    if stage_reply and ("reply" in (req.schema or {}).get("properties", {}) or (req.reply_format=="fields-v2" and req.schema is None)):
         if "你是本集写稿人" in request:
             direction_proposal = dict(analysis="观众先看见送错蛋糕，悬念是学徒怎样发现失误。",directions=[
                 dict(key="A",title="追船",story="学徒追上渡船，靠盒上店章找到寿星。"),
@@ -268,9 +276,9 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
             return dict(draft(req),kind="discussion",changes=[],directorRequest="",reply=_json.dumps(direction_proposal,ensure_ascii=False))
         if "你是本集定案专家" in request:
             return dict(draft(req),kind="discussion",changes=[],directorRequest="",reply="选 B，把两人拿出同名票根作为中段转折，结尾由蜡烛兑现。")
-        if "removedIds" in req.schema["properties"] and ("导演已经选择按讨论生成新稿" in p or "【测试：改稿】" in request):
+        if "removedIds" in (req.schema or {}).get("properties",{}) and ("导演已经选择按讨论生成新稿" in p or "【测试：改稿】" in request):
             return dict(directed(req,name,stage_reply=False), directorRequest=request.strip(),reply="",removedIds=[])
-        return dict(draft(req), kind="discussion", changes=[], directorRequest="", reply="本次只讨论当前稿件。", **({"removedIds":[]} if "removedIds" in req.schema["properties"] else {}))
+        return dict(draft(req), kind="discussion", changes=[], directorRequest="", reply="本次只讨论当前稿件。", **({"removedIds":[]} if "removedIds" in (req.schema or {}).get("properties",{}) else {}))
     if req.kind == "topic_research":
         ref = re.search(r"^===== research_source · (R\d+) · ", p, re.M).group(1)
         return {"candidates":[dict(title=f"错拿的钥匙 {i+1}", premise=f"第{i+1}位值班员试图在交班前归还拿错的钥匙。",
@@ -371,7 +379,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
                 if "俯拍" in request:
                     s["camera"] = "正俯拍 近景"
         return draft(req, shots=_json.dumps(plan["shots"], ensure_ascii=False))
-    if "prompt_scaffold" in sec and "segments" in writable:
+    if "prompt_scaffold" in sec and ("segments" in writable or req.reply_format=="segment-v2"):
         segments=_json.loads(sec["prompt_scaffold"])
         plan=_json.loads(sec["plan_layout"])
         for sid,item in segments.items():

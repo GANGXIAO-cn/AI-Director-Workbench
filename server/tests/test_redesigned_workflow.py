@@ -241,6 +241,9 @@ def test_registered_episode_identity_is_visible_and_reused_by_07(tmp_path):
     inventory=json.loads(next(e['text'] for e in entries if e['role']=='asset_inventory'))
     assert any(r['roleId']=='afu' and r['assetVersionId']==baseline for r in inventory['fixed'])
     design=dict(strategy='lightweight',assets=[dict(id='identity',title='阿福身份',kind='character',roleId='afu',stateId='default',description='复用本集已登记身份图',imagePrompt='',evidenceStatus='verified',dependsOn=[])])
+    # E58: a character's prop may carry the same role and state as its identity.
+    design['assets'].append(dict(id='fox', title='发条狐狸', kind='prop', roleId='afu',
+        stateId='default', description='阿福使用的道具', imagePrompt='wind-up fox', dependsOn=[]))
     env.save_adopt(eid,'asset_design',design,'identity-reuse')
     with env.db() as db:
         row=db.execute("SELECT decision,adopted_version_id,generation_requested FROM asset_need WHERE episode_id=? AND need_key='identity'",(eid,)).fetchone()
@@ -261,6 +264,8 @@ def test_registered_episode_identity_is_visible_and_reused_by_07(tmp_path):
     assert [request.purpose for request in expert.calls[calls:]] == ['image_assess']
     state, = env.wb.cast_matrix(eid)['roleStates']
     assert state['confirmed'] and state['imageId'] == baseline
+    decisions = env.wb.continuous_view(eid)['decisions']
+    assert sum(d['reason'] == '采用身份图并登记外观' for d in decisions) == 1
     with env.db() as db:
         assert db.execute('SELECT appearance FROM episode_role_baseline WHERE episode_id=?',(eid,)).fetchone()[0]==appearance
 
@@ -289,3 +294,99 @@ def test_plan_review_includes_segment_reference_images_without_required_mark(tmp
     job=env.wb.submit_review(plan_id,'check-actual-references')
     entries=env.wb.run_manifest(job['runId'])['manifest']['inputs']
     assert any(e.get('role')=='image' and prop['versionId'] in e['name'] for e in entries)
+
+
+def test_resume_after_role_registration_reaches_08_without_replaying_07(tmp_path, monkeypatch):
+    from workbench.continuous import Halt
+    from workbench.storage import canonical, sha256_bytes
+    from test_continuous_wake import run_record
+    from test_image_assess import fixture
+
+    env, eid, prop = fixture(tmp_path)
+    wb = env.wb
+    with env.db() as db:
+        pid = db.execute("SELECT project_id FROM episode WHERE id=?", (eid,)).fetchone()[0]
+    identity = env.image(pid, eid)['versionId']
+    wb.set_role_baseline(eid, 'afu', identity, '柴犬阿福', 'baseline')
+    shared = dict(roleId='afu', stateId='default', sceneIds=['场01'])
+    cards = [dict(shared, id='identity', kind='character', description='柴犬阿福', imagePrompt='柴犬身份图'),
+             dict(shared, id='fox', kind='prop', description='发条狐狸', imagePrompt='发条狐狸道具')]
+    env.save_adopt(eid, 'asset_design', dict(strategy='lightweight', assets=cards), 'role-and-prop')
+    fox = wb._need(eid, 'fox')
+    with env.db() as db:
+        db.execute("INSERT INTO asset_need_candidate VALUES(?,?)", (fox['id'], prop))
+        db.commit()
+    wb.set_asset_need(eid, 'fox', fox['revision'], 'reuse', 'select-fox', version_id=prop)
+    state, = wb.cast_matrix(eid)['roleStates']
+    with env.db() as db:
+        db.execute("INSERT INTO role_state_check VALUES(?,?,?,?,?,?)",
+                   (eid, 'afu', 'default', state['designHash'], identity, '柴犬正面'))
+        db.commit()
+    rows = wb.asset_worksheet(eid)['rows']
+    purposes = [{k:n.get(k) for k in ('need_key','description','kind','role_id','state_id')} for n in rows]
+    reviewed = dict(done=True, protocol=4, current={n['need_key']:n['adopted_version_id'] for n in rows},
+                    purposes=sha256_bytes(canonical(purposes)))
+    reason = '角色状态设计已变化，请刷新后对图核对'
+    cid = run_record(env, eid, state='paused', stage='asset_design', phase='images', episodeImageReview=reviewed,
+                     nextRepair=dict(stage='asset_design', method='guided', reason=reason))
+    reached = []
+    def observe_stage(run_id, stage):
+        reached.append(stage)
+        raise Halt()
+    monkeypatch.setattr(wb, '_continuous_stage', observe_stage)
+    with env.db() as db:
+        before = db.execute('SELECT count(*) FROM run').fetchone()[0]
+    result = wb.resume_continuous(cid, 'director-resume')
+    assert reached == ['plan'], result['reason']
+    assert not result['cursor'].get('nextRepair') and not result['cursor'].get('repairHistory')
+    assert wb.cast_matrix(eid)['roleStates'][0]['observation'] == '柴犬正面'
+    assert not env.images.sent
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM run').fetchone()[0] == before
+
+
+def test_role_state_cards_keep_independent_checks_when_one_changes(tmp_path):
+    import pytest
+    from test_continuous_wake import run_record
+    from test_image_assess import fixture, assessment, reply
+    from workbench.errors import Conflict
+
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    with env.db() as db:
+        pid = db.execute("SELECT project_id FROM episode WHERE id=?", (eid,)).fetchone()[0]
+    shared = dict(roleId='afu', stateId='wet', kind='state', sceneIds=['场01'])
+    cards = [dict(shared, id='cuffs', description='湿袖口', imagePrompt='湿袖口'),
+             dict(shared, id='shoes', stateId='wet-shoes', description='湿鞋', imagePrompt='湿鞋')]
+    env.save_adopt(eid, 'asset_design', dict(strategy='lightweight', assets=cards), 'two-states')
+    def states():
+        return {s['needKey']:s for s in wb.cast_matrix(eid)['roleStates']}
+    original = states()
+    for key in ('cuffs', 'shoes'):
+        img = env.image(pid, eid, key, 'state')['versionId']
+        wb.confirm_role_state(eid, 'afu', original[key]['stateId'], original[key]['designHash'], img, key, 'manual-'+key)
+    confirmed = states()
+    assert all(s['confirmed'] for s in confirmed.values())
+    assert confirmed['cuffs']['imageId'] != confirmed['shoes']['imageId']
+
+    cards[0]['description'] = '仅左袖口有水迹'
+    env.save_adopt(eid, 'asset_design', dict(strategy='lightweight', assets=cards), 'left-cuff')
+    cid = run_record(env, eid, stage='assets')
+    changed = states()
+    assert changed['shoes'] == confirmed['shoes'] and not changed['cuffs']['confirmed']
+    need = wb._need(eid, 'cuffs')
+    new_img = env.image(pid, eid, '新袖口', 'state', rgb=(9,8,7))['versionId']
+    with env.db() as db:
+        db.execute("INSERT INTO asset_need_candidate VALUES(?,?)", (need['id'], new_img))
+        db.commit()
+    wb.set_asset_need(eid, 'cuffs', need['revision'], 'reuse', 'replace-cuff', version_id=new_img, continuous_id=cid)
+    with pytest.raises(Conflict):
+        wb.confirm_role_state(eid, 'afu', 'wet', changed['cuffs']['designHash'], confirmed['cuffs']['imageId'],
+                              '旧图观察', 'stale-read', need_revision=need['revision'])
+    expert = env.role_executor(eid, 'expert', 'asset_design')
+    calls = len(expert.calls)
+    expert.script = [reply([assessment(new_img, observation='仅左袖口有水迹')])]
+    for _ in range(2):
+        assert wb._image_fill_records(cid, [wb._need(eid, 'cuffs')])
+    assert [r.purpose for r in expert.calls[calls:]] == ['image_assess']
+    assert states()['cuffs']['imageId'] == new_img and states()['shoes'] == confirmed['shoes']

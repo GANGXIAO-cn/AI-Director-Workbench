@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
-from . import imagechoices, timeline
+from . import imagechoices, imageorder, timeline
 from io import BytesIO
 from itertools import zip_longest
 import os
@@ -22,7 +22,6 @@ import zlib
 
 from PIL import Image
 
-from .palette_inputs import SCOPE, stage_card
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, loads, row
 from .storage import canonical, sha256_bytes, write_atomic
@@ -224,7 +223,7 @@ class OpenAIImageMCPProvider:
 
             try:
                 rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                       clientInfo=dict(name="ai-director-workbench", version="1")))
+                                       clientInfo=dict(name="ai-director-workbench", version="1.2.0")))
                 send(dict(method="notifications/initialized"))
                 yield lambda tool, args: self._decode(rpc("tools/call", dict(name=tool, arguments=args)))
             finally:
@@ -616,14 +615,16 @@ class ImagesMixin:
         return channel.save_settings(max_concurrency)
 
     def create_batch(self, episode_id, provider, operation, items, size, model=None, quality=None, budget_cents=None,
-                     command_id=None):
+                     command_id=None, *, prompt_proofs=None):
         """items: [{prompt, inputs:[assetVersionId], target:{name, category, assetId?}, segments:[..], cells:[..]}]"""
         if any("needKey" in item.get("target", {}) for item in items):
             raise Rejected("请通过备图工作单创建素材批次")
         with transaction(self.db_path) as db:
-            return self._create_image_batch(db, episode_id, provider, operation, items, size, model, quality, budget_cents, command_id)
+            return self._create_image_batch(db, episode_id, provider, operation, items, size, model, quality,
+                                            budget_cents, command_id, prompt_proofs=prompt_proofs)
 
-    def _create_image_batch(self, db, episode_id, provider, operation, items, size, model, quality, budget_cents, command_id, follow_episode_channel=False):
+    def _create_image_batch(self, db, episode_id, provider, operation, items, size, model, quality, budget_cents,
+                            command_id, follow_episode_channel=False, *, prompt_proofs=None):
         if provider not in self.image_providers_map:
             raise Rejected("未配置的图像通道")
         prov = self.image_providers_map[provider]
@@ -693,8 +694,6 @@ class ImagesMixin:
                 original = self.asset_version(entry["asset_version_id"], db)
                 library_sources[entry_id] = dict(versionId=original["id"],name=original["name"],
                                                  versionNo=original["version_no"],sha256=original["sha256"],limits=entry["limits"])
-                if entry["limits"]:
-                    item = dict(item,prompt=item["prompt"]+"\n底图使用条件："+entry["limits"])
             prepared_items.append(item)
             inputs.append([v["sha256"] for v in ordered])
             scoped = item.get("segments", [])
@@ -718,33 +717,7 @@ class ImagesMixin:
             spec["librarySources"] = library_sources
         if any(scene_inputs):
             spec["sceneLocks"] = scene_inputs
-        palettes = self.episode_palettes(episode_id,"assets")["cards"]
-        if palettes:
-            spec["palettes"] = [stage_card(card, "assets") for card in palettes]
-            reference = "\n".join(card["visual"] for card in spec["palettes"])
-            spec["items"] = [dict(item, prompt=item["prompt"] + "\n" + SCOPE + "\n" + reference) for item in spec["items"]]
-        from .enhancements import entries as method_entries
-        config = self.step_config(episode_id, "assets")
-        if config.get("references"):
-            spec["citations"] = [{k: v for k, v in ref.items() if k != "metadata"}
-                                 for ref in config["references"]]
-            excerpts = "\n\n".join(f"《{ref['title']}》 · {ref['reason']}\n{ref['text']}"
-                                   for ref in spec["citations"])
-            spec["items"] = [dict(item, prompt=item["prompt"] + "\n本批选用的知识库段落\n" + excerpts)
-                             for item in spec["items"]]
-        definition = config.get("form")
-        if definition:
-            notes = [f"{label}：{config[key]}" for key,label in definition["fields"].items() if config.get(key)]
-            if notes:
-                spec["stepRequirements"] = dict(revision=config["revision"],form=definition,notes=notes)
-                guidance = "\n".join(notes)
-                spec["items"] = [dict(item,prompt=item["prompt"]+"\n本批画面要求\n"+guidance) for item in spec["items"]]
-        methods = method_entries(config.get("enhancements", []))
-        if methods:
-            spec["enhancements"] = [entry["methodSource"] for entry in methods]
-            guidance = "\n".join(entry["name"] + "\n" + entry["text"] for entry in methods)
-            spec["items"] = [dict(item, prompt=item["prompt"] + "\n本次选用的美术参考方法，服从本项目设定和当前画面要求。\n" + guidance)
-                             for item in spec["items"]]
+        imageorder.prepare(self, db, episode_id, spec, prompt_proofs)
         input_hash = sha256_bytes(canonical(dict(spec, operation=operation, size=size)))
         spec["currency"] = prov.currency
         if getattr(prov, "billing_mode", None) == "subscription_usage":
@@ -896,7 +869,7 @@ class ImagesMixin:
         batch_id = b["id"]
         spec = json.loads(b["spec"])
         while True:
-            with transaction(self.db_path) as db:
+            with imageorder.dispatch_transaction(self, batch_id) as db:
                 if row(db, "SELECT state FROM image_batch WHERE id=?", batch_id)["state"] == "cancelled":
                     break
                 from .expertrules import active_hold
@@ -908,6 +881,8 @@ class ImagesMixin:
                     break
                 ordinal = self._original_ordinal(req)
                 item = spec["items"][ordinal - 1]
+                if not imageorder.can_send(self, db, original_batch, item, automatic):
+                    break
                 route = dict(provider=original_batch["provider"], model=original_batch["model"],
                              size=original_batch["size"], quality=spec.get("quality"))
                 if spec.get("connectionBinding"):
@@ -1056,7 +1031,9 @@ class ImagesMixin:
     def _batch_state(self, db, batch_id):
         states = [r[0] for r in db.execute("SELECT state FROM image_request WHERE batch_id=? AND id NOT IN "
                                            "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (batch_id,))]
-        if all(s == "succeeded" for s in states):
+        if states and all(s == "cancelled" for s in states):
+            state = "cancelled"
+        elif all(s == "succeeded" for s in states):
             state = "completed"
         elif any(s in ("unknown", "submitted") for s in states):
             state = "pending_reconcile"

@@ -14,7 +14,7 @@ import httpx
 from . import gemini_billing as billing
 from .db import connect
 from .errors import Rejected
-from .executors.base import ExecOutcome
+from .executors.base import TEXT_FORMATS, text_result, ExecOutcome
 from .providers import client_options
 from .storage import canonical, write_atomic
 
@@ -189,12 +189,14 @@ def execute(db_path, config, key, request):
         if model in ("gemini-4-neon","gemini-4-hydrogen") and effort in ("xhigh","max"):
             level = "XHIGH"
         gen["thinkingConfig"] = {"thinkingLevel":level}
-    receipt = dict(runId=request.run_id, attempt=request.attempt, purpose=request.purpose, kind=request.kind)
+    receipt = dict(runId=request.run_id, attempt=request.attempt, replyFormat=request.reply_format, purpose=request.purpose, kind=request.kind)
     try:
         parts = generate(db_path, config, key, request.model, prompt, request.images, request.videos, gen,
                          request.workdir / f"api-dispatch-{request.attempt}.json", request.timeout, receipt)
         raw = "".join(p.get("text", "") for p in parts)
         write_atomic(request.workdir.parent / f"raw-response-{request.attempt}.txt", raw.encode())
+        if request.reply_format in TEXT_FORMATS:
+            return text_result(raw, reported_model=receipt.get("reportedModel"))
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise ValueError("expected object")

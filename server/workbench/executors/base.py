@@ -24,6 +24,8 @@ class ExecRequest:
     videos: list = field(default_factory=list)
     follow_background_receipt: bool = False  # unattended visual analysis can keep querying an accepted response
 
+    reply_format: str = "legacy-v1"  # frozen with the dispatch, never inferred from schema=None
+
 
 @dataclass
 class ExecOutcome:
@@ -40,6 +42,24 @@ class ExecOutcome:
     version: Optional[str] = None
     isolation: dict = field(default_factory=dict)
     usage: Optional[dict] = None
+
+    text: Optional[str] = None
+
+
+FIELD_FORMAT = "fields-v2"
+TEXT_FORMATS = ("text-v2", "segment-v2", FIELD_FORMAT)
+
+
+def text_result(text, **metadata):
+    """Only called after the provider has confirmed the final assistant message."""
+    if not isinstance(text, str) or not text.strip():
+        return ExecOutcome(False, error_class="empty_response", diagnostic="未收到完整正文", **metadata)
+    from .cli import antigravity_quota_notice
+    if antigravity_quota_notice(text):
+        return ExecOutcome(False, error_class="quota", diagnostic="服务商额度已用完", **metadata)
+    if text.strip().lower() in {"unauthorized", "invalid api key", "authentication required", "not logged in"}:
+        return ExecOutcome(False, error_class="authentication", diagnostic="服务商要求重新认证", **metadata)
+    return ExecOutcome(True, text=text, **metadata)
 
 
 class Executor:

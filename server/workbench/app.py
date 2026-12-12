@@ -28,6 +28,8 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 def check_call_args(signature, args):
     if not isinstance(args, dict):
         raise Rejected("调用参数须为 JSON 对象")
+    if "prompt_proofs" in args:
+        raise Rejected("审词记录只由工作台根据已保存的专家结论登记")
     try:
         signature.bind(**args)
     except TypeError as exc:

@@ -103,7 +103,7 @@ def whole(wb, run, task, manifest):
             continue
 
 
-def unit(db, wb, run, reason):
+def unit(db, wb, run, reason, *, repair_prompt_body):
     from .planscenes import scene_cache_key
     progress = db.execute('SELECT basis,current_segment FROM prompt_segment_progress WHERE run_id=?',
                           (run['id'],)).fetchone()
@@ -114,6 +114,13 @@ def unit(db, wb, run, reason):
     label = receipt['segment']
     expected = scene_cache_key(label) if reason=='分段独审校验失败' else label
     raw = formatrepair.extract_complete_json(receipt.get('previousResponse'))
+    if raw is None and repair_prompt_body and expected == progress['current_segment']:
+        from .segmentwriting import repair_segment_document
+        raw = repair_segment_document(receipt.get('previousResponse'), label)
+        text = receipt.get('previousResponse')
+        if raw is None and isinstance(text,str) and 'subject_definitions:' in text:
+            from .segmentintake import document
+            raw = document(text,label)
     if reason=='分段独审校验失败' and not formatrepair.has_complete_content(raw,kind='review'):
         return
     if expected==progress['current_segment'] and raw:
@@ -122,6 +129,27 @@ def unit(db, wb, run, reason):
 
 def candidate(wb, db, run, task, manifest, reason):
     dialogue = manifest.get('stageDialogue')
+    if run['purpose']=='image_assess' and reason in WHOLE:
+        from .intake import observation
+        spec=manifest.get('imageAssessment',{})
+        if (not spec.get('observationOnly') or spec.get('coarse') or not spec.get('needId')
+                or len(spec.get('versionIds',[]))!=1 or not dialogue or not dialogue.get('readOnly')
+                or manifest.get('episodeId')!=task['episode_id'] or manifest.get('runId')!=run['id']
+                or unresolved_dispatch(wb.store.run_dir(run['id'])) or not current_inputs(db,task,run,manifest)):
+            return
+        wb._verified_observation(db,manifest)
+        for number in (1,2):
+            path=wb.store.run_dir(run['id'])/f"raw-response-{number}.txt"
+            if not path.is_file():
+                continue
+            raw=path.read_bytes().decode()
+            body=observation(raw)
+            if body!=raw and body.strip() and not body.lstrip().startswith(('{','[','```')):
+                result=bind_writing_reply(run,task,dict(kind="discussion",directorRequest="",changes=[],reply=body),selectable_kind=True)
+                kind,problems=wb._check_stage_dialogue(run,task,dialogue,result)
+                if not problems:
+                    return dict(kind=kind,result=result,dialogue=dialogue)
+        return
     if (run['purpose'] not in ('create','revise','parallel','review','cold_read','comparison')
             or manifest.get('storyComparisonSource')
             or (dialogue and (run['purpose'] not in ('create','revise','parallel') or reason not in LOCAL))
@@ -134,7 +162,8 @@ def candidate(wb, db, run, task, manifest, reason):
             or not current_inputs(db,task,run,manifest)):
         return
     if reason in UNITS:
-        saved = unit(db,wb,run,reason)
+        prompt_body = reason == '分段提示词校验失败' and task['stage'] == 'prompts' and not manifest.get('promptNotesOnly')
+        saved = unit(db,wb,run,reason,repair_prompt_body=prompt_body)
         if saved and reason == '分段提示词校验失败' and not manifest.get('promptNotesOnly'):
             from .segmentwriting import reusable_reply
             if task['stage'] != 'prompts' or not reusable_reply(wb, db, run, task, manifest, saved):
@@ -148,6 +177,9 @@ def queue(wb, db, rid, *, segmented=False):
     run = db.execute('SELECT * FROM run WHERE id=?',(rid,)).fetchone()
     if not run or run['status']!='failed':
         return False
+    from .intake import queue_received
+    if queue_received(wb, db, run):
+        return True
     reason = run['reason'] or ''
     pinned = reason.startswith(MARK)
     if pinned:

@@ -519,7 +519,7 @@ def test_coarse_results_resolves_shortcodes_and_rejects_typo():
 
 
 
-def _e51_fixture(tmp_path):
+def _e51_fixture(tmp_path, window_note='待实图核验画面无中文'):
     from helpers import Env
     from test_continuous_wake import run_record
     from workbench.db import transaction
@@ -533,7 +533,7 @@ def _e51_fixture(tmp_path):
         productionNotes=[
             dict(id='P02', sceneIds=['场01'], note='待实图核验主鸟特征'),
             dict(id='P05', sceneIds=['场01'], note='待实图核验女主人与邻居外观'),
-            dict(id='P09', sceneIds=['场01'], note='待实图核验画面无中文'),
+            dict(id='P09', sceneIds=['场01'], note=window_note),
         ],
     ), 'stress-e51')
 
@@ -707,17 +707,22 @@ def test_e51_case2_misplaced_asset_in_reminder_list_never_spills_to_unrelated_sc
     assert len(env.art(eid, 'asset_design')['versions']) == before_versions
 
 
-def test_e51_window_seventh_candidate_excluded_from_mixed_and_locked_reviews(tmp_path):
+@pytest.mark.parametrize('window_note,expected', [
+    ('待实图核验画面无中文', []),
+    ('窗扇开口位置正确且画面无中文', ['P09']),
+    ('窗扇开口位置正确', ['P09']),
+])
+def test_e51_window_seventh_candidate_excluded_from_mixed_and_locked_reviews(tmp_path, window_note, expected):
     from workbench import imagenotes
 
-    env, wb, eid, cid, base, cards, doc = _e51_fixture(tmp_path)
+    env, wb, eid, cid, base, cards, doc = _e51_fixture(tmp_path, window_note)
     window = 'scene_bird_window'
     remaining = [k for k in cards if k != window][:5]
     responses = [dict(r) for r in doc['productionNoteResponses']]
     for r in responses:
         if r['id'] in ('P09', 'P02'):
             r.update(status='pending', whereIds=[window, *remaining] if r['id']=='P09' else [window],
-                     reason='只核对可见英文文字')
+                     reason='只核对可见英文文字' if not expected or r['id']=='P02' else window_note)
     art = env.art(eid,'asset_design')
     vid = wb.save_manual(art['id'], None, dict(doc, productionNoteResponses=responses), 'mixed-note')['versionId']
     wb.adopt(art['id'],vid,None,'select-mixed')
@@ -747,7 +752,9 @@ def test_e51_window_seventh_candidate_excluded_from_mixed_and_locked_reviews(tmp
         assert packet['imageIds'] == [selected[key] for key in remaining]
         assert [item['card']['id'] for item in packet['cards']] == remaining
         assert history[6] not in req.prompt and 'returnedCandidate' not in packet
-        return discussion(req, action='verified',reason='五张采用图均未见违规文字')
+        assert packet['note']['note'] == packet['requirement'] == '窗扇开口位置正确'
+        assert '无中文' not in json.dumps(packet, ensure_ascii=False)
+        return discussion(req, action='verified',reason='五张采用图的窗扇开口位置正确')
     env.codex.script = [inspect]
     sent = env.images.sent
     calls = len(env.codex.calls)
@@ -755,10 +762,15 @@ def test_e51_window_seventh_candidate_excluded_from_mixed_and_locked_reviews(tmp
     with pytest.raises(UserChange):
         wb._continuous_checkpoint(cid)
     imagenotes.verify(wb,cid,eid)
-    assert seen == ['P09'] and len(env.codex.calls)==calls+1
+    assert seen == expected and len(env.codex.calls)==calls+len(expected)
     imagenotes.verify(wb,cid,eid)
-    assert len(env.codex.calls)==calls+1 and env.images.sent==sent
+    assert len(env.codex.calls)==calls+len(expected) and env.images.sent==sent
     assert wb._need(eid,window)['adopted_version_id']==history[5]
+    with env.db() as db:
+        resolved = {item['id']:item for item in pn.context(db,eid)['imageChecks']}
+    assert resolved['P09']['resolved'] and not resolved['P09']['verified']
+    assert resolved['P02']['detail']['lockedCards'] == [window]
+    assert wb._continuous_version(vid)['productionNoteResponses'] == responses
 
 
 @pytest.mark.parametrize('director', [False, True])

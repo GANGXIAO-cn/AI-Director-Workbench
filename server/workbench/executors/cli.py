@@ -19,7 +19,7 @@ from urllib.request import getproxies
 from .. import productfacts
 from ..connections import launch_env
 from ..errors import Rejected
-from .base import ExecOutcome, Executor, ExecRequest
+from .base import TEXT_FORMATS, text_result, ExecOutcome, Executor, ExecRequest
 
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL")
 
@@ -281,6 +281,8 @@ class CodexExecutor(CliExecutor):
             text = "\n".join(failed) + "\n" + err
             return ExecOutcome(ok=False, error_class=classify(text), diagnostic=redact(text),
                                quota_resets_at=resets_at(text), **base)
+        if req.reply_format in TEXT_FORMATS:
+            return text_result(messages[-1], **base)
         try:
             structured = json.loads(messages[-1])
         except ValueError:
@@ -353,8 +355,9 @@ class ClaudeExecutor(CliExecutor):
             opts += ["--effort", req.effort]
         isolation = ["--no-session-persistence", "--setting-sources", ""]
         args = [str(binary), *opts, "-p", "--restricted", "--strict-mcp-config", "--tools", "",
-                "--disable-slash-commands", *isolation, "--output-format", "json",
-                "--json-schema", json.dumps(req.schema, ensure_ascii=False)]
+                "--disable-slash-commands", *isolation, "--output-format", "json"]
+        if req.schema is not None:
+            args.extend(["--json-schema",json.dumps(req.schema,ensure_ascii=False)])
         rc, out, err = invoke(args, req.workdir, req.prompt, req.timeout, req.run_id,
                               extra_env={**launch_env(self.name,req.connection), "CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"})
         base = dict(executable=str(binary),
@@ -371,6 +374,8 @@ class ClaudeExecutor(CliExecutor):
         if isinstance(raw, str):
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(raw, encoding='utf-8')
         base["session_id"] = receipt.get("session_id")
+        if (req.reply_format in TEXT_FORMATS and receipt.get("is_error") is False and receipt.get("subtype")=="success"):
+            return text_result(raw,reported_model=receipt.get("model"),**base)
         if receipt.get("is_error") is not False or receipt.get("subtype") != "success" \
                 or not isinstance(receipt.get("structured_output"), dict):
             text = json.dumps({k: receipt.get(k) for k in ("subtype", "result", "error", "api_error_status")},
@@ -467,6 +472,11 @@ class AntigravityExecutor(CliExecutor):
             with (req.workdir.parent / "empty-responses.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps(dict(run=req.run_id,attempt=req.attempt,**detail),ensure_ascii=False) + "\n")
             return ExecOutcome(ok=False,error_class="empty_response",diagnostic=diagnostic,**base)
+        if req.reply_format in TEXT_FORMATS and receipt.get("status") == "SUCCESS":
+            if rc or receipt.get("stopReason") not in (None, "end_turn"):
+                return ExecOutcome(False, error_class="truncated_response", diagnostic="Antigravity 未正常结束", **base)
+            return text_result(receipt.get("response"), session_id=receipt.get("session_id"),
+                               reported_model=receipt.get("model"), **base)
         if (req.schema is None or use_acp) and receipt.get("status") == "SUCCESS":
             response = receipt.get("response")
             if not isinstance(response, str):

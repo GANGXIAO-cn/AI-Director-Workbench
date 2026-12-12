@@ -125,17 +125,47 @@ def judgment(wb,cid,eid,material,instruction,schema,valid):
             for vid in material.get('imageIds',[]):
                 asset=wb.asset_version(vid)
                 images.append(wb.store.blob_path(asset['sha256']))
+        from . import intake
+        wrapped = schema.get('required')==['reply']
+        # The executor places raw replies one level above its working directory.
+        # Older pending submissions keep their original path.
+        folder = work if any(work.glob('api-dispatch-*.json')) else work/'work'
+        folder.mkdir(exist_ok=True)
         for attempt in range(2):
             req=ExecRequest('delivery-check-'+stamp[:20],'delivery_check','draft',instruction+'\n'+dumps(material),
-                            schema,'ephemeral',work,slot.get('model'),slot.get('effort'),connection=conn,images=images)
+                            schema,'ephemeral',folder,slot.get('model'),slot.get('effort'),connection=conn,images=images)
+            if wrapped:
+                req.schema=None
+                req.reply_format='fields-v2'
+                req.prompt=intake.business_instruction(instruction.replace(' 将上述 JSON 放入 reply 字符串。',''))+' 直接提交业务 JSON。\n'+dumps(material)
+            receipt=work/f"judgment-{attempt+1}.json"
             try:
-                outcome,_=run_call(wb.executors[slot['provider']],req,base_attempt=attempt+1)
+                if receipt.is_file():
+                    answer=json.loads(receipt.read_bytes())
+                else:
+                    from .mediarequests import attempt as authorized_attempt
+                    req.attempt = max(attempt+1, authorized_attempt(folder, req.purpose))
+                    outcome = intake.recover(wb, req)
+                    if outcome is None:
+                        wb._continuous_checkpoint(cid)
+                        outcome,req.attempt=run_call(wb.executors[slot['provider']],req,base_attempt=req.attempt)
+                        intake.save(req, outcome)
+                    elif outcome.error_class == 'submission_unknown':
+                        raise MediaSubmissionUnknown(outcome.diagnostic)
+                    elif not outcome.ok:
+                        raise MediaCallError(outcome.diagnostic)
+                    answer=outcome.structured
+                    if wrapped:
+                        try:
+                            answer=intake.business_reply(outcome)
+                        except ValueError:
+                            answer={}
+                    write_atomic(receipt,canonical(answer))
             except MediaSubmissionUnknown:
-                wb._continuous_cursor(cid,unknownExpertRequest=dict(path=str(work.relative_to(wb.store.root)),purpose=req.purpose))
+                wb._continuous_cursor(cid,unknownExpertRequest=dict(path=str(folder.relative_to(wb.store.root)),purpose=req.purpose))
                 raise
             except MediaCallError as exc:
                 wb._continuous_problem(cid,str(exc),blocks=[wb._recovery_block('delivery-check:'+stamp,'transient',role='expert')])
-            answer=outcome.structured
             if valid(answer):
                 wb._continuous_checkpoint(cid)
                 write_atomic(saved,canonical(answer))

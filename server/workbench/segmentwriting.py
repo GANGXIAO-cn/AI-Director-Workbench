@@ -1,8 +1,10 @@
 """Write each H3 segment in its own request and checkpoint validated replies."""
 import json
+import re
+from dataclasses import replace
 from pathlib import Path
 
-from . import contracts, formatrepair, prompts, shotrefs
+from . import contracts, formatrepair, prompts, shotrefs, segmentintake, intake
 from .decisions import valid_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
@@ -76,23 +78,37 @@ def requested_scope(reply, entries, manifest):
     scaffold = next((json.loads(e["text"]) for e in entries if e["role"] == "prompt_scaffold"), {})
     if not isinstance(scope, list) or not scope or any(not isinstance(s,str) or s not in scaffold for s in scope):
         raise ValueError("请从本次索引中选择确实需要修改的段号")
+    plan = next((json.loads(e["text"]) for e in entries if e["role"]=="plan_layout"),{})
+    instruction = manifest.get("promptInstruction","")
+    if manifest.get("promptShot"):
+        instruction = manifest["promptShot"]
+    names = segmentintake.named_shots(plan.get("shots",[]),instruction,single_segment=False)
+    if names:
+        allowed = {s['segment'] for s in plan["shots"] if s["id"] in names}
+        if allowed != set(scope):
+            raise ValueError("本次只能处理点名镜头所在段")
     return sorted(set(scope))
 
 
 def refresh_retry_inputs(wb, db, task, header, entries):
-    """Refresh project dependencies only for a new, explicitly retried 09 run."""
+    """Check current project inputs using the original task's reference-image scope."""
     from . import decisions, productionnotes, supplements, workflow
     eid = task["episode_id"]
     wb._require_workflow_inputs(db, eid, "prompts")
     original = dict(task, promptSegments=header.get("promptSegments"))
+
+    def project_image(entry):
+        return entry["role"] == "image" and not Path(entry["name"]).stem.startswith("附件")
+
     if any(e.get("name") == "原图输入范围" and e["role"] == "stage_contract" for e in entries):
         original["reads_images"] = False
+    elif any(project_image(e) for e in entries):
+        original["reads_images"] = True
     roles = {"prompt_scaffold", "material_use_conclusions", "plan_layout", "shot_rhythm", "role_states",
              "script_scene_source", "cast_bindings", "episode_assets", "dialogue_timing",
              "required_images", "product_placement"}
     def dynamic(entry):
-        return (entry["role"] in roles or entry["role"] == "image"
-                and not Path(entry["name"]).stem.startswith("附件"))
+        return entry["role"] in roles or project_image(entry)
     fresh = [e for e in wb._extra_creation_inputs(db, original) if dynamic(e)]
     roles.update(("director_decisions", "production_notes", "production_supplements", "production_note_assignments"))
     fresh.extend(decisions.decision_entries(db, eid, "prompts"))
@@ -193,6 +209,33 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
             e = dict(e, text=dumps(data))
         result.append(e)
     return result + [images[vid] for vid in refs if vid in images] + [e for key,e in images.items() if key.startswith("附件")]
+
+
+def repair_segment_document(raw, sid):
+    """Close only the segment map between a complete named entry and document metadata."""
+    if not isinstance(raw, str):
+        return None
+    header = re.match(r'\s*\{\s*"segments"\s*:\s*\{\s*' + re.escape(json.dumps(sid)) + r'\s*:\s*', raw)
+    if not header:
+        return None
+
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("重复字段")
+        return result
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_fields)
+    try:
+        entry, end = decoder.raw_decode(raw, header.end())
+        if not isinstance(entry, dict) or not raw[end:].lstrip().startswith(','):
+            return None
+        document = decoder.decode((raw[:end] + '}' + raw[end:]).strip())
+    except (ValueError, RecursionError):
+        return None
+    if set(document) - set(WRITABLE['prompts']) or list(document['segments']) != [sid]:
+        return None
+    return document
 
 
 def segment_map(value, sid):
@@ -433,6 +476,14 @@ def write_segments(wb, run, task, manifest, entries):
     report = json.loads(report_entry["text"]).get("reportVersionId") if report_entry else None
     parts = []
     outcome = ExecOutcome(ok=True)
+    instruction = task["goal"] if "goal" in task.keys() else ""
+    instruction = manifest.get("promptShot") or manifest.get("promptInstruction") or (manifest.get("stageDialogue") or {}).get("request") or instruction
+    if scope and not notes_only and len(layouts) > 1:
+        named = segmentintake.named_shots(plan['shots'], instruction, single_segment=False)
+        if named and {s['segment'] for s in plan['shots'] if s['id'] in named} != set(scope):
+            raise ValueError("本次只能处理点名镜头所在段")
+        if not named and re.search(r'第\s*\d+\s*(?:个\s*)?镜|\[Shot\s+\d+\]',instruction,re.I):
+            raise ValueError("点名镜头无法唯一对应分段，保留原稿")
     for number, layout in enumerate(layouts, 1):
         sid = layout["id"]
         shots = [shot for shot in plan.get("shots", []) if shot["segment"] == sid]
@@ -443,6 +494,12 @@ def write_segments(wb, run, task, manifest, entries):
             previous = dict(segments={sid:base.get("segments",{}).get(sid)},
                             notes=base.get("notes","") if legacy_notes else note_blocks.get(sid,""))
             scoped.append(dict(role="base_version", name="本段原稿", text=render("prompts",previous)))
+        direct = scaffold[sid].get("prompt_format") == "h3_official"
+        original = base.get('segments',{}).get(sid)
+        targets = segmentintake.named_shots(shots, instruction, single_segment=len(layouts)==1,
+                                             source=original["txt"]) if direct and original and not notes_only else []
+        if manifest.get("promptShot") and not targets:
+            raise ValueError("点名镜头不在本段，保留原稿")
         segment_key = segment_basis(scoped, notes_only)
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
@@ -505,7 +562,8 @@ def write_segments(wb, run, task, manifest, entries):
         repair_error = None
         repair_format_only = False
         last_attempt = 1 if manifest.get("_savedUnit") or repair.get("segment") == sid else 2
-        for attempt in range(1, last_attempt + 1):
+        first_attempt = 2 if direct and any((work/name).is_file() for name in ("intake-2.json","api-dispatch-2.json")) else 1
+        for attempt in range(first_attempt, max(first_attempt,last_attempt) + 1):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
@@ -520,7 +578,16 @@ def write_segments(wb, run, task, manifest, entries):
                 if legacy_notes:
                     trailer += '历史备注没有分段记录，notes 请写含 before、after 的 JSON 文本，逐字引用本段需替换的原句及其修正。'
 
-            prompt = prompts.prompt_from(scoped, trailer, run["purpose"], document=document)
+            material = scoped
+            if direct:
+                material = [e for e in scoped if not (e["role"]=="stage_contract" and e["name"] in ("prompts.txt","制作补充登记要求"))]
+                trailer = f"仅提交本段 {sid}。"+segmentintake.TRAILER
+                if notes_only:
+                    trailer = ("只交【原句】与【改句】两行，唯一定位原备注。" if legacy_notes else "只交本段修改后的完整备注正文。")
+                if targets:
+                    trailer = ("只修改点名镜头 "+dumps(targets)+" 的原句，交 edits 数组，每项为 shotId、before、after。"
+                               "before 逐字摘录原句，共用连续镜头时只改本镜 txtAnchor。不要重写整段。")
+            prompt = prompts.prompt_from(material, trailer, run["purpose"], document=document)
             req_images = list(images)
             if repair.get("segment") == sid:
                 if attempt == 1 and cross_run_format_only:
@@ -533,6 +600,9 @@ def write_segments(wb, run, task, manifest, entries):
             request = ExecRequest(rid,run["purpose"],"draft",prompt,None if document else contracts.writing_schema(),
                                   run["session_mode"],work,run["requested_model"],run["requested_effort"],
                                   int(wb.get_setting("executor_timeout",600)),req_images,manifest.get("executorConnection",{}))
+            if direct:
+                request.schema = None
+                request.reply_format = "text-v2" if notes_only else "segment-v2"
             if repair_error is not None:
                 if repair_format_only:
                     request.images = []
@@ -545,6 +615,8 @@ def write_segments(wb, run, task, manifest, entries):
             from .savedreply import take_unit
             replaying = "_savedUnit" in manifest
             outcome = take_unit(manifest,basis,sid)
+            if outcome is None and direct:
+                outcome = intake.recover(wb,request)
             if outcome is None:
                 from .usageaccounting import record_dispatch_breakdown
                 record_dispatch_breakdown(
@@ -552,7 +624,13 @@ def write_segments(wb, run, task, manifest, entries):
                     prompt=request.prompt, images=request.images,
                     is_format_repair=bool(repair_error is not None or repair.get("segment") == sid),
                 )
+                response_file = work.parent / f"raw-response-{attempt}.txt"
+                fresh = not response_file.exists()
                 outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
+                if document and not notes_only and not outcome.ok and outcome.error_class == "schema" and fresh and response_file.is_file():
+                    repaired = repair_segment_document(response_file.read_text(encoding="utf-8"), sid)
+                    if repaired is not None:
+                        outcome = replace(outcome, ok=True, structured=repaired, error_class=None, diagnostic="")
             if not outcome.ok and outcome.error_class != "schema":
                 return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
                                   reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
@@ -561,7 +639,15 @@ def write_segments(wb, run, task, manifest, entries):
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
                 result = outcome.structured
-                if replaying:
+                if targets:
+                    if outcome.text is not None:
+                        text = segmentintake.unbox(outcome.text)
+                        result = intake.legacy_value(text) if text.startswith('{') else dict(edits=[segmentintake.patch(text)])
+                    revised = segmentintake.edit_shot(original["txt"],shots,targets,result["edits"])
+                    result = dict(segments={sid:dict(original,txt=revised)})
+                elif direct and outcome.text is not None:
+                    result = segmentintake.document(outcome.text,sid,notes_only=notes_only,legacy_notes=notes_only and legacy_notes)
+                if replaying or direct:
                     document = isinstance(result,dict) and "changes" not in result
                 fields = decode_fields(run, task, result, document=document, notes_only=notes_only)
                 failure_stage = "content"
@@ -589,12 +675,23 @@ def write_segments(wb, run, task, manifest, entries):
                         raise ValueError("须提交本段备注的实际修改")
                     break
                 fields["segments"] = segment_map(fields.get("segments"), sid)
+                if direct:
+                    entry = fields["segments"][sid]
+                    if not isinstance(entry.get("sound",{}),dict):
+                        raise ValueError("声音明细须为对象")
+                    if original and targets and original.get("refs")!=scaffold[sid]["refs"]:
+                        raise ValueError("点名镜头的参考图已改变，不能替换原图")
+                    if isinstance(entry.get("txt"),str):
+                        entry["sound"]=segmentintake.sound_for(entry["txt"],entry.get("sound",{}),
+                            scaffold[sid].get("sound",{}),original.get("sound") if original else None)
+                        if original:
+                            segmentintake.preserve_audio(entry,original)
                 with connect(wb.db_path) as db:
                     validate_entry(wb, db, task["episode_id"], fields, scaffold[sid], layout, shots)
                 retain_segment_evidence(fields, sid, scaffold[sid], decisions, plan)
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                previous = outcome.structured
+                previous = outcome.text if outcome.text is not None else outcome.structured
                 if previous is None:
                     raw = work.parent / f"raw-response-{attempt}.txt"
                     if raw.is_file():
@@ -608,12 +705,12 @@ def write_segments(wb, run, task, manifest, entries):
                     notes_only=notes_only,
                     writable=WRITABLE["prompts"],
                 )
-                if attempt == last_attempt:
+                if attempt >= last_attempt:
                     receipt = dict(segment=sid, error=str(exc), initialError=repair_error or repair.get("error"), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(rid,"failed",reason="分段提示词校验失败",diagnostic=f"{sid}：{exc}",outcome=outcome)
                 repair_error = str(exc)
-                repair_format_only = format_ok
+                repair_format_only = format_ok and not direct
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                 return []
@@ -641,7 +738,11 @@ def write_segments(wb, run, task, manifest, entries):
                 raise ValueError("两个分段的备注修改范围重叠")
             notes = notes[:start]+note+notes[end:]
             last_start = start
+        extra = fields.get("supplements")
         fields = {key:value for key,value in fields.items() if key in ("segments","decisionNotes")}
+        if extra:
+            inherited = list(base.get("supplements",[]))
+            fields["supplements"] = inherited + [s for s in extra if s not in inherited]
         if notes_only:
             fields = {}
         if replacements or additions:

@@ -1,28 +1,45 @@
 """Close 07 visual reminders against the actual selected card images."""
 import json
 
-from . import productionnotes
-from .db import connect
+from . import imageorder, postimage, productionnotes
+from .db import connect, transaction
 from .executors.base import supports_images
 from .imagechoices import raw_requirements
 
 
 def _returned_repair(wb, cid, signature, images, receipt):
-    """Offer an already returned pre-upgrade edit without executing its old dispatch."""
+    """Resolve the same card's old order before using the new visual-review command."""
     verdict = receipt.get('result') or {}
     card = verdict.get('cardId')
     if verdict.get('action') != 'repair' or card not in images:
         return None
-    with connect(wb.db_path) as db:
+    waiting, candidate = [], None
+    with transaction(wb.db_path) as db:
         for op in ('edit','generate'):
             command = f'{cid}:repair-image:{images[card]}:{op}:{signature}:{card}'
-            row = db.execute("""SELECT r.asset_version_id FROM command c JOIN image_request r
-                ON r.batch_id=json_extract(c.result,'$.batchId') WHERE c.command_id=? AND c.kind='batch'
-                AND r.state='succeeded' AND r.asset_version_id IS NOT NULL ORDER BY r.ended_at DESC LIMIT 1""",
-                (command,)).fetchone()
-            if row:
-                return dict(cardId=card,versionId=row[0])
-    return None
+            row = db.execute("""SELECT r.batch_id,r.state,r.asset_version_id,r.submitted_at
+                FROM command c JOIN image_batch b ON b.id=json_extract(c.result,'$.batchId')
+                JOIN image_request r ON r.batch_id=b.id
+                JOIN continuous_run run ON run.id=? AND run.episode_id=b.episode_id
+                JOIN asset_need n ON n.episode_id=b.episode_id AND n.need_key=? AND n.removed=0
+                JOIN asset_version v ON v.id=n.adopted_version_id AND v.id=?
+                WHERE c.command_id=? AND c.kind='batch' AND b.operation=? AND b.count=1
+                  AND b.state!='cancelled' AND json_extract(b.spec,'$.items[0].target.assetId')=v.asset_id
+                  AND NOT coalesce(json_extract(b.spec,'$.items[0].target.grid'),0)
+                  AND NOT EXISTS (SELECT 1 FROM image_request child WHERE child.replaces_id=r.id)""",
+                (cid, card, images[card], command, op)).fetchone()
+            if not row:
+                continue
+            if row['state'] == 'pending' and row['submitted_at'] is None:
+                imageorder.retire_pending(wb, db, row['batch_id'], card)
+            elif row['state'] in ('submitted','unknown','pending'):
+                waiting.append(row['batch_id'])
+            elif row['state'] == 'succeeded' and row['asset_version_id']:
+                candidate = dict(cardId=card,versionId=row['asset_version_id'])
+    if waiting:
+        block = wb._recovery_block('need:'+card,'image_wait',role='image',batchIds=waiting)
+        wb._continuous_problem(cid,'素材提醒修图等待原请求回执',blocks=[block])
+    return candidate
 
 
 def _repair_history(wb, cursor, note_id, signature):
@@ -94,6 +111,9 @@ def verify(wb, cid, eid, selected=None):
             keys = {item['card']['id'] for item in cards}
             if check['resolved'] or selected is not None and keys.isdisjoint(selected):
                 continue
+            project = postimage.reminder(check['material'])
+            if not project:
+                break
             missing = [item['card']['id'] for item in cards if not item['versionId']]
             if missing:
                 if selected is not None:
@@ -105,6 +125,14 @@ def verify(wb, cid, eid, selected=None):
             return
 
         wb._continuous_checkpoint(cid)
+        signature = check['signature']
+        if not project:
+            # A legacy lettering reminder is retired without claiming either a
+            # preflight receipt or a visual result for the original order.
+            wb._continuous_log(cid,'assets','fill_observation',signature,'仅涉及画面文字，出图后不再核字，未作实图核验。',
+                               dict(recordKind='image_note_disposition',noteId=check['id'],textExcluded=True))
+            continue
+        cards = project['cards']
         cards, locked = review_cards(wb, eid, cards)
         keys.difference_update(locked)
         if not cards:
@@ -112,13 +140,21 @@ def verify(wb, cid, eid, selected=None):
                                dict(recordKind='image_note_disposition',noteId=check['id'],lockedCards=locked))
             continue
         images = {item['card']['id']: item['versionId'] for item in cards}
-        signature = check['signature']
+        visual_key = productionnotes.visual_signature(dict(project, lockedCards=locked))
+        with connect(wb.db_path) as db:
+            prior = productionnotes.expert_visual_decision(db, eid, visual_key)
+        if prior:
+            # Link a changed note to its existing visual finding. Neither its
+            # wording nor its report number is a reason to open the image again.
+            detail = dict(json.loads(prior['detail']), noteId=check['id'], inheritedFrom=prior['ref'])
+            wb._continuous_log(cid,'assets','fill_observation',signature,prior['reason'],detail)
+            continue
         protected = {k for k, vid in images.items() if wb._director_adopted(eid, k, vid)}
         with connect(wb.db_path) as db:
             fixed = {row[0] for row in db.execute('SELECT asset_version_id FROM episode_role_baseline WHERE episode_id=?', (eid,))}
             fixed.update(r['versionId'] for r in raw_requirements(db, eid) if r.get('selectedBy') == 'user')
         protected.update(k for k, vid in images.items() if vid in fixed)
-        material = dict(check['material'], cards=cards, imageIds=list(dict.fromkeys(images.values())),
+        material = dict(project, cards=cards, imageIds=list(dict.fromkeys(images.values())),
                         protectedCards=sorted(protected))
         with connect(wb.db_path) as db:
             evidence = db.execute("""SELECT reason,json_extract(detail,'$.versionId') FROM ai_decision
@@ -145,16 +181,16 @@ def verify(wb, cid, eid, selected=None):
                 material['imageIds'].append(candidate['versionId'])
         else:
             job = wb.prepare_image_assess(eid,material['imageIds'],f'{cid}:note-images:{review_key}',
-                                          context=dict(visualReminder=material),episode_review=True)
+                                          context=dict(visualReminder=material),episode_review=True,expert07=True)
             wb._continuous_execute(cid,job['runId'])
             material['visualReview'] = wb.finish_image_assess(wb._continuous_record(cid)['cursor']['runId'])
             if candidate:
                 job = wb.prepare_image_assess(eid,[candidate['versionId']],f'{cid}:candidate:{review_key}',
-                                              need_key=candidate['cardId'])
+                                              need_key=candidate['cardId'],expert07=True)
                 wb._continuous_execute(cid,job['runId'])
                 material['returnedCandidateReview'] = wb.finish_image_assess(wb._continuous_record(cid)['cursor']['runId'])
 
-        instruction = (
+        instruction = postimage.SCOPE + (
             '07 只查已采用素材图上肉眼可指出、影响其用途的明显穿帮。原卡、历史意见和06提醒是判断材料。'
             '画面可直接确认且可用：回复 {"action":"verified","reason":"画面依据及采用决定"}。'
             '没有原始尺寸、遮挡看不清、无法确认精确容纳或动态表演：请独立取舍，'
@@ -174,10 +210,12 @@ def verify(wb, cid, eid, selected=None):
         verdict,_ = wb._continuous_bounded_json(cid,'素材提醒实图核验',review_key,instruction,material,
             lambda a:_review_errors(a,keys-protected,candidate,decision_only),stage='asset_design')
         wb._continuous_checkpoint(cid)
+        verdict = postimage.reminder_verdict(verdict)
         action = verdict['action']
         if action in ('verified','use_existing'):
             reason = verdict['reason']
-            detail = dict(noteId=check['id'],images=images,action=action)
+            detail = dict(noteId=check['id'],images=images,action=action,visualSignature=visual_key,
+                          reviewedRequirement=project['requirement'],textExcluded=True)
             if locked:
                 detail['lockedCards'] = locked
                 reason += '；' + release_reason(locked)

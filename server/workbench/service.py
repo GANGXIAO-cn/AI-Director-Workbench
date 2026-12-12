@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import time
 
-from . import productfacts, stressrouting
+from . import productfacts, stressrouting, intake
 from .topicruntime import read_runtime
 from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
@@ -795,7 +795,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ tasks, threads, runs
     def create_task(self, episode_id, stage, goal, auto_revise=False, executor=None, command_id=None, selection=None,
-                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None):
+                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None, correction_of=None, business_decision=False):
         payload = dict(episode_id=episode_id, stage=stage, goal=goal, auto=auto_revise, ex=executor, sel=selection)
         if local_edit is not None:
             if not base_version_id or stage not in ('asset_design','plan') or discussion_only or rebuild:
@@ -827,6 +827,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             payload["creationRole"] = creation_role
         if propose_story:payload["proposeStory"]=True
         if rebuild:payload["rebuild"]=True
+        if correction_of:
+            payload["correctionOf"] = correction_of
+        if business_decision:
+            if not discussion_only:
+                raise Rejected("业务判断只适用于只读任务")
+            payload["businessDecision"]=True
         if bounded_judgment is not None:
             if not discussion_only or auto_dialogue:
                 raise Rejected("小判断只能用于内部只读任务")
@@ -973,6 +979,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                     extra_header['planSegmentFields'] = fields
                                 if stage == 'plan' and detail.get('segmentDurations'):
                                     raise Rejected('专家不得改写已采用段长，请按本场原预算处理')
+                    if business_decision:
+                        extra_header = dict(extra_header or {},replyFormat="fields-v2")
+                    if correction_of:
+                        extra_header = dict(extra_header or {}, singleCorrection=True, correctionOf=correction_of)
                     run_id = self._queue_run(db, tid, "revise" if base else "create", base, goal, selection,
                                              message_entries=extra, workspace_revision=workspace_revision, discussion_only=discussion_only, auto_dialogue=auto_dialogue, discussion_id=discussion_id, bounded_judgment=bounded_judgment, extra_header=extra_header)
                 if continuous_report:
@@ -1357,6 +1367,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             entries.append(dict(role="cooperation", name="本集合作方式",
                                 text=COOPERATION[mode] + " 新稿另存，由导演采用。"))
         entries.extend(message_entries)
+        if task["stage"] in ("script", "stress", "asset_design") and bounded_judgment is None:
+            from . import scriptlettering
+            lettering = scriptlettering.instructions(
+                db, task, purpose, extra_header or {}, locked=kickoff["sourceIntent"] == "locked_screenplay",
+                discussion=discussion_only)
+            if lettering:
+                entries.extend(lettering)
+                extra_header = dict(extra_header or {}, scriptLettering=True)
+        if (task["stage"] == "asset_design" and purpose == "image_assess"
+                and (extra_header or {}).get("imageAssessment", {}).get("noTextReview")):
+            from . import postimage
+            entries = postimage.visual_methods(entries)
         if (extra_header or {}).get('locateManuscript') or (extra_header or {}).get('manuscriptScope'):
             extra_header=dict(extra_header,scopeHead=self._latest_version(db,task['artifact_id']))
         entries = dedupe_method_entries(entries)
@@ -1369,8 +1391,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                       isolationLevel="session" if purpose in (*REVIEW_PASSES,"image_assess") else None, **(extra_header or {}))
         if task["stage"] == "prompts" and purpose == "revise" and base_version_id and bounded_judgment is None:
             header["promptRevisionIndex"] = True
+            if not discussion_only:
+                header["promptInstruction"] = request
+                if isinstance(selection,dict) and selection.get("shot"):
+                    header["promptShot"] = selection["shot"]
+        if purpose=="image_assess" and not header.get("imageAssessment",{}).get("observationUse"):
+            header["replyFormat"]="fields-v2"
         if bounded_judgment is not None:
             header.update(contextProfile="bounded_judgment", judgmentKind=bounded_judgment["kind"])
+            if bounded_judgment["kind"] != productfacts.LOOKUP:
+                header["replyFormat"] = "fields-v2"
         if workspace_revision is not None:
             mode = self._cooperation_mode(db, task["episode_id"])
             art = _row(db, "SELECT * FROM artifact WHERE id=?", task["artifact_id"])
@@ -1507,6 +1537,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 resubmission = self._unknown_resubmission(db, old) if resubmit_unknown else None
                 if resubmit_unknown and not resubmission:
                     raise Conflict('本请求不能补发，请刷新后查看最新任务；后台任务须沿原任务取回结果')
+                if not resubmission and intake.queue_received(self, db, old):
+                    return dict(runId=run_id)
                 if not resubmission and unresolved_dispatch(self.store.run_dir(run_id)):
                     raise Conflict(UNKNOWN_REPLY)
                 if old["status"] not in ("failed", "waiting_quota", "stopped"):
@@ -1553,6 +1585,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         header.pop("segmentRepair")
                     elif command_id and ":segment-repair:" in command_id:
                         header["segmentRepair"]["role"] = "review" if old["purpose"] == "review" else "create"
+                if old["format_attempts"] or header.get("correctionOf"):
+                    header["singleCorrection"] = True
                 format_retry = bool(command_id and ":format-switch:" in command_id)
                 if format_retry or (command_id and ':manual-prompt-repair:' in command_id):
                     header['singleCorrection'] = True
@@ -1793,6 +1827,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         dialogue = manifest.get("stageDialogue")
         clarify = not document and task["stage"] != "stress" and not dialogue and bool(manifest.get("allowClarify")) and kind == "draft" \
             and getattr(self.executors[(slot or run)["provider"]], "union_schema", True)
+        if manifest.get("replyFormat")=="fields-v2":
+            trailer="只做本次指定判断。直接提交所需的业务 JSON 对象或清单，理由和证据按任务要求写在对应项中。无需外层讨论格式。"
+            material=[dict(e,text=intake.business_instruction(e["text"])) if e["role"] in ("judgment_instruction","request") else e for e in entries]
+            return prompts.prompt_from(material,trailer,"bounded_judgment"),None,False,False,None,None,trailer
+        if manifest.get("imageAssessment",{}).get("observationUse"):
+            trailer = "只交本次采用图的观察正文，写清可见细节和用途限制。不得选图、作出采用决定或代替实图核验。"
+            return prompts.prompt_from(entries,trailer,run["purpose"]), None, False, False, None, None, trailer
         if kind == "review":
             required = [s["key"] for s in self._review_settings(task, manifest) if s["strength"] == "required"]
             if run["purpose"] == "review":
@@ -1807,6 +1848,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             trailer = prompts.judgment_trailer(document)
         else:
             writable_fields = [field for field, ids in shot_scope.items() if ids] if shot_scope is not None else None
+            if cold_retelling and not run['base_version_id']:
+                writable_fields = [f for f in WRITABLE['stress'] if f != 'retelling']
             trailer = prompts.draft_trailer(task["stage"], entries,
                                             mode="document" if document else "changes", dialogue=bool(dialogue),
                                             writable_fields=writable_fields)
@@ -1903,8 +1946,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if any(e["role"] == "format_repair_source" for e in entries):
                     trailer += publishing.DRAFT_REPAIR_INSTRUCTION
         if cold_retelling:
+            entries=[dict(e, text=e['text'].replace('提交冷读复述、审查范围','提交审查范围')
+                           .replace('先只依据剧本正文做冷读复述，再提交','沿用首次冷读，提交'))
+                     if e["role"]=="request" else e for e in entries]
             trailer += ("\n第一步只依据剧本正文的冷读复述已完成（见 cold_read_retelling）。"
-                        "请原样保留该冷读复述填入 retelling，不得在看过开工要求后倒推改写冷读；"
+                        "复述由工作台自动继承，无需重新填写；"
                         "再对照本集开工要求与上游材料完成 diagnosis、issues、options、productionNotes。")
         purpose = "bounded_judgment" if manifest.get("contextProfile") == "bounded_judgment" else run["purpose"]
         prompt = prompts.prompt_from(entries, trailer, purpose, document=document)
@@ -1940,6 +1986,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _send_run_request(self, run, task, manifest, request, *, slot=None):
         from dataclasses import replace
         from .executors.base import ExecOutcome
+        if dict(run).get('reason') == '取回原请求' and request.attempt == 1 and request.workdir == self.store.run_dir(run["id"]) / "work":
+            request.attempt = 1 + int(bool(run["format_attempts"]))
+            return intake.recover(self, request) or ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+        if run['reason'] == '取回分段' and task['stage'] == 'plan':
+            recovered = intake.recover(self, request)
+            if recovered is not None:
+                return recovered
+            if unresolved_dispatch(self.store.run_dir(run['id'])):
+                return ExecOutcome(False, error_class='submission_unknown', diagnostic=UNKNOWN_REPLY)
         if manifest.get('_savedUnit'):
             raise Conflict('留存分段尚未复核，不能另行派单')
         if slot is None:
@@ -1971,12 +2026,28 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if not db.execute("UPDATE run SET provider=?,requested_model=?,requested_effort=? WHERE id=? AND status='running'",
                               (provider, request.model, request.effort, run["id"])).rowcount:
                 return ExecOutcome(False, error_class="stopped", diagnostic="本次派工已停止")
+            # Claim the correction in the same transaction as the dispatch event.
+            # Segment workers have independent work directories under one run.
+            if request.attempt > 1 and request.workdir == self.store.run_dir(run["id"]) / "work" and request.purpose == run['purpose']:
+                if not db.execute("UPDATE run SET format_attempts=1 WHERE id=? AND format_attempts=0",
+                                  (run["id"],)).rowcount:
+                    return ExecOutcome(False, error_class="schema", diagnostic="原任务已补正一次")
             self._record_dispatch(db, run["id"], provider, request)
             record(db, self.store, task["project_id"], run["id"], request)
         # A retry may reuse the directory. Never take a stale response from it.
         raw = prepared.workdir.parent / f'raw-response-{prepared.attempt}.txt'
         fresh = not raw.exists()
         outcome = executor.start(prepared)
+        intake.save(prepared, outcome)
+        spec = manifest.get("imageAssessment",{})
+        if (not outcome.ok and outcome.error_class == "schema" and fresh and raw.is_file()
+                and spec.get("observationOnly") and spec.get("needId") and not spec.get("coarse")
+                and len(spec.get("versionIds",[]))==1):
+            text = raw.read_bytes().decode()
+            observed = intake.observation(text)
+            if observed != text and observed.strip():
+                outcome = replace(outcome,ok=True,error_class=None,diagnostic="",
+                                  structured=dict(kind="discussion",changes=[],directorRequest="",reply=observed))
         if (not outcome.ok and outcome.error_class == 'schema' and fresh and raw.is_file()
                 and prepared.kind in ('draft','review') and not prepared.independent_review
                 and run['purpose'] in ('create','revise','parallel',*REVIEW_PASSES)):
@@ -1991,7 +2062,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _record_dispatch(self, db, run_id, provider, request):
         db.execute("INSERT INTO event(run_id,seq,payload) SELECT ?,coalesce(max(seq),0)+1,? FROM event WHERE run_id=?",
                    (run_id,dumps(dict(type="model_dispatch",provider=provider,model=request.model,effort=request.effort,
-                                      purpose=request.purpose,attempt=request.attempt)),run_id))
+                                      purpose=request.purpose,attempt=request.attempt,replyFormat=request.reply_format)),run_id))
 
     def _execute_claimed(self, run, task):
         run_id = run["id"]
@@ -2012,6 +2083,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             scope_path = self.store.run_dir(run_id)/'prompt-scope.json'
             if task['stage']=='prompts' and scope_path.is_file():
                 manifest['promptSegments'] = json.loads(scope_path.read_bytes())
+        if run["reason"] == "取回分段":
+            scope_path = self.store.run_dir(run_id)/"prompt-scope.json"
+            if scope_path.is_file():
+                manifest["promptSegments"] = json.loads(scope_path.read_bytes())
         if manifest.get('localEdit'):
             with connect(self.db_path) as db:
                 head = localrevision.head_for_reply(self,db,task,manifest)
@@ -2105,8 +2180,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 # The first cold read belongs to the first report. Field corrections
                 # and resumed drafts must never commission that reading a second time.
                 cold_retelling=self._continuous_version(run['base_version_id']).get('retelling')
-            elif manifest.get("coldRetelling"):
-                cold_retelling = manifest["coldRetelling"]
+            elif manifest.get("coldRetelling") or (workdir.parent / "cold-read.json").is_file():
+                cold_retelling = manifest.get("coldRetelling") or json.loads((workdir.parent / "cold-read.json").read_bytes())["retelling"]
                 entries=[*entries,dict(role='cold_read_retelling',name='首次冷读复述',text=cold_retelling)]
             else:
                 script_entry = next((e for e in entries if e["role"] == "adopted_script"), None)
@@ -2140,19 +2215,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         pure_script_text = "\n\n".join(body_parts).strip() or script_entry["text"]
                     else:
                         pure_script_text = script_entry["text"]
-                    cold_workdir = self.store.run_dir(run_id) / "cold_read"
+                    cold_workdir = self.store.run_dir(run_id) / "cold_read" / "work"
                     cold_workdir.mkdir(parents=True, exist_ok=True)
-                    cold_schema = {
-                        "type": "object",
-                        "required": ["retelling"],
-                        "properties": {"retelling": {"type": "string", "minLength": 1}},
-                        "additionalProperties": False,
-                    }
                     cold_prompt = (
                         "你是故事审查的独立评审。本步为【冷读复述】，你只能阅读下面这一份剧本正文，不得假设或脑补剧外设定。"
                         "请只依据剧本正文复述你看懂了什么：按场次说明发生了什么事、人物为何行动、结局和情绪是什么；"
                         "如果剧本里某处看不懂或缺少铺垫，直接如实写明看不懂的地方。"
-                        "返回 JSON 对象 {\"retelling\": \"...\"}。\n\n"
+                        "直接交复述正文，保留原语言对白，无需包装。\n\n"
                         f"===== adopted_script =====\n{pure_script_text}"
                     )
                     cold_req = ExecRequest(
@@ -2160,7 +2229,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         purpose="stress_cold_read",
                         kind="draft",
                         prompt=cold_prompt,
-                        schema=cold_schema,
+                        schema=None, reply_format="text-v2",
                         session_mode="ephemeral",
                         workdir=cold_workdir,
                         model=run["requested_model"],
@@ -2170,7 +2239,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         connection=manifest.get("executorConnection", {}),
                     )
                     try:
-                        cold_outcome = self._send_run_request(run, task, manifest, cold_req)
+                        cold_outcome = intake.recover(self, cold_req) or self._send_run_request(run, task, manifest, cold_req)
                     except Exception as exc:
                         return self._finish(run_id, "failed", reason="executor_error", diagnostic=repr(exc)[:500])
                     if not cold_outcome.ok:
@@ -2178,12 +2247,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         return self._finish(run_id, status, reason=cold_outcome.error_class,
                                             diagnostic=cold_outcome.diagnostic or "06 冷读复述未完成", outcome=cold_outcome)
                     raw_cold = (cold_outcome.structured or {}).get("retelling") if isinstance(cold_outcome.structured, dict) else None
-                    cold_retelling = raw_cold.strip() if isinstance(raw_cold, str) else ""
-                    if not cold_retelling:
+                    cold_retelling = intake.single_text(cold_outcome.text, "retelling") if cold_outcome.text is not None else raw_cold
+                    if not isinstance(cold_retelling,str) or not cold_retelling.strip():
                         return self._finish(run_id, "failed", reason="schema", diagnostic="06 冷读复述为空", outcome=cold_outcome)
-                    (self.store.run_dir(run_id) / "cold-read.json").write_text(
-                        json.dumps(dict(retelling=cold_retelling), ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
+                    from .storage import write_atomic
+                    write_atomic(self.store.run_dir(run_id) / "cold-read.json",
+                                 json.dumps(dict(retelling=cold_retelling), ensure_ascii=False).encode())
                     entries = [*entries, dict(role="cold_read_retelling", name="冷读复述（仅依据剧本正文）.txt", text=cold_retelling)]
         from .requestimages import RequestImage, compact_image, detail_image
         images = []
@@ -2231,6 +2300,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                   session_mode="ephemeral" if local_review else run["session_mode"], independent_review=local_review,
                                   workdir=workdir, model=run["requested_model"], effort=run["requested_effort"],
                                   timeout=int(self.get_setting("executor_timeout", 600)), images=list(images), connection=manifest.get("executorConnection",{}))
+            if manifest.get("replyFormat")=="fields-v2" or publish_schema:
+                request.reply_format="fields-v2"
+            if manifest.get("imageAssessment",{}).get("observationUse"):
+                request.reply_format = "text-v2"
             return request, slot, document, clarify, publish_schema, publish_config, trailer
 
         request, slot, document, clarify, publish_schema, publish_config, _trailer = request_for_selection()
@@ -2253,8 +2326,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             return self._finish(run_id, "failed", reason="executor_error", diagnostic=repr(exc)[:500])
         self._event(run_id, dict(type="executor_finished", ok=outcome.ok, error=outcome.error_class,
                                  events=outcome.events, isolation=outcome.isolation))
-        attempts = 0
-        previous_reply = self._capture_attempt_reply(run_id, outcome, 1)
+        attempts = int(bool(run['format_attempts']))
+        previous_reply = self._capture_attempt_reply(run_id, outcome, request.attempt)
         validation_history = []
 
         def record_validation(problems, phase='precheck', format_only=False):
@@ -2286,12 +2359,32 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 writable=WRITABLE.get(task["stage"], ()),
             )
 
+        frozen_publish = {}
+        if publish_schema and attempts:
+            from . import publishintake
+            first = workdir.parent / "raw-response-1.txt"
+            if first.is_file():
+                try:
+                    frozen_publish,_,_ = publishintake.partition(publishintake.read(first.read_bytes().decode()),publish_schema,publish_config)
+                except ValueError:
+                    pass
+
         def prepare_repair(problems, envelope_only, phase='precheck'):
-            nonlocal request, slot, document, clarify, publish_schema, publish_config
+            nonlocal request, slot, document, clarify, publish_schema, publish_config, frozen_publish
             request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection(
                 replace_publish_source=bool(publish_schema))
             if publish_schema and previous_reply:
-                from . import publishing
+                from . import publishing, publishintake
+                try:
+                    frozen_publish,remaining,missing = publishintake.partition(publishintake.read(previous_reply),publish_schema,publish_config)
+                except ValueError:
+                    frozen_publish,remaining,missing = {},None,[]
+                if frozen_publish and remaining:
+                    request.schema=remaining
+                    request.prompt=request.prompt.rsplit("===== 本次回复要求 =====",1)[0] + (
+                        "===== 本次回复要求 =====\n只补以下栏目，其他栏目已冻结。\n"+dumps(missing)+
+                        "\n原稿供对照：\n"+previous_reply+"\n校验问题："+dumps(problems))
+                    return False
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems)
                 request.prompt += "\n" + publishing.DRAFT_REPAIR_INSTRUCTION
                 # This request includes the frozen basis so the writer can supply missing musical choices.
@@ -2344,7 +2437,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems, patch_only=shot_patch)
             return format_ok
 
-        if not outcome.ok and outcome.error_class == "schema" and not manifest.get('singleCorrection'):
+        if not outcome.ok and not attempts and outcome.error_class == "schema" and not manifest.get('singleCorrection'):
             # 实测 143：执行器回了文字却没有按要求的格式，先请它按格式重回一次，与预检不合格的处理相同。
             with connect(self.db_path) as db:
                 if _row(db, "SELECT status FROM run WHERE id=?", run_id)["status"] == "stopped":
@@ -2365,11 +2458,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         while outcome.ok:
             problems = []
             envelope_error = False
+            if manifest.get("replyFormat")=="fields-v2":
+                try:
+                    outcome.structured = intake.business_reply(outcome)
+                except ValueError as exc:
+                    problems = [str(exc)]
+            if manifest.get("imageAssessment",{}).get("observationUse") and outcome.text is not None:
+                outcome.structured = dict(kind="discussion",changes=[],directorRequest="",reply=intake.observation(outcome.text))
             if publish_schema:
                 try:
-                    from . import publishing
+                    from . import publishing, publishintake
+                    authored = publishintake.read(outcome.text if outcome.text is not None else outcome.structured)
                     fields = publishing.unified_draft_fields(
-                        outcome.structured,
+                        publishintake.merge(frozen_publish,authored),
                         publish_schema,
                         publish_config,
                         aspect_ratio=(publish_config or {}).get("_aspectRatio", "9:16"),
@@ -2527,6 +2628,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 fields.update(session_id=outcome.session_id, reported_model=outcome.reported_model,
                               reported_effort=outcome.reported_effort, quota_resets_at=outcome.quota_resets_at,
                               executable=outcome.executable, executor_version=outcome.version)
+            if not attempts:
+                fields.pop("format_attempts")  # an interrupted dispatch cannot refund a correction
             changed = db.execute("UPDATE run SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=? AND status<>'stopped'",
                                  (*fields.values(), run_id))
             if not changed.rowcount:
@@ -2570,6 +2673,21 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             revised = content
         else:
             revised = self._draft_fields(db, task, run, changes, base, content, manifest, merge_base, removed)
+        if task["stage"] == "asset_design" and isinstance(revised.get("assets"), list):
+            cards = [card for card in revised["assets"] if isinstance(card, dict)]
+            if (base or any("imageText" in card for card in cards)) and (
+                    manifest or self.store.load_manifest(run["manifest_relpath"])[0]).get("scriptLettering"):
+                from . import imageproof, scriptlettering
+                before = json.loads((merge_base or base)["content"]) if base else {}
+                previous = {r.get("id"): r for r in before.get("assets", []) if isinstance(r, dict)}
+                for card in cards:
+                    prior = previous.get(card.get("id"))
+                    if prior == card:
+                        continue
+                    scriptlettering.card_text(db, task["episode_id"], card)
+                    if prior and card.get("imagePrompt") and prior.get("imagePrompt") != card["imagePrompt"]:
+                        protected = imageproof.role_passages(self, db, task["episode_id"], prior.get("imagePrompt"))
+                        imageproof.check_passages(protected, card["imagePrompt"])
         if edits:
             from . import boardnotes, productionnotes
             original = json.loads((merge_base or base)["content"])

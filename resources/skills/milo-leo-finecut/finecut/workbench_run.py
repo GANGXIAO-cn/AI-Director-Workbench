@@ -175,7 +175,9 @@ def finish(work, request, plan):
             fx = dict(fx or {}, cutaways=cutaways)
         if clip["segment"] in locked:
             original = next(locked[clip["segment"]])
-            a, b, fx = original["src0"], original["src1"], original["fx"]
+            # A local edit can leave just one shot open in a locked segment.
+            if original is not None:
+                a, b, fx = original["src0"], original["src1"], original["fx"]
         edl.append((a, b, fx, clip["note"]))
         limits.append(dict(t0=a-.001, t1=b+.001))
         by_id[clip["segment"]] = offset

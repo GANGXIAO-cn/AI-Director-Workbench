@@ -19,9 +19,12 @@ PENDING = "待交片.json"
 WORK = "精剪过程"
 REMAKE_WORK = "渲染临时"
 REMAKE_FILES = frozenset(("cut_raw.mov", "cut_sub.mov", "main_mixed.mp4", "with_outro.mp4"))
+MOVIE_COPIES = (
+    "待核验/本集_精剪_BGM.mp4", "待核验/本集_精剪_原声.mp4", "音轨修复/remixed.mp4",
+)
 FIXED = (
     "source.mp4", "cut_raw.mov", "qa_timeline.png", "qa_cuts.jpg", "体检/dup_pairs.jpg",
-    "待核验/本集_精剪_BGM.mp4", "待核验/本集_精剪_原声.mp4", "音轨修复/remixed.mp4",
+    *MOVIE_COPIES,
     *(prefix + filename for prefix in ("", "音轨修复/") for filename in
       ("master.wav", "premix.wav", "stems/dialog.wav", "stems/bgm.wav", "stems/sfx.wav")),
 )
@@ -146,6 +149,10 @@ def release(folder, *, work_name=WORK):
             digest = file_sha256(path)
             if (not interrupted and digest != entry.get("sha256")) or stamp(path) != identity:
                 continue
+            if work_name == WORK and (rel == "@candidate" or rel in MOVIE_COPIES):
+                from .cuthistory import archived
+                if not archived(folder, digest) or stamp(path) != identity:
+                    continue
             path.unlink()
             freed[rel] = dict(bytes=identity[2], sha256=digest)
         remaining.pop(rel)
@@ -166,20 +173,45 @@ def recipe(work):
     return read(path) if path.is_file() else {}
 
 
-def freeze(work):
+def freeze(work, *, audio_only=False):
+    from .cuthistory import locked_cut
     timeline = read(work/"timeline.json")
+    prior = recipe(work) if audio_only else {}
+    if prior:
+        prior.pop("audioRemix", None)
+        return dict(prior, timeline=timeline)
+    encoded = work/"待核验成片.json"
+    candidate = work.parent/"rendering.mp4"
+    locked = None
+    if encoded.is_file() and candidate.is_file():
+        receipt = read(encoded)
+        digest = file_sha256(candidate)
+        if digest == receipt.get("sha256"):
+            locked = locked_cut(work.parent, digest, receipt.get("plan"))
+    if locked:
+        # The writer may already have proposed a later, unrendered draft.
+        plan = locked["manuscript"]["plan"]
+        expert = read(work/"expert-plan.json") if (work/"expert-plan.json").is_file() else {}
+        if expert.get("plan") != plan:
+            expert = dict(plan=plan)
+        timeline = dict(locked["timeline"], outputs=timeline.get("outputs", []))
+        edit = locked["edit"]
+    else:
+        expert = read(work/"expert-plan.json")
+        edit = read(work/"edit.json")
     dependencies = [item["file"] for item in timeline.get("sfx", [])]
     if timeline.get("outro"):
         dependencies.append(timeline["outro"])
     return dict(request=read(work/"request.json"), timeline=timeline, segments=read(work/"segments.json"),
-                dry=read(work/"原声校验.json"), edit=read(work/"edit.json"), expert=read(work/"expert-plan.json"),
+                dry=read(work/"原声校验.json"), edit=edit, expert=expert,
                 assets={name:file_sha256(Path(name)) for name in dependencies})
 
 
 def remember_previous(folder, final, prior):
-    """Keep one verified published edition for comparison until the next edit or explicit end."""
+    """Rotate the comparison copy only after securing the previous movies."""
     if not prior:
         return
+    from .cuthistory import preserve_publication
     digest = prior["movieSha256"]
     work = folder/WORK
     previous = folder/"上一版成片.mp4"
@@ -188,12 +220,16 @@ def remember_previous(folder, final, prior):
     if previous.is_symlink() or final.is_symlink():
         raise ValueError("成片对比路径异常")
     if previous.exists() and file_sha256(previous) == digest:
+        if saved.get("movieSha256") == digest:
+            preserve_publication(folder, previous, saved)
+        preserve_publication(folder, previous, prior)
         write_atomic(saved_path, canonical(prior))
         return
-    if previous.exists() and file_sha256(previous) != saved.get("movieSha256"):
-        raise ValueError("上一版位置已有其他文件，已保留")
-    if not final.is_file() or file_sha256(final) != digest:
-        raise ValueError("上一版成片与交片记录不符")
+    if previous.exists():
+        if file_sha256(previous) != saved.get("movieSha256"):
+            raise ValueError("上一版位置已有其他文件，已保留")
+        preserve_publication(folder, previous, saved)
+    preserve_publication(folder, final, prior)
     link = folder/"正在保存上一版.mp4"
     if link.is_symlink() or (link.exists() and not os.path.samefile(link, final)):
         raise ValueError("上一版暂存位置已有其他文件，已保留")
@@ -208,9 +244,15 @@ def close_comparison(folder):
     saved = folder/WORK/"上一版记录.json"
     if (saved.is_file() and previous.is_file() and previous.resolve() == previous.absolute()
             and file_sha256(previous) == read(saved).get("movieSha256")):
-        from .cuthistory import save
-        save(folder, previous, "已交片")
-        previous.unlink()
+        from .cuthistory import ArchiveConflict, archived, preserve_publication
+        prior = read(saved)
+        digest = prior["movieSha256"]
+        try:
+            preserve_publication(folder, previous, prior)
+        except ArchiveConflict:
+            return
+        if archived(folder, digest) and file_sha256(previous) == digest:
+            previous.unlink()
 
 
 def stage_publication(folder, candidate, status, frozen):
@@ -243,9 +285,10 @@ def finish_publication(folder):
     elif not final.is_file() or file_sha256(final) != record["sha256"]:
         raise ValueError("精剪交片记录与成片不符")
     work = folder/WORK
-    from .cuthistory import save, note_for
-    save(folder, final, "已交片", note_for(record["status"].get("finalReview")), digest=record["sha256"])
+    from .cuthistory import save, note_for, record_publication
     frozen = record["recipe"]
+    save(folder, final, "已交片", note_for(record["status"].get("finalReview")), digest=record["sha256"])
+    record_publication(folder, record["sha256"], frozen, record["status"])
     write_atomic(work/RECIPE, canonical(frozen))
     write_atomic(work/"timeline.json", canonical(frozen["timeline"]))
     if frozen.get("audioRemix"):

@@ -2,7 +2,7 @@
 import json
 import re
 from .db import connect, transaction, dumps, new_id
-from .errors import Rejected, row
+from .errors import Conflict, Rejected, row
 from io import BytesIO
 from PIL import Image
 from .images import image_attachment
@@ -47,7 +47,7 @@ def assess_attachment(name,data,*,preserve_detail=False):
             return image_attachment(name,out.getvalue())
     except (ValueError,OSError,SyntaxError,Image.DecompressionBombError):
         return image_attachment(name,data)
-from . import unifiedmethods
+from . import unifiedmethods, postimage
 from .methodpack import method_entries
 
 CONTRACT='''审核范围仅为当前指定用途：身份图不证明姿态；环境图不证明动作、运行或声音；外观图不证明开场或接触。
@@ -55,7 +55,7 @@ CONTRACT='''审核范围仅为当前指定用途：身份图不证明姿态；�
 07 道具外观基准不承担最终镜头的精确读数：细刻度、指针角度、微小文字和装饰差异写 minor，直接 limited/usable，不升级为关键因果问题，不要求为这些小差异修图。不能因剧情未来有特写就把外观基准升级为最终特写成片。
 轻微背景差异默认保留使用，写 minor；limited 是可用结论，不要求升级为完美。遮挡或看不清不等于结构错误，动态未测单列而不据此 blocked。
 只有明确身份错配、明确畸形或实质破坏当前用途的结构错误才列 critical，并写明可见位置及实际影响。props 仅记录观察，不是必须绑定的剧情道具清单。
-实际打开候选图和角色对照图，按 image_assess.md 评估当前用途。reply 只返回 JSON 数组，每张候选恰一项，按当前用途的优先顺序排列，最好在前。
+实际打开候选图和角色对照图，按 image_assess.md 评估当前用途。只返回 JSON 数组，每张候选恰一项，按当前用途的优先顺序排列，最好在前。
 每项含 versionId、verdict（usable/limited/blocked）、value、fitness、critical、minor、observation、props、recommendRequired（布尔）、reason。
 critical 每项含 type（identity/anatomy/usage）、where、text；minor 每项含 where、text。critical 非空时 verdict 必须 blocked。不影响本次用途的轻微差异只写 minor，不升级为 usage。value、fitness、observation、reason 均为非空文字。
 props 是道具 ID 到实际可见状态的对象，ID 只用小写字母开头的字母、数字、下划线或连字符。不能确认的内容如实写明，不用提示词代替所见。输入的用户已接受问题仍保留原观察，不伪称修复。'''
@@ -141,7 +141,32 @@ class ImageAssessmentMixin:
         for item in rows:latest[(item['need_id'],item['version_id'])]=dict(item,body=json.loads(item['body']))
         return list(latest.values())
 
-    def prepare_image_assess(self,episode_id,version_ids,command_id,need_key=None,context=None,episode_review=False):
+    def _observation_use(self,db,eid,need_id,vid):
+        card = db.execute("SELECT * FROM asset_need WHERE id=? AND episode_id=? AND removed=0 AND adopted_version_id=?",
+                          (need_id,eid,vid)).fetchone()
+        if not card:
+            raise Conflict("原素材卡或采用图已变更，未登记过期观察")
+        use = {k:card[k] for k in ('episode_id','id','need_key','revision','adopted_version_id','kind','title',
+                                    'description','image_prompt','scene_ids','role_id','state_id')}
+        use['designHash'] = next((s['designHash'] for s in self._role_states(db,eid) if s['needKey']==card['need_key']),None)
+        return use
+
+    def _verified_observation(self, db, manifest):
+        spec=manifest['imageAssessment']
+        vid,=spec['versionIds']
+        current=self._observation_use(db,manifest['episodeId'],spec['needId'],vid)
+        if spec.get('observationUse'):
+            if current!=spec['observationUse']:
+                raise Conflict('素材用途或角色状态已经改变，未登记过期观察')
+        else:
+            original=next((json.loads(self.store.read_blob(e['sha256'])).get('item')
+                           for e in manifest['inputs'] if e['role']=='image_assess_context'),None)
+            if (not original or original.get('sceneIds')!=json.loads(current['scene_ids']) or
+                    any(original.get(k)!=current[k] for k in ('title','kind','description','image_prompt','role_id','state_id'))):
+                raise Conflict('旧观察与当前素材用途不符')
+        return current
+
+    def prepare_image_assess(self,episode_id,version_ids,command_id,need_key=None,context=None,episode_review=False,*,expert07=False):
         if not isinstance(version_ids,list) or not version_ids or (not episode_review and len(version_ids)>4) or len(set(version_ids))!=len(version_ids):raise Rejected('每次评估须有 1–4 张不同候选图')
         with transaction(self.db_path) as db:
             def create():
@@ -187,6 +212,15 @@ class ImageAssessmentMixin:
                         contract+="\n上一轮原回复：\n"+str(context["previousReply"])[:3000]
                 if episode_review and (context or {}).get('visualReminder'):
                     contract += '\n请只指出所附原图上影响用途的明显穿帮。没有尺寸或看不清时记录观察限制，禁止把估算当成实测、要求核算尺寸或为证明关系补图。以下是原提醒：' + dumps(context['visualReminder'])
+                observation_use=None
+                if (context or {}).get("observationOnly"):
+                    if episode_review or board or not need or len(version_ids)!=1:
+                        raise Rejected("补观察须指定本集一张已采用图及对应的素材卡")
+                    observation_use=self._observation_use(db,episode_id,need['id'],version_ids[0])
+                    contract="打开所附采用图，按本卡用途记录可见细节、与基准的对照和用途限制。直接写观察正文。"
+                visual_only = expert07 and not board
+                if visual_only:
+                    contract = contract.replace('微小文字和装饰差异','装饰差异') + '\n' + postimage.SCOPE
                 from .shortcodes import build_map
                 code_to_id, id_to_code = build_map(version_ids, prefix='I')
                 if episode_review:
@@ -242,7 +276,10 @@ class ImageAssessmentMixin:
                 pack,profile=self._episode_method(db,episode_id)
                 if not episode_review and not method_entries(pack,'image_assess',profile):
                     entries=method_entries(unifiedmethods.load(),'image_assess')+entries
-                rid=self._queue_run(db,tid,'image_assess',None,contract,provider=provider,entries=entries,discussion_only=True,workspace_revision=art['revision'],extra_header=dict(imageAssessment=dict(coarse=episode_review,observationOnly=bool((context or {}).get('observationOnly')),needId=need['id'] if need else None,versionIds=version_ids,codeMap=code_to_id,purposes=purposes)))
+                spec = dict(observationUse=observation_use,coarse=episode_review,observationOnly=bool((context or {}).get('observationOnly')),needId=need['id'] if need else None,versionIds=version_ids,codeMap=code_to_id,purposes=purposes)
+                if visual_only:
+                    spec['noTextReview'] = True
+                rid=self._queue_run(db,tid,'image_assess',None,contract,provider=provider,entries=entries,discussion_only=True,workspace_revision=art['revision'],extra_header=dict(**({'singleCorrection':True, 'correctionOf':context['correctionOf']} if (context or {}).get('correctionOf') else {}),imageAssessment=spec))
                 return dict(runId=rid,taskId=tid)
             return self._command(db,command_id,'prepare_image_assess',[episode_id,version_ids,need_key,context],create)
 
@@ -253,13 +290,17 @@ class ImageAssessmentMixin:
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
         spec=manifest['imageAssessment']
         reply=json.loads((self.store.run_dir(run_id)/'result.json').read_text())['reply']
+        if spec.get('observationOnly') and not spec.get('coarse') and len(spec['versionIds']) == 1:
+            from .intake import observation
+            reply=observation(reply)
         raw_reply=reply
         if isinstance(reply,str):
             stripped=reply.strip()
             if stripped.startswith(('```json\n','```\n')) and stripped.endswith('```'):
                 reply=stripped.split('\n',1)[1][:-3].strip()
         try:
-            parsed=json.loads(reply)
+            from .intake import unique_pairs
+            parsed=json.loads(reply,object_pairs_hook=unique_pairs)
         except ValueError as exc:
             # Pure observation for a single already-adopted image: only accept non-JSON plain text,
             # never structured or fenced JSON payloads (even malformed ones).
@@ -274,40 +315,33 @@ class ImageAssessmentMixin:
                 and not text.startswith(('[', '{'))
             ):
                 vid = spec['versionIds'][0]
-                with connect(self.db_path) as db:
-                    is_adopted = bool(db.execute(
-                        'SELECT 1 FROM asset_need WHERE episode_id=? AND adopted_version_id=? AND removed=0',
-                        (manifest['episodeId'], vid),
-                    ).fetchone())
-                if is_adopted:
-                    values = [dict(
-                        versionId=vid,
-                        verdict='observation',
-                        observation=text,
-                        recordKind='observation',
-                        value='',
-                        fitness='',
-                        critical=[],
-                        minor=[],
-                        props={},
-                        recommendRequired=False,
-                        reason='',
-                    )]
-                else:
-                    raise Rejected('图片评估 reply 须为 JSON 数组') from exc
+                values = [dict(versionId=vid,verdict='observation',observation=reply,
+                               recordKind='observation',value='',fitness='',critical=[],minor=[],props={},
+                               recommendRequired=False,reason='')]
             else:
                 raise Rejected('图片评估 reply 须为 JSON 数组') from exc
         else:
             values=(coarse_results if spec.get("coarse") else validate_assessments)(parsed,spec["versionIds"],spec.get("codeMap"))
+        if spec.get('noTextReview') and not spec.get('observationOnly'):
+            grids = {p['versionId'] for p in spec.get('purposes',[]) if p.get('kind')=='grid'}
+            values = [item if item['versionId'] in grids else postimage.assessment(item) for item in values]
         record_kind = 'observation' if spec.get('observationOnly') else 'independent_review' if spec.get('coarse') else None
         if record_kind:
             values = [dict(item, recordKind=record_kind) for item in values]
         with transaction(self.db_path) as db:
+            if spec.get('observationOnly'):
+                if spec.get('coarse') or len(spec['versionIds'])!=1 or not spec.get('needId'):
+                    raise Rejected('补观察须对应具体素材卡及唯一图版')
+                current=self._verified_observation(db,manifest)
+                for item in values:
+                    item.update(verdict='observation',recommendRequired=False)
             if not db.execute('SELECT 1 FROM image_assessment WHERE run_id=?',(run_id,)).fetchone():
                 for item in values:
                     needs=[p['needId'] for p in spec.get('purposes',[]) if p['versionId']==item['versionId']] or [spec['needId']]
                     for need in needs:
                         use=next((p for p in spec.get('purposes',[]) if p.get('needId')==need and p['versionId']==item['versionId']),None)
+                        if spec.get('observationOnly'):
+                            use=current
                         saved=dict(item,assessedUse=use) if use else item
                         db.execute('INSERT INTO image_assessment VALUES(?,?,?,?,?,?,?,?)',(new_id(),manifest['episodeId'],need,item['versionId'],run_id,item['verdict'],dumps(saved),self.clock()))
         return values
@@ -321,6 +355,8 @@ class ImageAssessmentMixin:
             ).fetchall()
             last_reply = None
             for item in rows:
+                if not re.fullmatch(re.escape(command_id)+r'(?::r\d+)?:format:\d+', item['command_id']):
+                    continue
                 try:
                     rid = json.loads(item['result']).get('runId')
                 except (ValueError, TypeError, AttributeError):
@@ -359,23 +395,33 @@ class ImageAssessmentMixin:
 
     def assess_images(self,episode_id,version_ids,command_id,need_key=None,context=None,continuous_id=None):
         round_prefix = command_id
+        cursor = self._continuous_record(continuous_id)['cursor'] if continuous_id else {}
         if continuous_id:
-            format_round = self._continuous_record(continuous_id)['cursor'].get('formatRound', 0)
-            if format_round:
-                round_prefix = f'{command_id}:r{format_round}'
-            saved_rid, prior_reply = self._prior_image_assess_state(command_id, exclude_prefix=round_prefix)
+            saved_rid, _ = self._prior_image_assess_state(command_id)
             if saved_rid:
                 return self.finish_image_assess(saved_rid)
-            if format_round and prior_reply and not (context or {}).get('previousReply'):
-                context = dict(context or {}, formatRetry='前轮图片评估格式不合格', previousReply=prior_reply)
-        for attempt in range(2):
+            # Older workers put a wake counter in the command. Recover that
+            # exact batch, never start another one merely because it changed.
+            with connect(self.db_path) as db:
+                prior = db.execute("SELECT command_id FROM command WHERE kind='prepare_image_assess' "
+                                   "AND substr(command_id,1,?)=? ORDER BY rowid DESC",
+                                   (len(command_id)+1, command_id+':')).fetchall()
+            for item in prior:
+                if re.fullmatch(re.escape(command_id)+r'(?::r\d+)?:format:\d+', item[0]):
+                    round_prefix = item[0].rsplit(':format:',1)[0]
+                    break
+        first = None
+        for attempt in range(3):
             cmd_id = f'{round_prefix}:format:{attempt}'
             existing_rid = self._existing_assess_run(cmd_id)
             if existing_rid:
                 rid = existing_rid
             else:
-                job = self.prepare_image_assess(episode_id, version_ids, cmd_id, need_key, context)
+                from .continuous import PROGRESS, production_position
+                expert07 = bool(continuous_id and production_position(cursor)<PROGRESS.index('plan'))
+                job = self.prepare_image_assess(episode_id, version_ids, cmd_id, need_key, context, expert07=expert07)
                 rid = job['runId']
+            first = first or rid
             from .continuous_images import parallel_worker
             if continuous_id and parallel_worker():
                 rid = self._continuous_run_direct(continuous_id, rid)
@@ -391,10 +437,15 @@ class ImageAssessmentMixin:
                 return self.finish_image_assess(rid)
             except Rejected as exc:
                 with connect(self.db_path) as db:
-                    status = row(db, 'SELECT status FROM run WHERE id=?', rid)['status']
-                if status != 'succeeded':
+                    last_run = dict(row(db, 'SELECT * FROM run WHERE id=?', rid))
+                if last_run['status'] != 'succeeded':
                     raise
-                if attempt:
+                exhausted = attempt >= 1 or last_run['format_attempts']
+                if exhausted and attempt < 2 and cursor.get('explicitResumeRun') == rid:
+                    slot = self._continuous_retry_slot(continuous_id, last_run)
+                    if slot and (slot['provider'], slot.get('model')) != (last_run['provider'], last_run['requested_model']):
+                        exhausted = False
+                if exhausted and not (attempt < 2 and self._existing_assess_run(f'{round_prefix}:format:{attempt+1}')):
                     if continuous_id and not parallel_worker():
                         self._continuous_problem(
                             continuous_id,
@@ -412,4 +463,4 @@ class ImageAssessmentMixin:
                             prev_reply = text.strip()
                     except (ValueError, OSError):
                         pass
-                context = dict(context or {}, formatRetry=str(exc), **({'previousReply': prev_reply} if prev_reply else {}))
+                context = dict(context or {}, correctionOf=first, formatRetry=str(exc), **({'previousReply': prev_reply} if prev_reply else {}))

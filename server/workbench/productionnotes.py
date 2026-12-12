@@ -183,6 +183,15 @@ def visual_signature(material):
     return sha256_bytes(canonical(dict(material, note=note, cards=cards)))
 
 
+def expert_visual_decision(db, eid, signature):
+    """Only reuse expert evidence for the same physical scope and adopted versions."""
+    return db.execute("""SELECT ref,reason,detail FROM ai_decision
+        WHERE episode_id=? AND kind='fill_observation' AND reverted_at IS NULL
+        AND json_extract(detail,'$.recordKind') IN ('verified_image_note','image_note_disposition')
+        AND json_extract(detail,'$.visualSignature')=? ORDER BY rowid DESC LIMIT 1""",
+        (eid, signature)).fetchone()
+
+
 def image_checks(db, eid, design, notes, report_ids, *, source_notes=None):
     """Bind a visual reminder to its exact requirement, cards and currently selected images."""
     pending = [r for r in noteitems.distinct(design.get('productionNoteResponses') or []) if isinstance(r,dict) and r.get('status') == 'pending'

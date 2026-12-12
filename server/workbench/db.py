@@ -320,6 +320,10 @@ CREATE TABLE IF NOT EXISTS role_state_check(
  episode_id TEXT NOT NULL REFERENCES episode(id), role TEXT NOT NULL, state_id TEXT NOT NULL,
  design_hash TEXT NOT NULL, image_id TEXT NOT NULL REFERENCES asset_version(id), observation TEXT NOT NULL,
  PRIMARY KEY(episode_id,role,state_id));
+CREATE TABLE IF NOT EXISTS role_card_check(
+ episode_id TEXT NOT NULL REFERENCES episode(id), need_key TEXT NOT NULL, design_hash TEXT NOT NULL,
+ image_id TEXT NOT NULL REFERENCES asset_version(id), observation TEXT NOT NULL,
+ PRIMARY KEY(episode_id,need_key));
 CREATE TABLE IF NOT EXISTS preset(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES project(id), name TEXT NOT NULL,
   rev INTEGER NOT NULL, "values" TEXT NOT NULL, created_at REAL NOT NULL, UNIQUE(project_id, name, rev));

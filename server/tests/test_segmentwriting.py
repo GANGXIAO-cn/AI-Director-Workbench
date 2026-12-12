@@ -608,3 +608,115 @@ def test_wrong_second_image_is_blocked_before_writing_and_retry_reuses_first(tmp
     version, = env.art(eid,"prompts")["versions"]
     assert version["content"]["segments"]["G02"]["refs"][0]["assetVersionId"] == case["img"]["versionId"]
     assert not wb.adoption_gate(version["id"])["formatErrors"]
+
+
+@pytest.mark.parametrize(('resume', 'prompt_images'), [(False, False), (True, False), (True, True)])
+def test_missing_segment_map_brace_reuses_fourth_segment(tmp_path, monkeypatch, resume, prompt_images):
+    from helpers import Env
+    from test_saved_reply_resume import resume_queue
+    env = Env(tmp_path)
+    ids = [f'G{i:02}' for i in range(1, 9)]
+    case = env.full_episode(segments={sid:[8000] for sid in ids}, through_plan=True, deliver=False)
+    wb, eid = env.wb, case['eid']
+    env.codex.strict_schema = False
+    job = wb.create_task(eid, 'prompts', '逐段起草', prompt_images=prompt_images)
+    calls = []
+    raw = []
+    def write(req):
+        sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
+        assert [image.stem for image in req.images] == ([case['img']['versionId']] if prompt_images else [])
+        calls.append(sid)
+        entry = dict(txt=segment_text(req, 'The dog steps forward.'), sound={})
+        doc = dict(segments={sid:entry}, notes=['镜头备注'], supplements=[])
+        if sid == ids[3]:
+            body = json.dumps(doc, ensure_ascii=False).replace('}, "notes":', ', "notes":', 1)
+            raw.append(body)
+            if not resume:
+                (req.workdir.parent / f'raw-response-{req.attempt}.txt').write_text(body)
+            return ExecOutcome(False, error_class='schema', diagnostic='invalid JSON')
+        return doc
+    env.codex.script = [write] * 10
+    env.drain(job['runId'])
+    if resume:
+        # Model the persisted pre-fix receipt, without running a second copy of the writer.
+        path = wb.store.run_dir(job['runId']) / 'segment-repair.json'
+        receipt = dict(json.loads(path.read_text()), previousResponse=raw[-1])
+        path.write_text(json.dumps(receipt))
+        with env.db() as db:
+            first = dict(db.execute('SELECT segment,fields FROM prompt_segment_result WHERE task_id=?',(job['taskId'],)))
+        assert list(sorted(first)) == ids[:3]
+        calls.clear()
+        content = resume_queue(env, eid, job['runId'], 'prompts', monkeypatch)
+        assert calls == ids[4:]
+        assert json.loads(path.read_text()) == receipt
+        with env.db() as db:
+            after = dict(db.execute('SELECT segment,fields FROM prompt_segment_result WHERE task_id=?',(job['taskId'],)))
+        assert all(after[sid] == fields for sid, fields in first.items())
+    else:
+        assert calls == ids
+        content = env.art(eid,'prompts')['versions'][-1]['content']
+    assert set(content['segments']) == set(ids)
+    assert content['segments'][ids[3]]['txt'] == json.loads(raw[-1]+'}')['segments'][ids[3]]['txt']
+
+
+@pytest.mark.parametrize('raw', [
+    '{"segments":{"G03":{"txt":"wrong segment"},"notes":[]}',
+    '{"segments":{"G04":{"txt":"incomplete',
+    '{"segments":{"G04":{"txt":"a","txt":"b"},"notes":[]}',
+    '{"segments":{"G04":{"txt":"a"},"G05":{"txt":"b"},"notes":[]}',
+    '{"segments":{"G04":{"txt":"a"},"notes":[],"segments":{}}',
+    '{"segments":{"G04":{"txt":"a"},"notes":[],"unexpected":"x"}',
+    '{"segments":{"G04":{"txt":"a"},"notes":[]} trailing',
+])
+def test_missing_brace_requires_a_unique_complete_segment_and_metadata(raw):
+    from workbench.segmentwriting import repair_segment_document
+    assert repair_segment_document(raw, 'G04') is None
+
+
+def test_retry_after_image_replacement_sends_current_image_only_to_capable_writer(tmp_path):
+    from workbench.errors import ExecutorUnavailable
+
+    env, case, _, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case['eid']
+    old = case['img']['versionId']
+    for shot in case['plan']['shots']:
+        if shot['segment'] == 'G01':
+            shot['startAssetId'] = old
+    env.save_adopt(eid, 'plan', case['plan'], 'bind-first-segment')
+    job = wb.create_task(eid, 'prompts', '逐段组装', prompt_images=True)
+    sent = []
+    saved = []
+
+    def writer(req):
+        sid, = json.loads(sections(req.prompt)['prompt_scaffold'])
+        image, = req.images
+        sent.append((sid, image.stem))
+        body = draft(req, segments=json.dumps({sid:dict(txt=segment_text(req, 'The dog waits.'))}))
+        if sid == 'G02' and image.stem == old:
+            saved.append(body)
+            return draft(req, segments='{}')
+        return body
+
+    env.codex.script = [writer] * 3
+    env.drain(job['runId'])
+    assert sent == [('G01', old), ('G02', old), ('G02', old)]
+    receipt = wb.store.run_dir(job['runId']) / 'segment-repair.json'
+    original = json.dumps(dict(json.loads(receipt.read_bytes()), previousResponse=saved[-1]))
+    receipt.write_text(original)
+    replacement = env.image(case['pid'], eid, '新场景', 'scene', rgb=(40,60,80))['versionId']
+    second_shot = case['plan']['shots'][-1]['id']
+    wb.mark_image(eid, replacement, 'required', [second_shot],
+                  requirement=dict(reason='采用新场景图', targetSegments=['G02']))
+    with pytest.raises(ExecutorUnavailable, match='无法传入本次原图'):
+        wb.retry_run(job['runId'], provider='antigravity')
+    with env.db() as db:
+        assert db.execute('SELECT count(*) FROM run WHERE task_id=?', (job['taskId'],)).fetchone()[0] == 1
+    assert not env.ag.calls and receipt.read_text() == original
+
+    retry = wb.retry_run(job['runId'])
+    assert retry['runId'] != job['runId']
+    env.codex.script = [writer]
+    env.drain(retry['runId'])
+    assert sent[3:] == [('G02', replacement)] and receipt.read_text() == original
+    version, = env.art(eid, 'prompts')['versions']
+    assert [r['assetVersionId'] for r in version['content']['segments']['G02']['refs']] == [replacement]

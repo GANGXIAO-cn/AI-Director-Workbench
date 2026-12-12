@@ -1737,7 +1737,7 @@ class RemakeStore:
                 purpose="create",
                 kind="draft",
                 prompt=prompt,
-                schema=schema,
+                schema=schema, reply_format="text-v2",
                 session_mode="ephemeral",
                 workdir=workdir,
                 model=model_name,
@@ -1966,7 +1966,7 @@ class RemakeStore:
                 purpose="create",
                 kind="draft",
                 prompt=prompt,
-                schema=schema,
+                schema=schema, reply_format="legacy-v1" if explain else "text-v2",
                 session_mode="ephemeral",
                 workdir=workdir,
                 model=model_name,
@@ -3421,21 +3421,27 @@ class RemakeStore:
                 "Pure English only. Zero random file IDs."
             )
             try:
-                outcome = self._model_call(state, "writing", executor, ExecRequest(
-                    run_id="rmk_pub_" + uuid.uuid4().hex[:8],
-                    purpose="create",
-                    kind="draft",
-                    prompt=prompt,
-                    schema=schema,
-                    session_mode="ephemeral",
-                    workdir=workdir,
-                    model=model_name,
-                    timeout=120,
-                ))
-                if not outcome.ok:
-                    raise Rejected(outcome.diagnostic or "写文字调用失败")
-                if isinstance(outcome.structured, dict):
-                    res = outcome.structured
+                from . import publishintake
+                from dataclasses import replace
+                request = ExecRequest(run_id="rmk_pub_" + uuid.uuid4().hex[:8],purpose="create",kind="draft",
+                    prompt=prompt,schema=schema,session_mode="ephemeral",workdir=workdir,
+                    model=model_name,timeout=120,reply_format="fields-v2")
+                kept = {}
+                for attempt in range(2):
+                    outcome = self._model_call(state, "writing", executor, request)
+                    if not outcome.ok:
+                        raise Rejected(outcome.diagnostic or "写文字调用失败")
+                    try:
+                        raw = outcome.text if outcome.text is not None else outcome.structured
+                        res = publishintake.merge(kept,publishintake.read(raw,remake=True))
+                    except ValueError:
+                        res = {}
+                    kept,remaining,missing=publishintake.partition(res,schema,{})
+                    if not remaining or attempt:
+                        break
+                    request=replace(request,schema=remaining,prompt=prompt+"\nComplete only these fields: "+
+                                    json.dumps(missing)+"\nFrozen copy: "+json.dumps(kept,ensure_ascii=False))
+                if isinstance(res, dict):
                     from jsonschema import validate, ValidationError
                     try:
                         validate(res,schema)

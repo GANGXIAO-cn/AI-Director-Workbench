@@ -51,13 +51,16 @@ def _dispatch(store,state,role,executor,request):
         result = retrieve_background(request, prior, executor.key(executor.config()))
     elif prior.get("responseStatus") == "completed" and (folder.parent / f"raw-response-{attempt}.txt").is_file() and (not previous.get("finished") or folder.parent.name.startswith(("batch-","pair-"))):
         from .executors.responses_api import decode_output
-        result = decode_output((folder.parent / f"raw-response-{attempt}.txt").read_text(), prior.get("reportedModel"))
+        result = decode_output((folder.parent / f"raw-response-{attempt}.txt").read_bytes().decode(), prior.get("reportedModel"), prior.get("replyFormat"))
     else:
         if previous or prior:
             attempt += 1
             request = replace(request, attempt=attempt)
             marker = folder / f"api-dispatch-{attempt}.json"
-        info = dict(role=role, provider=provider, model=request.model, effort=effort, attempt=attempt, runId=request.run_id,
+        if request.reply_format == "text-v2":
+            request = replace(request, schema=None, prompt=request.prompt.rsplit("Return JSON with field",1)[0]
+                              + "Return the complete six-section English prompt as plain text.")
+        info = dict(replyFormat=request.reply_format, role=role, provider=provider, model=request.model, effort=effort, attempt=attempt, runId=request.run_id,
                     images=[str(p) for p in request.images], startedAt=time())
         write_atomic(log, canonical(info))
         result = executor.start(request)
@@ -78,6 +81,9 @@ def _dispatch(store,state,role,executor,request):
     if request.follow_background_receipt and result.error_class == "pending" and receipt.get("responseId"):
         waited = int(max(0, time() - receipt.get("startedAt", time())))
         result.diagnostic = f"服务端处理中，已等 {waited} 秒。重试会按原任务编号继续查询。"
+    if result.ok and result.text is not None and request.reply_format == "text-v2":
+        from .intake import single_text
+        result.structured = {"promptText": single_text(result.text,"promptText")}
     info.update(finished=result.ok, reportedModel=result.reported_model or receipt.get("reportedModel"),
                 usage=receipt.get("usage") or getattr(result, "usage", None), error=result.diagnostic)
     result.usage = info["usage"]
@@ -164,7 +170,7 @@ def recover_legacy_batch(store, directory, request, single_batch, reader):
     from .executors.responses_api import retrieve_background,decode_output
     raw = marker.parent.parent/f"raw-response-{receipt['attempt']}.txt"
     if single_batch and receipt.get("responseStatus")=="completed" and raw.is_file():
-        return decode_output(raw.read_text(),receipt.get("reportedModel"))
+        return decode_output(raw.read_bytes().decode(),receipt.get("reportedModel"),receipt.get("replyFormat"))
     out = retrieve_background(replace(request,workdir=marker.parent,attempt=receipt["attempt"]),receipt,executor.key(executor.config()))
     if receipt.get("state") == "submitted":
         raise Rejected("服务端处理中，历史请求尚未结束")

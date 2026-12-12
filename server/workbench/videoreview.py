@@ -479,6 +479,21 @@ def validate_movie_delivery(movie, minimum, require_audio):
                     *maps, "-f", "null", "-"], check=True, capture_output=True, timeout=600)
 
 
+def accept_last_cut(data, delivery, movie, work, revision, minimum, reason, revisions=None, review=None):
+    """A revision request cannot open a fourth plan. Keep the verdict and validate
+    the deliverable even when feedback was given before the regular movie check.
+    """
+    from .effectiveversions import LIMIT, cut_edition
+    from .expertrules import media_item
+    validate_movie_delivery(movie, minimum, True)
+    digest = file_sha256(movie)
+    count = cut_edition(work, revision, "movie", digest)
+    media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
+    return dict(video=digest, effectiveCount=count, planCount=LIMIT, review=review,
+                remainingIssues=dict(reason=reason, revisions=revisions),
+                decision=dict(action="adopt", reason="已达到三份有效剪辑稿，按上限交片。遗留意见：" + reason))
+
+
 def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
@@ -503,12 +518,12 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     revision = context.get("cutRevision")
     if revision:
         validate_movie_delivery(movie, context.get("minFinalSeconds", 0), context.get("requireAudio", False))
-        from .effectiveversions import cut_edition
+        from .effectiveversions import LIMIT, cut_edition
         number = cut_edition(folder.parent, revision, "movie", digest)
     else:
         number = None
     edition = media_item(data, delivery, 'finecut', 'movie', digest, '13 候选成片')
-    if number == 3:
+    if revision and number == LIMIT:
         return dict(video=digest, effectiveCount=number, decision=dict(action="adopt", reason="第三份有效成片按上限采用"))
     material = dict(video=digest, duration=frames["media"]["format"]["duration"], context=context, audio="未试听音频")
     if edition:

@@ -30,8 +30,14 @@ def test_01_to_06_real_dispatch_including_cold_read(tmp_path):
     assert {stages.get(req.run_id) for req in calls} >= set(workflow.ORDER[:6])
     assert any(req.purpose == "review" for req in calls)
     cold, = [req for req in calls if req.purpose == "stress_cold_read"]
-    assert set(cold.schema["properties"]) == {"retelling"}
+    assert cold.schema is None and cold.reply_format == "text-v2"
     for req in calls:
+        if req is cold:
+            continue
+        if req.reply_format=="fields-v2":
+            assert req.schema is None and "直接提交所需的业务" in req.prompt
+            assert "本次只做指定判断" not in req.prompt and "reply 是业务" not in req.prompt
+            continue
         assert req.schema and req.schema.get("type") == "object", req.purpose
         assert_closed_objects(req.schema, req.purpose)
 

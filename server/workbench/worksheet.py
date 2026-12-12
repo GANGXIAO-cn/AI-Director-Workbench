@@ -391,7 +391,8 @@ class WorksheetMixin:
                 return dict(result, noteWarnings=warnings)
         return result
 
-    def prepare_asset_batch(self, episode_id, needs, provider, size, command_id, model=None, quality=None, budget_cents=None):
+    def prepare_asset_batch(self, episode_id, needs, provider, size, command_id, model=None, quality=None,
+                            budget_cents=None, *, prompt_proofs=None):
         with transaction(self.db_path) as db:
             def prepare():
                 self._require_stress_clearance(db,episode_id)
@@ -441,12 +442,16 @@ class WorksheetMixin:
                     selected = self.episode_image_channel(episode_id)
                     options = self._image_options(episode_id, dict(selected, size=size, quality=quality))
                 result = self._create_image_batch(db, episode_id, operation="generate", items=items,
-                                                  budget_cents=budget_cents, command_id=None, follow_episode_channel=provider is None, **options)
+                                                  budget_cents=budget_cents, command_id=None, follow_episode_channel=provider is None,
+                                                  prompt_proofs=prompt_proofs, **options)
                 for request in db.execute("SELECT id,ordinal FROM image_request WHERE batch_id=?", (result["batchId"],)):
                     need = rows[items[request["ordinal"]-1]["target"]["needKey"]]
                     db.execute("INSERT INTO asset_need_request VALUES(?,?)", (request["id"],need["id"]))
                 return result
-            return self._command(db,command_id,"prepare_asset_batch",[episode_id,needs,provider,size,model,quality,budget_cents],prepare)
+            payload = [episode_id, needs, provider, size, model, quality, budget_cents]
+            if prompt_proofs is not None:
+                payload.append(prompt_proofs)
+            return self._command(db, command_id, "prepare_asset_batch", payload, prepare)
 
     def adopt_asset_needs(self, episode_id, selections, command_id, bulk=False, continuous_id=None):
         with transaction(self.db_path) as db:

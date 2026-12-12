@@ -269,6 +269,7 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         if set(merged)!=current_ids:self._continuous_problem(cid,'分段修订未覆盖当前方案全部段号')
         preserved=dict(old,segments=merged)
         if 'notes' in content:preserved['notes']=content['notes']
+        if 'supplements' in content:preserved['supplements']=content['supplements']
         if 'decisionNotes' in content:
             from .decisions import revised_segment_notes
             preserved['decisionNotes']=revised_segment_notes(old.get('decisionNotes',[]),content['decisionNotes'],affected,current_ids)

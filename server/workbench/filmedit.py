@@ -60,6 +60,26 @@ def feedback_windows(text):
     return windows
 
 
+def revision_hits(item, spans):
+    """A point on an edit belongs to both shots. A range has an exclusive end."""
+    start, end = item.get('start'), item.get('end')
+    if start is None and end is None:
+        return []
+    if start is None:
+        start = end
+    if end is None:
+        end = start
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end < start:
+        raise ValueError('精剪返修的结束时间早于开始时间')
+    if start == end:
+        hits = [i for i, (_, left, right) in enumerate(spans) if left <= start <= right]
+    else:
+        hits = [i for i, (_, left, right) in enumerate(spans) if left < end and start < right]
+    if not hits:
+        raise ValueError(f'返修时间 {start:g}–{end:g} 秒未落在本版成片的剪辑表内')
+    return hits
+
+
 def resolve_structured_revisions(revisions, segments, spans):
     """Map structured expert finecut revisions (time windows and/or explicit segments) onto reviewed spans."""
     ids = list(segments)
@@ -73,21 +93,7 @@ def resolve_structured_revisions(revisions, segments, spans):
             if not isinstance(seg, str) or seg not in valid_ids:
                 raise ValueError(f'精剪返修段号 {seg!r} 不属于当前候选分段')
             explicit.add(seg)
-        start, end = item.get('start'), item.get('end')
-        if start is not None or end is not None:
-            if start is None:
-                start = end
-            if end is None:
-                end = start
-            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end < start:
-                raise ValueError('精剪返修的结束时间早于开始时间')
-            if start == end:
-                hits = [sid for sid, left, right in spans if left <= start <= right]
-            else:
-                hits = [sid for sid, left, right in spans if left < end and start < right]
-            if not hits:
-                raise ValueError(f'返修时间 {start:g}–{end:g} 秒未落在本版成片的剪辑表内')
-            explicit.update(hits)
+        explicit.update(spans[i][0] for i in revision_hits(item, spans))
     if not explicit:
         raise ValueError('精剪返修意见缺少有效时间点或段号')
     return [sid for sid in ids if sid in explicit]
@@ -445,6 +451,8 @@ def _advance_delivery(wb, queue, delivery, source):
                 with media.track(work):
                     finding = bundledfinecut.render(queue.data,delivery,inputs,changes,folder/"rendering.mp4")
             else:
+                from .effectiveversions import LIMIT, capped_cut, cut_edition
+                from .videoreview import accept_last_cut
                 script, dialogue = script_material(queue.data/project[1]) if project else ({}, set())
                 context=dict(script=script, clips=inputs["clips"], directorChanges=changes, dialogue=sorted(dialogue))
                 ids=[c["segment"] for c in inputs["clips"]]
@@ -452,6 +460,14 @@ def _advance_delivery(wb, queue, delivery, source):
                 pending = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
                 if pending.get('revision') == revision:
                     context.update(pending['feedback'])
+                def plan_stamp(plan):
+                    return sha256_bytes(canonical([revision, plan["edits"], sorted(dialogue)]))
+                capped = capped_cut(folder, revision)
+                locked = None
+                if capped:
+                    latest = folder/"剪辑表"/"finecut_plan.json"
+                    old_plan = json.loads(latest.read_bytes()).get("result") if latest.is_file() else None
+                    locked = cuthistory.plan_at_limit(folder, capped, plan_stamp, context.get("上版剪辑表"), old_plan)
                 prior_file=folder/"已采用剪辑表.json"
                 prior=json.loads(prior_file.read_bytes()) if prior_file.is_file() else {}
                 inherited=prior.get('plan') if last and prior.get('published')==last else None
@@ -471,13 +487,13 @@ def _advance_delivery(wb, queue, delivery, source):
                 if audio_only and not inherited:
                     raise ValueError('缺少已交片的剪点记录，无法按原剪点重建原声')
                 repair_ids={op['segment'] for change in pending_changes for op in change['edits'] if op['action']=='replan' and op['segment']}
-                if inherited:
+                if inherited and not locked:
                     for change in pending_changes:
                         if any(op['action']=='replan' and not op['segment'] for op in change['edits']):
                             repair_ids.update(replan_targets(queue.data,delivery,folder,change['text'],ids))
                 for attempt in range(2):
                     retry=context.get('上版具体修改意见')
-                    if retry:
+                    if retry and not locked:
                         inherited=context['上版剪辑表']
                         retry = retry.partition('；独审：')[0]
                         context['上版具体修改意见'] = retry
@@ -487,27 +503,28 @@ def _advance_delivery(wb, queue, delivery, source):
                             repair_ids = set(resolve_structured_revisions(context['revisions'], ids, spans))
                         else:
                             repair_ids = set(replan_targets(queue.data,delivery,folder,retry,ids,spans=spans))
-                    if inherited and repair_ids:
+                    if inherited and repair_ids and not locked:
                         context.update(clips=[c for c in inputs['clips'] if c['segment'] in repair_ids],
                                        script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in repair_ids]},
                                        directorChanges=pending_changes,allowedSegments=sorted(repair_ids),
                                        previousEdits=[op for op in inherited['edits'] if op['segment'] in repair_ids])
                         context.pop('上版剪辑表',None)
-                    answer=(inherited if inherited and not repair_ids else None) or media_verdict(queue.data,delivery,"create","finecut_plan",folder/"剪辑表",
+                    answer=locked or (inherited if inherited and not repair_ids else None) or media_verdict(queue.data,delivery,"create","finecut_plan",folder/"剪辑表",
                         "为本集拟剪辑表。以逐段采用区间为基础，只给必要的段内剪点和速度，沿用原剪点时 edits 为空。"
                         "导演已有操作在你的剪辑表之后另行执行，不要重复。对白段完整保留。"+json.dumps(context,ensure_ascii=False),SCHEMA)["result"]
                     try:
                         edits=operations(answer["edits"],ids)
-                        if inherited and repair_ids:
+                        if inherited and repair_ids and not locked:
                             edits=[op for op in inherited['edits'] if op['segment'] not in repair_ids]+[op for op in edits if op['segment'] in repair_ids]
                             answer=dict(answer,edits=edits)
                         check_dialogue_changes([dict(edits=edits)],dialogue)
                         candidate = folder/"rendering.mp4"
-                        stamp = sha256_bytes(canonical([revision, edits, sorted(dialogue)]))
+                        stamp = plan_stamp(answer)
                         from .expertrules import media_item
-                        from .effectiveversions import cut_edition
-                        timeline(inputs, [dict(edits=edits), *changes])
-                        cut_edition(folder, revision, 'plan', stamp)
+                        actual_changes = [dict(edits=edits), *changes]
+                        clips, gain = timeline(inputs, actual_changes)
+                        number = cut_edition(folder, revision, 'plan', stamp)
+                        cuthistory.lock_plan(folder, stamp, revision, number, answer, changes)
                         media_item(queue.data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')
                         receipt = folder/"encoded.json"
                         encoded = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
@@ -515,20 +532,32 @@ def _advance_delivery(wb, queue, delivery, source):
                                 encoded.get("sha256")==file_sha256(candidate)):
                             render(queue.data,inputs,[dict(text=answer["reply"],edits=edits),*changes],candidate,dialogue,
                                    **({'copy_picture':folder/'final.mp4'} if audio_only else {}))
-                            write_atomic(receipt, canonical(dict(plan=stamp, sha256=file_sha256(candidate))))
-                        cuthistory.save(folder, candidate)
+                            encoded = dict(plan=stamp, sha256=file_sha256(candidate))
+                            write_atomic(receipt, canonical(encoded))
+                        digest = encoded["sha256"]
+                        cuthistory.save(folder, candidate, digest=digest)
+                        windows = movie_spans(queue.data, inputs, actual_changes, dialogue)
+                        rendered = [dict(segment=sid, out0=start, out1=end) for sid, start, end in windows]
+                        cuthistory.lock_movie(folder, digest, stamp, dict(clips=rendered),
+                                              dict(clips=clips, gain=gain, dialogue=sorted(dialogue)))
                         from .bundledfinecut import episode_min_final_seconds
                         minimum = episode_min_final_seconds(queue.data, delivery)
+                        if locked and retry and plan_stamp(context["上版剪辑表"]) == stamp:
+                            finding = accept_last_cut(queue.data, delivery, candidate, folder, revision, minimum,
+                                                      retry, context.get("revisions"))
+                            cuthistory.record_review(folder, digest, stamp, "待交片", finding)
+                            write_atomic(prior_file, canonical(dict(published=revision, plan=answer)))
+                            break
                         if audio_only:
                             from .videoreview import validate_movie_delivery
                             validate_movie_delivery(candidate, minimum, True)
                             cut_edition(folder, revision, 'movie', file_sha256(candidate))
                             finding=dict(inheritedFrom=last,videoStream='copy',audio='已核验音轨及片长，未试听')
+                            cuthistory.record_review(folder, digest, stamp, "待交片", finding)
                             write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                             break
                         if inherited:
-                            spans = {sid:dict(start=start,end=end) for sid,start,end in
-                                     movie_spans(queue.data, inputs, [dict(edits=edits), *changes], dialogue)}
+                            spans = {sid:dict(start=start,end=end) for sid,start,end in windows}
                             affected=repair_ids|{op['segment'] for change in pending_changes for op in change['edits'] if op['segment']}
                             context.update(inheritedFrom=last,reviewWindows=[spans[s] for s in spans if s in affected],
                                            directorChanges=pending_changes,clips=[c for c in inputs['clips'] if c['segment'] in affected],
@@ -544,10 +573,21 @@ def _advance_delivery(wb, queue, delivery, source):
                                 protectedDialogue=sorted(dialogue),
                             ),
                         )
+                        if retry and finding.get("effectiveCount") == LIMIT:
+                            finding["remainingIssues"] = dict(reason=retry, revisions=context.get("revisions"))
+                        cuthistory.record_review(folder, digest, stamp, "待交片", finding)
                         write_atomic(prior_file,canonical(dict(published=revision,plan=answer)))
                         break
                     except FeedbackMismatch as exc:
-                        cuthistory.save(folder, candidate, "需返修", str(exc))
+                        cuthistory.save(folder, candidate, "需返修", str(exc), digest=digest, plan_id=stamp,
+                                        review=dict(review=exc.independent_review, decision=dict(
+                                            action="revise", reason=str(exc), revisions=exc.revisions)))
+                        if number == LIMIT:
+                            finding = accept_last_cut(queue.data, delivery, candidate, folder, revision, minimum,
+                                                      str(exc), exc.revisions, exc.independent_review)
+                            cuthistory.record_review(folder, digest, stamp, "待交片", finding)
+                            write_atomic(prior_file, canonical(dict(published=revision, plan=answer)))
+                            break
                         feedback = {"上版具体修改意见": str(exc), "上版剪辑表": answer}
                         if exc.revisions:
                             feedback["revisions"] = exc.revisions
@@ -560,7 +600,7 @@ def _advance_delivery(wb, queue, delivery, source):
             review = {"finalReview":finding} if isinstance(finding,dict) else {"feedbackReview":finding} if finding else {}
             work = folder/media.WORK
             if (work/media.LEDGER).is_file():
-                frozen = media.freeze(work)
+                frozen = media.freeze(work, audio_only=isinstance(finding, dict) and finding.get("videoPacketsUnchanged"))
                 receipt = dict(status(folder), state="已出片", published=revision, endedAt=time.time(), **review)
                 media.stage_publication(folder, folder/"rendering.mp4", receipt, frozen)
                 media.finish_publication(folder)

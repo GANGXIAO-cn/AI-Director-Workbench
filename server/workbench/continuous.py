@@ -357,6 +357,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         # Old cursors dispatched image-assessment, space-lock format, or identity-baseline binding failures as manuscript repairs.
         if not r.get('repairDecision') and (
             r['reason'].startswith('图片评估格式重试后仍不合格：')
+            or (stage=='asset_design' and r['reason']=='角色状态设计已变化，请刷新后对图核对')
             or r['reason'] == '空间锁定选图回复格式不合格'
             or r['reason'].startswith('待复核：')
             or any(token in r['reason'] for token in ('固定角色不匹配现行角色基准', '两个角色不能共用同一张身份原图', '当前项目资料中没有这条记录', '本集目标时长要求严格超过'))
@@ -936,9 +937,15 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if hold:
             self._expert_rule_stop(cid,hold)
 
-    def _continuous_log(self, cid, stage, kind, ref, reason, detail):
+    def _continuous_log(self, cid, stage, kind, ref, reason, detail, *, once=False):
         value=self._continuous_record(cid)
         with transaction(self.db_path) as db:
+            if once:
+                prior=db.execute("SELECT id FROM ai_decision WHERE continuous_id=? AND stage=? AND kind=? "
+                                 "AND ref=? AND reason=? AND detail=? AND reverted_at IS NULL LIMIT 1",
+                                 (cid,stage,kind,ref,reason,dumps(detail))).fetchone()
+                if prior:
+                    return prior['id']
             ident=new_id()
             db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',(ident,cid,value['episode_id'],stage,kind,ref,reason,dumps(detail),self.clock()))
             return ident
@@ -1140,10 +1147,18 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                              stage=run['task_stage'],repair_base=live,note_key=edit['id'])
                 self._continuous_problem(cid,run['task_goal'],stage=run['task_stage'],repair_base=live,
                                          expert_revision=True,local_edit=manifest.get('localEdit'))
+            if run.get('reason') in ('取回原请求','取回冷读','取回分段'):
+                local_rechecks.add(rid)
             unknown = run.get('reason') == 'submission_unknown'
             if not unknown and run['task_stage'] == 'prompts' and run['status'] == 'stopped' and run['reason'] == '用户停止':
                 with connect(self.db_path) as db:
                     unknown = bool(self._unknown_resubmission(db, run))
+            if (unknown or savedreply.local_only(run.get('reason')) or run.get('reason')=='服务重启时中断') and rid not in local_rechecks and run['status'] == 'failed':
+                from .intake import queue_received
+                with transaction(self.db_path) as db:
+                    if queue_received(self, db, row(db,'SELECT * FROM run WHERE id=?',rid)):
+                        local_rechecks.add(rid)
+                        continue
             if unknown:
                 if cursor.get('judgmentKind') == '采用素材逐段选图':
                     from .worksheetrefs import redundant_interrupted_selection
@@ -1239,7 +1254,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     raise Halt()
                 writer = run['purpose'] in ('create', 'revise', 'parallel')
                 exhausted = failure in ('分段提示词校验失败', '分段分镜校验失败', '分段独审校验失败')
-                if writer and failure in FORMAT_REASONS:
+                if failure in FORMAT_REASONS:
+                    failed_header, _ = self.store.load_manifest(run['manifest_relpath'])
                     with connect(self.db_path) as db:
                         exhausted = bool(db.execute(
                             """SELECT 1 FROM run WHERE task_id=? AND purpose=? AND
@@ -1248,6 +1264,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                    AND (instr(c.command_id,':format-switch:')>0 OR instr(c.command_id,':manual-prompt-repair:')>0)
                                    AND json_extract(c.result,'$.runId')=run.id)) LIMIT 1""",
                             (run['task_id'], run['purpose'])).fetchone())
+                    exhausted = exhausted or bool(failed_header.get('singleCorrection'))
                 if exhausted:
                     art = self._continuous_art(value['episode_id'], run['task_stage'])
                     if writer and self._release_effective_manuscript(cid, art, failed=rid):
@@ -1520,6 +1537,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         def validate(answer):
             if not isinstance(answer,dict) or answer.get('action') not in actions or not isinstance(answer.get('reason'),str) or not answer['reason'].strip():
                 return ['缺少有效采用决定或理由']
+            if prompt_checks and 'approvedPromptKeys' in answer:
+                approved = answer['approvedPromptKeys']
+                if (not isinstance(approved, list) or any(not isinstance(k,str) or k not in prompt_checks for k in approved)
+                        or (answer['action']=='adopt' and set(approved)!=set(prompt_checks))):
+                    return ['请逐卡核对，只有全部通过才能采用，approvedPromptKeys 只列实审通过的卡']
             if stage=='asset_design' and answer['action']=='adopt':
                 errors = assetnoteexpert.ruling_errors(answer, version['content'], note_basis)
                 if errors:
@@ -1768,11 +1790,20 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             # Also changes the judgment basis, so a cached old deletion order is not reused.
             instruction += productionnotes.MODEL_BOUNDARY
             material = productionnotes.model_value(material)
+        from . import imageproof
+        prompt_checks = {}
+        if stage == 'asset_design':
+            prompt_checks = imageproof.for_ruling(self, cid, eid, version, material)
+            if prompt_checks:
+                material['imagePromptChecks'] = {k:imageproof.materials(p) for k,p in prompt_checks.items()}
+                instruction += imageproof.RULING
+        elif stage == 'script':
+            instruction += imageproof.SCRIPT
         actions = {'adopt','revise'}
         kind = '采用决定'
         if stage=='stress':
             actions={'adopt','revise_report'}
-            instruction=stressrouting.INSTRUCTION + ' reply 提交含 action、reason 的 JSON；仅 revise_report 另填 reportFields。'
+            instruction=stressrouting.INSTRUCTION + imageproof.SCRIPT + ' reply 提交含 action、reason 的 JSON；仅 revise_report 另填 reportFields。'
             from .effectiveversions import manuscripts
             report_art = self._continuous_art(self._continuous_record(cid)['episode_id'], 'stress')
             with connect(self.db_path) as db:
@@ -1840,6 +1871,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             acceptance['localReview']=opinions
 
         answer = normalize_reminder_edits(answer)
+        if prompt_checks:
+            imageproof.record_ruling(self, prompt_checks, answer, vid, ruling_basis)
         if stage == 'plan' and answer['action'] == 'revise':
             from .planwriting import estimated_retime
             if not any(answer.get(k) for k in ('referenceOps','localEdit','reminderEdits','wholeSegments')) and estimated_retime(
@@ -2604,6 +2637,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             initial_choices=prior_detail.get('issueDecisions')
             goal=('你是本集故事审查的最终拍板专家。独立核实原文与导演要求，独审所标的严重程度只供参考。'
                   '任何一条意见均可填 "waive": true 并写明放行理由；需要修改时请选择方案。'
+                  '剧情要求读字时，核实对应场次已写具体英文原文，确实缺失时只处理该场剧本，不能交给 07 编写。'
                   '继承报告采用决定中已明确的改法与落点。只在本次剧本审查的指定场次落实改法，原问题归属只作依据。'
                   '常规返修次数用完或现有方案均改变核心时，需改的条目交回候选选稿流程。'
                   'reply 为 JSON 数组，每项 issueId、waive（布尔）、optionIndex（整数或 null）、newProposal（字符串或 null）、reason（一句话）。'

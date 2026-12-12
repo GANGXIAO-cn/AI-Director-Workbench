@@ -14,6 +14,7 @@ from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, NotFound, Rejected, loads, row
 from .images import image_attachment
 from .storage import canonical, sha256_bytes
+from .workflow import ROLE_STATE_KINDS
 
 
 # ---------------------------------------------------------------- local media tools (real, no network)
@@ -1124,31 +1125,39 @@ class ProductionMixin:
 
     def _role_states(self, db, eid):
         designs=(self._adopted_content(db,eid,"asset_design") or {}).get("assets",[])
+        cards={r["need_key"]:r for r in db.execute("SELECT * FROM role_card_check WHERE episode_id=?",(eid,))}
         checked={(r["role"],r["state_id"]):r for r in db.execute("SELECT * FROM role_state_check WHERE episode_id=?",(eid,))}
         text_only={r[0] for r in db.execute("SELECT need_key FROM asset_need WHERE episode_id=? AND removed=0 AND decision='text_only'",(eid,))}
         result=[]
         for design in designs:
+            if design.get("kind") not in ROLE_STATE_KINDS:
+                continue
             if not design.get("roleId") or not design.get("stateId"):
                 continue
             digest=sha256_bytes(canonical(design))
-            check=checked.get((design["roleId"],design["stateId"]))
+            check=cards.get(design["id"]) or checked.get((design["roleId"],design["stateId"]))
             confirmed=bool(check and check["design_hash"]==digest)
-            result.append(dict(role=design["roleId"],stateId=design["stateId"],description=design["description"],
+            result.append(dict(needKey=design["id"],role=design["roleId"],stateId=design["stateId"],description=design["description"],
                                designHash=digest,confirmed=confirmed,textOnly=design["id"] in text_only,imageId=check["image_id"] if confirmed else None,
                                observation=check["observation"] if confirmed else None))
         return result
 
-    def confirm_role_state(self,episode_id,role,state_id,design_hash,image_id,observation,command_id):
+    def confirm_role_state(self,episode_id,role,state_id,design_hash,image_id,observation,command_id,*,need_revision=None):
         with transaction(self.db_path) as db:
             def run():
-                state=next((r for r in self._role_states(db,episode_id) if r["role"]==role and r["stateId"]==state_id),None)
-                if not state or state["designHash"]!=design_hash:
-                    raise Rejected("角色状态设计已变化，请刷新后对图核对")
+                state=next((r for r in self._role_states(db,episode_id) if r["role"]==role and r["stateId"]==state_id and r["designHash"]==design_hash),None)
+                if not state:
+                    raise Conflict("角色状态设计已变化，请刷新后对图核对")
+                if need_revision is not None and not db.execute(
+                    "SELECT 1 FROM asset_need WHERE episode_id=? AND need_key=? AND revision=? "
+                    "AND adopted_version_id=? AND removed=0",(episode_id,state['needKey'],need_revision,image_id)
+                ).fetchone():
+                    raise Conflict("采用的状态图已变化，请按当前素材卡核对")
                 image=self.asset_version(image_id,db)
                 if image["episode_id"]!=episode_id or image["kind"]!="image" or not observation.strip():
                     raise Rejected("请选择本集状态对应的图片并填写对图观察")
-                db.execute("INSERT OR REPLACE INTO role_state_check VALUES(?,?,?,?,?,?)",
-                           (episode_id,role,state_id,design_hash,image_id,observation.strip()))
+                db.execute("INSERT OR REPLACE INTO role_card_check VALUES(?,?,?,?,?)",
+                           (episode_id,state["needKey"],design_hash,image_id,observation.strip()))
                 return dict(confirmed=True)
             return self._command(db,command_id,"confirm_role_state",[episode_id,role,state_id,design_hash,image_id,observation],run)
 

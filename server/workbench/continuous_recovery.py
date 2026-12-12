@@ -231,10 +231,12 @@ class ContinuousRecovery:
             ).fetchone():
                 cursor['reassemblePlanRun'] = cursor['queue'][0]
             cursor['formatRound']=cursor.get('formatRound',0)+1
+            cursor['explicitResumeRun'] = cursor.get('runId')
             cursor['wakeCounts']={}
             for image in cursor.get('images',{}).values():image['interruptionRetries']=0
             cursor.pop('stoppedNeeds',None)
         else:
+            cursor.pop('explicitResumeRun', None)
             counts=cursor.setdefault('wakeCounts',{})
             for b in cursor.get('blocks',[]):
                 if b['id'] in auto:

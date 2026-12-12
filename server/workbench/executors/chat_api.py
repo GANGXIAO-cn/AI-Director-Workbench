@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import httpx
 
-from .base import Executor, ExecOutcome
+from .base import TEXT_FORMATS, text_result, Executor, ExecOutcome
 from .cli import redact
 from ..storage import canonical, write_atomic
 from ..db import connect
@@ -232,7 +232,7 @@ class ChatAPIExecutor(Executor):
         receipt = dict(provider=self.name, model=request.model, binding=config["binding"],
                        protocol=config["protocol"], proxy=config["proxy"], state="submitted", clientRequestId=client_request_id, streaming=False,
                        startedAt=time(), effort=request.effort,
-                       purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
+                       replyFormat=request.reply_format, purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
         write_atomic(marker, canonical(receipt))
         started = monotonic()
         read_phase = "response_headers"
@@ -288,6 +288,10 @@ class ChatAPIExecutor(Executor):
                 return ExecOutcome(False, error_class="truncated_response", diagnostic="服务端达到输出长度上限")
             if content is None or isinstance(content, str) and not content.strip():
                 return ExecOutcome(False, error_class="empty_response", diagnostic="所选 API 返回了空回复")
+            if request.reply_format in TEXT_FORMATS:
+                if choice.get("finish_reason") not in ("stop", None) or choice["message"].get("refusal"):
+                    return ExecOutcome(False, error_class="truncated_response", diagnostic="未正常结束本次回复")
+                return text_result(content, reported_model=body.get("model"))
             raw = content.strip()
             if raw.startswith("```") and raw.endswith("```"):
                 raw = raw.split("\n", 1)[-1][:-3].strip()

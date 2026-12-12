@@ -304,6 +304,8 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     self._store_chat_selection(db, project_id, "free_chat", provider, model, effort)
                 choice = header.get("creator",dict(model=model, effort=effort))
                 header["executorConnection"] = self.run_connection(provider,choice.get("model"),choice.get("effort"))
+                if header.get('stage') != 'finecut' or header.get('finecutMode') == 'discuss' or not header.get('stageBasis',{}).get('deliveryId'):
+                    header['replyFormat'] = 'text-v2'
                 digest, rel = self.store.freeze(turn,header,entries)
                 db.execute("INSERT INTO free_turn(id,thread_id,text,provider,status,attempt,input_hash,manifest_relpath) "
                            "VALUES(?,?,?,?,'queued',?,?,?)",(turn,tid,text,provider,attempt,digest,rel))
@@ -316,7 +318,13 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
             self.validate_selection(provider, model, effort)
         with connect(self.db_path) as db:
             turn = self._free_turn(db,project_id,turn_id)
-            if unresolved_dispatch(self.store.run_dir(turn["attempt"])):
+            folder = self.store.run_dir(turn["attempt"]) / "work"
+            receipt = folder / "api-dispatch-1.json"
+            prior = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+            recoverable = (folder / "intake-1.json").exists() or (
+                prior.get("api") == "responses" and prior.get("responseId") and prior.get("replyFormat") == "text-v2"
+                and (prior.get("state") == "submitted" or prior.get("responseStatus") == "completed"))
+            if not recoverable and unresolved_dispatch(self.store.run_dir(turn["attempt"])):
                 raise Conflict(UNKNOWN_REPLY)
             if db.execute("SELECT 1 FROM topic_research WHERE thread_id=?",(turn["thread_id"],)).fetchone():
                 if turn["attempt"] != expected_attempt or turn["status"] not in ("failed","waiting_quota","stopped"):
@@ -337,6 +345,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 latest = row(db,"SELECT id FROM free_turn WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",turn["thread_id"])
                 if turn["attempt"]!=expected_attempt or latest["id"]!=turn_id or turn["status"] not in {"failed","waiting_quota","stopped"}:
                     raise Conflict("仅可重试对话末尾已停止或失败的那次请求")
+                if recoverable:
+                    db.execute("UPDATE free_turn SET status='queued',reason=NULL WHERE id=?",(turn_id,))
+                    return dict(turnId=turn_id,attemptId=expected_attempt)
                 if provider:
                     self._store_chat_selection(db, project_id, "free_chat", provider, model, effort)
                 attempt = new_id()
@@ -392,7 +403,10 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                              "对话中的建议不会自动创建选题、开工或改稿。")
             if manifest.get("stage") in ("package","finecut"):
                 guidance += "按最新制作记录回答。区分待生成、已审、已交接与已出成片。正常流程由专家自动推进。"
-            schema = REPLY_SCHEMA
+            plain = not research and manifest.get('replyFormat') == 'text-v2'
+            if plain:
+                guidance = guidance.replace('将答复放入 reply 字段。','原样交付答复正文，保留段落和代码。')
+            schema = None if plain else REPLY_SCHEMA
             edit_delivery=manifest.get("stageBasis",{}).get("deliveryId") if manifest.get("stage")=="finecut" else None
             mode = manifest.get("finecutMode")
             if mode == "discuss":
@@ -439,7 +453,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     prepared = executor_images(self.store, self.executors[provider], request)
                     record(db, self.store, manifest["projectId"], turn_id, request)
                 request = prepared
-                receipt = canonical(dict(provider=provider, model=choice.get("model"), effort=choice.get("effort")))
+                receipt = canonical(dict(replyFormat=request.reply_format, provider=provider, model=choice.get("model"), effort=choice.get("effort")))
                 write_atomic(request.workdir.parent / f"dispatch-{request.attempt}.json", receipt)
                 write_atomic(request.workdir.parent / "dispatch.json", receipt)
                 return self.executors[provider].start(replace(request, model=choice.get("model"),
@@ -447,12 +461,18 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
 
             request = ExecRequest(attempt,purpose,purpose,"",schema,"new",work,
                                   timeout=int(self.get_setting("executor_timeout",600)),images=images)
+            if plain:
+                request.reply_format = "text-v2"
             if research:
                 entries = topicsummary.research_entries(self, manifest["projectId"], entries, request, dispatch)
                 entries, citations = topicresearch.research_inputs(entries)
             prompt = prompt_from(entries, guidance, purpose)
             request = replace(request, prompt=prompt)
-            out = dispatch(request)
+            from . import intake
+            out = intake.recover(self,request) if plain else None
+            if out is None:
+                out = dispatch(request)
+                intake.save(request,out)
             if research and out.ok and isinstance(out.structured,dict):
                 cards = out.structured.get("candidates")
                 if isinstance(cards,list) and len(cards) <= count:
@@ -476,7 +496,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
             if research and out.ok:
                 reply, status = topicresearch.research_reply(out.structured, citations, count), "succeeded"
             elif out.ok:
-                body = out.structured
+                body = dict(reply=out.text) if plain and out.text is not None else out.structured
                 if not isinstance(body,dict) or not isinstance(body.get("reply"),str) or not body["reply"].strip():
                     raise ValueError("执行器没有返回有效的对话正文")
                 if edit_delivery:

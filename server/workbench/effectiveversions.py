@@ -154,19 +154,42 @@ def image_choice(wb, db, eid, key):
     return valid[-1]
 
 
-def cut_edition(folder, revision, subject, digest):
-    """Both renderers hold the delivery lock. Persist each accepted result before review."""
-    from .storage import canonical, write_atomic
+def cut_ledger(folder, revision):
     path = folder / "effective-cuts.json"
     ledger = json.loads(path.read_bytes()) if path.is_file() else {}
     if ledger.get('revision') != revision:
-        ledger = dict(revision=revision, plan=[], movie=[])
+        return dict(revision=revision, plan=[], movie=[])
+    return ledger
+
+
+def capped_cut(folder, revision):
+    """A retry can finish the last registered plan but cannot commission another."""
+    plans = cut_ledger(folder, revision)["plan"]
+    return plans[-1] if len(plans) >= LIMIT else None
+
+
+def cut_edition(folder, revision, subject, digest, *, picture_key=None):
+    """Both renderers hold the delivery lock. Persist each accepted result before review."""
+    from .storage import canonical, write_atomic
+    ledger = cut_ledger(folder, revision)
+    before = canonical(ledger)
     versions = ledger[subject]
+    if subject == "plan":
+        original = digest
+        digest = ledger.get("planAliases", {}).get(original, original)
+        if picture_key:
+            pictures = ledger.setdefault("pictureKeys", {})
+            if digest not in versions:
+                digest = pictures.get(picture_key, digest)
+            pictures[picture_key] = digest
+        if digest != original:
+            ledger.setdefault("planAliases", {})[original] = digest
     if digest not in versions:
         if len(versions) >= LIMIT:
             raise ValueError("本轮精剪已达到三份有效成果")
         versions.append(digest)
-        write_atomic(path, canonical(ledger))
+    if canonical(ledger) != before:
+        write_atomic(folder / "effective-cuts.json", canonical(ledger))
     return versions.index(digest) + 1
 
 def grid_locked(wb, db, eid, sid, current):

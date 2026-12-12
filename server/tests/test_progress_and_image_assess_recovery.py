@@ -271,8 +271,15 @@ def test_image_assess_format_failure_never_rewrites_asset_design_and_advances_ro
     assert not rec["cursor"].get("nextRepair")
     assert rec["cursor"].get("formatRound", 0) >= 1
 
-    # 模拟恢复为 running 后再次调用同一 command_id → 必须发起新轮次补正（第 3 次调用），不重复命中旧失败回执
+    # 后台唤醒不能重发。导演换型号并明确恢复才可再补跑一次。
     env.wb._continuous_update("cid-fmt", state="running")
+    with pytest.raises(Halt):
+        env.wb.assess_images(eid, [vid], "assess-cmd-1", need_key="bell", continuous_id="cid-fmt")
+    assert len(env.codex.calls) - before == 2
+    env.wb.save_episode_expert(eid, "codex", "changed-model")
+    with transaction(env.wb.db_path) as db:
+        db.execute("UPDATE continuous_run SET state='failed' WHERE id='cid-fmt'")
+        env.wb._claim_resume(db, 'cid-fmt')
     result = env.wb.assess_images(eid, [vid], "assess-cmd-1", need_key="bell", continuous_id="cid-fmt")
     assert len(env.codex.calls) - before == 3
     assert result[0]["versionId"] == vid and result[0]["verdict"] == "usable"

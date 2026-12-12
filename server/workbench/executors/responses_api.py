@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import httpx
 
-from .base import ExecOutcome
+from .base import TEXT_FORMATS, text_result, ExecOutcome
 from .chat_api import UNKNOWN_REPLY, record_usage
 from ..storage import canonical, write_atomic
 
@@ -59,10 +59,12 @@ def finish(body, request, receipt):
                            diagnostic=reason)
     if not text.strip():
         return ExecOutcome(False, error_class="empty_response", diagnostic="所选 API 返回了空回复")
-    return decode_output(text, body.get("model"))
+    return decode_output(text, body.get("model"), receipt.get("replyFormat", "legacy-v1"))
 
 
-def decode_output(text, model):
+def decode_output(text, model, reply_format="legacy-v1"):
+    if reply_format in TEXT_FORMATS:
+        return text_result(text, reported_model=model)
     raw = text.strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw.split("\n", 1)[-1][:-3].strip()
@@ -112,12 +114,22 @@ def start_background(request, config, key, content):
     from ..providers import client_options
     marker = request.workdir / f"api-dispatch-{request.attempt}.json"
     # Never reinterpret an unresolved old Chat Completions call as a new Responses call.
-    if marker.is_file() and json.loads(marker.read_bytes()).get("state") == "submitted":
-        return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+    if marker.is_file():
+        saved = json.loads(marker.read_bytes())
+        same = (saved.get("api") == "responses" and saved.get("runId") == request.run_id
+                and saved.get("binding") == config["binding"] and saved.get("provider") == "api:" + config["id"]
+                and saved.get("purpose") == request.purpose and saved.get("attempt") == request.attempt)
+        if saved.get("state") == "submitted":
+            return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
+        if same and saved.get("responseStatus") == "completed" and saved.get("replyFormat") in TEXT_FORMATS:
+            raw = request.workdir.parent / f"raw-response-{request.attempt}.txt"
+            if raw.is_file():
+                return decode_output(raw.read_bytes().decode(), saved.get("reportedModel"), saved["replyFormat"])
+            return ExecOutcome(False, error_class="submission_unknown", diagnostic=UNKNOWN_REPLY)
     receipt = dict(provider="api:" + config["id"], binding=config["binding"], model=request.model,
                    effort=request.effort, state="submitted", clientRequestId=str(uuid4()),
                    startedAt=time(), proxy=config.get("proxy","off"), streaming=False, background=True, api="responses",
-                   purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
+                   replyFormat=request.reply_format, purpose=request.purpose, kind=request.kind, runId=request.run_id, attempt=request.attempt)
     headers = {"X-Client-Request-Id": receipt["clientRequestId"]}
     if key:
         headers["Authorization"] = "Bearer " + key

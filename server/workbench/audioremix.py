@@ -37,7 +37,7 @@ def resume_interrupted(queue, delivery, folder):
 
 
 def _remix(queue, delivery, folder):
-    from . import finecutmedia as media
+    from . import cuthistory, finecutmedia as media
     work = folder / "精剪过程"
     repair = work / "音轨修复"
     with request_lock(repair, "remix"):
@@ -52,7 +52,8 @@ def _remix(queue, delivery, folder):
         if saved.get("audioRemix", {}).get("bgmSha256") == inputs["bgmSha256"]:
             return saved
         timeline_path = work/"timeline.json"
-        timeline = json.loads(timeline_path.read_bytes())
+        frozen = media.recipe(work)
+        timeline = frozen["timeline"] if frozen else media.read(timeline_path)
         timeline_hash = file_sha256(timeline_path)
         plan_path = work/"expert-plan.json"
         plan_hash = file_sha256(plan_path)
@@ -61,12 +62,11 @@ def _remix(queue, delivery, folder):
                        bgm=str(bgm.resolve()), bodySeconds=timeline["total"],
                        directorRequest="使用已生成配乐只重新混音，视频和剪点不重做",
                        bgmSha256=inputs["bgmSha256"], originalMovieSha256=movie_hash)
-        frozen = media.recipe(work)
         if frozen:
             request["recipe"] = frozen
         write_atomic(repair/"request.json", canonical(request))
         write_atomic(repair/"original-render.json", canonical(saved))
-        write_atomic(repair/"original-timeline.json", timeline_path.read_bytes())
+        write_atomic(repair/"original-timeline.json", canonical(timeline))
         write_atomic(folder/"render.json", canonical(dict(saved, state="音轨重混中", action="使用已有配乐重混，保留视频和剪点")))
         try:
             with media.track(work):
@@ -80,6 +80,13 @@ def _remix(queue, delivery, folder):
             if not frozen:
                 if backup.exists():
                     raise ValueError("已有原成片备份，保留本轮结果供核对")
+                # Legacy deliveries lack a published recipe. Preserve both mixes
+                # while their timelines still point to the correct audio.
+                original = dict(timeline=timeline, expert=media.read(plan_path))
+                cuthistory.save(folder, movie, "已交片", cuthistory.note_for(saved.get("finalReview")),
+                                digest=movie_hash)
+                cuthistory.record_publication(folder, movie_hash, original, saved)
+                cuthistory.save(folder, candidate)
                 movie.rename(backup)
                 try:
                     candidate.rename(movie)
@@ -111,6 +118,9 @@ def _remix(queue, delivery, folder):
                 media.finish_publication(folder)
                 media.finish_cleanup(folder)
                 return value
+            cuthistory.save(folder, movie, "已交片", value["action"], digest=result["movieSha256"])
+            cuthistory.record_publication(folder, result["movieSha256"],
+                                         dict(timeline=timeline, expert=media.read(plan_path)), value)
             write_atomic(folder/"render.json", canonical(value))
             (repair/"混音说明.md").write_text(
                 "使用本集已生成配乐重新混音。原声连续保留，配乐压低 7 dB 并自动给原声让位，结尾使用原曲尾段。\n"

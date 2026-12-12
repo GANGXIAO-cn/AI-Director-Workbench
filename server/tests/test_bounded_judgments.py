@@ -61,10 +61,9 @@ def test_bounded_prompt_protocol_cache_and_no_version(tmp_path,provider):
     assert json.loads(wb.store.read_blob(next(i['sha256'] for i in manifest['inputs'] if i['role']=='expert_rules')))['rule']==expertrules.rule_text()
     assert expertrules.SECTION in req.prompt
     assert req.prompt.count('ONLY_ONCE')==1 and 'kind=draft' not in req.prompt and '可写字段' not in req.prompt
-    if provider=='codex':
-        assert req.schema['properties']['kind']['enum']==['discussion']
-        assert '"changes": []' in req.prompt
-    else:assert req.schema is None and '"fields": {}' in req.prompt and 'changes' not in req.prompt
+    assert req.schema is None and req.reply_format=='fields-v2'
+    assert '直接提交' in req.prompt and 'reply 内填写' not in req.prompt
+    assert '"changes": []' not in req.prompt and '"fields": {}' not in req.prompt
     with env.db() as db:
         msg=db.execute("SELECT payload FROM message WHERE run_id=? AND role='assistant'",(req.run_id,)).fetchone()
     assert json.loads(msg[0])['internalJudgment']=='test'
@@ -252,9 +251,20 @@ def test_manual_resume_retries_failed_business_reply_but_not_success(tmp_path):
     assert rec['state']=='waiting_external' and not rec['cursor'].get('nextRepair') and rec['cursor'].get('blocks')
     from workbench.db import transaction
     with transaction(wb.db_path) as db:db.execute("UPDATE continuous_run SET state='running',reason=NULL WHERE id=?",(cid,))
+    count = len(env.codex.calls)
+    with pytest.raises(Halt):
+        wb._continuous_bounded_json(cid,'test','one','value=1',{},valid_answer)
+    assert len(env.codex.calls)==count
+    wb.save_episode_expert(case['eid'],'codex','changed-model')
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE continuous_run SET state='failed' WHERE id=?", (cid,))
+        wb._claim_resume(db, cid)
     answer,_=wb._continuous_bounded_json(cid,'test','one','value=1',{},valid_answer)
     assert answer==dict(value=1)
-    assert len(wb._continuous_record(cid)['cursor']['judgmentReceipts']['test:one']['attempts'])==1
+    attempts=wb._continuous_record(cid)['cursor']['judgmentReceipts']['test:one']['attempts']
+    assert len(attempts)==3 and env.codex.calls[-1].model=='changed-model'
+    assert wb._continuous_bounded_json(cid,'test','one','value=1',{},valid_answer)[0]==answer
+    assert len(env.codex.calls)==count+1
 
 
 def test_overlapping_ai_uses_can_change_without_losing_director_scope(tmp_path):

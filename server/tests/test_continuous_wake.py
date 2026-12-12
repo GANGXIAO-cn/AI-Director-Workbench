@@ -553,8 +553,11 @@ def test_transport_retry_only_draws_missing_item(tmp_path,monkeypatch):
     submit=env.images.submit
     calls=[]
     def draw(req):
-        calls.append(req['prompt'])
-        if req['prompt']=='bell' and calls.count('bell')==1:
+        # Trigger the same transport error only on the approved complete order.
+        name = req['prompt'].split('\n',1)[0]
+        assert req['prompt'] == name + '\n全图无字。画面无任何文字。'
+        calls.append(name)
+        if name=='bell' and calls.count('bell')==1:
             return ImageOutcome('failed',error=TRANSPORT_FAILURE)
         return submit(req)
     monkeypatch.setattr(env.images,'submit',draw)
@@ -569,6 +572,12 @@ def test_transport_retry_only_draws_missing_item(tmp_path,monkeypatch):
     assert wb._continuous_images(cid)
     assert wb._need(eid,'bell')['adopted_version_id'] and wb._need(eid,'lamp')['adopted_version_id']==lamp
     assert sorted(calls)==['bell','bell','lamp']
+    import json
+    from workbench.executors.fake import sections
+    reviewed=[json.loads(sections(req.prompt)['judgment_materials'])['imagePromptCheck']
+              for req in env.codex.calls if '07 付费前逐卡核对' in req.prompt]
+    assert sorted(item['key'] for item in reviewed)==['bell','lamp']
+    assert all(item['full']==item['key']+'\n全图无字。画面无任何文字。' for item in reviewed)
 
 
 def test_quota_wait_honors_director_model_change_on_same_provider(tmp_path):
