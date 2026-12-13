@@ -1,0 +1,14 @@
+{
+  "project_id": "puggy-room",
+  "schema_version": "2.0",
+  "status": "ready",
+  "version": 1,
+  "invalid_through": 0,
+  "freshness": [
+    {
+      "scope": "facebook",
+      "available_through": "2026-12-10T11:00:00Z",
+      "delayed": false
+    }
+  ]
+}

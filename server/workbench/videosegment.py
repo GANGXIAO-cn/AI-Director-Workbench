@@ -166,7 +166,7 @@ def release_video(data, delivery, segment, out):
 def review(
     data, delivery, segment, out, continuity=None, source_images=(), future=None
 ):
-    from workbench.videoreview import visual_review, media_verdict, decision_schema
+    from workbench.videoreview import visual_review, media_verdict, SEGMENT_REVIEW
 
     state = json.loads((out / "trial.json").read_bytes())
     if state.get("status") != "downloaded" or file_sha256(
@@ -199,6 +199,12 @@ def review(
             if s.get("segment") == segment
         ],
     )
+    outcomes = [
+        dict(id=s["id"], endState=s["endState"])
+        for s in segments if s["id"] != segment and s.get("endState")
+    ]
+    if outcomes:
+        brief["episodeOutcomes"] = outcomes
     if seg_meta.get("purpose"):
         brief["purpose"] = seg_meta["purpose"]
     if seg_meta.get("omit"):
@@ -261,6 +267,8 @@ def review(
     )
     if edition:
         decision_payload["currentResult"] = edition
+    if outcomes:
+        decision_payload["episodeOutcomes"] = outcomes
     if brief.get("purpose"):
         decision_payload["purpose"] = brief["purpose"]
     if brief.get("omit"):
@@ -277,16 +285,17 @@ def review(
     )
     duration_note = f"原片总时长 {duration} 秒。" if duration > 0 else ""
     decision_prompt = (
-        "你是本集视频审片的最终拍板专家。请综合剧本、本段目的（purpose）、可省略过程（omit）、逐镜观看重点（attention）和独立评审观察，"
+        "你是本集视频审片的最终拍板专家。" + SEGMENT_REVIEW +
+        "请综合剧本、本段目的（purpose）、可省略过程（omit）和独立评审观察，"
         + ("并直接对照附带的采样帧画面，" if expert_images else "")
         + "独立权衡并决定采用、采用并附剪点，还是局部返工。"
         "独立评审仅提供风险参考，你有权直接否定独立评审的「局部返工」或「关键承接失败」结论，拒绝返工并改判采用。"
         + round_note + duration_note +
         "重要制作代价：H3 每次返工都会整段重新抽卡生成（不是片场单补一个特写），既消耗返工名额，又极易把本版已经拍好的镜头抽坏或造成回退。"
-        "请做全局平衡：优先看核心剧情因果、本段目的、节奏与整体可剪性。"
+        "独审若只指出某个呼应没拍清，须独立判断整集的核心因果是否真的受损。"
         "只要本版主因果成立、观众能看懂，且独审挑出的主要是次要道具动作、分镜允许省略的过程、AI 生成难以同时完美兑现的微观物理细节，或精剪可以通过剪点与下段承接化解的问题，"
         "就应果断拒绝返工，选「采用」或「采用并附剪点」，将瑕疵写成给精剪的备注（cutAdvice），并在 usableStart / usableEnd 填你认定的实际可用时段（保留全段可填 0 和原片总时长）。"
-        "只有当画面会导致观众看错核心事件、主转折缺失或跨段承接彻底无法剪接，且整段重抽的收益明显大于抽坏已有好镜头的风险时，才判「局部返工」；"
+        "只有观众会看错核心事件、主转折缺失或前后接不上，且剪辑无法挽救、重抽收益明显大于风险时，才判「局部返工」。"
         "判局部返工时，必须在 reason 里说清观众会看错哪件事或哪处确实接不上、为何剪辑保不住，在 affectedShots 填最终确需返工的镜号（从1起，可比独审收窄）或设 useIndependentShots=true 沿用独审范围，在 localChange 写仅针对这些镜头的具体改法（剪点字段可省略）。"
         "若决定采用或采用并附剪点，affectedShots、useIndependentShots 与 localChange 可省略；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间可省略或填 null。"
         + json.dumps(decision_payload, ensure_ascii=False)
@@ -786,7 +795,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
                 note=note,
             )
         )
-    from .h3rework import compile_revision, confirmed_rework, submitted_prompt
+    from .h3rework import compile_revision, confirmed_rework, submitted_prompt, sync_replaced_refs
     if saved.get("task") or saved.get("status") in ("submitting","rejected"):
         seg["prompt"] = submitted_prompt(saved)
     elif out.name.startswith("round-") and int(out.name.removeprefix("round-")) > 0:
@@ -798,6 +807,8 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
             from .videojoin import resolve_missing
             seg["prompt"] = resolve_missing(data, delivery, segment, out, seg["prompt"], missing_required, accepted,
                                             bindings, frame_paths)
+        elif bindings:
+            seg["prompt"] = sync_replaced_refs(seg["prompt"], bindings)
     out.mkdir(parents=True, exist_ok=True)
     write_atomic(
         out / "bindings.json", canonical(dict(bindings=bindings, skipped=skipped, changes=list(changes)))

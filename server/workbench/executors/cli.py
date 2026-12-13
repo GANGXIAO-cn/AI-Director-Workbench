@@ -85,7 +85,7 @@ def invoke(args, cwd: Path, stdin: str, timeout: int, run_id: str | None = None,
     with subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
         if run_id:
-            RUNNING[run_id] = proc
+            RUNNING[run_id, proc.pid] = proc
         try:
             out, err = proc.communicate(stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -108,23 +108,29 @@ def invoke(args, cwd: Path, stdin: str, timeout: int, run_id: str | None = None,
                     out, err = "", ""
             return 124, out or "", (err or "") + "\ntimeout"
         finally:
-            RUNNING.pop(run_id, None)
+            if run_id:
+                RUNNING.pop((run_id, proc.pid), None)
         return proc.returncode, out, err
 
 
 def stop(run_id) -> bool:
-    """Stop: SIGTERM the run's process group, then SIGKILL after 5 s."""
-    proc = RUNNING.get(run_id)
-    if not proc:
-        return False
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    return True
+    """Signal all units of the run together. Audio uses the original single key."""
+    processes = [proc for key, proc in RUNNING.copy().items()
+                 if key == run_id or isinstance(key, tuple) and key[0] == run_id]
+    for proc in processes:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for proc in processes:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return bool(processes)
 
 
 def find_claude(configured: str | None = None) -> Path | None:
@@ -195,6 +201,10 @@ class CodexExecutor(CliExecutor):
     isolation = "session"      # verified live 2026-11-07 (story review)
     shared_image_reader = True
     reads_images = True        # References are attached using --image.
+
+    def supports_audio(self, model):
+        return model == "gpt-6.3-astra"
+
     help_args = ("exec",)
     required_flags = ("--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--output-schema",
                       "--sandbox")
@@ -247,6 +257,11 @@ class CodexExecutor(CliExecutor):
                 (state / "auth.json").symlink_to(login.resolve())
             cwd = home / "work"
             cwd.mkdir()
+            if req.audio_url:
+                from .codex_audio import listen
+                if not self.supports_audio(req.model) or req.purpose != "music_listening":
+                    return ExecOutcome(False, error_class="unavailable", diagnostic="此任务不支持音频输入")
+                return listen(binary, req, cwd, {**env, "HOME":str(home), "CODEX_HOME":str(state)})
             rc, out, err = invoke(args, cwd, req.prompt, req.timeout, req.run_id,
                                   extra_env={**env, "HOME":str(home), "CODEX_HOME":str(state)})
         usage = None

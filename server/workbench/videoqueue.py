@@ -331,8 +331,11 @@ class VideoQueue:
         if music:
             music = dict(music, cloud=timing(self.root / delivery / "music"))
             music["audioReady"] = bool(music.get("audio") and music["state"] == "已就绪")
-            music["listened"] = False
-            music["action"] = "音频文件已返回（AI 未试听）" if music["audioReady"] else music["state"]
+            music["action"] = music["state"]
+            if music["audioReady"]:
+                from .music_listening import status
+                music["listening"], music["action"] = status(self, delivery, music["audio"])
+            music["listened"] = bool(music.get("listening"))
             if music["state"] == "生成中":
                 if music["task"]:
                     music["action"] = "工作台正在取回配乐" if music["cloud"].get("phase")=="下载" else "配乐服务已接单"

@@ -292,10 +292,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         column = kind + "_id"
         with transaction(self.db_path) as db:
             def apply():
-                for item in dict.fromkeys(ids):
-                    _row(db, f"SELECT id FROM {kind} WHERE id=?", item)
+                from . import completion, episodepage
+                selected = list(dict.fromkeys(ids))
+                for item in selected:
+                    if kind == "episode" and archived:
+                        ep = _row(db, "SELECT display_code FROM episode WHERE id=?", item)
+                        if episodepage.running(self, db, item, completion.episode_progress(self, db, item)):
+                            raise Rejected(f"{ep['display_code']} 正在运行，请等任务结束后再归档")
+                    else:
+                        _row(db, f"SELECT id FROM {kind} WHERE id=?", item)
+                for item in selected:
                     db.execute(f"INSERT INTO {kind}_archive VALUES(?,?) ON CONFLICT({column}) DO UPDATE SET archived=excluded.archived", (item,archived))
-                return dict(archived=archived,count=len(set(ids)))
+                return dict(archived=archived,count=len(selected))
             return self._command(db,command_id,"set_archived",[kind,ids,archived],apply)
 
     def archive_items(self, project_id=None):
@@ -541,6 +549,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                            (kid, episode_id, source_type, source_import_id, linked_topic, idea_text, goal, relation,
                             dumps(list(predecessor_ids)), dumps(carried), revision, dumps(settings), dumps(spec),
                             dumps(initial_plan), self.clock()))
+                from .spworks import identity
+                identity(db, ep["project_id"], "episode:" + episode_id, linked_topic)
                 db.execute("INSERT INTO kickoff_preset VALUES(?,?,?,?)",
                            (episode_id,preset_name,preset["rev"],dumps(preset["values"])))
                 db.execute("INSERT INTO kickoff_method VALUES(?,?)", (episode_id, workflow.METHOD_REF))
@@ -979,6 +989,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                     extra_header['planSegmentFields'] = fields
                                 if stage == 'plan' and detail.get('segmentDurations'):
                                     raise Rejected('专家不得改写已采用段长，请按本场原预算处理')
+                    if stage == 'asset_design' and local_edit:
+                        batch = localrevision.card_batch(db, automatic_run, episode_id, base, repair_decision, local_edit)
+                        if batch:
+                            # A reminder on the order must not replace the current card's scope.
+                            extra_header.update(assetBatch=batch, localEdit=local_edit)
                     if business_decision:
                         extra_header = dict(extra_header or {},replyFormat="fields-v2")
                     if correction_of:
@@ -1352,6 +1367,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 material = bounded_judgment['materials'] if bounded_judgment else {}
                 ref = material.get('version') if isinstance(material,dict) else None
                 facts = expertrules.context(db, task['episode_id'], task['stage'], ref=ref if isinstance(ref,str) else target_version_id or base_version_id)
+                if task['stage'] == 'plan':
+                    from .boardsegments import scene_expert_context
+                    facts = scene_expert_context(facts, material)
                 entries.append(dict(role='expert_rules', name='专家兜底规则与本次成果', text=dumps(facts)))
         if bounded_judgment is None and task['stage'] in (*productfacts.STAGES, 'stress') and productfacts.enabled(db, task['episode_id']):
             facts = productfacts.records(db, task['episode_id'])
@@ -1367,6 +1385,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             entries.append(dict(role="cooperation", name="本集合作方式",
                                 text=COOPERATION[mode] + " 新稿另存，由导演采用。"))
         entries.extend(message_entries)
+        entries.extend(prompts.story_guidance(
+            profile, kickoff["sourceIntent"], task["stage"], purpose,
+            judgment=bounded_judgment["kind"] if bounded_judgment else None, discussion=discussion_only))
         if task["stage"] in ("script", "stress", "asset_design") and bounded_judgment is None:
             from . import scriptlettering
             lettering = scriptlettering.instructions(
@@ -2022,7 +2043,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         from .requestimages import executor_images, record
         executor = self.executors[provider]
         prepared = executor_images(self.store, executor, request)
+        from .parallelunits import check_dispatch, notify_dispatch
         with transaction(self.db_path) as db:
+            check_dispatch(db)
             if not db.execute("UPDATE run SET provider=?,requested_model=?,requested_effort=? WHERE id=? AND status='running'",
                               (provider, request.model, request.effort, run["id"])).rowcount:
                 return ExecOutcome(False, error_class="stopped", diagnostic="本次派工已停止")
@@ -2037,6 +2060,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         # A retry may reuse the directory. Never take a stale response from it.
         raw = prepared.workdir.parent / f'raw-response-{prepared.attempt}.txt'
         fresh = not raw.exists()
+        notify_dispatch()
         outcome = executor.start(prepared)
         intake.save(prepared, outcome)
         spec = manifest.get("imageAssessment",{})
@@ -2942,12 +2966,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                          and not manifest.get("localEdit")
                                          and content.get("shots") == parent_doc.get("shots")
                                          and content.get("segments") != parent_doc.get("segments"))
+                # Earlier cards are resumable snapshots of this same order. Only the
+                # fully merged, structurally validated checklist is a new edition.
+                progress = (merge_base and task['stage']=='asset_design'
+                            and len(manifest.get('assetBatch', {}).get('pendingAssetIds', [])) > 1)
+                note = localrevision.VERSION_NOTE if merge_base and not scoped_rebase else ""
                 vid = self._new_version(db, task["artifact_id"], parent, "ai", content, run_id,
-                                        note=localrevision.VERSION_NOTE if merge_base and not scoped_rebase else "",
-                                        same_edition=bool(duration_registration or merge_base and task["stage"]=="plan" and
+                                        note=localrevision.CARD_PROGRESS if progress else note,
+                                        same_edition=bool(progress or duration_registration or merge_base and task["stage"]=="plan" and
                                             (manifest.get("localEdit") or {}).get("field")==localrevision.NOTES))
                 thread = db.execute("SELECT id FROM thread WHERE task_id=?", (task["id"],)).fetchone()[0]
-                self._message(db, thread, "assistant", f"已生成草稿 R{self._display_no(db, vid):02d}", None, None, run_id,
+                message = localrevision.CARD_PROGRESS if progress else f"已生成草稿 R{self._display_no(db, vid):02d}"
+                self._message(db, thread, "assistant", message, None, None, run_id,
                               kind="draft", payload=dict(versionId=vid, baseVersionId=parent,
                                                          provider=run["provider"]))
                 self._finish(run_id, "succeeded", outcome=outcome, attempts=attempts,
@@ -3331,6 +3361,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             content = json.loads(version["content"])
             gate = self._content_gate(db, art, content, version_id=version_id)
             gate.update(versionId=version_id, review=None, blocking=[], unresolved=[], reviewRequired=False)
+            if art['stage'] == 'asset_design' and version['origin'] == 'ai' and version['note'] == localrevision.CARD_PROGRESS:
+                gate.update(adoptable=False, assetBatchPending=True)
+                return gate
             if art["stage"] == "publish" and not gate["formatErrors"]:
                 try:
                     self.compose_publish(art["episode_id"],version_id)
@@ -3419,6 +3452,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     self._require_stress_clearance(db,art["episode_id"])
                 gate = self.adoption_gate(version_id, db)
                 if not gate["adoptable"]:
+                    if gate.get('assetBatchPending'):
+                        raise Rejected(localrevision.CARD_PROGRESS)
                     if gate["formatErrors"]:
                         raise Rejected("结构错误：" + "；".join(gate["formatErrors"]))
                     if gate["reviewRequired"] and gate["review"] is None:

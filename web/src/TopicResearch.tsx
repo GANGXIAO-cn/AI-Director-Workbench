@@ -1,3 +1,4 @@
+import { CreativeFeedback, ResearchEvidence, type Evidence, type FeedbackUse } from "./SocialPublisher";
 import { ModelPick, useChatModelSave } from "./Project";
 import { useState } from "react";
 import { ResourceBrowser, type Excerpt } from "./Resources";
@@ -7,8 +8,8 @@ import { ErrorLine, Modal, PROVIDER_LABEL, useAction, usePoll, useQuery } from "
 
 import { TopicRuntimeTag, type TopicRuntime } from "./TopicRuntime";
 
-type Candidate = {runtime?:TopicRuntime;title:string;premise:string;mechanism:string;motivation:string;difference:string;source:string;quote:string;savedCode?:string};
-type Run = {id:string;attempt:string;text:string;status:string;reason?:string;provider:string;candidates:Candidate[]};
+type Candidate = {runtime?:TopicRuntime;title:string;premise:string;mechanism:string;motivation:string;difference:string;source:string;quote:string;savedCode?:string;feedbackUse?:FeedbackUse};
+type Run = {completedCount?:number;feedback?:Evidence;id:string;attempt:string;text:string;status:string;reason?:string;provider:string;candidates:Candidate[]};
 const states:Record<string,string> = {queued:"排队中",running:"正在研究",failed:"需要重试",waiting_quota:"等待额度",stopped:"已停止",succeeded:"已完成"};
 
 export type ReferenceDraft = {value:Excerpt|null;change:(value:Excerpt|null)=>void};
@@ -59,7 +60,7 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
     {!hidePicker && reference && <ResearchReference reference={reference} replace={()=>setBrowsing(true)} clear={()=>setReference(null)}/>}
     {reference&&onOriginal&&<button className="btn primary" disabled={action.busy} onClick={()=>action.run(()=>onOriginal(reference))}>按原文改编</button>}
     <div className="topic-research-input">
-      <textarea rows={2} value={direction} onChange={e=>setDirection(e.target.value)} placeholder="你想拍什么？（选填）例如：做 3 个长篇选题，每条 4 分钟，围绕一个误会展开"/>
+      <textarea aria-label="你想拍什么？（选填）" rows={2} value={direction} onChange={e=>setDirection(e.target.value)} placeholder="你想拍什么？（选填）例如：做 3 个长篇选题，每条 4 分钟，围绕一个误会展开"/>
     </div>
     <div className="row topic-research-controls"><label className="row"><span className="muted small">选题数量</span><select value={countChoice} onChange={e=>setCountChoice(e.target.value)}>
       <option value="">按文字要求（默认 3 个）</option>
@@ -86,29 +87,45 @@ export function TopicResearch({projectId,poolChanged,initialBrowse=false,hidePic
           })}>{pending(run) ? "停止研究" : "重新研究"}</button>}
         </div>
       </div>
+      {run.feedback&&<ResearchEvidence value={run.feedback}/>}
+      {!!run.completedCount&&<p className="muted small">已保留 {run.completedCount} 张选题卡，继续时只补缺少的部分。</p>}
       {run.reason && <p className="error">{run.reason.includes("引用")?"这次生成的选题引用了无法核对的资料，请重新研究。":run.reason}</p>}
-      {run.candidates.length > 0 && <div className="topics-grid" style={{ marginTop: 14 }}>
+      {run.candidates.length > 0 && <div className="research-results">
         {run.candidates.map((card,index)=>{
           const key=run.id+"-"+index,code=codes[key] ?? "";
-          return <article className="card topic-card" data-chat-kind={card.savedCode?"status":"choice"} key={key}>
-            <div className="topic-card-top">
-              <div className="spread"><h3 className="topic-card-title" style={{ margin: 0 }}>{card.title}</h3><TopicRuntimeTag target={card.runtime}/></div>
-            </div>
-            <div className="topic-card-body">
-              <p className="topic-premise open">{card.premise}</p>
-              <div className="topic-detail"><b>主角为什么这样做</b><p>{card.motivation}</p></div>
-              <div className="topic-detail"><b>事情怎样一步步变化</b><p>{card.mechanism}</p></div>
-              <div className="topic-detail"><b>与旧题的差异</b><p>{card.difference}</p></div>
-              <div className="topic-detail"><b>依据 · {card.source}</b><p>“{card.quote}”</p></div>
-            </div>
-            <div className="topic-card-foot">
-              {card.savedCode ? <b className="ok">已保存到选题池 · {card.savedCode}</b> : <div className="row">
-                <input style={{ flex: 1, minWidth: 110 }} placeholder="选题编号（自动）" value={code} onChange={e=>setCodes({...codes,[key]:e.target.value})}/>
-                <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{
-                  const saved=await send("accept_research_topic",{project_id:projectId,turn_id:run.id,index,code},[]);
-                  await records.reload();await poolChanged();
-                  onPick?.({id:saved.topicId,code:saved.code,title:card.title,premise:card.premise,runtime:card.runtime});
-                })}>{onPick?"保存并选用":"保存到选题池"}</button></div>}
+          return <article className="card research-result" data-chat-kind={card.savedCode?"status":"choice"} key={key}>
+            <header className="research-result-head">
+              <span className="research-result-number">{String(index+1).padStart(2,"0")}</span>
+              <h3>{card.title}</h3>
+              <TopicRuntimeTag target={card.runtime}/>
+            </header>
+            <div className="research-columns">
+              <section className="research-story">
+                <h4>故事正文</h4>
+                <p>{card.premise}</p>
+              </section>
+              <section className="research-analysis">
+                <h4>主角为什么这样做</h4>
+                <p>{card.motivation}</p>
+                <h4>事情怎样一步步变化</h4>
+                <p>{card.mechanism}</p>
+                <CreativeFeedback value={run.feedback} use={card.feedbackUse}/>
+              </section>
+              <section className="research-decision">
+                <h4>与旧题的差异</h4>
+                <p>{card.difference}</p>
+                <h4>依据 · {card.source}</h4>
+                <p>“{card.quote}”</p>
+                <div className="research-save">
+                  {card.savedCode ? <b className="ok">已保存到选题池 · {card.savedCode}</b> : <div className="row">
+                    <input style={{ flex: 1, minWidth: 110 }} aria-label="选题编号" placeholder="选题编号（自动）" value={code} onChange={e=>setCodes({...codes,[key]:e.target.value})}/>
+                    <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{
+                      const saved=await send("accept_research_topic",{project_id:projectId,turn_id:run.id,index,code},[]);
+                      await records.reload();await poolChanged();
+                      onPick?.({id:saved.topicId,code:saved.code,title:card.title,premise:card.premise,runtime:card.runtime});
+                    })}>{onPick?"保存并选用":"保存到选题池"}</button></div>}
+                </div>
+              </section>
             </div>
           </article>;
         })}

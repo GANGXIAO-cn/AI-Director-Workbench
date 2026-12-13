@@ -8,15 +8,21 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
-from . import remake_compare
+from . import remake_catalog, remake_compare
 from .errors import Rejected
 from .remake import PUGGY_FIXED_ROLES, RemakeStore
 
 
 class SegmentsBody(BaseModel):
     segments: list[dict[str, Any]]
+
+
+class ArchiveBody(BaseModel):
+    projectId: str
+    ids: list[str]
+    archived: StrictBool
 
 
 class RedetectBody(BaseModel):
@@ -113,8 +119,15 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
         return _guard(lambda: store.caption_asset(session_id, asset_id))
 
     @api.get("/sessions")
-    def list_sessions(projectId: str | None = None):
+    def list_sessions(projectId: str | None = None, page: int | None = None, pageSize: int = 20,
+                      search: str = "", status: str = "all", sort: str = "newest"):
+        if page is not None:
+            return _guard(lambda: remake_catalog.page(store, projectId, page, pageSize, search, status, sort))
         return {"sessions": store.list_sessions(project_id=projectId), "fixedRoles": PUGGY_FIXED_ROLES}
+
+    @api.post("/sessions/archive")
+    def archive_sessions(body: ArchiveBody):
+        return _guard(lambda: remake_catalog.set_archived(store, body.projectId, body.ids, body.archived))
 
     @api.post("/sessions")
     async def create_session(

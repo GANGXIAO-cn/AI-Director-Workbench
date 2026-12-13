@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import finecutmedia as media, publishing, remakefinecut, remake_compare, remake_language, remake_progress
+from . import finecutmedia as media, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress
 from .errors import Rejected
 from .storage import canonical, write_atomic
 
@@ -590,16 +590,7 @@ class RemakeStore:
             raw_lbl = str(seg.get("label") or "").strip()
             if not raw_lbl or re.fullmatch(r"段\s*\d+", raw_lbl):
                 seg["label"] = f"段 {idx:02d}"
-        # Auto-clean legacy ugly random-filename titles (e.g. '拉片 · AQOVV8FbuAky...') to rule-based R01 code
-        raw_title = str(state.get("title") or "").strip()
-        stripped_name = raw_title.replace("拉片 · ", "").strip()
-        if raw_title.startswith("拉片 · ") and re.fullmatch(r"[A-Za-z0-9_\-]{16,}", stripped_name):
-            from datetime import datetime
-            code = state.get("code") or "R01"
-            state["code"] = code
-            story_t = str((state.get("publishCopy") or {}).get("storyTitle") or "").strip()
-            date_tag = datetime.fromtimestamp(float(state.get("createdAt") or time.time())).strftime("%m%d")
-            state["title"] = f"{code} · {story_t[:28]}" if story_t else f"{code} · 拉片 {date_tag}"
+        remake_catalog.normalize_title(state)
         # Populate available historical video versions on disk for every segment (so director can preview & pick any R01/R02/...)
         vdir = self._dir(session_id) / "generated_videos"
         if vdir.is_dir():
@@ -671,40 +662,7 @@ class RemakeStore:
         return False, ""
 
     def list_sessions(self, project_id: str | None = None) -> list[dict[str, Any]]:
-        step_labels = {1: "分镜切分", 2: "素材卡片", 3: "提示词", 4: "生成视频", 5: "精剪发布"}
-        items = []
-        for child in sorted(self.root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            sp = child / "state.json"
-            if not sp.is_file():
-                continue
-            try:
-                st = self.load(child.name)
-            except Exception:
-                continue
-            if project_id and st.get("projectId") != project_id:
-                continue
-            progress = remake_progress.read(child, st)
-            if progress and progress["status"] == "running":
-                running, running_label = True, progress["label"]
-            else:
-                running, running_label = self._session_running_info(st)
-            step = st.get("step", 1)
-            items.append({
-                "id": st["id"],
-                "mode": "remake",
-                "title": st.get("title", "未命名拉片"),
-                "projectId": st.get("projectId"),
-                "projectName": st.get("projectName", "PUGGY ROOM"),
-                "step": step,
-                "stepLabel": step_labels.get(step, f"第 {step} 步"),
-                "segmentCount": len(st.get("segments", [])),
-                "duration": st.get("video", {}).get("duration", 0),
-                "updatedAt": st.get("updatedAt"),
-                "running": running,
-                "runningLabel": running_label,
-                **({"runningUpdatedAt": progress["updatedAt"]} if progress and progress["status"] == "running" else {}),
-            })
-        return items
+        return remake_catalog.cards(self, project_id)
 
     @staticmethod
     def _target_aspect(state: dict[str, Any]) -> str:
@@ -757,16 +715,10 @@ class RemakeStore:
         )
 
         from datetime import datetime
-        existing_proj_sessions = self.list_sessions(project_id=project_id)
-        next_num = len(existing_proj_sessions) + 1
-        code = f"R{next_num:02d}"
         date_tag = datetime.now().strftime("%m%d")
-        clean_title = (title or "").strip() or f"{code} · 拉片 {date_tag}"
         state: dict[str, Any] = {
             "id": sid,
-            "code": code,
             "mode": "remake",
-            "title": clean_title,
             "projectId": project_id,
             "projectName": project_name or "PUGGY ROOM",
             "initialInstructions": initial_instructions.strip(),
@@ -805,7 +757,20 @@ class RemakeStore:
             "createdAt": _now(),
             "updatedAt": _now(),
         }
-        return self.save(state)
+        # Reserve the number and publish the new state together, including archived sessions.
+        with remake_catalog.catalog_lock(self):
+            code = remake_catalog.next_code(self, project_id)
+            state["code"] = code
+            state["title"] = (title or "").strip() or f"{code} · 拉片 {date_tag}"
+            if getattr(self.wb, "db_path", None):
+                from .db import transaction
+                from .spworks import identity
+                with transaction(self.wb.db_path) as db:
+                    uid = identity(db, project_id, "remake:" + sid)
+                    if uid:
+                        state["publishingWork"] = uid
+                        return self.save(state)
+            return self.save(state)
 
     # ---------- Step 1: Update cuts manually or re-detect with new threshold ----------
     @contextmanager
@@ -3319,6 +3284,7 @@ class RemakeStore:
             "outputVideo": str(final_mp4),
             "renderedAt": _now(),
             "renderClips": clip_files,
+            "renderSha256": _sha256_file(candidate),
             "renderMix": mix,
             "renderCheck": verified,
         })
@@ -3336,10 +3302,18 @@ class RemakeStore:
         except Exception as exc:
             with self._get_state_lock():
                 latest = self.load(session_id)
+                if latest.get("finecut", {}).get("renderedAt") != state.get("finecut", {}).get("renderedAt"):
+                    return latest
                 latest["publishCopyError"] = str(exc)[:600]
                 return self.save(latest)
         with self._get_state_lock():
             latest = self.load(session_id)
+            if latest.get("finecut", {}).get("renderedAt") != state.get("finecut", {}).get("renderedAt"):
+                return latest
+            clips = [(state["videos"].get(s["id"]) or {}).get("videoPath") or s.get("clipPath")
+                     for s in state["segments"]]
+            cut = state.get("finecut", {})
+            latest["publishCopyRender"] = cut.get("renderedAt") if cut.get("renderClips") == clips else None
             latest["publishCopy"] = copy
             latest.pop("publishCopyError",None)
             return self.save(latest)

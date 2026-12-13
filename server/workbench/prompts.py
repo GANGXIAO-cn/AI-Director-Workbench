@@ -82,6 +82,32 @@ STAGE_CONTRACT["plan"] += ("\n若采用剧本有 shootingSegments，segments 沿
     "提示词应能逐窗照表写，不留到提示词或交付再补镜头设计。")
 
 
+def story_guidance(profile, source_intent, stage, purpose, *, judgment=None, discussion=False):
+    """Keep writing and review instructions together, without adding a review pass."""
+    if profile != "puggy" or source_intent == "locked_screenplay":
+        return []
+    ruling = judgment in ("采用决定", "返修验收", "复看后验收")
+    if judgment and not ruling or discussion and not ruling:
+        return []
+    entries = []
+    if stage in ("treatment", "script") and not judgment and purpose in ("create", "parallel"):
+        entries.append(dict(role="stage_contract", name="沿用已采用的故事",
+            text="导演明确指定的内容优先。以已采用的故事为准，按已采用的分场展开。旧选题里的备选写法不能覆盖已定动作和顺序。"
+                 "下笔前对照故事的第一画面，谁在什么位置、手里有什么、正在做什么，直接写进首场正文。"
+                 "若故事写明开场已在做某个动作，不要退回到动作前的铺垫。"
+                 "交稿前核对首场起始状态、站位和实际动作是否一致，动机、揭示时机、道具去向和结尾回报是否接得上。"
+                 "发现矛盾就在本稿内改顺，不另交自查表。"))
+    if stage in ("story", "script", "stress") and (
+            ruling or purpose == "review" or stage == "stress" and purpose in ("create", "parallel", "revise")):
+        scope = "06 只判断诊断是否准确，不在这里改写剧本。" if stage == "stress" else ""
+        entries.append(dict(role="review_boundary", name="开头、第一次回报和中段",
+            text="只在本次审查范围内看三处动作：开头静音能看懂的钩子、紧接开头的第一次可见回报、中段带来新看点的动作。"
+                 "文本看动作是否存在，实际前三秒留到粗剪核对。这三项中只有整项动作缺失才可据此退回，"
+                 "已有动作时不因秒点推测、出场先后偏好或精彩程度退回。导演明定要求及其他硬伤照常核对。"
+                 + scope))
+    return entries
+
+
 def creation_inputs(pack: dict, settings_text: str, kickoff_text: str, stage: str,
                     base_content: dict | None, request: str, adopted_story: str | None = None, profile=None, source_intent=None) -> list[dict]:
     if stage == "prompts":

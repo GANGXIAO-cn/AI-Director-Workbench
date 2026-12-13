@@ -380,7 +380,13 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if requested_base and requested_base not in valid_ids:
             requested_base=None
         base=requested_base or (art['versions'][-1]['id'] if art and art['versions'] else None)
-        if self._release_effective_manuscript(cid, art, candidate=base):
+        # A restart can land between saving the third checklist and recording the
+        # expert's reminders. Replay the order's saved receipts before adopting it.
+        edit_field = r['localEdit'].get('field') if isinstance(r.get('localEdit'), dict) else None
+        mixed_cards = (stage == 'asset_design'
+                       and (r.get('assetIds') or edit_field == 'assets' or r.get('bodyCompletedVersion'))
+                       and (r.get('pendingReminders') or r.get('pendingReminder') or edit_field == localrevision.NOTES))
+        if not mixed_cards and self._release_effective_manuscript(cid, art, candidate=base):
             return
         scene_edits = []
         registration_basis = r.get('registrationBasis')
@@ -502,7 +508,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         # Binding images and locating the affected segments may suspend the run.
         # Keep the original instruction and base until the writing step takes over.
         prepare_prompts = stage == 'prompts' and not r.get('retryRunId')
-        keep_order=form_only or prepare_prompts or (stage in ('stress','asset_design','plan') and r.get('repairDecision'))
+        keep_order=(form_only or prepare_prompts or (stage in ('stress','asset_design','plan') and r.get('repairDecision'))
+                    or (stage=='asset_design' and len(r.get('assetIds') or []) > 1))
         self._continuous_cursor(cid,stage=stage,phase='repair',
                                 nextRepair=dict(c['nextRepair'],baseVersionId=base) if keep_order else None)
         if r.get('retryRunId'):
@@ -529,7 +536,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         pending_reminders=list(r.get("pendingReminders") or [])
         if pending_reminder and pending_reminder not in pending_reminders:
             pending_reminders.append(pending_reminder)
-        asset_ids=[a for a in (r.get("assetIds") or []) if isinstance(a,str) and a.strip()]
+        asset_ids=list(dict.fromkeys(a for a in (r.get("assetIds") or []) if isinstance(a,str) and a.strip()))
         original_base=r.get("originalBaseVersionId") or base
         if stage=='plan' and base:
             from .planwriting import mentioned_plan_segments
@@ -1410,39 +1417,20 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             issues=[dict(r) for r in db.execute('SELECT loc,category,setting_id,setting_content,reason,blocking FROM issue WHERE review_id=? ORDER BY ordinal', (review['id'],))] if review else []
             if revision:
                 material, acceptance = revision
-            elif stage=='plan' and isinstance(version['content'],dict) and len(version['content'].get('segments',[]))>1:
-                from .planwriting import mentioned_plan_segments
-                plan_doc=version['content']
-                issue_text='\n'.join(f"{i.get('loc','')} {i.get('reason','')}" for i in issues)
-                issue_seg_ids=set(mentioned_plan_segments(plan_doc,issue_text))
-                shots_by_seg={}
-                for sh in sorted(plan_doc.get('shots',[]),key=lambda s:s.get('order',0)):
-                    shots_by_seg.setdefault(sh.get('segment'),[]).append(sh)
-                plan_summary=[
-                    dict(
-                        id=seg.get('id'),order=seg.get('order'),strategy=seg.get('strategy'),
-                        duration_ms=sum(s.get('duration_ms',0) for s in shots_by_seg.get(seg.get('id'),[])),
-                        purpose=seg.get('purpose'),omit=seg.get('omit'),
-                    )
-                    for seg in sorted(plan_doc.get('segments',[]),key=lambda s:s.get('order',0))
-                ]
-                issue_details=dict(
-                    segments=[s for s in plan_doc.get('segments',[]) if s.get('id') in issue_seg_ids],
-                    shots=[s for s in plan_doc.get('shots',[]) if s.get('segment') in issue_seg_ids],
-                )
-                issue_scenes={
-                    (s.get('origin') or {}).get('scene')
-                    for s in issue_details['shots']
-                    if isinstance(s.get('origin'),dict) and (s.get('origin') or {}).get('scene')
-                }
-                upstream_slice=None
-                if isinstance(source,dict):
-                    upstream_slice=dict(
-                        sceneOutline=[dict(id=sc.get('id'),heading=sc.get('heading','')) for sc in (source.get('scenes') or []) if isinstance(sc,dict)],
-                        issueScenes=[sc for sc in (source.get('scenes') or []) if isinstance(sc,dict) and sc.get('id') in issue_scenes],
-                        issueShootingSegments=[sg for sg in (source.get('shootingSegments') or []) if isinstance(sg,dict) and sg.get('id') in issue_seg_ids],
-                    )
-                material=dict(version=vid,stage=stage,planSummary=plan_summary,issueDetails=issue_details,upstream=upstream_slice,settings=settings,review=review,issues=issues)
+            elif stage=='plan' and isinstance(version['content'],dict):
+                # First rulings cover every adopted scene, independent of the
+                # number and location of issues. Slice only at the scene boundary.
+                script=source or {}
+                material=dict(version=vid,stage=stage,settings=settings,review=review,issues=issues,
+                              scriptScenes=script.get('scenes',[]),scriptSegments=script.get('shootingSegments',[]))
+                if review:
+                    # A review may cite an episode-level setting or the version
+                    # itself. Use the original scene receipt to locate that evidence.
+                    parts=db.execute("""SELECT s.fields FROM review v JOIN run r ON r.id=v.run_id
+                        JOIN prompt_segment_progress p ON p.run_id=r.id
+                        JOIN prompt_segment_result s ON s.task_id=r.task_id AND s.basis=p.basis
+                        WHERE v.id=? AND s.segment LIKE 'scene:%'""",(review['id'],))
+                    material['sceneReviews']={p['sceneId']:p for p in (json.loads(r[0]) for r in parts)}
             else:
                 material=dict(version=vid,stage=stage,content=version['content'],upstream=source,settings=settings,review=review,issues=issues)
             if not revision and version.get('source_run_id') and version.get('base_id'):
@@ -1479,8 +1467,6 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 plan_doc=version['content']
                 if revision:
                     selected={s['id'] for s in plan_doc['shots'] if s['segment'] in acceptance['checked']}
-                elif 'issueDetails' in material:
-                    selected={s['id'] for s in material['issueDetails']['shots']}
                 else:selected={s['id'] for s in plan_doc['shots']}
                 reference_material,reference_candidates=referenceops.material(self,db,eid,plan_doc,selected,only_bound=bool(revision and localrevision.local_manifest(self,db,vid).get('localEdit')))
                 material['referenceCorrection']=reference_material
@@ -1901,6 +1887,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         explicit_shots = stage == 'plan' and answer.get('shotFields')
         if isinstance(answer.get('localEdit'), dict) and not explicit_shots:
             detail['localEdit'] = answer['localEdit']
+        if stage == 'asset_design' and answer.get('assetIds'):
+            detail['assetIds'] = list(dict.fromkeys(answer['assetIds']))
         if isinstance(answer.get('localEdit'), list):
             _det_assets = [x['id'] for x in answer['localEdit'] if stage == 'asset_design' and isinstance(x, dict) and x.get('field') == 'assets' and isinstance(x.get('id'), str)]
             _det_rems = [x for x in answer['localEdit'] if not (stage == 'asset_design' and isinstance(x, dict) and x.get('field') == 'assets')]
@@ -1970,7 +1958,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 chosen_local_edit = None
             chosen_asset_ids = None
             if stage == 'asset_design':
-                asset_ids = list(answer.get('assetIds') or []) or list(dict.fromkeys(x['id'] for x in list_assets))
+                asset_ids = detail.get('assetIds') or []
                 if asset_ids:
                     chosen_asset_ids = list(asset_ids)
                     if len(list_assets) == 1 and chosen_local_edit is None:
@@ -2351,7 +2339,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         for candidate in reversed(art['versions'] if art else []):
             if candidate['id']==art['adopted_version_id']:
                 break
-            if candidate.get('source_run_id') in cursor['ownedRuns'] and candidate['id'] not in cursor.get('ignoredVersions',[]):
+            registered = (stage == 'asset_design' and candidate['id'] in cursor.get('ownedVersions', [])
+                          and localrevision.reminder_copy(candidate))
+            if (registered or candidate.get('source_run_id') in cursor['ownedRuns']) and candidate['id'] not in cursor.get('ignoredVersions',[]):
                 pending=candidate
                 break
         if stage == 'asset_design' and cursor.get('resumeProductDraft'):

@@ -77,3 +77,6 @@ export function importVideo<T = any>(delivery:string, segment:string, file:File)
   form.append('file',file);
   return send<T>('POST',`/video/${encodeURIComponent(delivery)}/${encodeURIComponent(segment)}/import`,undefined,form);
 }
+
+export const socialApi = <T = any,>(method:string, path:string, body?:unknown, form?:FormData) =>
+  send<T>(method, "/social/"+path, body, form);

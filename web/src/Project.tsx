@@ -1,5 +1,8 @@
+import { FeedbackPanel } from "./SocialPublisher";
 import {RoleModelSelect} from "./RoleModelSelect";
-import { ArchiveControls } from "./ArchiveControls";
+import { EpisodeBrowser } from "./EpisodeBrowser";
+import { showNewEpisode, useEpisodePages } from "./episodePages";
+import { nextEpisodeCode } from "./episodeNumbers";
 import {ExecutorPlanFields,useExecutorPlan} from "./ExecutorDefaults";
 
 import {ResourceBrowser} from "./Resources";
@@ -9,38 +12,21 @@ import { CooperationSelect } from "./Cooperation";
 import { Wrench } from "lucide-react";
 import { DirectorFiles, useDirectorCommand } from "./DirectorFiles";
 import { runtimeLabel } from "./TopicRuntime";
-import { isKickoffTopic } from "./topics";
 import { ProjectPresets } from "./ProjectPresets";
 import { useProjectRoute } from "./projectNavigation";
 import {specLabels,specChoices} from "./specs";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useRef, useState } from "react";
-import { blob, cmd, commandId, importManuscript, remakeApi } from "./api";
+import { blob, cmd } from "./api";
 import { ErrorLine, Modal, Pills, SegBar, Tag, fmtMs, useAction, useQuery } from "./ui";
 
 export default function Project({ id }: { id: string }) {
   const { hash, active } = useProjectRoute();
-  const o = useQuery<any>("project_overview", { project_id: id }, [active]);
-  const [remakeList, setRemakeList] = useState<any[]>([]);
-  const [episodeTab, setEpisodeTab] = useState<"normal" | "remake">("normal");
-  const tabPickedRef = useRef(false);
-  useEffect(() => {
-    tabPickedRef.current = false;
-    setEpisodeTab("normal");
-  }, [id]);
-  useEffect(() => {
-    remakeApi<{ sessions?: any[] }>("GET", `sessions?projectId=${encodeURIComponent(id)}`)
-      .then(d => setRemakeList(d?.sessions || []))
-      .catch(() => {});
-  }, [id, active]);
+  const pages = useEpisodePages(id, active);
+  const o = pages.normal;
   const [kick, setKick] = useState<{ episodeId?: string; displayCode?:string; leftoverFacts?:string[]; idea?: string; importId?: string; topicId?: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const act = useAction();
-  useEffect(() => {
-    if (!tabPickedRef.current && o.data?.episodes?.length === 0 && remakeList.length > 0) {
-      setEpisodeTab("remake");
-    }
-  }, [o.data?.episodes?.length, remakeList.length]);
   useEffect(() => {
     if (!active) return;
     const scoped = "kickoff-prefill:"+id;
@@ -56,19 +42,13 @@ export default function Project({ id }: { id: string }) {
     const k = new URLSearchParams(hash.split("?")[1] ?? "").get("kick");
     if (k) setKick({ episodeId: k });
   }, [hash]);
-  if (!o.data) return <div className="page">{o.error ?? "读取中…"}</div>;
-  const { project, episodes, settings, todos } = o.data;
-  const activeEpisode=[...episodes].filter(e=>e.kickoff_id && !e.filmCompleted).sort((a,b)=>b.created_at-a.created_at)[0];
-  const inProduction = episodes.filter((e: any) => e.kickoff_id && !e.filmCompleted).length;
-  const remakeInProduction = remakeList.filter((rm: any) => (rm.step ?? 0) < 5).length;
-  const nextCode = () => {
-    const nums = project.reservedEpisodeCodes.map((code: string) => parseInt(code.replace(/\D/g, ""), 10)).filter((n: number) => !isNaN(n));
-    const prefix = project.reservedEpisodeCodes[0]?.replace(/\d+/g, "") || "E";
-    return `${prefix}${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(2, "0")}`;
-  };
+  if (!o.data) return <div className="page">{o.error ? <p role="alert">{o.error} <button className="btn" onClick={o.reload}>重新读取</button></p> : "读取中…"}</div>;
+  const { project, counts, settings, todos, activeEpisode } = o.data;
+  const remakes = pages.remake.data?.counts;
+  const nextCode = () => nextEpisodeCode(project.reservedEpisodeCodes);
   const addEpisode = (code:string,facts:string) => setKick({displayCode:code || nextCode(),leftoverFacts:facts.split("\n").map(x=>x.trim()).filter(Boolean)});
   return (
-    <div>
+    <div ref={pages.root}>
       <div className="spread project-heading">
         <a href="#/projects">全部项目</a>
         <div className="row">
@@ -82,7 +62,7 @@ export default function Project({ id }: { id: string }) {
           <div>
             <h1>{project.name}</h1>
             <div className="muted small" style={{ marginTop: 6 }}>
-              普通 {episodes.length} 集{remakeList.length > 0 ? ` · 拉片 ${remakeList.length} 集` : ""} · 各集规格可以不同 · 进行中 {inProduction + remakeInProduction} 集
+              普通 {counts.all} 集{remakes && remakes.all > 0 ? ` · 拉片 ${remakes.all} 集` : ""} · 各集规格可以不同 · 制作中 {counts.producing + (remakes?.producing ?? 0)} 集
             </div>
           </div>
           <div className="row">
@@ -92,6 +72,7 @@ export default function Project({ id }: { id: string }) {
             <button className="btn primary" onClick={() => setAdding(true)} disabled={act.busy}>＋ 新增一集</button>
           </div>
         </div>
+        <FeedbackPanel key={id} pid={id}/>
         <div className="spread project-subbar">
           <div className="row project-links">
             {[["free", "自由对话"], ["library", "复用资产库"], ["knowledge", "知识库"], ["topics", "选题池"], ["baseline", "制作基准"]].map(([k, l]) => (
@@ -102,9 +83,8 @@ export default function Project({ id }: { id: string }) {
         {adding && <AddEpisode code={nextCode()} onClose={() => setAdding(false)} onAdd={(c: string, f: string, kick: boolean) => {
           setAdding(false);
           if (kick) addEpisode(c, f);
-          else act.run(async () => { await cmd("create_episode", { project_id: id, display_code: c, leftover_facts: f.split("\n").map((x) => x.trim()).filter(Boolean) }); o.reload(); });
+          else act.run(async () => { await cmd("create_episode", { project_id: id, display_code: c, leftover_facts: f.split("\n").map((x) => x.trim()).filter(Boolean) }); showNewEpisode(id); dispatchEvent(new Event("projects-changed")); });
         }} />}
-        <div className="project-archive-wrap"><ArchiveControls projectId={id} reload={o.reload}/></div>
         {todos.length > 0 && <div className="project-todos">
           {todos.map((t: any, i: number) => t.kind === "continuous" ? (
             <div key={i} className="card amber project-todo-card">
@@ -118,75 +98,9 @@ export default function Project({ id }: { id: string }) {
               <div className="project-todo-action"><a className="btn primary" href={t.kind === "closure" ? `#/p/${id}/closure/${t.objectId}` : t.kind==="reconcile" ? `#/e/${t.episodeId}/assets?batch=${t.objectId}` : `#/e/${t.episodeId}/space`}>{t.action} ›</a></div>
             </div>))}
         </div>}
-        <div className="project-mode-tabs" role="tablist" aria-label="剧集制作模式">
-          <div className="project-mode-tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={episodeTab === "normal"}
-              className={`project-mode-tab${episodeTab === "normal" ? " active" : ""}`}
-              onClick={() => { tabPickedRef.current = true; setEpisodeTab("normal"); }}
-            >
-              <span>普通模式</span>
-              <span className="project-mode-count">{episodes.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={episodeTab === "remake"}
-              className={`project-mode-tab${episodeTab === "remake" ? " active" : ""}`}
-              onClick={() => { tabPickedRef.current = true; setEpisodeTab("remake"); }}
-            >
-              <span>拉片模式</span>
-              <span className="project-mode-count">{remakeList.length}</span>
-            </button>
-          </div>
-          <div className="muted small project-mode-hint">
-            {episodeTab === "normal"
-              ? `完整 01–13 流程${inProduction > 0 ? ` · 进行中 ${inProduction} 集` : ""}`
-              : `独立 5 步对标改造${remakeInProduction > 0 ? ` · 进行中 ${remakeInProduction} 集` : ""}`}
-          </div>
-        </div>
-
-        {episodeTab === "normal" ? (
-          episodes.length > 0 ? (
-            <div className="project-episodes" role="tabpanel">
-              {episodes.map((e: any) => <EpisodeCard key={e.id} e={e} projectId={id} onKick={() => setKick({ episodeId: e.id })} reload={o.reload} />)}
-            </div>
-          ) : (
-            <div className="rh-empty" style={{ marginTop: 18 }}>当前项目暂无普通模式剧集，点击右上角「＋ 新增一集」即可开始。</div>
-          )
-        ) : (
-          remakeList.length > 0 ? (
-            <div className="project-episodes" role="tabpanel">
-              {[...remakeList].reverse().map((rm: any) => (
-                <div key={rm.id} className="epcard" style={{ borderColor: "rgba(76,125,252,0.55)" }}>
-                  <div className="thumb" style={{ position: "relative", overflow: "hidden", background: "#000" }}>
-                    <video src={`/api/remake/sessions/${rm.id}/media/source#t=0.1`} muted playsInline preload="metadata" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }} />
-                  </div>
-                  <div className="epcard-body">
-                    <div className="epcard-head">
-                      <div className="row" style={{ gap: 6 }}>
-                        <Tag tone="cyan">拉片模式</Tag>
-                        <Tag tone={rm.step >= 5 ? "green" : "amber"}>第 {rm.step} / 5 步</Tag>
-                      </div>
-                      <div className="epcard-title" title={rm.title}>{rm.title}</div>
-                      <div className="muted small epcard-meta">{rm.segmentCount} 段 · {fmtMs(Math.round((rm.duration || 0) * 1000))} · 独立 5 步对标改造</div>
-                    </div>
-                    <div className="epcard-foot">
-                      <div className="epcard-progress"><SegBar total={5} done={rm.step} now={rm.step < 5} /></div>
-                      <div className="epcard-actions">
-                        <a className="btn primary" href={`#/remake/${rm.id}`}>继续拉片</a>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="rh-empty" style={{ marginTop: 18 }}>当前项目暂无拉片模式剧集，可在「创作」页选择「拉片对标改造」并指定本项目创建。</div>
-          )
-        )}
+        <EpisodeBrowser key={pages.browserKey} pages={pages} renderEpisode={(e, archived) =>
+          <EpisodeCard e={e} projectId={id} archived={archived} onKick={() => setKick({episodeId:e.id})} reload={o.reload} />
+        }/>
         <ErrorLine error={act.error} />
       </div>
       {kick && <Kickoff projectId={id} prefill={kick} onClose={() => { setKick(null); o.reload(); }} />}
@@ -211,7 +125,7 @@ function AddEpisode({ code, onClose, onAdd }: any) {
   );
 }
 
-function EpisodeCard({ e, projectId, onKick, reload }: { e: any; projectId: string; onKick: () => void; reload: () => void }) {
+function EpisodeCard({ e, projectId, archived, onKick, reload }: { e: any; archived:boolean; projectId: string; onKick: () => void; reload: () => void }) {
   const [editing, setEditing] = useState(false);
   const [facts, setFacts] = useState((e.leftover_facts ?? []).join("\n"));
   const act = useAction();
@@ -224,9 +138,9 @@ function EpisodeCard({ e, projectId, onKick, reload }: { e: any; projectId: stri
       <div className={"thumb"+(cover?"":" thumb-text")} style={{ backgroundImage: cover ? `url(${cover})` : undefined }}>{cover ? "" : <><b>{e.display_code}</b><span>{e.oneline || (e.kickoff_id ? "故事构思中" : "尚未开工")}</span></>}</div>
       <div className="epcard-body">
         <div className="epcard-head">
-          <Tag tone={e.tone}>{e.label}</Tag>
+          <div className="row">{archived && <Tag>已归档</Tag>}<Tag tone={e.tone}>{e.label}</Tag></div>
           <div className="epcard-title" title={`${e.display_code} · ${e.title || "未命名"}`}>{e.display_code} · {e.title || "未命名"}</div>
-          <div className="muted small epcard-meta">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"} · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></div>
+          <div className="muted small epcard-meta">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"}{!archived && <> · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></>}</div>
           {editing && <div className="row" style={{ marginTop: 6 }}><textarea style={{ minHeight: 40, flex: 1 }} value={facts} onChange={(x) => setFacts(x.target.value)} placeholder="每行一条遗留事实" />
             <button className="btn" onClick={() => act.run(async () => { await cmd("record_leftovers", { episode_id: e.id, facts: facts.split("\n").map((x: string) => x.trim()).filter(Boolean), expected_revision: e.revision }); setEditing(false); reload(); })}>保存遗留</button></div>}
           <ErrorLine error={act.error} />
@@ -234,10 +148,10 @@ function EpisodeCard({ e, projectId, onKick, reload }: { e: any; projectId: stri
         <div className="epcard-foot">
           <div className="epcard-progress"><SegBar total={e.progressTotal ?? 13} done={e.progress} now={!e.filmCompleted && !!e.kickoff_id} steps={e.progressSteps} /></div>
           <div className="row actions-end">
-            {!e.kickoff_id && <button className="btn primary" onClick={onKick}>开工</button>}
+            {!archived && !e.kickoff_id && <button className="btn primary" onClick={onKick}>开工</button>}
             {delivered && <a className="btn" href={`#/e/${e.id}/delivery`}>交付页</a>}
-            {delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
-            {e.kickoff_id && !e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>继续</a>}
+            {!archived && delivered && e.closure && e.closure.state !== "confirmed" && <a className="btn" href={`#/p/${projectId}/closure/${e.closure.id}`}>收尾</a>}
+            {e.kickoff_id && !e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>{archived ? "查看剧集" : "继续"}</a>}
             {e.kickoff_id && e.filmCompleted && <a className="btn primary" href={`#/e/${e.id}/${targetStage}`}>查看成片</a>}
           </div>
         </div>
@@ -270,7 +184,7 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
   const [ratioOverride,setRatioOverride]=useState(prefill.ratio || "");
   const [presetName,setPresetName]=useState("default");
   const preview = useQuery<any>("kickoff_preview", { episode_id: prefill.episodeId ?? null, project_id:projectId, display_code:prefill.displayCode, relation: relation === "continue" && pre ? "continue" : "independent", predecessor_ids: relation === "continue" && pre ? [pre] : [] });
-  const topics = useQuery<any[]>("topics", { project_id: projectId });
+  const topics = useQuery<{items:any[]}>("topics", { project_id: projectId, picker:true });
   const catalog = useQuery<any>("model_catalog");
   const act = useAction();
   useEffect(() => { if (preview.data && !importId && source === "import") setImportId(preview.data.imports.find((i:any) => i.parse_status === "parsed")?.id || ""); }, [preview.data, importId, source]);
@@ -299,10 +213,12 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
       topic_id: source === "topic" ? topicId : undefined, relation: relation === "continue" && pre ? "continue" : "independent",
       predecessor_ids: relation === "continue" && pre ? [pre] : [],
     }, pictures);
+    if (!prefill.episodeId) showNewEpisode(projectId);
     if (mode === "expert") await cmd("start_continuous", {episode_id:started.episodeId,target_stage:"delivery"});
     go(`#/e/${started.episodeId}/${started.initialStage || "story"}`);
   });
-  const lastPre = p.predecessorsAvailable[p.predecessorsAvailable.length - 1];
+  const previous = [...p.predecessorsAvailable].sort((a,b) => a.display_code.localeCompare(b.display_code, "zh", {numeric:true}));
+  const lastPre = previous.at(-1);
   return (
     <Modal onClose={()=>{if (!act.busy) onClose();}}>
       <div className="spread"><h2 style={{ fontSize: "1.38rem" }}>开工 · {p.episode.display_code}</h2>{lastPre && <Tag tone="cyan">按上一集预填</Tag>}</div>
@@ -318,9 +234,11 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
             const id=await storyImport(projectId,part);setImportId(id);setSource("import");await preview.reload();
           });}}/></Modal>}
         {source === "idea" && <textarea value={idea} onChange={(e) => setIdea(e.target.value)} placeholder="一句话想法" />}
-        {source === "topic" && !topics.data?.some(isKickoffTopic) && <p className="muted">还没有可用的选题卡。可以直接从知识库选原文拍，或输入新想法。</p>}
-        {source === "topic" && topics.data?.some(isKickoffTopic) && <select value={topicId} onChange={(e) => setTopicId(e.target.value)}><option value="">选择选题卡</option>
-          {(topics.data ?? []).filter(isKickoffTopic).map((t) => <option key={t.id} value={t.id}>{t.code} · {t.runtime && runtimeLabel(t.runtime)+" · "}{t.title || t.premise}</option>)}</select>}
+        {source === "topic" && topics.error && <p role="alert">{topics.error} <button className="btn" onClick={topics.reload}>重新读取</button></p>}
+        {source === "topic" && !topics.data && !topics.error && <p role="status">正在读取项目选题…</p>}
+        {source === "topic" && topics.data?.items.length === 0 && <p className="muted">还没有可用的选题卡。可以直接从知识库选原文拍，或输入新想法。</p>}
+        {source === "topic" && !!topics.data?.items.length && <select value={topicId} onChange={(e) => setTopicId(e.target.value)}><option value="">选择选题卡</option>
+          {topics.data.items.map((t) => <option key={t.id} value={t.id}>{t.code} · {t.runtime && runtimeLabel(t.runtime)+" · "}{t.title || t.premise}</option>)}</select>}
         {source === "import" && (p.imports.length ? <select value={importId} onChange={(e) => setImportId(e.target.value)}>
           {p.imports.map((i: any) => <option key={i.id} value={i.id} disabled={i.parse_status !== "parsed"}>{i.original_name}{i.parse_status !== "parsed" ? "（解析失败）" : ""}（{i.purpose === "script_source" ? "剧本" : "故事稿"}，作为故事来源）</option>)}</select>
           : <span className="muted small">本集没有导入材料。可在首页「导入故事稿 / 剧本」归位后再开工。</span>)}
@@ -330,7 +248,7 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
       <div className="formrow"><span className="muted">和前面各集的关系</span><div className="col">
         <div className="row">
           <button className={`pill ${relation === "independent" ? "on" : ""}`} onClick={() => setRelation("independent")}>独立成集</button>
-          {p.predecessorsAvailable.filter((e: any,i: number) => i >= p.predecessorsAvailable.length - 3 || e.id === pre).map((e: any) => <button key={e.id} className={`pill ${relation === "continue" && pre === e.id ? "on" : ""}`} onClick={() => { setRelation("continue"); setPre(e.id); }}>承接 {e.display_code}</button>)}
+          {previous.filter((e: any,i: number) => i >= previous.length - 3 || e.id === pre).map((e: any) => <button key={e.id} className={`pill ${relation === "continue" && pre === e.id ? "on" : ""}`} onClick={() => { setRelation("continue"); setPre(e.id); }}>承接 {e.display_code}</button>)}
           {p.canContinue && <a className="pill" href={`#/p/${projectId}/groups`}>与几集组成连续故事</a>}
         </div>
         {!p.canContinue && <span className="muted small">项目里还没有其他集，第 1 集只能独立成集。</span>}

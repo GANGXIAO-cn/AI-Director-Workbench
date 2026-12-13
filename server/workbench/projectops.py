@@ -475,15 +475,43 @@ class ProjectOpsMixin(HistoryMixin):
                 return dict(topicId=tid, code=chosen, status="候选")
             return self._command(db, command_id, "topic", dict(p=project_id, c=code, pr=premise, **({"runtime":runtime} if runtime is not None else {}), **({"origin":origin} if origin.startswith("restore:") else {})), run)
 
-    def topics(self, project_id, status=None):
+    def topics(self, project_id, status=None, *, picker=False, include_similar=True):
         with connect(self.db_path) as db:
-            out = [dict(r) for r in db.execute("SELECT t.*,rt.runtime,case when exists(select 1 from topic_publication v where v.topic_id=t.id) or t.id in (select id from expert_filmed_topics) then '已拍' when t.status='已制作' then '已交付' else coalesce(i.intent,case when t.status='弃用' then '弃用' when t.origin like '选题池/%' then '待整理' else '想拍' end) end intent, (SELECT group_concat(title,' / ') FROM topic_publication v WHERE v.topic_id=t.id) publication, e.display_code, e.state AS episode_state FROM topic t LEFT JOIN topic_runtime rt ON rt.topic_id=t.id LEFT JOIN topic_intent i ON i.topic_id=t.id LEFT JOIN "
-                                               "episode e ON e.id=t.episode_id WHERE t.project_id=? ORDER BY t.code",
-                                               (project_id,)) if not status or r["status"] == status]
+            if picker:
+                # Match _topic_on_kickoff. Non-candidates still reserve their codes.
+                used_codes = [r[0] for r in db.execute(
+                    "SELECT code FROM topic WHERE project_id=? ORDER BY code", (project_id,))]
+                out = [dict(r) for r in db.execute("""
+                    SELECT t.id,t.project_id,t.code,t.premise,t.origin,t.status,t.episode_id,
+                           rt.runtime,'想拍' AS intent,NULL AS publication
+                    FROM research_topics t LEFT JOIN topic_runtime rt ON rt.topic_id=t.id
+                    WHERE t.project_id=? AND t.status='候选' AND t.episode_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM topic_publication v WHERE v.topic_id=t.id)
+                    ORDER BY t.code
+                """, (project_id,)) if not status or r["status"] == status]
+            else:
+                out = [dict(r) for r in db.execute("""
+                    SELECT t.*,rt.runtime,
+                      CASE WHEN EXISTS(SELECT 1 FROM topic_publication v WHERE v.topic_id=t.id)
+                                 OR t.id IN (SELECT id FROM expert_filmed_topics) THEN '已拍'
+                           WHEN t.status='已制作' THEN '已交付'
+                           ELSE coalesce(i.intent,CASE WHEN t.status='弃用' THEN '弃用'
+                               WHEN t.origin LIKE '选题池/%' THEN '待整理' ELSE '想拍' END)
+                      END AS intent,
+                      (SELECT group_concat(title,' / ') FROM topic_publication v WHERE v.topic_id=t.id) AS publication,
+                      e.display_code,e.state AS episode_state
+                    FROM topic t LEFT JOIN topic_runtime rt ON rt.topic_id=t.id
+                    LEFT JOIN topic_intent i ON i.topic_id=t.id LEFT JOIN episode e ON e.id=t.episode_id
+                    WHERE t.project_id=? ORDER BY t.code
+                """, (project_id,)) if not status or r["status"] == status]
+            wanted = {t["id"] for t in out}
+            wanted.update(t["origin"][8:] for t in out if t["origin"].startswith("restore:"))
             catalog_titles = {}
             sources = db.execute("SELECT t.id,t.code,s.sha256 FROM topic t JOIN topic_source s ON s.topic_id=t.id WHERE t.project_id=?", (project_id,))
             titles = {}
             for source in sources:
+                if source["id"] not in wanted:
+                    continue
                 digest = source["sha256"]
                 if digest not in catalog_titles:
                     cards = json.loads(self.store.read_blob(digest))["candidates"]
@@ -493,10 +521,34 @@ class ProjectOpsMixin(HistoryMixin):
                 t["runtime"] = json.loads(t["runtime"]) if t["runtime"] else None
                 origin_id = t["origin"].removeprefix("restore:")
                 t["title"] = titles.get(t["id"]) or titles.get(origin_id, "")
-                t["publications"] = [dict(v) for v in db.execute("SELECT platform,platform_id,title,published_at,evidence FROM topic_publication WHERE topic_id=? ORDER BY published_at",(t["id"],))]
-        for t in out:
-            t["similar"] = [dict(title=h["code"],body=h["premise"],score=h["score"]) for h in self.similar_topics(project_id,t["premise"],4) if h["code"]!=t["code"]][:3]
+                if picker:
+                    t.pop("origin")
+            if picker:
+                return dict(items=out, usedCodes=used_codes)
+
+            publications = {}
+            for record in db.execute("""
+                SELECT v.* FROM topic_publication v JOIN topic t ON t.id=v.topic_id
+                WHERE t.project_id=? ORDER BY v.published_at
+            """, (project_id,)):
+                publication = dict(record)
+                publications.setdefault(publication.pop("topic_id"), []).append(publication)
+            for t in out:
+                t["publications"] = publications.get(t["id"], [])
+        if include_similar:
+            for t in out:
+                t["similar"] = self._topic_matches(project_id, t)
         return out
+
+    def _topic_matches(self, project_id, topic):
+        return [dict(title=h["code"], body=h["premise"], score=h["score"])
+                for h in self.similar_topics(project_id, topic["premise"], 4) if h["code"] != topic["code"]][:3]
+
+    def topic_matches(self, project_id, topic_id):
+        with connect(self.db_path) as db:
+            topic = row(db, "SELECT code,premise FROM topic WHERE id=? AND project_id=?",
+                        topic_id, project_id, missing="选题卡不存在")
+        return self._topic_matches(project_id, topic)
 
     def _topic_on_kickoff(self, db, episode_id, topic_id):
         t = row(db, "SELECT * FROM topic WHERE id=?", topic_id, missing="选题卡不存在")
@@ -1033,49 +1085,60 @@ class ProjectOpsMixin(HistoryMixin):
         return out
 
     # ============================================================ overview for the project home (J16)
-    def project_overview(self, project_id):
-        from . import timeline
-        from .completion import episode_progress
-        p = self.project_view(project_id)
-        out = []
+    def project_episode_page(self, project_id, page=1, page_size=20, search="", status="all", sort="newest"):
+        from .episodepage import episode_page
         with connect(self.db_path) as db:
-            from .completion import episode_progress, episode_status_badge
-            for ep in p["episodes"]:
-                prog = episode_progress(self, db, ep["id"])
-                adopted = prog["adopted"]
-                deliveries = [dict(r) for r in db.execute("SELECT id, scope, state, created_at FROM delivery WHERE episode_id=? "
-                                                          "ORDER BY created_at", (ep["id"],))]
-                closure = db.execute("SELECT id, state FROM closure WHERE episode_id=?", (ep["id"],)).fetchone()
-                plan = self._adopted_content(db, ep["id"], "plan")
-                lay = timeline.layout(plan) if plan else None
-                current_delivered = bool(prog["currentDeliveries"])
-                run_state = prog["runState"]
-                label, tone = episode_status_badge(
-                    db, ep["id"], ep.get("kickoff_id"), prog,
-                    deliveries=deliveries, closure=dict(closure) if closure else None,
-                )
-                # 实测 124：集卡封面取本集已采用的主场景图（其次其他已采用素材，固定角色原图除外），没有图时前端显示一句话故事。
-                cover = db.execute("""SELECT v.sha256 FROM asset_need n JOIN asset_version v ON v.id=n.adopted_version_id
-                    WHERE n.episode_id=? AND n.removed=0 AND v.grid=0
-                      AND n.adopted_version_id NOT IN (SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=?)
-                    ORDER BY CASE n.kind WHEN 'scene' THEN 0 WHEN 'character' THEN 1 ELSE 2 END, n.sort LIMIT 1""",
-                                   (ep["id"], ep["id"])).fetchone()
-                story = self._adopted_content(db, ep["id"], "story") or {}
-                kick = db.execute("SELECT idea_text FROM kickoff WHERE episode_id=?", (ep["id"],)).fetchone()
-                oneline = str(story.get("synopsis") or (kick["idea_text"] if kick and kick["idea_text"] else "")).strip()
-                oneline = oneline.split("\n")[0].split("。")[0][:60]
-                out.append(dict(ep, adopted=adopted, progress=prog["doneCount"], progressTotal=prog["total"],
-                                progressSteps=prog["steps"], currentStage=prog["currentStage"],
-                                currentStageLabel=prog["currentStageLabel"], currentDelivered=current_delivered,
-                                filmCompleted=prog["allCompleted"], continuousState=run_state,
-                                label=label, tone=tone, deliveries=deliveries,
-                                cover=cover["sha256"] if cover else None, oneline=oneline, aiStage=prog["aiStage"],
-                                closure=dict(closure) if closure else None,
-                                segments=len(lay["segments"]) if lay else 0, totalMs=lay["total_ms"] if lay else 0))
+            db.execute("BEGIN")
+            result = episode_page(self, db, project_id, page, page_size, search, status, sort)
+        return dict(result, todos=self.project_todos(project_id))
+
+    def project_overview(self, project_id, home=False):
+        from .completion import episode_progress
+        if home:
+            from .episodepage import home_overview
+            with connect(self.db_path) as db:
+                return home_overview(self, db, project_id)
+        p = self.project_view(project_id)
+        with connect(self.db_path) as db:
+            out = [self._project_episode_card(db, ep, episode_progress(self, db, ep["id"])) for ep in p["episodes"]]
         required = sum(1 for s in p["settings"] if s["strength"] == "required")
         return dict(project=p, episodes=out, settings=dict(total=len(p["settings"]), required=required,
                                                             variable=len(p["settings"]) - required),
                     todos=self.project_todos(project_id))
+
+    def _project_episode_card(self, db, ep, prog):
+        from . import timeline
+        from .completion import episode_status_badge
+        adopted = prog["adopted"]
+        deliveries = [dict(r) for r in db.execute("SELECT id, scope, state, created_at FROM delivery WHERE episode_id=? "
+                                                  "ORDER BY created_at", (ep["id"],))]
+        closure = db.execute("SELECT id, state FROM closure WHERE episode_id=?", (ep["id"],)).fetchone()
+        plan = self._adopted_content(db, ep["id"], "plan")
+        lay = timeline.layout(plan) if plan else None
+        current_delivered = bool(prog["currentDeliveries"])
+        run_state = prog["runState"]
+        label, tone = episode_status_badge(
+            db, ep["id"], ep.get("kickoff_id"), prog,
+            deliveries=deliveries, closure=dict(closure) if closure else None,
+        )
+        # 实测 124：集卡封面取本集已采用的主场景图（其次其他已采用素材，固定角色原图除外），没有图时前端显示一句话故事。
+        cover = db.execute("""SELECT v.sha256 FROM asset_need n JOIN asset_version v ON v.id=n.adopted_version_id
+            WHERE n.episode_id=? AND n.removed=0 AND v.grid=0
+              AND n.adopted_version_id NOT IN (SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=?)
+            ORDER BY CASE n.kind WHEN 'scene' THEN 0 WHEN 'character' THEN 1 ELSE 2 END, n.sort LIMIT 1""",
+                           (ep["id"], ep["id"])).fetchone()
+        story = self._adopted_content(db, ep["id"], "story") or {}
+        kick = db.execute("SELECT idea_text FROM kickoff WHERE episode_id=?", (ep["id"],)).fetchone()
+        oneline = str(story.get("synopsis") or (kick["idea_text"] if kick and kick["idea_text"] else "")).strip()
+        oneline = oneline.split("\n")[0].split("。")[0][:60]
+        return dict(ep, adopted=adopted, progress=prog["doneCount"], progressTotal=prog["total"],
+                        progressSteps=prog["steps"], currentStage=prog["currentStage"],
+                        currentStageLabel=prog["currentStageLabel"], currentDelivered=current_delivered,
+                        filmCompleted=prog["allCompleted"], continuousState=run_state,
+                        label=label, tone=tone, deliveries=deliveries,
+                        cover=cover["sha256"] if cover else None, oneline=oneline, aiStage=prog["aiStage"],
+                        closure=dict(closure) if closure else None,
+                        segments=len(lay["segments"]) if lay else 0, totalMs=lay["total_ms"] if lay else 0)
 
     def _space_ok(self, episode_id):
         return not self.blocked_segments(episode_id)

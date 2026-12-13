@@ -77,20 +77,29 @@ def router(queue, external, wb=None, worker=None):
     @api.get("/{delivery}")
     def status(delivery: str, conversation: Literal["package", "finecut"] | None = None):
         from .db import connect
+        folder = queue.root / call(safe_id, delivery)
         view=call(queue.view, delivery)
         if view.get("music") and view["music"].get("handoff"):
             from .cuthistory import listing
-            history = call(listing, queue.root / call(safe_id, delivery) / "finecut", view["cut"])
+            history = call(listing, folder / "finecut", view["cut"])
             if history:
                 view["cut"]["history"] = history
+        failures, retry_at = 0, None
         if wb and not view["music"]:
             with connect(wb.db_path) as db:
-                row=db.execute("SELECT f.state,f.error FROM film_start f JOIN delivery d ON d.episode_id=f.episode_id "
+                row=db.execute("SELECT f.state,f.error,r.attempts,r.retry_at FROM film_start f JOIN delivery d ON d.episode_id=f.episode_id "
+                               "LEFT JOIN film_start_recovery r ON r.episode_id=f.episode_id AND r.publish=f.publish AND r.delivery=d.id "
                                "WHERE d.id=? AND d.scope='full' AND d.state='deliverable' "
                                "AND json_extract(d.versions,'$.publish')=f.publish AND (f.delivery=d.id OR (f.delivery IS NULL "
                                "AND d.id=(SELECT id FROM delivery WHERE episode_id=f.episode_id AND scope='full' AND state='deliverable' "
                                "AND json_extract(versions,'$.publish')=f.publish ORDER BY rowid DESC LIMIT 1)))",(delivery,)).fetchone()
-            view["start"]=dict(row) if row else None
+            view["start"]=dict(state=row["state"], error=row["error"]) if row else None
+            if row and row["state"] in ("待开工", "等待自动重试", "开工受阻"):
+                failures, retry_at = row["attempts"] or 0, row["retry_at"]
+        if not view.get("ended"):
+            progress = videoplan.planning_progress(folder, failures, retry_at)
+            if progress:
+                view["planning"] = progress
         if conversation:
             from .filmconversation import messages
             view["messages"] = call(messages, queue, call(safe_id, delivery), conversation, view)
@@ -225,7 +234,7 @@ def router(queue, external, wb=None, worker=None):
             raise Rejected("当前未连接工作台，无法恢复开工承接")
         if call(queue.is_ended, did):
             raise Rejected("本集制作已结束，无法恢复开工承接")
-        call(filmauto.resume_delivery, wb, did, authorize_unknown=True)
+        call(filmauto.resume_delivery, wb, did, authorize_unknown=True, manual_retry=True)
         return status(did)
 
     @api.post("/{delivery}/pause/{value}")

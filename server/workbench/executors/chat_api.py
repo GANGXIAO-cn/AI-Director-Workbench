@@ -158,6 +158,11 @@ class ChatAPIExecutor(Executor):
         return config["base_url"] != OPENAI_BASE and capabilities["role"] and (
             "video" in uses or (capabilities["manual"] and not uses and config["protocol"] == "gemini"))
 
+    def supports_audio(self, model):
+        config = self.config()
+        return (model == "gpt-6.3-astra" and config["protocol"] != "gemini"
+                and config["base_url"].rstrip("/") == OPENAI_BASE)
+
     def supports_images(self, model):
         capabilities = self._profile(self.config(), model)
         return capabilities["role"] and ("vision" in capabilities["uses"] or
@@ -190,6 +195,8 @@ class ChatAPIExecutor(Executor):
             return ExecOutcome(False, error_class="unavailable", diagnostic="所选 API 型号未标注识图能力")
         if request.videos and not self.supports_video(request.model):
             return ExecOutcome(False, error_class="unavailable", diagnostic="所选型号未配置 MP4 视频理解能力")
+        if request.audio_url and not self.supports_audio(request.model):
+            return ExecOutcome(False, error_class="unavailable", diagnostic="当前通道不支持配乐试听")
         if config["protocol"] == "gemini":
             from ..gemini import execute
             return execute(self.db_path, config, key, request)
@@ -197,8 +204,10 @@ class ChatAPIExecutor(Executor):
         if request.schema:
             prompt += "\nReturn one JSON object matching this schema:\n" + json.dumps(request.schema, ensure_ascii=False)
         content = prompt
-        if request.images or request.videos:
+        if request.images or request.videos or request.audio_url:
             content = [{"type": "text", "text": prompt}]
+            if request.audio_url:
+                content.append(dict(type="input_audio", audio_url=request.audio_url))
             for path in map(Path, request.images):
                 raw = path.read_bytes()
                 mime = mimetypes.guess_type(path.name)[0]

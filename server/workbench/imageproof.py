@@ -4,7 +4,7 @@ import re
 
 from . import imageorder, scriptlettering
 from .db import connect, transaction
-from .errors import Rejected
+from .errors import Conflict, Rejected
 from .intake import unique_pairs
 from .storage import canonical, sha256_bytes
 from .worksheet import CATEGORIES
@@ -32,6 +32,35 @@ def active(wb, cid):
 # An actor mentioned in an action alone does not lock that action.
 _WARDROBE = re.compile(r'胸前|胸口|衣服|衣襟|上衣|服装|衣袖|穿着|胸字|T-shirt|shirt|jersey', re.I)
 _APPEARANCE = re.compile(r'外观|体型|体形|毛色|脸型|身形|发型|着装|衣着|眼睛|瞳色|短毛|长毛')
+
+# An identity, garment or prop near the chest does not itself specify lettering.
+# Require a literal inscription in a clothing clause, including unquoted standards
+# such as “胸前白色MILO字样”. Keep the actual wording in its original description.
+_GARMENT = re.compile(r'卫衣|工作衫|球衣|T恤|外套|制服|帽子|帽檐|帽面|衣背|后背|袖口|围裙|胸牌|hoodie|\bcap\b', re.I)
+_INSCRIPTION = re.compile(
+    r'(?:印着|印有|印上|绣着|绣有|写着|写有|保留|字样[为是：:]|胸字[为是：:]?)\s*[“「『"\x27]?[A-Za-z0-9]'
+    r'|[A-Za-z0-9][A-Za-z0-9 .&\-]*[”」』"\x27]?\s*(?:字样|字母|文字|印字)'
+    r'|(?:胸前|胸口|衣袖|帽檐|帽面|后背)\s*(?:[黑白红蓝黄绿]色)?\s*[“「『"\x27]?(?-i:[A-Z0-9]{2,})'
+    r'|\b(?:reads|lettered|printed with|embroidered with)\s+[“"\x27]?[A-Za-z0-9]', re.I)
+
+
+def _has_costume_text(context, raw):
+    sources = [raw]
+    # A prop can name its owner without showing the owner or their clothes.
+    if context['card'].get('kind') in ('character', 'identity', 'costume', 'state'):
+        for role in context['roles'].values():
+            sources.extend((role.get('text'), role.get('detail')))
+        for person in context['characters']:
+            sources.extend(person.get(k) for k in ('identity', 'appearance', 'costume'))
+    for source in sources:
+        if not isinstance(source, str):
+            continue
+        for clause in re.split(r'[。；;，,\n]', source):
+            if re.search(r'没有|不印|不写|不得|禁止|不含|不出现|无任何', clause):
+                continue
+            if (_WARDROBE.search(clause) or _GARMENT.search(clause)) and _INSCRIPTION.search(clause):
+                return True
+    return False
 
 
 def role_passages(wb, db, eid, source):
@@ -83,9 +112,7 @@ def _context(wb, db, eid, card):
 
 def _lettering(context, raw):
     items = [f"{i['object']}（{i['position']}）只写「{i['text']}」" for i in context['specified']]
-    card = context['card']
-    if (context['roles'] or context['characters'] or card.get('kind') in ('character','state','identity','costume')
-            or _WARDROBE.search(raw)):
+    if _has_costume_text(context, raw):
         items.append('原角色描述中已指定的服装字样按原位置逐字保留，不添加新字样')
     if items:
         return '指定字样：' + '；'.join(items) + '。除上述指定位置外，画面无其他文字。'
@@ -137,7 +164,8 @@ def valid(wb, db, proof):
         card, raw = _current(db, proof['eid'], proof['key'])
         if proof.get('recoveredCitation') and not card.get('imageText'):
             card = dict(card, imageText=proof['context']['specified'])
-        return raw == proof['source'] and _context(wb, db, proof['eid'], card) == proof['context']
+        return (raw == proof['source'] and _context(wb, db, proof['eid'], card) == proof['context']
+                and _lettering(proof['context'], proof['raw']) == proof['lettering'])
     except (Rejected, imageorder.StaleProof):
         return False
 
@@ -188,6 +216,29 @@ def record_ruling(wb, proofs, answer, vid, basis):
         _save(wb, proofs[key], dict(version=vid, judgment=basis), answer['reason'])
 
 
+def prompt_task(wb, eid, stage, instruction, *, command_id, bounded_judgment, **kwargs):
+    """Resume the original read-only order, including a rejection or a pending run.
+
+    Its command identifies the exact proof, writer materials or parent correction.
+    A later worksheet revision belongs only to a newly created task.
+    """
+    if stage == 'asset_design':
+        with connect(wb.db_path) as db:
+            prior = db.execute("""SELECT c.result,r.manifest_relpath,r.input_hash FROM command c
+                JOIN run r ON r.id=json_extract(c.result,'$.runId') JOIN task t ON t.id=r.task_id
+                WHERE c.command_id=? AND c.kind='create_task' AND t.episode_id=? AND t.stage=?""",
+                (command_id, eid, stage)).fetchone()
+        if prior:
+            manifest, digest = wb.store.load_manifest(prior['manifest_relpath'])
+            expected = sha256_bytes(canonical(bounded_judgment['materials']))
+            if (digest != prior['input_hash'] or manifest.get('judgmentKind') != bounded_judgment['kind']
+                    or not any(i['role']=='judgment_materials' and i['sha256']==expected for i in manifest['inputs'])):
+                raise Conflict('已保存的审词或改词任务与本图依据不符')
+            return json.loads(prior['result'])
+    return wb.create_task(eid, stage, instruction, command_id=command_id,
+                          bounded_judgment=bounded_judgment, **kwargs)
+
+
 def _ask(wb, cid, proof):
     """Independent per-card receipts avoid using the shared writing queue in parallel workers."""
     eid = proof['eid']
@@ -199,7 +250,7 @@ def _ask(wb, cid, proof):
     previous = None
     for attempt in range(2):
         wb._continuous_checkpoint(cid)
-        job = wb.create_task(eid, 'asset_design', instruction, discussion_only=True,
+        job = prompt_task(wb, eid, 'asset_design', instruction, discussion_only=True,
             workspace_revision=wb._continuous_art(eid, 'asset_design')['revision'],
             creation_role='expert', executor=dict(create=wb.episode_expert(eid)),
             correction_of=previous, bounded_judgment=dict(kind='image_prompt_check', materials=data),

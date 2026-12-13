@@ -1,0 +1,176 @@
+{
+  "schema_version": "2.0",
+  "project_id": "puggy-room",
+  "version": 1,
+  "generated_at": "2026-12-13T02:20:00+08:00",
+  "rule_version": "paired-v2",
+  "works": [
+    {
+      "work_uid": "W001",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W002",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W003",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W004",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W005",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W006",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W007",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    },
+    {
+      "work_uid": "W008",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "summary": "首日对照示例"
+        }
+      ]
+    }
+  ],
+  "directions": [
+    {
+      "scope": "facebook",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "counts": [
+        4,
+        4
+      ],
+      "state": "signal",
+      "weight": 0.25,
+      "example_work_uids": [
+        "W001",
+        "W002"
+      ],
+      "counter_work_uid": "W008"
+    },
+    {
+      "scope": "instagram",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "counts": [
+        4,
+        4
+      ],
+      "state": "neutral",
+      "weight": 0,
+      "example_work_uids": [
+        "W001",
+        "W002"
+      ],
+      "counter_work_uid": "W008"
+    },
+    {
+      "scope": "all",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "counts": [
+        4,
+        4
+      ],
+      "state": "neutral",
+      "weight": 0,
+      "example_work_uids": [
+        "W001",
+        "W002"
+      ],
+      "counter_work_uid": "W008"
+    }
+  ],
+  "references": [
+    {
+      "ref_uid": "R0",
+      "scope": "all",
+      "reason": "故事证据1",
+      "avoid": "不照搬",
+      "url": "https://example.invalid/story"
+    },
+    {
+      "ref_uid": "R1",
+      "scope": "facebook",
+      "reason": "故事证据1",
+      "avoid": "不照搬",
+      "url": "https://example.invalid/story"
+    }
+  ]
+}

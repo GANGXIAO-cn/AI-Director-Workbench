@@ -1,4 +1,5 @@
 import { ModelPick } from "./Project";
+import { nextEpisodeCode } from "./episodeNumbers";
 import {ThirdPartyPlatforms} from "./ThirdPartyPlatforms";
 import { GeminiImageSettings, ImageAPISettings } from "./ImageAPISettings";
 import { SeriesArchive } from "./SeriesArchive";
@@ -267,10 +268,22 @@ function ProjectStageMethods({ id, stage, modal=false, onClose }: { id: string; 
 
 const INTENT_TONE: Record<string, string> = { 想拍: "blue", 已交付: "green", 已拍: "green", 搁置: "amber", 待整理: "cyan", 弃用: "" };
 
+function TopicMatches({ projectId, topicId }: { projectId: string; topicId: string }) {
+  const matches = useQuery<{title: string}[]>("topic_matches", { project_id: projectId, topic_id: topicId });
+  return <div className="topic-detail">
+    <b>相似选题</b>
+    {matches.error
+      ? <p className="error">{matches.error} <button className="btn" onClick={matches.reload}>重新读取</button></p>
+      : matches.data
+        ? <p>{matches.data.map(hit => hit.title).join("、") || "尚未记录"}</p>
+        : <p role="status">正在查找相似选题…</p>}
+  </div>;
+}
+
 function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) {
   const storyImport=useStoryImport();
   const { go } = useProjectRoute();
-  const t=useQuery<any[]>("topics",{project_id:id});
+  const t=useQuery<any[]>("topics",{project_id:id,include_similar:false});
   const manualRuntime=useManualRuntime();
   const [form,setForm]=useState({code:"",premise:"",mechanism:"",motivation:""});
   const [status,setStatus]=useState("想拍");
@@ -282,7 +295,7 @@ function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) 
   const [showCompare,setShowCompare]=useState(false);
   const [showAdd,setShowAdd]=useState(false);
   const act=useAction();
-  const cards=(t.data??[]).map(x=>({...x,key:x.id,group:x.intent,difference:x.similar.map((h:any)=>h.title).join("、")}));
+  const cards=(t.data??[]).map(x=>({...x,key:x.id,group:x.intent}));
   const stage=(x:any)=>x.publication?"已登记发布":({候选:"尚未开集",开发中:"已开集",待审稿:"故事待审核",已成稿:"故事稿已采用",已制作:"图文已交付"} as Record<string,string>)[x.status]??"尚未开集";
   const list=cards.filter(x=>(status==="全部"||x.group===status)&&(progress==="全部"||stage(x)===progress)&&[x.code,x.title,x.premise,x.mechanism,x.publication].join(" ").toLowerCase().includes(search.trim().toLowerCase()));
   const change=(topic_id:string,intent:string)=>act.run(async()=>{await cmd("set_topic_intent",{topic_id,intent});await t.reload();});
@@ -303,10 +316,8 @@ function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) 
       </div>
 
       <TopicResearch key={id} projectId={id} poolChanged={t.reload} onOriginal={async part=>{
-        const overview=await q<any>("project_overview",{project_id:id});
-        const codes:string[]=overview.reservedEpisodeCodes;
-        const prefix=codes[0]?.replace(/\d+/g,"")||"E";
-        const displayCode=prefix+String(1+Math.max(0,...codes.map((c:string)=>Number(c.replace(/\D/g,""))||0))).padStart(2,"0");
+        const overview=await q<any>("project_view",{project_id:id});
+        const displayCode=nextEpisodeCode(overview.reservedEpisodeCodes);
         const importId=await storyImport(id,part);
         sessionStorage.setItem("kickoff-prefill:"+id,JSON.stringify({projectId:id,displayCode,importId,goal:"按所选原文剧情改编本集故事稿。"}));
         go("#/p/"+id);
@@ -383,7 +394,7 @@ function Topics({ id, pickTopic }: { id: string; pickTopic:(topic:any)=>void }) 
               <option value="">选择一张选题卡</option>{cards.filter(c=>c.key!==pair[1-i]).map(c=>
                 <option key={c.key} value={c.key}>{c.code} · {c.runtime && runtimeLabel(c.runtime)+" · "}{c.group} · {c.title || c.premise}</option>)}</select>
               {card ? <><TopicRuntimeTag target={card.runtime}/><p style={{whiteSpace:"pre-line", lineHeight: 1.7}}>{card.premise}</p><div className="topic-detail"><b>事情怎样一步步变化</b><p>{card.mechanism || "尚未记录"}</p></div>
-                <div className="topic-detail"><b>相似选题</b><p>{card.difference || "尚未记录"}</p></div></> : <p className="muted small">请在上方下拉框选择一张选题卡。</p>}</div>;
+                <TopicMatches projectId={id} topicId={card.id}/></> : <p className="muted small">请在上方下拉框选择一张选题卡。</p>}</div>;
           })}
         </div>
       </Modal>}

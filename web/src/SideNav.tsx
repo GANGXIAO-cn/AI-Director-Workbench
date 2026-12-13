@@ -183,6 +183,10 @@ export function SideNav({ active, projects, projectId, owner, episode, hash }: {
   }, []);
 
   useEffect(() => { void loadRemakes(); }, [hash, loadRemakes]);
+  useEffect(() => {
+    addEventListener("remake-archive-changed", loadRemakes);
+    return () => removeEventListener("remake-archive-changed", loadRemakes);
+  }, [loadRemakes]);
   usePoll(true, () => {
     dispatchEvent(new Event("projects-changed"));
     return loadRemakes();

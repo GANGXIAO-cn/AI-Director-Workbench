@@ -544,24 +544,32 @@ def test_plan_stage_ruling_uses_compact_summary_and_issue_details(tmp_path, acti
     wb._continuous_cursor(cid, repairHistory=history)
     reason = "当前版本已经交代清楚" if action == "adopt" else "SEG04 首镜只调整收盘时的落脚动作"
     def expert(req):
-        answer = dict(action=action, reason=reason)
-        if action == "revise":
+        scene = json.loads(sections(req.prompt)["judgment_materials"])["reviewScene"]
+        answer = dict(action=action, reason=reason) if scene == "S02" else dict(action="adopt", reason="本场已核对")
+        if answer["action"] == "revise":
             answer.update(segments=["SEG04"], anchors=["SEG04_S01"], shotFields={"SEG04_S01": ["action"]})
         return dict(draft(req), kind="discussion", changes=[], directorRequest="",
                     reply=json.dumps(answer))
-    env.codex.script = [expert]
+    env.codex.script = [expert] * 3
     if action == "revise":
         from workbench.continuous import UserChange
         with pytest.raises(UserChange):
             wb._stage_ruling(cid, "plan", plan_ver, gate)
     else:
-        assert wb._stage_ruling(cid, "plan", plan_ver, gate) == reason
-    ruling_req = env.codex.calls[-1]
-    mat = json.loads(sections(ruling_req.prompt)["judgment_materials"])
-    assert mat["revisionHistory"]["completedRounds"] == 3
-    assert mat["reviewScene"] == "S02" and "content" not in mat
-    assert [s["id"] for s in mat["segments"]] == ["SEG04"]
-    assert all(s["segment"] == "SEG04" for s in mat["shots"])
+        assert wb._stage_ruling(cid, "plan", plan_ver, gate) == f"S01：本场已核对；S02：{reason}；S03：本场已核对"
+    assert len(env.codex.calls) == 3
+    for i, request in enumerate(env.codex.calls, 1):
+        mat = json.loads(sections(request.prompt)["judgment_materials"])
+        scene = f"S0{i}"
+        segment_ids = [s["id"] for s in specs if s["sceneId"] == scene]
+        assert mat["revisionHistory"]["completedRounds"] == 3
+        assert mat["reviewScene"] == scene and "content" not in mat and "planSummary" not in mat
+        assert [s["id"] for s in mat["scriptScenes"]] == [scene]
+        assert [s["id"] for s in mat["scriptSegments"]] == segment_ids
+        assert [s["id"] for s in mat["segments"]] == segment_ids
+        assert mat["shots"] == [s for s in plan_ver["content"]["shots"] if s["segment"] in segment_ids]
+        assert [o["objectId"] for o in mat["review"]["observations"]] == [segment_ids[0]]
+        assert [o["reason"] for o in mat["issues"]] == (["SEG04_S01 细节可优化"] if i == 2 else [])
     if action == "adopt":
         assert wb.adoption_gate(plan_vid)["adoptable"]
         wb._adopt(env.art(eid,"plan")["id"], plan_vid, None, "expert-adopt", False, actor="ai", continuous_id=cid)
@@ -575,7 +583,7 @@ def test_plan_stage_ruling_uses_compact_summary_and_issue_details(tmp_path, acti
         rec=wb._continuous_record(cid)
         assert rec["state"] == "running"
         repair=rec["cursor"]["nextRepair"]
-        assert (repair["reason"], repair["segments"], repair["baseVersionId"]) == (reason, ["SEG04"], plan_vid)
+        assert (repair["reason"], repair["segments"], repair["baseVersionId"]) == ("S02：" + reason, ["SEG04"], plan_vid)
         # Exercise the actual scoped writer, stopping the fixture before the next judgment.
         monkeypatch.setattr(wb, "_continuous_adopt", lambda *args: None)
         env.codex.script = [lambda req: draft(req, shots=json.dumps([dict(id="SEG04_S01", action="阿福落脚站稳。")]))]

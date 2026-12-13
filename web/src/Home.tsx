@@ -1,5 +1,7 @@
 import {RoleModelSelect, remakeSlot, type Slot} from "./RoleModelSelect";
 import { ArchiveControls } from "./ArchiveControls";
+import { nextEpisodeCode } from "./episodeNumbers";
+import { showNewEpisode } from "./episodePages";
 import {ExecutorPlanFields,useExecutorPlan} from "./ExecutorDefaults";
 import {useStoryImport} from "./storyExcerpt";
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -92,8 +94,8 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
   const [recognized, setRecognized] = useState<any[]>([]);
   const creating = projectId.startsWith("__new");
   const existing = !!projectId && !projectId.startsWith("__new");
-  const project = useQuery<any>(existing ? "project_overview" : null, { project_id: projectId });
-  const topics = useQuery<any[]>(existing ? "topics" : null, { project_id: projectId });
+  const project = useQuery<any>(existing ? "project_overview" : null, { project_id: projectId, home: true });
+  const topics = useQuery<{items: any[]; usedCodes: string[]}>(existing ? "topics" : null, { project_id: projectId, picker: true });
   const configs=useQuery<any[]>("available_configs");
   const act = useAction();
   const list = projects.data ?? [];
@@ -111,9 +113,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
     : !projects.data && <p role="status">正在读取项目列表…</p>;
   const nextCode = () => {
     const eps = project.data?.project.id === projectId ? project.data.project.reservedEpisodeCodes : [];
-    const nums = eps.map((code: string) => parseInt(code.replace(/\D/g, ""), 10)).filter((n: number) => !isNaN(n));
-    const prefix = eps[0]?.replace(/\d+/g, "") || "E";
-    return `${prefix}${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(2, "0")}`;
+    return nextEpisodeCode(eps);
   };
   const episodes = project.data?.project.id === projectId ? project.data.episodes : [];
   const opened = episodes.filter((e: any) => e.kickoff_id);
@@ -185,6 +185,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
             relation:previous?"continue":"independent",predecessor_ids:previous?[previous]:[],
             executor_plan:executorPlan,cooperation_mode:"advanced",
             palette_ids:paletteCards.map(c=>c.id),spec_overrides:{...(ratio?{aspectRatio:ratio}:{}),...(styleNote?{style:styleNote}:{})},start_story:true},pictures);
+          showNewEpisode(pid);
           rememberProject(pid);referenceDraft.change(null);setText("");setPictures([]);newProjectRequest.current=null;go("#/e/"+r.episodeId+"/story");
         } catch(error) {
           if(error instanceof ApiError && error.status===409){setImageKickoff({...setup,projectId:pid});}
@@ -201,6 +202,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
           relation:previous?"continue":"independent",predecessor_ids:previous?[previous]:[]
         }},pictures);
         rememberProject(pid);referenceDraft.change(null);setText("");setPictures([]);newProjectRequest.current=null;
+        showNewEpisode(pid);
         go("#/e/"+result.episodeId+"/story");
       } finally {setQuickStarting(false);}
     } else if (mode === "import") {
@@ -247,6 +249,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
       }));
       const created = await remakeApi<{ id: string }>("POST", "sessions", undefined, fd);
       rememberProject(pid);
+      showNewEpisode(pid,"remake");
       go(`#/remake/${created.id}`);
     } else if (mode === "delivery") {
       if (!destination) throw new Error("请先选择有已开工剧集的项目");
@@ -396,7 +399,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
             </div>
             {pop && <Popover kind={pop} close={() => {setPop(choosingResearchOwner&&pop==="project"?"topic":"");if(pop!=="project")setChoosingResearchOwner(false);}} projects={list} projectId={projectId} setProjectId={selectProject}
               topicQuery={topics} projectLabel={projectLabel} configs={configs} listNotice={listNotice}
-              key={pop + projectId} project={project.data} topics={(topics.data ?? []).filter(t => t.project_id === projectId)} pickTopic={(t: any) => { if (t.episode_id) { go(`#/e/${t.episode_id}/story`); return; } referenceDraft.change(null);setOriginal(null);setTopic(t); setPop(""); }}
+              key={pop + projectId} project={project.data} topics={(topics.data?.items ?? []).filter(t => t.project_id === projectId)} pickTopic={(t: any) => { if (t.episode_id) { go(`#/e/${t.episode_id}/story`); return; } referenceDraft.change(null);setOriginal(null);setTopic(t); setPop(""); }}
               referenceDraft={referenceDraft} onOriginal={(part:Excerpt)=>{setOriginal(part);setTopic(null);referenceDraft.change(null);setPop("");}} researchOnOpen={choosingResearchOwner} chooseOwner={()=>{setChoosingResearchOwner(true);setPop("project");}}
               addTopic={async (code: string, premise: string, runtime:TopicRuntime) => {
                 if(creating){referenceDraft.change(null);setOriginal(null);setTopic({code,premise,runtime,pending:commandId()});setPop("");return;}
@@ -555,14 +558,14 @@ function Popover({ configs, listNotice, topicQuery, projectLabel, kind, close, p
           <b>{t.code}</b><span>{t.title && <strong className="topic-option-title">{t.title}</strong>}<TopicRuntimeTag target={t.runtime}/><span className="topic-option-summary">{t.premise}</span></span><span>选用</span>
         </button>)}</div>
       {existing&&topicQuery.data&&!topics.some(isKickoffTopic)&&
-        <span className="muted small">{topics.length?"本项目目前没有可开工的候选卡。":"本项目还没有选题卡。"}可以填写故事前提新建一张，也可以展开选题研究。</span>}
+        <span className="muted small">{topicQuery.data.usedCodes.length?"本项目目前没有可开工的候选卡。":"本项目还没有选题卡。"}可以填写故事前提新建一张，也可以展开选题研究。</span>}
       {referenceDraft.value&&<ResearchReference reference={referenceDraft.value} replace={()=>setBrowseDraft(true)} clear={()=>referenceDraft.change(null)}/>}
       {referenceDraft.value&&<div className="row"><button className="btn primary" onClick={()=>onOriginal(referenceDraft.value)}>按原文改编</button>
         <button className="btn" onClick={()=>existing?setResearch(!research):chooseOwner()}>{existing?"参考这段内容想新题":"选择已有项目研究备选题"}</button></div>}
       <div className="row"><input placeholder="编号（自动生成）" value={topicCode} onChange={e => setTopicCode(e.target.value)} /><input placeholder="故事想法" value={premise} onChange={e => setPremise(e.target.value)} /></div>
       {premise.trim() && manualRuntime.fields}
       <div className="row"><button className="btn primary" disabled={!projectId || !premise.trim() || act.busy} onClick={() => act.run(() => {
-        if (topics.some((t: any) => t.code === topicCode.trim())) throw new Error("该选题编号已存在，请选择原卡或换一个编号");
+        if (topicQuery.data?.usedCodes.includes(topicCode.trim())) throw new Error("该选题编号已存在，请选择原卡或换一个编号");
         return addTopic(topicCode.trim(),premise.trim(),manualRuntime.read());
       })}>保存并选用</button>{projectId && !projectId.startsWith("__new") && <a className="btn" href={`#/p/${projectId}/topics`}>查看全部选题</a>}{!referenceDraft.value&&<button className="btn" onClick={()=>{setBrowseDraft(true);}}>从知识库选参考</button>}
         {existing&&!referenceDraft.value&&<button className="btn" aria-expanded={research} onClick={()=>setResearch(!research)}>{research?"收起选题研究":"让 AI 想选题"}</button>}</div>

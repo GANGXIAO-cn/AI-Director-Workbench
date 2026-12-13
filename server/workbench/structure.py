@@ -62,6 +62,10 @@ def cast_table(text):
 
 def normalize_draft(stage, fields, base, manifest):
     """Work on freshly decoded changes only, before the normal gates and merge."""
+    if stage == 'asset_design':
+        # The review preview contains system additions. It is never an authored prompt.
+        for card in rows(fields.get('assets')):
+            card.pop('full', None)
     if stage == 'story' and 'cast' in fields:
         fields['cast'] = cast_table(fields['cast'])
     for item in rows(fields.get('supplements')):

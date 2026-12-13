@@ -6,7 +6,7 @@ from pathlib import Path
 from . import boardnotes, contracts, formatrepair, planscenes, prompts
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
-from .storage import canonical, sha256_bytes
+from .storage import canonical, sha256_bytes, write_atomic
 
 def prepare_review_images(wb, entries):
     """Resolve shared review versions after checkpoint matching."""
@@ -167,7 +167,9 @@ def _scoped_review_entries(
             conclusions = []
 
     known_asset_ids = {c["assetVersionId"] for c in conclusions if isinstance(c, dict) and isinstance(c.get("assetVersionId"), str)}
-    scoped_conclusions = planscenes.dedupe_scene_references(conclusions, batch_shot_ids)
+    from .boardsegments import _scene_reference
+    scoped_conclusions = [_scene_reference(ref, scene_id, all_scene_ids)
+                          for ref in planscenes.dedupe_scene_references(conclusions, batch_shot_ids)]
     batch_asset_ids = {c["assetVersionId"] for c in scoped_conclusions}
 
     script_slice = None
@@ -385,8 +387,25 @@ def review_plan_segments(wb, run, task, manifest, entries):
     required_keys = [s["key"] for s in snapshot if s["strength"] == "required"]
     review_schema = contracts.review_content_schema("plan")
 
-    saved_batches: list[dict] = []
-    outcome = ExecOutcome(ok=True)
+    from .parallelunits import ordered_pair_map, pause_requested, requeue_paused
+
+    class SceneFailure(Exception):
+        def __init__(self, label, reason, diagnostic, outcome, receipt=None):
+            super().__init__(f"{label}：{diagnostic}")
+            self.label, self.reason, self.diagnostic = label, reason, diagnostic
+            self.outcome, self.receipt = outcome, receipt
+
+    class SceneStopped(Exception):
+        pass
+
+    class ScenePause(Exception):
+        pass
+
+    def before_dispatch(db, stopped):
+        if stopped.is_set() or db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+            raise SceneStopped()
+        if pause_requested(db, rid):
+            raise ScenePause()
 
     def _log_scene_event(event: dict):
         log_path = wb.store.run_dir(rid) / "scene-review-events.jsonl"
@@ -394,14 +413,14 @@ def review_plan_segments(wb, run, task, manifest, entries):
         with log_path.open("a", encoding="utf-8") as fp:
             fp.write(dumps(event) + "\n")
 
-    for batch_num, scene_unit in enumerate(scene_units, 1):
+    def review_scene(item, stopped):
+        batch_num, scene_unit = item
         scene_id = scene_unit["sceneId"]
         batch_ids = list(scene_unit["segmentIds"])
         cache_key = planscenes.scene_cache_key(scene_id)
         batch_label = scene_id
         with transaction(wb.db_path) as db:
-            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                return []
+            before_dispatch(db, stopped)
             db.execute(
                 "INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",
                 (rid, basis, cache_key, len(scene_units)),
@@ -417,8 +436,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
         # mark the whole scene as reviewed.
         if cache_key in prior_rows:
             _log_scene_event(dict(kind="cache_reuse", sceneId=scene_id, runId=rid))
-            saved_batches.append(prior_rows[cache_key])
-            continue
+            return prior_rows[cache_key], None
 
         if differential:
             from . import revisionreview
@@ -466,6 +484,12 @@ def review_plan_segments(wb, run, task, manifest, entries):
             return scoped_with_images, images
 
         repair = manifest.get("segmentRepair", {})
+        first_attempt = 1
+        correction_path = work.parent / "pending-correction.json"
+        if correction_path.is_file() and not manifest.get("_savedUnit"):
+            correction = json.loads(correction_path.read_bytes())
+            if (correction["basis"], correction["segment"]) == (basis, batch_label):
+                first_attempt, repair = 2, correction
         cross_run_format_only = (
             repair.get("segment") == batch_label
             and bool(repair.get("formatOnly"))
@@ -507,10 +531,9 @@ def review_plan_segments(wb, run, task, manifest, entries):
 
         normalized = None
         last_attempt = 1 if manifest.get("_savedUnit") or manifest.get("segmentRepair", {}).get("segment") == batch_label else 2
-        for attempt in range(1, last_attempt + 1):
+        for attempt in range(first_attempt, last_attempt + 1):
             with connect(wb.db_path) as db:
-                if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                    return []
+                before_dispatch(db, stopped)
             request.attempt = attempt
             from .savedreply import take_unit
             outcome = take_unit(manifest,basis,batch_label)
@@ -518,10 +541,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 _log_scene_event(dict(kind="retry" if attempt > 1 else "first_review", sceneId=scene_id, runId=rid, attempt=attempt))
                 outcome = wb._send_run_request(run, task, manifest, request)
             if not outcome.ok and outcome.error_class != "schema":
-                return wb._finish(
-                    rid, "waiting_quota" if outcome.error_class == "quota" else "failed",
-                    reason=outcome.error_class, diagnostic=f"{batch_label}：{outcome.diagnostic}", outcome=outcome,
-                )
+                raise SceneFailure(batch_label, outcome.error_class, outcome.diagnostic, outcome)
             try:
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
@@ -553,11 +573,11 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 )
                 if attempt == last_attempt:
                     receipt = dict(segment=batch_label, error=err_text, previousResponse=previous, formatOnly=format_ok)
-                    (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
-                    return wb._finish(
-                        rid, "failed", reason="分段独审校验失败",
-                        diagnostic=f"{batch_label}：{exc}", outcome=outcome,
-                    )
+                    raise SceneFailure(batch_label, "分段独审校验失败", err_text, outcome, receipt)
+                # If paused before correction or interrupted after acceptance
+                # of attempt two, never submit the original first prompt again.
+                write_atomic(correction_path, canonical(dict(basis=basis, segment=batch_label, error=err_text,
+                                                             previousResponse=previous, formatOnly=format_ok)))
                 if format_ok:
                     request.images = []
                     request.prompt = formatrepair.build_format_only_prompt(trailer, previous, [err_text])
@@ -575,7 +595,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
 
         with transaction(wb.db_path) as db:
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                return []
+                raise SceneStopped()
             record = dict(
                 sceneId=scene_id,
                 segments=batch_ids,
@@ -583,12 +603,74 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 observations=normalized["observations"],
                 issues=normalized["issues"],
             )
-            saved_batches.append(record)
             db.execute(
                 "INSERT INTO prompt_segment_result VALUES(?,?,?,?) "
                 "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
                 (tid, basis, cache_key, dumps(record)),
             )
+        return record, outcome
+
+    from threading import Event
+    ordered = list(enumerate(scene_units, 1))
+    failures = {}
+    deferred_path = wb.store.run_dir(rid) / "scene-pending-failure.json"
+
+    def independent(item, stopped):
+        try:
+            return review_scene(item, stopped)
+        except SceneFailure as error:
+            failures[error.label] = error
+            raise
+
+    try:
+        recovering = run["reason"] == "取回分段"
+        if recovering and deferred_path.is_file():
+            deferred = json.loads(deferred_path.read_bytes())
+            if (deferred["runId"], deferred["basis"]) != (rid, basis):
+                raise ValueError("分场回执不属于本次独审")
+            pending, = [item for item in ordered if item[1]["sceneId"] == deferred["pending"]]
+            review_scene(pending, Event())
+            failed = ExecOutcome(False, error_class=deferred["reason"], quota_resets_at=deferred["quotaResetsAt"])
+            raise SceneFailure(deferred["failed"], deferred["reason"], deferred["diagnostic"], failed, deferred["receipt"])
+        if manifest.get("_savedUnit") or recovering or len(ordered) == 1:
+            # A saved local response belongs to exactly one named scene.
+            # Retrieve any in-flight response before an earlier unstarted scene.
+            saved = (manifest.get("_savedUnit") or {}).get("segment")
+            def priority(item):
+                if saved:
+                    return item[1]["sceneId"] != saved
+                work = wb.store.run_dir(rid) / f"review-scene-{item[0]:02d}" / "work"
+                return not any(work.glob("api-dispatch-*.json"))
+            completed = {item[0]: review_scene(item, Event()) for item in sorted(ordered, key=priority)}
+            results = [completed[index] for index, _ in ordered]
+        else:
+            results = ordered_pair_map(ordered, independent, ordered_start=True, before_dispatch=before_dispatch)
+    except ScenePause:
+        return requeue_paused(wb, rid)
+    except SceneStopped:
+        return []
+    except SceneFailure as failure:
+        pending = [e for e in failures.values() if e.reason == "submission_unknown"]
+        if len(failures) == 2 and len(pending) == 1:
+            failure = pending[0]
+            ordinary, = [e for e in failures.values() if e is not failure]
+            write_atomic(deferred_path, canonical(dict(
+                runId=rid, basis=basis, pending=failure.label, failed=ordinary.label, reason=ordinary.reason,
+                diagnostic=ordinary.diagnostic, receipt=ordinary.receipt, quotaResetsAt=ordinary.outcome.quota_resets_at)))
+        # The progress row is also used to locate the retained repair response.
+        # Another in-flight scene may have been dispatched or saved meanwhile.
+        with transaction(wb.db_path) as db:
+            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+                return []
+            db.execute("UPDATE prompt_segment_progress SET current_segment=? WHERE run_id=?",
+                       (planscenes.scene_cache_key(failure.label), rid))
+            if failure.receipt:
+                write_atomic(wb.store.run_dir(rid) / "segment-repair.json", canonical(failure.receipt))
+            return wb._finish(rid, "waiting_quota" if failure.reason == "quota" else "failed",
+                              reason=failure.reason, diagnostic=str(failure), outcome=failure.outcome, db=db)
+
+    saved_batches = [record for record, _ in results]
+    outcome = next((result for _, result in reversed(results) if result is not None), ExecOutcome(ok=True))
 
     observations = []
     issues = []

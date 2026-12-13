@@ -10,6 +10,32 @@ from .methodpack import method_entries, dedupe_method_entries
 from .materialcontext import material_context
 
 VERSION_NOTE = '按点名条目局部修订'
+CARD_PROGRESS = '同一批素材卡返修进度，尚未合齐'
+REGISTRATION_NOTE = '按专家裁决登记制作提醒'
+
+
+def reminder_copy(version):
+    return version['origin'] == 'combined' and version['note'] == REGISTRATION_NOTE
+
+
+def card_batch(db, cid, eid, base, decision, edit):
+    """Freeze the single expert order with each card, including a retried card."""
+    if not cid or (edit or {}).get('field') != 'assets':
+        return None
+    row = db.execute('SELECT cursor FROM continuous_run WHERE id=? AND episode_id=?', (cid, eid)).fetchone()
+    order = (json.loads(row[0]).get('nextRepair') if row else None) or {}
+    cards = list(dict.fromkeys(order.get('assetIds') or []))
+    if (len(cards) < 2 or order.get('stage') != 'asset_design'
+            or order.get('repairDecision') != decision or order.get('baseVersionId') != base):
+        return None
+    done = list(dict.fromkeys(order.get('completedAssetIds') or []))
+    pending = [key for key in cards if key not in done]
+    if not pending or pending[0] != edit['id']:
+        raise Conflict('本次素材返修的待处理卡已变化，请从当前进度接续')
+    return dict(originalBaseVersionId=order.get('originalBaseVersionId') or base,
+                assetIds=cards, completedAssetIds=done, pendingAssetIds=pending)
+
+
 class RegistrationMismatch(Conflict):
     """A committed expectation and the stored candidate disagree inside the transaction."""
 
@@ -512,7 +538,7 @@ def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False, expected_
             # The persistence path can normalize its input in place. Keep a
             # separate, immutable expectation for the whole-document comparison.
             saved = wb._new_version(db, art['id'], base, 'combined', json.loads(dumps(merged)),
-                                   note='按专家裁决登记制作提醒', same_edition=True, continuous_id=cid)
+                                   note=REGISTRATION_NOTE, same_edition=True, continuous_id=cid)
             readback = json.loads(wb._version_of(db, saved, art['id'])['content'])
             if readback != merged or {k:v for k,v in readback.items() if k != NOTES} != {k:v for k,v in doc.items() if k != NOTES}:
                 fields = sorted(k for k in set(merged) | set(readback) if merged.get(k)!=readback.get(k))
@@ -537,8 +563,8 @@ def register_confirmed(wb, cid, art, base, scopes, *, per_scene=False, expected_
 
 def local_manifest(wb, db, vid):
     r = db.execute(
-        'SELECT r.manifest_relpath FROM version v JOIN run r ON r.id=v.source_run_id WHERE v.id=? AND v.note=?',
-        (vid, VERSION_NOTE),
+        'SELECT r.manifest_relpath FROM version v JOIN run r ON r.id=v.source_run_id WHERE v.id=? AND v.note IN (?,?)',
+        (vid, VERSION_NOTE, CARD_PROGRESS),
     ).fetchone()
     return wb.store.load_manifest(r[0])[0] if r else {}
 
@@ -548,6 +574,10 @@ def pending_edits(wb, db, vid, adopted):
     edits = []
     while vid and vid != adopted:
         manifest = local_manifest(wb, db, vid)
+        if not edits and manifest.get('assetBatch'):
+            # The initial checklist can itself be an unadopted draft. Include all
+            # siblings of this order without reopening its other cards.
+            adopted = manifest['assetBatch']['originalBaseVersionId']
         if not manifest.get('localEdit'):
             return []
         parent = db.execute('SELECT base_id FROM version WHERE id=?', (vid,)).fetchone()[0]

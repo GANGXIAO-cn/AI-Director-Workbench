@@ -17,7 +17,8 @@ TERMINAL = {"completed", "failed", "incomplete", "cancelled"}
 def input_content(content):
     if isinstance(content, str):
         return content
-    return [dict(type="input_text", text=p["text"]) if p["type"] == "text" else
+    return [p if p["type"] == "input_audio" else
+            dict(type="input_text", text=p["text"]) if p["type"] == "text" else
             dict(type="input_image", image_url=p["image_url"]["url"]) for p in content]
 
 

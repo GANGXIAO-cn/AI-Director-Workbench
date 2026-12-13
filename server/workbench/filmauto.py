@@ -5,7 +5,7 @@ import time
 
 from .cloudtask import PollInterrupted
 from .db import connect, transaction, dumps as json_scope
-from . import videoplan
+from . import expertrules, videoplan
 
 
 def register(db, episode, publish):
@@ -17,7 +17,7 @@ def register(db, episode, publish):
     )
 
 
-def resume_delivery(wb, delivery, *, authorize_unknown=False):
+def resume_delivery(wb, delivery, *, authorize_unknown=False, manual_retry=False):
     """Entering production resumes only the current adopted full delivery."""
     from .videoqueue import VideoQueue
     from . import mediarequests
@@ -25,9 +25,6 @@ def resume_delivery(wb, delivery, *, authorize_unknown=False):
     if q.is_ended(delivery):
         return {"state": "已结束", "error": ""}
     planning_dir = q.root / delivery / "planning"
-    authorized_planning = False
-    if authorize_unknown and mediarequests.pending_media(planning_dir):
-        authorized_planning = bool(mediarequests.authorize_media_retries(planning_dir))
     with transaction(wb.db_path) as db:
         row=db.execute("SELECT d.episode_id,a.adopted_version_id FROM delivery d JOIN artifact a "
                        "ON a.episode_id=d.episode_id AND a.stage='publish' "
@@ -39,16 +36,22 @@ def resume_delivery(wb, delivery, *, authorize_unknown=False):
         if not row:
             return {"state":"历史交付"}
         register(db,*row)
-        if authorized_planning:
-            db.execute(
+        # Only an explicit recovery may retry the same delivery. Opening the
+        # production page must not clear a failure or skip a scheduled wait.
+        authorized_planning = False
+        if authorize_unknown and mediarequests.pending_media(planning_dir):
+            authorized_planning = bool(mediarequests.authorize_media_retries(planning_dir))
+        if manual_retry or authorized_planning:
+            changed = db.execute(
                 "UPDATE film_start SET state='待开工',error='' "
                 "WHERE episode_id=? AND publish=? AND state IN ('开工受阻','等待自动重试')",
                 (row[0], row[1]),
             )
-            db.execute(
-                "UPDATE film_start_recovery SET retry_at=0 WHERE episode_id=? AND publish=?",
-                (row[0], row[1]),
-            )
+            if changed.rowcount:
+                db.execute(
+                    "UPDATE film_start_recovery SET retry_at=0 WHERE episode_id=? AND publish=?",
+                    (row[0], row[1]),
+                )
         else:
             db.execute(
                 "UPDATE film_start SET state='待开工',delivery=NULL,error='' "
@@ -88,34 +91,50 @@ _CANDIDATES = """
     LEFT JOIN episode_cooperation c ON c.episode_id=f.episode_id
     WHERE (f.state='待开工'
            OR (f.state IN ('开工受阻','等待自动重试') AND current_delivery IS NOT NULL AND current_delivery IS NOT r.delivery)
-           OR (c.mode='expert' AND f.state IN ('开工受阻','等待自动重试')
-               AND (r.attempts IS NULL OR r.retry_at<=?)))
+           OR (f.state IN ('开工受阻','等待自动重试')
+               AND ((c.mode='expert' AND r.attempts IS NULL) OR r.retry_at<=?)))
       AND NOT EXISTS (SELECT 1 FROM expert_rule_item i WHERE i.episode_id=f.episode_id AND i.action='pause' AND i.released=0)
       AND NOT EXISTS (SELECT 1 FROM continuous_run run WHERE run.episode_id=f.episode_id
                       AND run.state IN ('running','waiting_external','paused'))
-      AND (c.mode IS NOT 'expert' OR COALESCE((SELECT state FROM continuous_run run WHERE run.episode_id=f.episode_id
+      AND ((c.mode IS NOT 'expert' AND f.state<>'等待自动重试') OR COALESCE((SELECT state FROM continuous_run run WHERE run.episode_id=f.episode_id
                     ORDER BY created_at DESC,rowid DESC LIMIT 1),'')<>'cancelled')
       AND NOT EXISTS (SELECT 1 FROM storage_removed s WHERE s.kind='delivery'
                       AND s.owner=current_delivery AND s.removed_at>0)
 """
 
 
+def _candidates(db, episode=None, publish=None):
+    suffix = " ORDER BY f.rowid" if episode is None else " AND f.episode_id=? AND f.publish=?"
+    params = (time.time(),) if episode is None else (time.time(), episode, publish)
+    for item in db.execute(_CANDIDATES + suffix, params):
+        # A director can delegate this delivery without changing the cooperation
+        # level. Never transfer retry permission from another delivery.
+        delegated = expertrules.delegated(db, item["episode_id"], item["current_delivery"])
+        if (item["state"] != "待开工" and item["current_delivery"] == item["previous_delivery"]
+                and not delegated):
+            continue
+        yield dict(item, delegated=delegated)
+
+
+def _delivery_control(queue, delivery):
+    with queue.db() as db:
+        return db.execute("SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+
+
 def advance(wb, queue):
     with connect(wb.db_path) as db:
-        pending = db.execute(_CANDIDATES + " ORDER BY f.rowid", (time.time(),)).fetchall()
+        pending = list(_candidates(db))
     for item in pending:
         eid, publish = item["episode_id"], item["publish"]
         delivery = item["current_delivery"]
         try:
             if delivery is None:
                 delivery = wb.deliver(eid, "full", "publish-final:" + publish)["deliveryId"]
-            from . import expertrules
             if item["mode"] == "expert":
                 pack = wb.delivery_view(delivery)
                 expertrules.media_item(queue.data,delivery,'delivery',json_scope(pack['revisionScope']), delivery,
                                        '11 '+' '.join(pack['revisionScope']),number=pack['revision'])
-            with queue.db() as qdb:
-                ctrl = qdb.execute("SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)).fetchone()
+            ctrl = _delivery_control(queue, delivery)
             if ctrl and ctrl["ended"]:
                 with transaction(wb.db_path) as db:
                     db.execute("UPDATE film_start SET state='已结束',error='' WHERE episode_id=? AND publish=?", (eid, publish))
@@ -141,9 +160,14 @@ def advance(wb, queue):
                 for s in slots
             ]
             with transaction(wb.db_path) as db:
-                latest = db.execute(_CANDIDATES + " AND f.episode_id=? AND f.publish=?",
-                                    (time.time(), eid, publish)).fetchone()
+                latest = next(_candidates(db, eid, publish), None)
                 if not latest or latest["current_delivery"] != delivery:
+                    continue
+                # Analysis may finish while paused. Keep its saved result and
+                # let the next eligible tick reuse it. The queue checks again
+                # under its own lock if a pause races the call below.
+                ctrl = _delivery_control(queue, delivery)
+                if ctrl and (ctrl["paused"] or ctrl["ended"]):
                     continue
                 queue.enqueue_batch(delivery, items, whole_episode=True, respect_pause=True)
                 db.execute(
@@ -159,7 +183,7 @@ def advance(wb, queue):
                 code = getattr(exc, "sqlite_errorcode", 0) & 255
                 retryable = code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
             attempts = (item["attempts"] or 0) + 1 if delivery == item["previous_delivery"] else 1
-            retry_at = time.time() + min(300, 15 * 2 ** min(attempts - 1, 5)) if retryable and item["mode"] == "expert" else None
+            retry_at = time.time() + min(300, 15 * 2 ** min(attempts - 1, 5)) if retryable and item["delegated"] else None
             with transaction(wb.db_path) as db:
                 changed = db.execute(
                     "UPDATE film_start SET state=?,error=? WHERE episode_id=? AND publish=? AND state=?",

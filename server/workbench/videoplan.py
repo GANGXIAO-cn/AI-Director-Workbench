@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 import sqlite3
+import time
 
 from jsonschema import ValidationError, validate
 
@@ -13,6 +14,31 @@ from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 from .videosegment import episode_expert, script_segments
 
 PLAN_VERSION = 2
+PLAN_TIMEOUT = 15 * 60
+
+# The planner holds planning.lock per delivery. Publish a snapshot for the
+# local status thread only while a request is live, never across a restart.
+_active_requests = {}
+
+
+def planning_progress(folder, failures=0, retry_at=None):
+    active = _active_requests.get(folder)
+    if active:
+        return dict(active, retries=failures)
+    if not failures:
+        return None
+    # The first failed round is the initial attempt. A scheduled retry does
+    # not count until it starts. A format correction stays in the same round.
+    progress = dict(retries=failures - 1, retryAt=retry_at or None)
+    if (folder / "continuity-plan.json").is_file():
+        return dict(progress, complete=True, retries=failures)
+    try:
+        partial = json.loads((folder / "continuity-plan-partial.json").read_bytes())
+        if isinstance(partial, dict) and isinstance(partial.get("decisions"), list):
+            progress.update(confirmed=len(partial["decisions"]), total=partial.get("total"))
+    except (OSError, ValueError):
+        pass  # An absent/unreadable checkpoint must not hide recovery controls.
+    return progress
 
 
 class RetryablePlanError(ValueError):
@@ -242,6 +268,7 @@ def plan(data: Path, delivery, folder):
             schema,
             "ephemeral",
             work,
+            timeout=PLAN_TIMEOUT,
         )
         retained = {}
         if partial.is_file():
@@ -257,22 +284,27 @@ def plan(data: Path, delivery, folder):
                 req = replace(req, run_id="video-plan-" + sha256_bytes(canonical([stamp, retained]))[:16],
                     prompt=req.prompt + "\n以下各段决定已保存，原样沿用；只补齐其余段，不得改写已完成段："
                     + json.dumps(list(retained.values()), ensure_ascii=False))
-            answer = recover_plan_reply(data, req, attempt)
-            if answer is None:
-                executor, slot, connection, _ = episode_expert(data, delivery)
-                req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), connection
-                try:
-                    answer, _ = run_call(
-                        executor, req, base_attempt=attempt, error_prefix="承接分析失败：",
-                        unknown_message="承接分析请求结果未知，已停止自动重试；手动恢复可重新提交未完成承接分析，保留已完成分段决定",
-                        retryable_classes=("network", "empty_response", "timeout", "quota"),
-                    )
-                except MediaSubmissionUnknown:
-                    answer = recover_plan_reply(data, req, attempt)
-                    if answer is None:
-                        raise
-                except MediaCallError as exc:
-                    raise RetryablePlanError(str(exc)) from exc
+            _active_requests[folder] = dict(startedAt=time.time(), timeout=req.timeout,
+                                            confirmed=len(retained), total=len(slots))
+            try:
+                answer = recover_plan_reply(data, req, attempt)
+                if answer is None:
+                    executor, slot, connection, _ = episode_expert(data, delivery)
+                    req.model, req.effort, req.connection = slot.get("model"), slot.get("effort"), connection
+                    try:
+                        answer, _ = run_call(
+                            executor, req, base_attempt=attempt, error_prefix="承接分析失败：",
+                            unknown_message="承接分析请求结果未知，已停止自动重试；手动恢复可重新提交未完成承接分析，保留已完成分段决定",
+                            retryable_classes=("network", "empty_response", "timeout", "quota"),
+                        )
+                    except MediaSubmissionUnknown:
+                        answer = recover_plan_reply(data, req, attempt)
+                        if answer is None:
+                            raise
+                    except MediaCallError as exc:
+                        raise RetryablePlanError(str(exc)) from exc
+            finally:
+                _active_requests.pop(folder, None)
             try:
                 validate(answer.structured, dict(type="object", required=["decisions"],
                     additionalProperties=False, properties=dict(decisions={"type": "array"})))
@@ -284,7 +316,7 @@ def plan(data: Path, delivery, folder):
                 for target, decision in retained.items():
                     valid[target] = decision
                 retained = valid
-                write_atomic(partial, canonical(dict(hash=stamp, decisions=list(retained.values()))))
+                write_atomic(partial, canonical(dict(hash=stamp, total=len(slots), decisions=list(retained.values()))))
                 if errors:
                     raise ValueError("；".join(errors))
                 break

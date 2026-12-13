@@ -13,6 +13,24 @@ from .executors.base import supports_images, ExecRequest
 from .storage import canonical, file_sha256, write_atomic
 
 
+STORY_REVIEW = (
+    "按播放顺序先看整体，用一句话说明普通观众看到什么事、结果怎样。大体通顺就通过，不逐帧挑错，"
+    "不把每个分镜动作当成验收清单。仅在故事看不懂时回查对应画面和前后接点。"
+    "采样间没看到的瞬间不能据此判定缺失。道具位置微差、动作力度、表情和节奏偏好不单独返修。"
+    "只有核心情节被看错、确实缺失或前后接不上，且现有剪法和上下文无法交代时才考虑返修。"
+    "须说明观众会误解什么，不能把局部细节自行升级成核心情节。保留导演明确要求和锁定对白。"
+)
+
+SEGMENT_REVIEW = STORY_REVIEW + (
+    "按整集故事判断这一段。episodeOutcomes 是采用剧本中其他段的预期结果，只用来理解前因后果，不能当作已拍到的画面。"
+    "先看本段给故事带来了什么新变化。假如观众没认出某个细节，整集里谁做了什么、为什么、结果怎样，会被理解错吗？"
+    "若主要事件和结果仍清楚，就采用。前文已交代的事实，结尾再用道具、姿势或表情呼应，即使呼应没看清，也只给精剪留建议。"
+    "本段目的（purpose）、末镜、观看重点（attention）和结束状态都不能单独把一个细节变成必拍的核心事件。"
+    "若本段首次交代后续行动依赖的关键原因或规则，画面却明确演成相反结果，不能靠后段剧本替画面补齐。"
+    "保留导演明确指定的必看内容和锁定对白。"
+)
+
+
 def state_frame(video, directory, seconds, usable_start=0, usable_end=None):
     """Export one original frame with its source time; it is a candidate for later binding."""
     video = Path(video)
@@ -180,8 +198,8 @@ def _same_review_brief(previous, current):
     curr.pop("pictureSets", None)
     if prev == curr:
         return True
-    # Older cached receipts did not include storyboard focus metadata (purpose/omit/attention).
-    for key in ("purpose", "omit"):
+    # Preserve completed reviews on resume when the original brief predates these fields.
+    for key in ("purpose", "omit", "episodeOutcomes"):
         if key not in prev and key in curr:
             curr.pop(key)
     if isinstance(prev.get("shots"), list) and isinstance(curr.get("shots"), list):
@@ -258,14 +276,14 @@ def _visual_review(
     }
     prompt = (
         "请作为本集独立评审审这一段真实素材，中文回答。图片按原片实际时间排列，时间印在帧下。"
-        "先描述看到的动作与转折和时间区间，对照本段目的（purpose）、各镜观看重点（attention）核对节奏与核心剧情。"
-        "分镜已标明可省略的过程（omit）及不影响主因果和剪接的次要细节差异，仅记入观察或剪辑备注，不作为局部返工理由。"
+        + SEGMENT_REVIEW +
+        "允许省略过程（omit）。镜头信息只辅助定位问题。"
         "能通过调整入点、出点保住必需动作就采用并附剪点。"
         "判返工前，先按观察到的时间尝试提前收尾或剪掉中间多余动作。若足以保留关键反应和剧情，"
-        "给出可用区间与剪法；若仍须返工，在 reason 里说清观众会看错哪件核心事件，或哪项必需动作/跨段接点无法通过剪辑保住，"
+        "给出可用区间与剪法；若仍须返工，在 reason 里说清观众会看错哪件核心事件、这会怎样改变对整集的理解、为何剪辑也救不了，"
         "不要把不影响成片理解的细节差异打包进 localChange。"
         "只能判断画面，这次没有向你发送声音。不得通过嘴型推断台词说完或推荐截短剧本对白。没有实测的对白起止时，有对白分段建议保留整段连续原速原声。区分剧本要求和实拍观察。"
-        "逐段按采用剧本核对，剪点必须保住约定的关键动作、对白、反应与先后关系。可压缩与剧本无关的重复画面。核对整集所需节奏、实际可用秒数和跨段因果。如必须返工，仅指出局部需要替换的一句话。"
+        "只有剪辑也救不了核心剧情才建议局部返工，指出需要替换的一句话。通过时 localChange 留空。"
         "usableStart/End 为相对原片秒数，完全无可用范围填 0、0。"
         f"原片 {duration} 秒。若保留至片尾，usableEnd 可直接填此秒数。剧本、分镜及当前段要求：\n" + json.dumps(brief, ensure_ascii=False)
     )
@@ -535,9 +553,10 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
         else ""
     )
     reviewer = media_verdict(data, delivery, "review", "finecut_review", folder,
-        "独立返看成片采样画面。对照采用剧本核对动作顺序、跨段衔接、穿帮与节奏。"
+        "独立返看成片采样画面。按本次提供的全片或局部范围判断。"
+        + STORY_REVIEW
         + dialogue_note
-        + "reason 指明实际观察和秒数；画面需要修改则选 revise。音频未试听。"+json.dumps(material,ensure_ascii=False),
+        + "故事通顺选 pass。确需修复核心情节才选 revise，在 reason 指明实际观察和秒数。音频未试听。"+json.dumps(material,ensure_ascii=False),
         decision_schema(["pass","revise"]), [folder/p for p in frames["images"]])
     from .videosegment import episode_expert
     expert_exec, expert_slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
@@ -547,10 +566,10 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
         if isinstance(c, dict) and isinstance(c.get("segment"), str)
     ))
     decision = media_verdict(data, delivery, "expert", "finecut_decision", folder,
-        "你是本集精剪交片的最终拍板专家。请结合剧本、独立评审意见"
+        "你是本集精剪交片的最终拍板专家。" + STORY_REVIEW + "请结合剧本、独立评审意见"
         + ("与附带的成片采样画面" if expert_images else "")
         + "，独立评定采用交片（adopt）或返修剪辑（revise）。独立评审仅作参考，不得盲目全盘接受："
-        "你有权直接否定独立评审的返修建议，只要核心剧情因果、动作次序、对白完整度和整体节奏成立，独审挑出的属于次要瑕疵、受对白保护无法裁切的段落或剪辑层面难以进一步改善的细节，应拒绝返修选 adopt 并说明理由；"
+        "你有权直接否定独立评审的返修建议。整体能看懂就选 adopt。只有核心情节受损且能用本阶段的具体剪法修好才选 revise，不为无法改善的地方反复改剪。"
         "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见，并在 revisions 数组逐项填成片时间（start/end 秒）或明确段号（segment）及改法（change），不混入未采纳的独审意见。"
         + dialogue_note
         + json.dumps([material,reviewer["result"]],ensure_ascii=False),

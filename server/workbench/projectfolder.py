@@ -62,6 +62,9 @@ def copy_records(source, dest, pid):
 
     for table in tables:
         # Connection ledgers and standalone remake workers belong to this installation.
+        if table.startswith("sp_") and not source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            continue
         if table in ("gemini_price", "gemini_charge", "remake_image_job"):
             continue
         if table in ("app_setting","api_provider","backup","command","storage_backup","storage_removed","storage_baseline"):

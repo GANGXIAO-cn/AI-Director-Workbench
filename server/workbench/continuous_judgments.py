@@ -22,9 +22,36 @@ def optional_agent_reference(rule):
             and not (set(rule.get('autoBindings',{}))-{'material'}))
 
 
+class ResumeSceneSerially(Exception):
+    """Resolve a pending 08 expert run through the continuous queue after the pool drains."""
+
+
+def _execute_scene_judgment(wb, cid, rid, stopped):
+    """A read-only 08 ruling owns its run and receipt, never the shared queue or runId."""
+    from .continuous_images import cursor_lock
+    from .continuous import PROGRESS, production_position
+    with cursor_lock(cid):
+        state = wb._continuous_checkpoint(cid)
+        cursor = state["cursor"]
+        if (stopped.is_set() or cursor.get("queue")
+                or state.get("mode") != "fix" and production_position(cursor) > PROGRESS.index("plan")):
+            raise ResumeSceneSerially()
+        if rid not in cursor["ownedRuns"]:
+            wb._continuous_cursor(cid, ownedRuns=[*cursor["ownedRuns"], rid])
+    with connect(wb.db_path) as db:
+        status = db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0]
+    if status == "queued":
+        wb.execute_run(rid)
+        with connect(wb.db_path) as db:
+            status = db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0]
+    if status != "succeeded":
+        raise ResumeSceneSerially()
+    return rid
+
+
 class ContinuousJudgments:
     def _continuous_bounded_json(self, cid, kind, object_id, instruction, materials, validate,
-                                 stage='plan', fallback=None, legacy=None, *, normalize=None):
+                                 stage='plan', fallback=None, legacy=None, *, normalize=None, scene_stop=None):
         value = self._continuous_checkpoint(cid)
         eid = value['episode_id']
 
@@ -62,6 +89,9 @@ class ContinuousJudgments:
                 if expertrules.delegated(db,eid):
                     ref = materials.get('version') if isinstance(materials,dict) else None
                     facts = expertrules.context(db,eid,stage,ref=ref if isinstance(ref,str) else None)
+                    if stage == 'plan':
+                        from .boardsegments import scene_expert_context
+                        facts = scene_expert_context(facts, materials)
         if kind == worksheetrefs.SELECTION and facts is not None:
             facts = {k: v for k, v in facts.items() if k not in ('rule', 'ruleRevision')}
         inputs = dict(protocol=1, expertRules=facts, kind=kind, instruction=instruction, materials=materials, stage=stage)
@@ -69,10 +99,18 @@ class ContinuousJudgments:
         key = kind + ':' + object_id
         receipts = value['cursor'].get('judgmentReceipts', {})
         receipt = receipts.get(key, {})
-        def save_receipt():
-            latest = self._continuous_record(cid)['cursor'].get('judgmentReceipts', {})
-            latest[key] = receipt
-            self._continuous_cursor(cid, judgmentReceipts=latest)
+        def save_receipt(new_run=None):
+            from .continuous_images import cursor_lock
+            with cursor_lock(cid):
+                cursor = self._continuous_record(cid)['cursor']
+                latest = cursor.get('judgmentReceipts', {})
+                latest[key] = receipt
+                changes = dict(judgmentReceipts=latest)
+                if scene_stop is not None and new_run and new_run not in cursor["ownedRuns"]:
+                    # Also claim an unsent scene if the director pauses before
+                    # the executor starts. It must not enter the general queue.
+                    changes["ownedRuns"] = [*cursor["ownedRuns"], new_run]
+                self._continuous_cursor(cid, **changes)
 
         if receipt.get('basisHash') != basis:
             if (kind == worksheetrefs.SELECTION and 'result' in receipt and 'bindingBasis' not in receipt
@@ -111,6 +149,9 @@ class ContinuousJudgments:
         attempts = receipt['attempts']
         problems = []
         for attempt in range(3):
+            if scene_stop is not None and (scene_stop.is_set() or attempt):
+                # Reuse the original bounded correction and model-switch logic.
+                raise ResumeSceneSerially()
             failure = attempts[attempt-1] if attempt else receipt.get('priorFailure', {})
             if attempt and len(attempts) <= attempt:
                 prior = failure.get('actualRunId') or failure['runId']
@@ -154,12 +195,15 @@ class ContinuousJudgments:
                     workspace_revision=art['revision'], **options,
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')
                 attempts.append(dict(runId=job['runId']))
-                save_receipt()
+                save_receipt(job['runId'])
             rid = attempts[attempt]['runId']
             self._continuous_cursor(cid, stage=stage, phase='judgment', judgmentKind=kind)
-            self._continuous_execute(cid, rid)
-            # Automatic provider switches may have replaced the original run.
-            actual = self._continuous_record(cid)['cursor']['runId']
+            if scene_stop is not None:
+                actual = _execute_scene_judgment(self, cid, rid, scene_stop)
+            else:
+                self._continuous_execute(cid, rid)
+                # Automatic provider switches may have replaced the original run.
+                actual = self._continuous_record(cid)['cursor']['runId']
             raw = json.loads((self.store.run_dir(actual)/'result.json').read_text())['reply']
             answer, problems = read_answer(raw)
             attempts[attempt].update(actualRunId=actual, reply=raw, problems=problems)

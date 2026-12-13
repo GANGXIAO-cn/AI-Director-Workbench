@@ -455,6 +455,8 @@ def _advance_delivery(wb, queue, delivery, source):
                 from .videoreview import accept_last_cut
                 script, dialogue = script_material(queue.data/project[1]) if project else ({}, set())
                 context=dict(script=script, clips=inputs["clips"], directorChanges=changes, dialogue=sorted(dialogue))
+                if inputs.get("bgmListened") and inputs.get("bgmListening"):
+                    context["配乐试听意见（原曲秒数，仅作剪辑参考）"] = inputs["bgmListening"]
                 ids=[c["segment"] for c in inputs["clips"]]
                 feedback_path = folder / '专家续修.json'
                 pending = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}

@@ -12,6 +12,7 @@ from .h3online import RunningHub
 from .storage import canonical, file_sha256, write_atomic
 
 from .onlineworkflows import DEFAULTS
+from . import music_listening
 
 WORKFLOW = DEFAULTS["suno"]
 SCHEMA = """CREATE TABLE IF NOT EXISTS soundtrack(
@@ -320,6 +321,8 @@ def advance(queue, db):
         if media_hold(queue.data, row['delivery']):
             continue
         try:
+            if music_listening.pending(queue, row):
+                continue
             prepare_handoff(queue, db, row)
         except (OSError, ValueError, KeyError) as exc:
             db.execute("INSERT INTO media_retry(delivery,segment,round,until,attempts) VALUES(?,'',0,?,1) "
@@ -363,6 +366,8 @@ def prepare_handoff(queue, db, row):
             )
         )
     path = queue.root / row["delivery"] / "finecut" / "inputs.json"
+    digest = file_sha256(queue.data / row["audio"])
+    notes, status = music_listening.status(queue, row["delivery"], row["audio"], digest)
     write_atomic(
         path,
         canonical(
@@ -371,10 +376,11 @@ def prepare_handoff(queue, db, row):
                 publish=spec["publish"],
                 clips=clips,
                 bgm=row["audio"],
-                bgmSha256=file_sha256(queue.data / row["audio"]),
+                bgmSha256=digest,
                 bgmAudioReady=True,
-                bgmListened=False,
-                bgmStatus="音频文件已返回（AI 未试听）",
+                bgmListened=bool(notes),
+                bgmStatus=status,
+                **({"bgmListening": notes} if notes else {}),
             )
         ),
     )

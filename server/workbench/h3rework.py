@@ -42,6 +42,49 @@ def shot_ranges(text):
     return ranges
 
 
+def displaced_links(text, bindings):
+    """Find removable H3 source clauses, never rewrite a subject or a shot.
+
+    A slot may have been replaced with another view of the same subject.
+    Disjoint shot scopes are the only automatic case. Retention still identifies
+    the old scope when the writer has replaced a subject tag with descriptive prose.
+    """
+    slots = {b["slot"] for b in bindings if b.get("replaced")}
+    if not slots or not text.startswith("subject_definitions:"):
+        return {}
+    header = text.split("detailed_description:", 1)[0]
+    definitions = re.split(r"(?m)^(?:summary|retention_analysis):", header, 1)[0]
+    shots = {n: QUOTED_LITERAL.sub("", text[a:b]) for n, (a, b) in shot_ranges(text).items()}
+    links = {}
+    for line in re.finditer(r"^(<Subject \d+>)[^\n]+", definitions, re.M):
+        subject = line[1]
+        clause = re.search(r" from <Picture (\d+)>(?=[,.;:]|\s*$)", line[0])
+        if not clause or line[0].count("<Picture ") != 1 or int(clause[1]) not in slots:
+            continue
+        if clause[0] not in QUOTED_LITERAL.sub("", line[0]) or definitions.count(subject) != 1:
+            continue
+        picture = f"<Picture {clause[1]}>"
+        used = {n for n, body in shots.items() if picture in body}
+        if not used:
+            continue
+        appears = {n for n, body in shots.items() if subject in body}
+        for entry in re.findall(rf"^{re.escape(subject)} \(appears in ([^)]+)\)", header, re.M):
+            appears.update(int(n) for n in re.findall(r"\[Shot (\d+)\]", entry))
+        span = (line.start() + clause.start(), line.start() + clause.end())
+        links[f"{subject} from {picture}"] = (span, bool(appears and appears <= shots.keys() and appears.isdisjoint(used)))
+    return links
+
+
+def sync_replaced_refs(text, bindings, *, detach=()):
+    links = displaced_links(text, bindings)
+    if set(detach) - links.keys():
+        raise ValueError("只能解除本段已换图且仍在镜头中使用的主体引用")
+    spans = [span for key, (span, displaced) in links.items() if displaced or key in detach]
+    for a, b in sorted(spans, reverse=True):
+        text = text[:a] + text[b:]
+    return text
+
+
 review_prefix = re.compile(r"^(?:\[Shot \d+\]\s*)+")
 
 

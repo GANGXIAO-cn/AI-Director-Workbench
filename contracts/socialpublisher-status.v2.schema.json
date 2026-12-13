@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2.0"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "status": {
+      "enum": [
+        "ready",
+        "not_ready"
+      ]
+    },
+    "version": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "invalid_through": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "freshness": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "enum": [
+              "all",
+              "facebook",
+              "instagram",
+              "youtube"
+            ]
+          },
+          "available_through": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "delayed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "scope",
+          "available_through",
+          "delayed"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "ok": {
+      "const": true
+    }
+  },
+  "required": [
+    "schema_version",
+    "project_id",
+    "status",
+    "version",
+    "invalid_through",
+    "freshness"
+  ],
+  "additionalProperties": false
+}

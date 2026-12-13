@@ -1,0 +1,65 @@
+.sp-panel,
+.sp-export {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.sp-panel {
+  margin: 12px 0;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+}
+.sp-panel summary {
+  cursor: pointer;
+  color: var(--acc-ink);
+}
+.sp-panel .spread,
+.sp-panel .row,
+.sp-export .row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sp-panel p,
+.sp-export p {
+  margin: 6px 0;
+  color: var(--ink2);
+}
+.sp-panel input,
+.sp-export input {
+  max-width: 100%;
+}
+.sp-panel details[open] > summary {
+  margin-bottom: 8px;
+}
+.sp-panel details + details {
+  margin-top: 6px;
+}
+.sp-group,
+.sp-export code {
+  padding: 10px 12px;
+  background: var(--card2);
+  border-radius: 6px;
+}
+.sp-export h2 {
+  margin: 0;
+}
+.sp-export label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-delivered {
+  margin: 12px 0 20px;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.sp-export-button {
+  justify-content: center;
+  padding: 10px 16px;
+}

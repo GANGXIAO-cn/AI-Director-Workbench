@@ -195,6 +195,8 @@ def merge(stage, doc, scope, updates, decision_codes=(), removed=()):
             merged[field]=[dict(r,**{k:v for k,v in rows.get(str(i),{}).items() if k!='_row'}) for i,r in enumerate(doc[field],1) if str(i) not in dropped]
         else:
             merged[field]=[dict(r,**rows.get(str(r[key]),{})) for r in doc[field] if str(r[key]) not in dropped]
+    if stage == 'asset_design' and 'assets' in updates and merged == doc:
+        raise ValueError('未收到点名素材卡的实际修改。出图全文由系统组装，修改画面要求请提交 imagePrompt。')
     if decision_codes and isinstance(notes,list):
         from .decisions import _text_fields
         evidence=list(_text_fields({field:merged[field][len(doc[field]):] if ids=={'add':'scene'} else selected(stage,merged,{field:ids})[field]

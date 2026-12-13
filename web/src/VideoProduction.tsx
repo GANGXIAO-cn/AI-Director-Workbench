@@ -31,11 +31,25 @@ type Ref = {name:string;protected:boolean};
 type Binding = {source:string; slot:number; seconds:number|null; note:string};
 type Job = {canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
-type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null};
+type Listening = {summary:string;cues:{seconds:number;sound:string;advice:string}[]};
+type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null;listening?:Listening|null};
+function ListeningNotes({music}:{music?:Music|null}) {
+  const notes=music?.listening;
+  if(!notes)return null;
+  return <details className="small"><summary>配乐试听意见</summary>
+    <p>{notes.summary}</p>
+    {notes.cues.map((cue,i)=><p key={i}>原曲 {cue.seconds} 秒 · {cue.sound}。{cue.advice}</p>)}
+  </details>;
+}
 type CutInputs = {clips:{segment:string;review:{usableStart:number;usableEnd:number;cutAdvice?:string}}[]};
 export type FilmMessage = {id:string;at:number;role:string;title:string;text:string;provider?:string;requestedModel?:string};
+import { ExportPackage, useExportProject } from "./SocialPublisher";
 type CutVersion = {id:string;at:number;state:string;available:boolean;note:string};
-type Status = {editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
+type Planning = {
+  retries:number; startedAt?:number; timeout?:number; retryAt?:number|null;
+  confirmed?:number; total?:number|null; complete?:boolean;
+};
+type Status = {planning?:Planning;editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
 
 const emptyStatus:Status={jobs:[],accounts:[],paused:false,ended:false};
 function useFilmStatus(delivery:string|null,conversation?:string) {
@@ -71,6 +85,40 @@ export function FilmStatusScope({delivery,conversation,children}:{delivery:strin
   return <FilmContext.Provider value={session}>{children}</FilmContext.Provider>;
 }
 
+function PlanningProgress({plan,paused,start}:{plan:Planning;paused:boolean;start:Status["start"]}) {
+  const [now,setNow]=useState(()=>Date.now()/1000);
+  const waiting=!plan.startedAt && !plan.complete && start?.state==="等待自动重试";
+  const deadline=waiting && !paused ? plan.retryAt : null;
+  useEffect(()=>{
+    if(!plan.startedAt && !deadline)return;
+    const tick=()=>setNow(Date.now()/1000);
+    tick();
+    const id=window.setInterval(tick,1000);
+    return ()=>window.clearInterval(id);
+  },[plan.startedAt,deadline]);
+  const clock=(seconds:number)=>Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+  const elapsed=Math.max(0,Math.floor(now-(plan.startedAt??now)));
+  const left=Math.max(0,Math.ceil((deadline??now)-now));
+  const label=plan.startedAt?"正在分析分段承接":plan.complete?"承接分析已完成":
+    start?.state==="开工受阻"?"承接分析受阻":waiting?"承接分析等待重试":"等待承接分析";
+  return <div aria-label="承接分析进度">
+    <p><strong>{label}</strong> · 已重试 {plan.retries} 次</p>
+    {!plan.complete && plan.confirmed!==undefined && <div>
+      已确认 {plan.confirmed}{plan.total?" / "+plan.total:""} 段
+      {plan.startedAt && (plan.confirmed?" · 正在补齐剩余段":" · 等待专家返回结果")}
+    </div>}
+    {plan.startedAt && <div className="small muted" role="timer">
+      本次用时 {clock(elapsed)}{plan.timeout && " · 单次限时 "+plan.timeout/60+" 分钟"}
+    </div>}
+    {waiting && <div className="small muted" role="timer">
+      {paused?"已暂停自动重试":left?clock(left)+" 后自动重试":"等待安排下一次重试"}
+    </div>}
+    {!plan.startedAt && !(plan.complete && paused) && start?.error && (waiting
+      ? <details className="small muted"><summary>上次失败原因</summary>{start.error}</details>
+      : <p>{start.error}</p>)}
+  </div>;
+}
+
 function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;busy:boolean}) {
   const {jobs,cut,music}=status;
   const produced=jobs.filter(j=>(status.budget?.counts?.[j.segment]??0)>0).length;
@@ -78,18 +126,19 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
   const ended=Boolean(status.ended || status.start?.state==="已结束");
   const working=jobs.filter(j=>!["已采用","已出片待选剪","已结束"].includes(j.state) && (j.state!=="排队中" || j.deps.length>0 || j.error));
   const active=working.find(j=>["生成中","审片中"].includes(j.state)) ?? working[0];
-  if(!jobs.length && !music && !status.start && !cut?.state && !ended && !status.expertRuleHold)return null;
+  if(!jobs.length && !music && !status.start && !status.planning && !cut?.state && !ended && !status.expertRuleHold)return null;
   const cutAction=cut?.action || (cut?.state==="渲染中"?"工作台正在处理精剪":cut?.state);
   return <section className="continuous-status film-progress" aria-label="本集交付进度">
-    <p><strong>{ended?"已结束本集制作，已有稿件与素材保留":status.paused?"已暂停新派发":cutAction || (music?.handoff?"精剪已收到素材":status.start?.state==="待开工"?"正在安排视频与配乐":"本集制作进度")}</strong></p>
+    <p><strong>{ended?"已结束本集制作，已有稿件与素材保留":status.paused?"已暂停新派发":cutAction || (music?.handoff?"精剪已收到素材":!status.planning && status.start?.state==="待开工"?"正在安排视频与配乐":"本集制作进度")}</strong></p>
     {status.expertRuleHold && <p>{status.expertRuleHold.message}</p>}
-    {!ended && !music && status.start && status.start.state!=="待开工" && <p>{status.start.state} {status.start.error}</p>}
+    {!ended && status.planning && <PlanningProgress plan={status.planning} paused={status.paused} start={status.start}/>}
+    {!ended && !status.planning && !music && status.start && status.start.state!=="待开工" && <p>{status.start.state} {status.start.error}</p>}
     {jobs.length>0 && <p className="small">已出片 {produced} / {jobs.length} 段 · 已采用 {adopted} 段{music && " · 配乐："+(music.action || music.state)}</p>}
     {!ended && !status.paused && !cutAction && active && <p>{active.segment} · {active.action || active.state}{active.error && active.error!==active.action && " · "+active.error}</p>}
     {!ended && cut?.error && <p>{cut.error}</p>}
     <div className="row continuous-actions">
       {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
-      {!ended && !status.paused && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
+      {!ended && !status.paused && !status.planning?.startedAt && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
       {!ended && !status.paused && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)).map(j=>{
         let label = `恢复 ${j.segment} 原任务`;
         if (j.canRetryExpert) label = `重试 ${j.segment} 专家确认`;
@@ -119,6 +168,8 @@ export function CutHistory({base,versions}:{base:string;versions:CutVersion[]}) 
   const [selected,setSelected]=useState("");
   const [copied,setCopied]=useState("");
   const [fallback,setFallback]=useState("");
+  const access=useExportProject("episode",base);
+  const ready=versions.filter(v=>v.state==="已交片"&&v.available);
   const link=(id:string)=>`/api/video/${base}/history/${id}`;
   async function copy(id:string) {
     const url=new URL(link(id),window.location.href).href;
@@ -128,6 +179,11 @@ export function CutHistory({base,versions}:{base:string;versions:CutVersion[]}) 
   }
   const current=versions.find(v=>v.id===selected && v.available);
   return <section aria-label="历史剪辑">
+    {ready.length>0&&access?.failed&&<p role="alert">暂时无法读取导出设置，请刷新后重试。</p>}
+    {access?.project&&ready.length===1&&<div className="row sp-delivered">
+      <ExportPackage key={ready[0].id} mode="episode" source={base} selected={ready[0].id} project={access.project} at={ready[0].at}/>
+      <span className="muted small">已交片 · {new Date(ready[0].at*1000).toLocaleString()}</span>
+    </div>}
     <h3>历史剪辑 · {versions.length} 版</h3>
     {current && <video key={current.id} controls playsInline preload="metadata" aria-label="历史剪辑预览"
       style={{maxWidth:"100%",maxHeight:"60vh"}} src={link(current.id)}/>}
@@ -137,6 +193,7 @@ export function CutHistory({base,versions}:{base:string;versions:CutVersion[]}) 
         {v.available ? <>
           <button className="btn" onClick={()=>setSelected(selected===v.id?"":v.id)}>{selected===v.id?"收起预览":"查看此版"}</button>
           <button className="btn" onClick={()=>void copy(v.id)}>{copied===v.id?"已复制":"复制播放链接"}</button>
+          {access?.project&&ready.length>1&&v.state==="已交片"&&<ExportPackage mode="episode" source={base} selected={v.id} project={access.project} at={v.at}/>}
           <a href={link(v.id)} target="_blank" rel="noreferrer">单独打开</a>
         </> : <span className="muted small">本机未保留此版视频，仅有记录</span>}
       </div>
@@ -233,6 +290,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
     {status.cut?.finalReview && <details><summary>成片复核与交片决定</summary>{status.cut.finalReview.review?.reason && <p>独立评审 · {status.cut.finalReview.review.reason}</p>}{status.cut.finalReview.decision?.reason && <p>交片决定 · {status.cut.finalReview.decision.reason}</p>}<p>{status.cut.finalReview.audio}</p></details>}
     {status.cut?.feedbackReview && <p>修改验收 · {status.cut.feedbackReview}</p>}
     {cut ? <><h3>已接收精剪素材</h3><div className="small muted">本集配乐 · {status.music?.action || "音频文件已返回（AI 未试听）"}</div><audio controls src={`/api/video/${base}/bgm`}/>
+      <ListeningNotes music={status.music}/>
       {cut.clips.map(c=><p key={c.segment}><a href={`/api/video/${base}/${encodeURIComponent(c.segment)}/video/adopted`}>{c.segment}</a> · 可用 {c.review.usableStart}–{c.review.usableEnd} 秒 {c.review.cutAdvice}</p>)}</>
       : <p>{status.jobs.some(j=>j.state==="已止损")?"本集有分段达到止损条件，精剪等待可用素材。":status.music?.error?"配乐尚未就绪 · "+status.music.error:"专家等待各段成功出片和本集配乐，随后自动选材精剪。"}</p>}
     <ErrorLine error={act.error||(loadError||session.error?{message:loadError||session.error}:null)}/></section>;
@@ -259,8 +317,8 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
           <div className="vp-bgm-title">
             <strong>本集 BGM {status.editions?.music}</strong>
             <span className={`tag ${stateTone(status.music.state)}`}>{status.music.action || status.music.state}</span>
-            {status.music.audio && !(status.music.action||"").includes("未试听") && <span className="tag">AI 未试听</span>}
           </div>
+          <ListeningNotes music={status.music}/>
           <TaskElapsed task={status.music.cloud}/>
           {status.music.error && <p className="vp-error-text">{status.music.error}</p>}
         </div>

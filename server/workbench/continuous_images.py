@@ -324,7 +324,7 @@ class ContinuousImages(ProgressExpert):
                 instruction+=' protectedRoleText 是已有角色原文，必须在正文中逐字保留，不删减、不改写。'
         art=self._continuous_art(eid,stage)
         digest=sha256_bytes(canonical(materials))
-        job=self.create_task(eid,stage,instruction,discussion_only=True,
+        job=imageproof.prompt_task(self,eid,stage,instruction,discussion_only=True,
             workspace_revision=art['revision'],creation_role='create',
             bounded_judgment=dict(kind='image_prompt_revision',materials=materials),
             command_id=f'{cid}:image-prompt:{digest}')
@@ -341,7 +341,7 @@ class ContinuousImages(ProgressExpert):
             # Older services could accept an empty prompt. Preserve that reply and
             # the original scope in one linked correction using the same writer role.
             correction=dict(materials, sourceRunId=actual, previousReply=reply, formatErrors=[str(exc)])
-            job=self.create_task(eid,stage,instruction+'\n前次回复未通过收稿检查。按材料中的具体错误补齐本张图的 prompt。',
+            job=imageproof.prompt_task(self,eid,stage,instruction+'\n前次回复未通过收稿检查。按材料中的具体错误补齐本张图的 prompt。',
                 discussion_only=True,workspace_revision=art['revision'],creation_role='create',
                 correction_of=actual, bounded_judgment=dict(kind='image_prompt_revision',materials=correction),
                 command_id=f'{cid}:image-prompt-correction:{actual}')

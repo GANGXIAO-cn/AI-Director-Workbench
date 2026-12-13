@@ -266,6 +266,9 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     context = dict(minFinalSeconds=min_seconds, outroSeconds=outro_seconds, handoff=brief, clips=inputs["clips"], segments=segments,
                    adoptedScript=screenplay, dialogueDurations=protected, directorCorrections=corrections,
                    issues=reports["issues"], shots=reports["shots"], music={k:beats[k] for k in ("bpm","downbeats","duration")})
+    if inputs.get("bgmListened") and inputs.get("bgmListening"):
+        context["music"]["试听意见"] = inputs["bgmListening"]
+        rules += "\n配乐试听意见的秒数从原曲开头算。结合真实剪点参考情绪与转折，不强行卡拍，不改剧情和对白。"
     if hold_revision:
         context["已审核候选片的局部返修"] = hold_revision
         rules += ("\n接续上次专家裁决。previousCuts 为候选片实际剪点，只修改点名段在 window 内的停顿，"
@@ -585,7 +588,7 @@ def bind_reviewed_cuts(data, delivery, work, retry, segment_ids):
 
 def review_retained_picture(data, delivery, work, movie, retry, explanation):
     from .filmedit import script_material
-    from .videoreview import finecut_decision_schema, media_verdict
+    from .videoreview import finecut_decision_schema, media_verdict, STORY_REVIEW
     from .storage import file_sha256
 
     folder = work / "保留画面裁决"
@@ -605,7 +608,7 @@ def review_retained_picture(data, delivery, work, movie, retry, explanation):
             feedback_sheet(movie, dict(start=row["out0"], end=row["out1"]), path)
             images.append(path)
     result = media_verdict(data, delivery, "expert", "finecut_decision", folder,
-        "你是精剪拍板专家。本次剪辑师交回的剪点、取景和换画面均未改变。请核对原意见、采用剧本和保留理由。"
+        "你是精剪拍板专家。" + STORY_REVIEW + "本次剪辑师交回的剪点、取景和换画面均未改变。请核对原意见、采用剧本和保留理由。"
         "可以保留就选 adopt 并解释；仍须修改时选 revise，给出可执行的不同改法，"
         "在 revisions 逐项填写原成片时间或段号和改法，限本次镜头及实际接点。"
         + json.dumps(evidence, ensure_ascii=False), finecut_decision_schema(["adopt", "revise"], targets), images)["result"]

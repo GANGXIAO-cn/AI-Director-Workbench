@@ -36,19 +36,42 @@ def resolve_missing(data, delivery, segment, out, prompt, missing, sources, bind
                     references=references)
     basis = sha256_bytes(canonical(material))
     folder = out / "missing-continuity" / basis
+    # Keep the original key so interrupted pre-upgrade jobs can find their
+    # actual last draft. No changes to the frozen delivery or submitted jobs.
     completed = folder / "resolved.json"
     if completed.is_file():
-        return json.loads(completed.read_bytes())["prompt"]
+        return h3rework.sync_replaced_refs(json.loads(completed.read_bytes())["prompt"], bindings)
+    feedback_path = folder / "feedback.json"
+    feedback = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
+    attempt = feedback.get("attempt", 0) + 1
+    source = h3rework.sync_replaced_refs(feedback.get("candidate", prompt), bindings)
+    decision = feedback.get("decision")
+    correction_path = folder / "decision-correction.json"
+    correction = json.loads(correction_path.read_bytes()) if correction_path.is_file() else {}
+    decision_attempt = correction.get("attempt", 0) + 1
+    decision_dir = folder / "decisions" / str(decision_attempt)
+    receipt = decision_dir / "continuity_resolution.json"
+    if feedback and not decision and receipt.is_file():
+        decision = json.loads(receipt.read_bytes())["result"]
+
+    def finish(candidate, reason=""):
+        h3rework.shot_window_mapping(candidate, windows)
+        record = dict(prompt=candidate, decision=decision)
+        if reason:
+            record.update(reason=reason, outstanding=feedback.get("reason", ""))
+        write_atomic(completed, canonical(record))
+        return candidate
+
+    if attempt > 3:
+        return finish(source, "承接补修已达上限，沿用最近有效稿")
     schema = dict(type="object", additionalProperties=False,
         properties=dict(action={"enum": ["沿用本段输入", "局部调整本段"]},
             reason={"type": "string", "minLength": 1},
             shots={"type": "array", "items": {"type": "integer", "enum": list(range(1, len(windows)+1))}},
             change={"type": "string"}), required=["action", "reason", "shots", "change"])
-    correction_path = folder / "decision-correction.json"
-    correction = json.loads(correction_path.read_bytes()) if correction_path.is_file() else {}
-    decision_attempt = correction.get("attempt", 0) + 1
+    material["prompt"] = source
     try:
-        decision = media_verdict(data, delivery, "expert", "continuity_resolution", folder / "decisions" / str(decision_attempt),
+        decision = decision or media_verdict(data, delivery, "expert", "continuity_resolution", decision_dir,
             "你是本集专家。先前判定的必要承接未取得合适帧，程序不能据此自动放弃承接。"
             "请对照前段真实审片结果、附带画面（如有）、后段实际绑定图及采用分镜，决定可执行的接法。"
             "若现有输入仍能保住核心事件和接点，选沿用本段输入，reason 说明为何无需该帧，shots 填 []、change 填空。"
@@ -61,30 +84,63 @@ def resolve_missing(data, delivery, segment, out, prompt, missing, sources, bind
         if decision["action"] == "沿用本段输入":
             if decision["shots"] or decision["change"].strip():
                 raise ValueError("沿用本段输入时不应同时派发改稿")
-            candidate = prompt
-        else:
-            if not decision["shots"] or not decision["change"].strip():
-                raise ValueError("专家尚未指出本段需要调整的镜头和改法")
-            note = " ".join(f"[Shot {n}]" for n in dict.fromkeys(decision["shots"])) + " " + decision["change"]
-            instructions = h3rework.writer_changes(prompt, windows, [note])
-            feedback_path = folder / "feedback.json"
-            feedback = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
-            attempt = feedback.get("attempt", 0) + 1
-            assignment = dict(decision=decision, shots=windows, references=references, feedback=feedback)
-            candidate = h3rework.compile_revision(data, delivery, prompt, instructions, bindings, folder,
-                                                  assignment=assignment, frame_paths=frame_paths)
-            verdict = media_verdict(data, delivery, "expert", "prompt_confirmation", folder / "checks" / str(attempt),
-                "核对承接缺帧后的局部补修是否落实专家改法，保留未点名镜头、剧情和对白。"
-                "只决定确认提交或退回本轮补修，不扩大范围。\n"
-                + json.dumps(dict(source=prompt, candidate=candidate, assignment=assignment), ensure_ascii=False),
-                decision_schema(["确认提交", "退回补修"]))["result"]
-            if verdict["action"] == "退回补修":
-                write_atomic(feedback_path, canonical(dict(attempt=attempt, reason=verdict["reason"], candidate=candidate)))
-                raise h3rework.WriterRevisionError("专家退回承接补修，写稿 AI 将自动接续：" + verdict["reason"])
-    except h3rework.WriterRevisionError:
-        raise
+            return finish(source)
+        if not decision["shots"] or not decision["change"].strip():
+            raise ValueError("专家尚未指出本段需要调整的镜头和改法")
     except ValueError as exc:
+        if correction:
+            raise
         write_atomic(correction_path, canonical(dict(attempt=decision_attempt, reason=str(exc))))
         raise MediaCallError("承接决定需要补正，将自动接续：" + str(exc)) from exc
-    write_atomic(completed, canonical(dict(prompt=candidate, decision=decision)))
-    return candidate
+
+    allowed = feedback.get("repairWindows") or list(dict.fromkeys(decision["shots"]))
+    note = " ".join(f"[Shot {n}]" for n in allowed) + " " + feedback.get("reason", decision["change"])
+    instructions = h3rework.writer_changes(source, windows, [note])
+    assignment = dict(decision=decision, shots=windows, references=references, feedback=feedback)
+    try:
+        candidate = h3rework.compile_revision(data, delivery, source, instructions, bindings, folder,
+                                              assignment=assignment, frame_paths=frame_paths)
+    except h3rework.WriterRevisionError as exc:
+        if feedback:
+            return finish(source, str(exc))
+        # The writer already used its one format correction. No valid draft yet.
+        raise ValueError(str(exc)) from exc
+    candidate = h3rework.sync_replaced_refs(candidate, bindings)
+    h3rework.shot_window_mapping(candidate, windows)
+    seen = feedback.get("reviewed", [])
+    digest = sha256_bytes(candidate.encode())
+    if feedback and (candidate == source or digest in seen):
+        return finish(source, "补修未产生新稿，保留最近有效稿和未解决意见")
+
+    from . import expertrules
+    item = expertrules.register_media(data, delivery, "package", f"{delivery}:{segment}:round-0:prompt",
+        sha256_bytes(canonical([basis, digest])), f"12 {segment} 承接补修词稿", minimum=attempt)
+    if item:
+        expertrules.check_media_hold(data, delivery)
+    if attempt == 3:
+        return finish(candidate, "第三份有效承接补修词稿按上限采用")
+
+    schema = decision_schema(["确认提交", "退回补修"])
+    schema["properties"]["repairWindows"] = dict(type="array", items=dict(type="integer", enum=allowed))
+    links = list(h3rework.displaced_links(candidate, bindings))
+    check = ("核对承接缺帧后的局部补修是否落实专家改法，保留未点名镜头、剧情和对白。"
+             "只决定确认提交或退回本轮补修，不扩大范围。退回时 repairWindows 仅列仍需修改的分镜窗口"
+             "（shots 数组从1编号），确认时填 []。")
+    if links:
+        schema["properties"]["detach"] = dict(type="array", items=dict(type="string", enum=links))
+        check += ("仅当换图造成主体错绑时，在 detach 中选出要解除的旧引用，其余填 []。"
+                  "系统只移除对应主体定义的图片引用，保留镜头用图。仅需解除时选确认提交。")
+    check += "\n" + json.dumps(dict(source=source, candidate=candidate, assignment=assignment,
+                                    allowedWindows=allowed, links=links), ensure_ascii=False)
+    verdict = media_verdict(data, delivery, "expert", "prompt_confirmation", folder / "checks" / str(attempt),
+                            check, schema)["result"]
+    if item:
+        expertrules.record_media_decision(data, delivery, item, verdict, check)
+    if verdict.get("detach"):
+        candidate = h3rework.sync_replaced_refs(candidate, bindings, detach=verdict["detach"])
+    if verdict["action"] == "退回补修":
+        record = dict(attempt=attempt, reason=verdict["reason"], candidate=candidate, decision=decision,
+                      repairWindows=verdict.get("repairWindows") or allowed, reviewed=[*seen, digest])
+        write_atomic(feedback_path, canonical(record))
+        raise h3rework.WriterRevisionError("专家退回承接补修，写稿 AI 将自动接续：" + verdict["reason"])
+    return finish(candidate)

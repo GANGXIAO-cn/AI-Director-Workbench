@@ -9,10 +9,11 @@ from .decisions import valid_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .officialh3 import has_unquoted_chinese
+from .parallelunits import ordered_pair_map, pause_requested, requeue_paused
 from .promptassembly import assemble
 from .replyformat import bind_writing_reply, document_to_internal, scoped_changes
 from .stages import WRITABLE, check_segment_prompt, normalize, render
-from .storage import canonical, sha256_bytes
+from .storage import canonical, sha256_bytes, write_atomic
 
 PROMPT_INPUT_ERROR = "分段提示词输入校验失败"
 PROMPT_REPEAT_ERROR = "09 原段补正后仍未通过，已保留已完成段"
@@ -451,6 +452,21 @@ def checkpoint_basis(entries):
     return sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
 
 
+class _Paused(Exception):
+    pass
+
+
+class _Stopped(Exception):
+    pass
+
+
+class _SegmentFailure(Exception):
+    def __init__(self, sid, reason, diagnostic, outcome=None, receipt=None):
+        super().__init__(diagnostic)
+        self.sid, self.reason = sid, reason
+        self.outcome, self.receipt = outcome, receipt
+
+
 def write_segments(wb, run, task, manifest, entries):
     rid, tid = run["id"], task["id"]
     basis = checkpoint_basis(entries)
@@ -474,8 +490,6 @@ def write_segments(wb, run, task, manifest, entries):
     decisions = json.loads(values["director_decisions"]["text"]) if "director_decisions" in values else []
     report_entry = values.get("production_note_assignments")
     report = json.loads(report_entry["text"]).get("reportVersionId") if report_entry else None
-    parts = []
-    outcome = ExecOutcome(ok=True)
     instruction = task["goal"] if "goal" in task.keys() else ""
     instruction = manifest.get("promptShot") or manifest.get("promptInstruction") or (manifest.get("stageDialogue") or {}).get("request") or instruction
     if scope and not notes_only and len(layouts) > 1:
@@ -484,7 +498,19 @@ def write_segments(wb, run, task, manifest, entries):
             raise ValueError("本次只能处理点名镜头所在段")
         if not named and re.search(r'第\s*\d+\s*(?:个\s*)?镜|\[Shot\s+\d+\]',instruction,re.I):
             raise ValueError("点名镜头无法唯一对应分段，保留原稿")
-    for number, layout in enumerate(layouts, 1):
+    parallel = (run["purpose"] == "create" and not base_id and not scope
+                and not manifest.get("stageDialogue") and not manifest.get("segmentRepair")
+                and not manifest.get("_savedUnit") and len(layouts) > 1)
+    deferred = intake.pending_segment_failure(wb, rid, basis) if parallel and run['reason'] == '取回分段' else None
+
+    def guard(db, stopped):
+        if stopped is not None and stopped.is_set():
+            raise _Stopped()
+        if parallel and pause_requested(db, rid):
+            raise _Paused()
+
+    def write_segment(unit, stopped):
+        number, layout = unit
         sid = layout["id"]
         shots = [shot for shot in plan.get("shots", []) if shot["segment"] == sid]
         scoped = scoped_entries(entries, sid, scaffold[sid], layout, shots=shots)
@@ -502,8 +528,9 @@ def write_segments(wb, run, task, manifest, entries):
             raise ValueError("点名镜头不在本段，保留原稿")
         segment_key = segment_basis(scoped, notes_only)
         with transaction(wb.db_path) as db:
+            guard(db, stopped)
             if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                return []
+                raise _Stopped()
             db.execute("INSERT OR REPLACE INTO prompt_segment_progress VALUES(?,?,?,?)",(rid,basis,sid,len(layouts)))
             prior = db.execute("""SELECT fields,basis FROM prompt_segment_result WHERE task_id=? AND segment=?
                 AND (basis=? OR json_extract(fields,'$._segmentInput')=?)
@@ -514,7 +541,7 @@ def write_segments(wb, run, task, manifest, entries):
             with connect(wb.db_path) as db:
                 problems = wb._prompt_reference_errors(db, task["episode_id"], {sid: scaffold[sid]}, require_observations=False)
             if problems:
-                return wb._finish(rid, "failed", reason=PROMPT_INPUT_ERROR, diagnostic="；".join(problems))
+                raise _SegmentFailure(sid, PROMPT_INPUT_ERROR, "；".join(problems))
         if prior:
             saved = json.loads(prior["fields"])
             recorded = saved.pop("_segmentInput", None)
@@ -524,11 +551,10 @@ def write_segments(wb, run, task, manifest, entries):
                 if prior["basis"] != basis:
                     with transaction(wb.db_path) as db:
                         if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                            return []
+                            raise _Stopped()
                         db.execute("INSERT OR IGNORE INTO prompt_segment_result VALUES(?,?,?,?)",
                                    (tid,basis,sid,dumps(dict(saved, _segmentInput=segment_key))))
-                parts.append(saved)
-                continue
+                return saved, None
         work = wb.store.run_dir(rid) / f"segment-{number:02d}" / "work"
         work.mkdir(parents=True, exist_ok=True)
         images = []
@@ -562,11 +588,13 @@ def write_segments(wb, run, task, manifest, entries):
         repair_error = None
         repair_format_only = False
         last_attempt = 1 if manifest.get("_savedUnit") or repair.get("segment") == sid else 2
-        first_attempt = 2 if direct and any((work/name).is_file() for name in ("intake-2.json","api-dispatch-2.json")) else 1
+        recovering = direct or run['reason'] == '取回分段'
+        first_attempt = 2 if recovering and any((work/name).is_file() for name in ("intake-2.json","api-dispatch-2.json")) else 1
         for attempt in range(first_attempt, max(first_attempt,last_attempt) + 1):
             with connect(wb.db_path) as db:
+                guard(db, stopped)
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                    return []
+                    raise _Stopped()
             slot = wb._current_run_slot(run, task, manifest) or {}
             document = wb._document_mode(run, task, slot)
             trailer = prompts.draft_trailer("prompts",scoped,
@@ -614,10 +642,12 @@ def write_segments(wb, run, task, manifest, entries):
             request.attempt = attempt
             from .savedreply import take_unit
             replaying = "_savedUnit" in manifest
-            outcome = take_unit(manifest,basis,sid)
-            if outcome is None and direct:
+            outcome = take_unit(manifest,basis,sid) if replaying else None
+            if outcome is None and recovering:
                 outcome = intake.recover(wb,request)
             if outcome is None:
+                if deferred and attempt == first_attempt:
+                    raise _SegmentFailure(sid, 'submission_unknown', f"{sid}：原请求回执缺失，未重新提交")
                 from .usageaccounting import record_dispatch_breakdown
                 record_dispatch_breakdown(
                     work, f"{sid}-a{attempt}", scoped,
@@ -632,8 +662,7 @@ def write_segments(wb, run, task, manifest, entries):
                     if repaired is not None:
                         outcome = replace(outcome, ok=True, structured=repaired, error_class=None, diagnostic="")
             if not outcome.ok and outcome.error_class != "schema":
-                return wb._finish(rid,"waiting_quota" if outcome.error_class=="quota" else "failed",
-                                  reason=outcome.error_class,diagnostic=f"{sid}：{outcome.diagnostic}",outcome=outcome)
+                raise _SegmentFailure(sid, outcome.error_class, f"{sid}：{outcome.diagnostic}", outcome)
             failure_stage = "schema" if not outcome.ok else "envelope"
             try:
                 if not outcome.ok:
@@ -707,15 +736,75 @@ def write_segments(wb, run, task, manifest, entries):
                 )
                 if attempt >= last_attempt:
                     receipt = dict(segment=sid, error=str(exc), initialError=repair_error or repair.get("error"), previousResponse=previous, formatOnly=format_ok)
-                    (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
-                    return wb._finish(rid,"failed",reason="分段提示词校验失败",diagnostic=f"{sid}：{exc}",outcome=outcome)
+                    if parallel:
+                        (work.parent / "segment-repair.json").write_bytes(canonical(receipt))
+                    raise _SegmentFailure(sid, "分段提示词校验失败", f"{sid}：{exc}", outcome, receipt)
                 repair_error = str(exc)
                 repair_format_only = format_ok and not direct
         with transaction(wb.db_path) as db:
-            if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
-                return []
+            status = db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0]
+            if status != "running":
+                # A sibling may have stopped the run after this valid reply arrived.
+                if not parallel or status != "stopped" or db.execute(
+                        "SELECT 1 FROM run WHERE task_id=? AND rowid>(SELECT rowid FROM run WHERE id=?)",
+                        (tid, rid)).fetchone():
+                    raise _Stopped()
             db.execute("INSERT INTO prompt_segment_result VALUES(?,?,?,?) ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",(tid,basis,sid,dumps(dict(fields, _segmentInput=segment_key))))
-        parts.append(fields)
+        return fields, outcome
+
+    units = list(enumerate(layouts, 1))
+    failures = {}
+
+    def write_initial(unit, stopped):
+        try:
+            return write_segment(unit, stopped)
+        except _SegmentFailure as error:
+            failures[error.sid] = error
+            raise
+
+    try:
+        if deferred:
+            # A retry of the accepted request is a retrieval only. Restore the
+            # other failure after saving this response, before any fresh work.
+            unit, = [u for u in units if u[1]['id'] == deferred['pending']]
+            write_segment(unit, None)
+            failed = ExecOutcome(False, error_class=deferred['reason'],
+                                 quota_resets_at=deferred.get('quotaResetsAt'))
+            raise _SegmentFailure(deferred['failed'], deferred['reason'], deferred['diagnostic'],
+                                  failed, deferred.get('receipt'))
+        if parallel:
+            results = []
+            # Finish both validations (including a possible correction) before
+            # dispatching the next pair. Neither worker can finish the parent.
+            for offset in range(0, len(units), 2):
+                results.extend(ordered_pair_map(units[offset:offset+2], write_initial,
+                                                ordered_start=True, before_dispatch=guard))
+        else:
+            results = [write_segment(unit, None) for unit in units]
+    except _Paused:
+        return requeue_paused(wb, rid)
+    except _Stopped:
+        return []
+    except _SegmentFailure as error:
+        pending = [e for e in failures.values() if e.reason == 'submission_unknown']
+        if len(failures) == 2 and len(pending) == 1:
+            ordinary, = [e for e in failures.values() if e is not pending[0]]
+            error = pending[0]
+            write_atomic(wb.store.run_dir(rid) / 'segment-pending-failure.json', canonical(dict(
+                runId=rid, basis=basis, pending=error.sid, failed=ordinary.sid, reason=ordinary.reason,
+                diagnostic=str(ordinary), receipt=ordinary.receipt,
+                quotaResetsAt=ordinary.outcome.quota_resets_at if ordinary.outcome else None)))
+        if error.receipt:
+            (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(error.receipt))
+        with transaction(wb.db_path) as db:
+            db.execute("UPDATE prompt_segment_progress SET current_segment=? WHERE run_id=?", (error.sid, rid))
+            return wb._finish(rid, "waiting_quota" if error.reason == "quota" else "failed",
+                              reason=error.reason, diagnostic=str(error), outcome=error.outcome, db=db)
+    with connect(wb.db_path) as db:
+        if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
+            return []
+    parts = [part for part, _ in results]
+    outcome = next((out for _, out in reversed(results) if out is not None), ExecOutcome(ok=True))
     fields = combined_fields(parts)
     if scope:
         notes = base.get("notes","")

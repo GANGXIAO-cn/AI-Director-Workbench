@@ -120,6 +120,7 @@ COMMANDS = {
     "create_group", "continue_in_group", "set_task_executor", "save_stage_executor", "adopt_pack", "backup", "restore",
 }
 QUERIES = {
+    "project_episode_page", "topic_matches",
     "executor_defaults", "episode_expert", "film_executors", "material_issues",
     "continuous_view", "attention_episodes", "similar_topics", "standard_goals",
     "stress_worklist", "asset_worksheet",
@@ -235,6 +236,8 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
                 worker.pool.shutdown(wait=True)
 
     app = FastAPI(title="AI Director Workbench",lifespan=lifespan)
+    from .spapi import router as social_router
+    app.include_router(social_router(wb,external))
     app.include_router(video_router(videos, external, wb, worker))
     app.include_router(remake_router(wb.store.root, wb))
     from starlette.middleware.gzip import GZipMiddleware
@@ -266,7 +269,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
         if external and request.url.path.startswith("/api/") and not wb.available():
             return JSONResponse({"error":"项目目录离线或已移位，请在主工作台关闭目录并重新定位"},503)
         response = await call_next(request)
-        if not external and request.method not in ("GET", "HEAD", "OPTIONS"):
+        if not external and request.method not in ("GET", "HEAD", "OPTIONS") and not request.url.path.startswith("/api/social/"):
             worker.continue_changed()
         return response
 

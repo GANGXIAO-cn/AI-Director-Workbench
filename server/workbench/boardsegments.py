@@ -492,9 +492,19 @@ def _scene_reference(row, scene_id, scene_ids):
                 pieces.append(lead[0] + "：〔分场举例略〕。")
         return "".join(pieces).strip()
     result = dict(row)
-    for field in ("binding", "reference", "critical", "minor"):
+    for field in ("binding", "reference", "critical", "minor", "imageNoteConclusions"):
         if field in row:
             result[field] = project(row[field])
+    if isinstance(row.get("assessment"), dict):
+        assessment = dict(row["assessment"])
+        use = assessment.pop("assessedUse", None)
+        if isinstance(use, dict):
+            scene_ids = use.get("scene_ids") or []
+            if isinstance(scene_ids, str):
+                scene_ids = json.loads(scene_ids)
+            if not scene_ids or scene_id in scene_ids:
+                assessment["assessedUse"] = dict(use, scene_ids=[scene_id] if scene_ids else [])
+        result["assessment"] = project(assessment)
     if "adoptedUses" in row:
         result["adoptedUses"] = []
         for use in row["adoptedUses"]:
@@ -510,11 +520,32 @@ def _scene_reference(row, scene_id, scene_ids):
     return result
 
 
+def scene_expert_context(facts, material):
+    """Project the same delegated instructions for both dispatch and receipt matching."""
+    scene_id = material.get("reviewScene") if isinstance(material, dict) else None
+    if not scene_id:
+        return facts
+    from . import workflow
+    stages = workflow.ORDER[:workflow.ORDER.index("plan") + 1]
+    scoped = []
+    for item in facts["directorDecisions"]:
+        if item["origin_stage"] not in stages:
+            continue
+        if item["scope_kind"] == "episode":
+            scoped.append(item)
+        elif scene_id in json.loads(item["scope_value"]):
+            scoped.append(dict(item, scope_value=json.dumps([scene_id], ensure_ascii=False)))
+    current = facts.get("current") or {}
+    # Earlier editions may contain instructions about unrelated scenes. Their
+    # full release history remains available to the version-limit check.
+    released = [r for r in facts["releasedEditions"] if r["ref"] == current.get("ref") and r["stage"] == "plan"]
+    return dict(facts, directorDecisions=scoped, releasedEditions=released)
+
+
 def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, resolved):
     all_scene_ids = resolved["sceneOrder"]
     before = material.get("before", {})
     after = material.get("after", {})
-    units = material.get("issueDetails", {})
     correction = material.get("referenceCorrection") or {}
     candidate_keys = {v: k for k, v in candidates.items()}
     notes = material.get("reminderEvidence", {})
@@ -527,22 +558,39 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
         packet["requested"] = [s for s in (material.get("requested") or []) if s in seg_id_set]
         shot_ids = {s["id"] for s in plan["shots"] if s["segment"] in seg_id_set}
     else:
-        shots = [s for s in units.get("shots", []) if s["segment"] in seg_id_set]
+        # Resolve against the adopted script just as the independent reviewer
+        # does, including when a historical shot has a stale origin.scene.
+        scene = resolved["byScene"][scene_id]
+        shots = [s for s in scene["shots"] if s["segment"] in seg_id_set]
         shot_ids = {s["id"] for s in shots}
         source = material.get("upstream") or {}
         allowed_ids = seg_id_set | shot_ids | {scene_id}
         locations_to_scenes = {**dict(zip(all_scene_ids, all_scene_ids)), **resolved["segToScene"], **resolved["shotToScene"]}
+        saved = material.get("sceneReviews", {}).get(scene_id)
+        review = saved or material.get("review") or {}
+        issues = saved["issues"] if saved else material.get("issues", [])
+        if saved or len(all_scene_ids) == 1:
+            allowed_ids.update(_issue_object_id(i) for i in issues if _issue_object_id(i) not in locations_to_scenes)
         packet = dict(
             version=material.get("version"),
             stage=material.get("stage"),
             reviewScene=scene_id,
-            segments=[s for s in units.get("segments", []) if s["id"] in seg_id_set],
+            segments=[s for s in scene["segments"] if s["id"] in seg_id_set],
             shots=shots,
-            scriptSegments=[s for s in source.get("issueShootingSegments", []) if s["id"] in seg_id_set],
-            scriptScenes=[s for s in source.get("issueScenes", []) if s["id"] == scene_id],
-            issues=_filter_scene_issues(material.get("issues"), allowed_ids, plan.get(boardnotes.FIELD, []), scene_id, locations_to_scenes),
+            scriptSegments=[s for s in material.get("scriptSegments") or source.get("issueShootingSegments", []) if s["id"] in seg_id_set],
+            scriptScenes=[s for s in material.get("scriptScenes") or source.get("issueScenes", []) if s["id"] == scene_id],
+            issues=_filter_scene_issues(issues, allowed_ids, plan.get(boardnotes.FIELD, []), scene_id, locations_to_scenes),
             requirements=material.get("settings"),
         )
+        if review:
+            packet["review"] = dict(
+                observations=[o for o in review.get("observations", [])
+                              if o.get("objectId") in allowed_ids or
+                              ((saved or len(all_scene_ids) == 1) and o.get("objectId") not in locations_to_scenes)],
+                decision=saved["decision"] if saved else
+                         "return" if any(i.get("blocking") for i in packet["issues"]) else
+                         "uncertain" if packet["issues"] else "pass",
+            )
 
     refs = planscenes.dedupe_scene_references(
         bound_references(correction.get("references", []), shot_ids), shot_ids
@@ -557,7 +605,8 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
         dict.fromkeys(packet.get("imageIds", []) + [r["assetVersionId"] for r in refs])
     )
     packet["directorDecisions"] = [
-        d for d in (material.get("directorDecisions") or [])
+        dict(d, scenes=[scene_id]) if d.get("scenes") and d.get("scope") != "episode" else d
+        for d in (material.get("directorDecisions") or [])
         if isinstance(d, dict) and (d.get("scope") == "episode" or not d.get("scenes") or scene_id in d["scenes"])
     ]
     from .productionnotes import scoped_handoff
@@ -597,7 +646,9 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
                 dict.fromkeys(packet.get("imageIds", []) + [r["assetVersionId"] for r in prev_refs])
             )
     if material.get("revisionHistory"):
-        packet["revisionHistory"] = material["revisionHistory"]
+        history = material["revisionHistory"]
+        packet["revisionHistory"] = (dict(completedRounds=history["completedRounds"])
+                                     if not before and not after and len(all_scene_ids) > 1 else history)
     if material.get("referenceDrifts"):
         packet["referenceDrifts"] = [d for d in material["referenceDrifts"] if d.get("segment") in seg_id_set]
     if material.get("localReview"):
@@ -606,10 +657,12 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
             if isinstance(op, dict) and (op.get("scene") == scene_id or seg_id_set.intersection(op.get("segments") or []))
         ]
     if "referenceCorrection" in material:
+        keys = {r["key"] for r in packet["boundImages"]}
         packet["referenceCorrection"] = dict(
             shotIds=[sid for sid in (correction.get("shotIds") or []) if sid in shot_ids],
-            directorRequired=correction.get("directorRequired"),
-            candidates=correction.get("candidates"),
+            directorRequired=[dict(r, shots=matched) for r in (correction.get("directorRequired") or [])
+                              if (matched := [sid for sid in r["shots"] if sid in shot_ids])],
+            candidates=[c for c in (correction.get("candidates") or []) if before or after or c["key"] in keys],
         )
     if notes:
         packet["reminder"]["observations"] = [_scene_reference(r, scene_id, all_scene_ids) for r in packet["reminder"]["observations"]]
@@ -631,7 +684,7 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
         with connect(wb.db_path) as db:
             plan = dict(plan, productionNoteResponses=boardnotes.with_saved_parts(db, vid, plan[boardnotes.FIELD]))
 
-    def validate_scene(answer, segments, multiple=False):
+    def validate_scene(answer, segments, multiple=False, same_scene=()):
         from .planwriting import shot_scope_errors
 
         if isinstance(answer, dict):
@@ -668,6 +721,14 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
         errors = validate(answer)
         if errors:
             return errors
+        # A reviewer may inspect a same-scene handoff allowed by the original
+        # acceptance scope. It never widens the writer's assignment.
+        if answer.get("action") == "consult" and any(sid not in (same_scene or segments) for sid in answer["segments"]):
+            return ["只复看本场实际受影响的段和衔接点"]
+        if answer.get("action") == "revise" and any(sid not in segments for sid in (answer.get("segments") or [])):
+            return ["裁决只能点名本场拍摄段"]
+        if any(sid not in allowed for op in (answer.get("referenceOps") or []) for sid in op["shots"]):
+            return ["引用修改只能点名本场镜头"]
         if (multiple and (answer.get("localEdit") or {}).get("field") == "shots"
                 and not answer.get("shotFields")):
             return ["多处分场的点名镜头修改须通过 shotFields 列出可改字段"]
@@ -681,8 +742,8 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
 
     before = material.get("before", {})
     after = material.get("after", {})
-    units = material.get("issueDetails", {})
-    locations = list(dict.fromkeys([*before, *after, *(s["id"] for s in units.get("segments", []))]))
+    first_review = kind == "采用决定" and not before and not after
+    locations = [s["id"] for s in plan["segments"]] if first_review else list(dict.fromkeys([*before, *after]))
 
     def registration(answer):
         edit = answer.get("reminderEdit") or answer.get("localEdit") or {}
@@ -723,7 +784,7 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
                 "directorDecisions",
             )
             if k in material
-        } | {"checkedSegments": locations, "manuscriptUnchanged": True}
+        } | {"checkedSegments": locations, "manuscriptUnchanged": True, "reviewScene": compact_scenes[0]}
         from .productionnotes import scoped_handoff
         compact["directorDecisions"] = [d for d in compact.get("directorDecisions",[])
                                             if not d.get("scenes") or compact_scenes[0] in d["scenes"]]
@@ -756,41 +817,48 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
             scene_groups.append((sc, sids))
 
     if not scene_groups:
-        slim = material
-        if "issueDetails" in material:
-            correction = material.get("referenceCorrection") or {}
-            if not correction.get("shotIds"):
-                slim = dict(
-                    material,
-                    referenceCorrection={
-                        k: correction[k] for k in ("shotIds", "directorRequired", "candidates") if k in correction
-                    },
-                )
+        if first_review:
+            from .errors import Rejected
+            raise Rejected("分镜未能对应到分场，请核对当前稿的拍摄段和来源场号")
         if marketing:
-            return productfacts.ruling(wb, cid, eid, "plan", version, kind, instruction, slim, validate, actions)
-        return wb._continuous_bounded_json(cid, kind, vid, instruction, slim, validate, stage="plan")
+            return productfacts.ruling(wb, cid, eid, "plan", version, kind, instruction, material, validate, actions)
+        return wb._continuous_bounded_json(cid, kind, vid, instruction, material, validate, stage="plan")
 
-    per_scene = []
-    bases = []
-    for sc, sids in scene_groups:
+    def decide(group, stopped=None):
+        sc, sids = group
         packet = _build_scene_ruling_packet(material, plan, candidates, sc, sids, resolved)
         if material.get("sceneReasons"):
             packet["question"] = material["sceneReasons"].get(sc, "")
         sc_instruction = instruction + f" 本次仅裁决分场 {sc}，严禁跨分场对照或以他场内容作为退修依据。"
-        check = lambda answer: validate_scene(answer, sids, len(scene_groups) > 1)
+        check = lambda answer: validate_scene(answer, sids, len(scene_groups) > 1, resolved["byScene"][sc]["segmentIds"])
         object_id = vid if len(scene_groups) == 1 and not marketing else f"{vid}:scene:{sc}"
         if marketing:
             ans, b = productfacts.ruling(wb, cid, eid, "plan", version, kind, sc_instruction, packet, check, actions,
                                          object_id=object_id)
         else:
-            ans, b = wb._continuous_bounded_json(cid, kind, object_id, sc_instruction, packet, check, stage="plan")
-        per_scene.append((sc, sids, ans))
-        bases.append(f"{sc}:{b}")
+            options = dict(scene_stop=stopped) if stopped is not None else {}
+            ans, b = wb._continuous_bounded_json(cid, kind, object_id, sc_instruction, packet, check, stage="plan", **options)
+        return sc, sids, ans, b
 
-    if len(per_scene) == 1:
-        sc, _, answer = per_scene[0]
+    if len(scene_groups) > 1 and not marketing:
+        from .continuous_judgments import ResumeSceneSerially
+        from .parallelunits import ordered_pair_map
+        try:
+            decisions = ordered_pair_map(scene_groups, decide, ordered_start=True)
+        except ResumeSceneSerially:
+            # All issued judgments have now finished. Reuse successful receipts
+            # and leave provider switches/retries to the ordinary queue owner.
+            decisions = [decide(group) for group in scene_groups]
+        wb._continuous_checkpoint(cid)
+    else:
+        decisions = [decide(group) for group in scene_groups]
+
+    if len(decisions) == 1:
+        sc, _, answer, b = decisions[0]
         return single_scene(sc, answer, b)
 
+    per_scene = [(sc, sids, a) for sc, sids, a, _ in decisions]
+    bases = [f"{sc}:{b}" for sc, _, _, b in decisions]
     consult_items = [(sc, sids, a) for sc, sids, a in per_scene if a.get("action") == "consult"]
     revise_items = [(sc, sids, a) for sc, sids, a in per_scene if a.get("action") == "revise"]
 

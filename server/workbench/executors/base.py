@@ -25,6 +25,7 @@ class ExecRequest:
     follow_background_receipt: bool = False  # unattended visual analysis can keep querying an accepted response
 
     reply_format: str = "legacy-v1"  # frozen with the dispatch, never inferred from schema=None
+    audio_url: Optional[str] = field(default=None, repr=False)  # inline audio, never written to receipts
 
 
 @dataclass

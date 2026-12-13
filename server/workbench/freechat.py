@@ -337,8 +337,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 slot = (dict(provider=provider, model=model, effort=effort) if provider else
                         self.get_setting(f"chat-selection:{project_id}:topic_research") or
                         dict(manifest.get("executorConnection", {}), provider=manifest["provider"]))
-                return self.start_topic_research(project_id,turn["text"],slot["provider"],command_id,reference,
-                                                 manifest.get("chosenCount"),slot.get("model"),slot.get("effort"))
+                return self._start_research(project_id,turn["text"],slot["provider"],command_id,reference,
+                                            manifest.get("chosenCount"),slot.get("model"),slot.get("effort"),
+                                            original=manifest)
         with transaction(self.db_path) as db:
             def retry():
                 turn = self._free_turn(db,project_id,turn_id)
@@ -395,6 +396,12 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     images.append(RequestImage.original(e, f"{len(images)+1}.{extension}"))
             purpose = manifest["purpose"]
             research = purpose == "topic_research"
+            if research:
+                frozen = manifest.get("operatingFeedback")
+                sources = topicresearch.feedback_sources(frozen)
+                if frozen:
+                    entries = [topicresearch.feedback_entry(frozen) if e["role"] == "operating_feedback" else e
+                               for e in entries]
             guidance = topicresearch.INSTRUCTIONS if research else "根据本次选用的创作方法和资料，直接回答本条消息。将答复放入 reply 字段。"
             if any(e["role"] == "project_context" for e in entries):
                 guidance += ("你是本项目的导演助手。讨论创意时直接接着聊。用户询问进度或下一步时，以本轮项目概况为准，"
@@ -419,7 +426,19 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                     guidance += "导演选择了修改成片，请安排实际修改。"
             if research:
                 count = manifest.get("candidateCount") or topicresearch.requested_count(t["text"])
-                schema = topicresearch.result_schema(count)
+                completed = []
+                if "operatingFeedback" in manifest:
+                    with connect(self.db_path) as db:
+                        completed = topicresearch.completed_cards(db,manifest["projectId"],turn_id)
+                    count -= len(completed)
+                    if count <= 0:
+                        raise Rejected("研究已完成，请核对原有选题记录")
+                    if completed:
+                        avoid = [{k:card[k] for k in ("title","premise")} for card in completed]
+                        guidance += f"本轮已有 {len(completed)} 张可用卡，沿用原结果。只补缺少的卡，避开这些故事：" + dumps(avoid)
+                schema = topicresearch.result_schema(count, sources)
+                if sources:
+                    guidance += topicresearch.FEEDBACK_GUIDANCE
                 if manifest.get("chosenCount") is not None:
                     guidance += "导演已在数量选项中确认本次数量，以该选项为准。"
                 guidance += f"本次必须恰好生成 {count} 张新选题卡，参考故事不计入数量。"
@@ -476,25 +495,36 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
             if research and out.ok and isinstance(out.structured,dict):
                 cards = out.structured.get("candidates")
                 if isinstance(cards,list) and len(cards) <= count:
-                    topicresearch.research_reply(out.structured, citations, len(cards))
+                    topicresearch.research_reply(out.structured, citations, len(cards), sources)
+                    if completed:
+                        cards = topicresearch.distinct_cards(completed+cards, [])[len(completed):]
                     cards = topicresearch.distinct_cards(cards, history)
                 if isinstance(cards,list) and len(cards) < count:
                     missing = count - len(cards)
-                    with connect(self.db_path) as db:
+                    save_partial = bool(cards) and "operatingFeedback" in manifest
+                    with (transaction if save_partial else connect)(self.db_path) as db:
                         active=db.execute("SELECT 1 FROM free_turn WHERE id=? AND attempt=? AND status='running'",(turn_id,attempt)).fetchone()
+                        if active and save_partial:
+                            # Resolve source handles before a later retry can renumber them.
+                            valid = json.loads(topicresearch.research_reply(dict(candidates=cards),citations,len(cards),sources))
+                            db.execute("INSERT OR REPLACE INTO sp_research_progress VALUES(?,?,?)",
+                                       (manifest["projectId"],turn_id,dumps(completed+valid)))
                     if not active:
                         return
-                    extra = replace(request, attempt=2, schema=topicresearch.result_schema(missing),
+                    extra = replace(request, attempt=2, schema=topicresearch.result_schema(missing, sources),
                         prompt=prompt + f"\n本次为补充，已有 {len(cards)} 个选题，只返回另外 {missing} 个。避开这些标题和故事：" + dumps(cards))
                     out = dispatch(extra)
                     if out.ok:
-                        topicresearch.research_reply(out.structured, citations, missing)
+                        topicresearch.research_reply(out.structured, citations, missing, sources)
                         combined = cards + out.structured["candidates"]
-                        if len(topicresearch.distinct_cards(combined, history)) != count:
+                        if (len(topicresearch.distinct_cards(combined, history)) != count or
+                                (completed and len(topicresearch.distinct_cards(completed+combined, [])) != len(completed)+count)):
                             raise ValueError("补充的选题仍与旧题或本轮其他卡重复")
                         out = replace(out, structured={"candidates":combined})
             if research and out.ok:
-                reply, status = topicresearch.research_reply(out.structured, citations, count), "succeeded"
+                reply, status = topicresearch.research_reply(out.structured, citations, count, sources), "succeeded"
+                if completed:
+                    reply = dumps(completed+json.loads(reply))
             elif out.ok:
                 body = dict(reply=out.text) if plain and out.text is not None else out.structured
                 if not isinstance(body,dict) or not isinstance(body.get("reply"),str) or not body["reply"].strip():

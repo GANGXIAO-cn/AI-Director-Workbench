@@ -542,6 +542,29 @@ CREATE TABLE IF NOT EXISTS free_turn(
   id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES free_thread(id), text TEXT NOT NULL, reply TEXT,
   provider TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, attempt TEXT NOT NULL, input_hash TEXT NOT NULL,
   manifest_relpath TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS sp_binding(
+ project_id TEXT PRIMARY KEY REFERENCES project(id), remote TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS sp_work(
+ project_id TEXT NOT NULL REFERENCES sp_binding(project_id), uid TEXT NOT NULL,
+ topic_id TEXT, source TEXT, PRIMARY KEY(project_id,uid), UNIQUE(project_id,source));
+CREATE TABLE IF NOT EXISTS sp_edition(
+ project_id TEXT NOT NULL, work TEXT NOT NULL, uid TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL,
+ PRIMARY KEY(project_id,work,uid), UNIQUE(project_id,work,digest,size),
+ FOREIGN KEY(project_id,work) REFERENCES sp_work(project_id,uid));
+CREATE TABLE IF NOT EXISTS sp_import(
+ project_id TEXT NOT NULL, batch TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(project_id,batch));
+CREATE TABLE IF NOT EXISTS sp_package(
+ project_id TEXT NOT NULL, uid TEXT NOT NULL, fingerprint TEXT NOT NULL, manifest TEXT NOT NULL,
+ PRIMARY KEY(project_id,uid), UNIQUE(project_id,fingerprint));
+CREATE TABLE IF NOT EXISTS sp_feedback_v2(
+ project_id TEXT PRIMARY KEY REFERENCES sp_binding(project_id), remote TEXT NOT NULL,
+ invalid_through INTEGER NOT NULL DEFAULT 0, latest TEXT NOT NULL, checked_at TEXT NOT NULL,
+ version INTEGER, body TEXT, freshness TEXT, synced_at TEXT);
+CREATE TABLE IF NOT EXISTS sp_research(
+ project_id TEXT NOT NULL, turn TEXT PRIMARY KEY REFERENCES free_turn(id), evidence TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sp_research_progress(
+ project_id TEXT NOT NULL, turn TEXT PRIMARY KEY REFERENCES free_turn(id), cards TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS topic_research(
   thread_id TEXT PRIMARY KEY REFERENCES free_thread(id), project_id TEXT NOT NULL REFERENCES project(id));
 CREATE INDEX IF NOT EXISTS free_turn_thread ON free_turn(thread_id);

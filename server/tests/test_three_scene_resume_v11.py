@@ -126,9 +126,17 @@ def test_three_scene_reminder_restart_and_named_action_only(tmp_path, monkeypatc
     assert after['accounting']['firstReviewCalls'] == 3 and after['accounting']['reusedScenes'] == 2
     assert after['scenes'][1]['issues'][0]['reason'] == MISSING
 
+    rulings = []
     def ruling(req):
+        packet = json.loads(sections(req.prompt)['judgment_materials'])
+        scene = packet['reviewScene']
+        rulings.append(scene)
+        check_scope(req, scene, '裁决')
+        assert len(req.images) == 1 and '用图_'+scene in req.prompt
+        if scene != 'SC02':
+            assert MISSING not in req.prompt and '必拍两爪向前推压门板' not in req.prompt
+            return discussion(req, action='adopt', reason='本场镜头已落实')
         assert '分场 SC02' in req.prompt and MISSING in req.prompt and '必拍两爪向前推压门板' in req.prompt
-        check_scope(req, 'SC02', '裁决')
         return discussion(req, action='revise', segments=['SC02-S01'], reason='仅补导演点名的两爪推压',
                           anchors=[TARGET], shotFields={TARGET:['action']})
 
@@ -150,10 +158,11 @@ def test_three_scene_reminder_restart_and_named_action_only(tmp_path, monkeypatc
         check_scope(req, 'SC02', '验收')
         return discussion(req, action='adopt', reason='第二场已补两爪推压，其他镜头沿用。')
 
-    env.codex.script = [ruling, write, accept]
+    env.codex.script = [ruling, ruling, ruling, write, accept]
     version = next(v for v in env.art(eid, 'plan')['versions'] if v['id'] == vid)
     with pytest.raises(UserChange):
         wb._stage_ruling(cid, 'plan', version, wb.adoption_gate(vid))
+    assert rulings == SCENES
     repair = wb._continuous_record(cid)['cursor']['nextRepair']
     assert repair['segments'] == ['SC02-S01']
     wb._expert_repair_step(cid)
@@ -164,7 +173,7 @@ def test_three_scene_reminder_restart_and_named_action_only(tmp_path, monkeypatc
     assert acceptance['inherited'] == ['SC01-S01','SC03-S01']
     expected = dict(original, shots=[dict(s,action=ACTION) if s['id'] == TARGET else s for s in original['shots']])
     assert wb._continuous_version(revised) == expected
-    assert len(env.codex.calls) == 4 and not env.codex.script and not env.ag.calls and not env.images.sent
+    assert len(env.codex.calls) == 6 and not env.codex.script and not env.ag.calls and not env.images.sent
     assert not any(a['stage']=='prompts' and a['versions'] for a in wb.episode_view(eid)['artifacts'])
     assert not leaks, leaks
 

@@ -70,6 +70,16 @@ def queue_received(wb, db, run):
         return False
 
 
+def pending_segment_failure(wb, rid, basis):
+    """One 09 worker failed normally while its sibling had an accepted request."""
+    path = wb.store.run_dir(rid) / 'segment-pending-failure.json'
+    if path.is_file():
+        saved = json.loads(path.read_bytes())
+        if (saved['runId'], saved['basis']) != (rid, basis):
+            raise ValueError('分段回执与本次输入不符')
+        return saved
+
+
 def _queue_received(wb, db, run):
     if run['status'] != 'failed' or run['reason'] not in (
             'submission_unknown', '服务重启时中断', '运行未完成', '回包无法入库', '已收到回包，入库完成前服务中断'):
@@ -90,7 +100,12 @@ def _queue_received(wb, db, run):
                 if (record.get('runId') == run['id'] and record.get('purpose') == run['purpose']
                         and record.get('api') == 'responses' and record.get('responseId')):
                     receipts.append((record.get('state') == 'submitted', path))
-        if not receipts or sum(pending for pending, _ in receipts) > 1:
+        pending = [path.parent for submitted, path in receipts if submitted]
+        # Two interrupted 08 reviews may each have an accepted response.
+        # The resumed parent retrieves them in their original scene directories.
+        two_scenes = (run['purpose'] == 'review' and len(pending) == 2 and len(set(pending)) == 2
+                      and all(work.parent.name.startswith('review-scene-') for work in pending))
+        if not receipts or len(pending) > 1 and not two_scenes:
             return False
         _, path = max(receipts)
         folder, number = path.parent, int(path.stem.rsplit('-',1)[-1])
@@ -105,8 +120,39 @@ def _queue_received(wb, db, run):
         ids=[s["id"] for s in plan["layout"]["segments"] if not scope or s["id"] in scope]
         if progress["current_segment"] not in ids:
             return False
-        folder=folder.parent/f"segment-{ids.index(progress['current_segment'])+1:02}"/"work"
-        number=2 if any((folder/name).exists() for name in ("intake-2.json","api-dispatch-2.json")) else 1
+        # The last progress update may belong to the other worker. Examine the
+        # latest attempt of each unfinished segment before resuming this run.
+        completed = {row[0] for row in db.execute(
+            "SELECT segment FROM prompt_segment_result WHERE task_id=? AND basis=?",
+            (run['task_id'], progress['basis']))}
+        deferred = pending_segment_failure(wb, run['id'], progress['basis'])
+        candidates, finished = [], []
+        for index, sid in enumerate(ids, 1):
+            if deferred and sid != deferred['pending']:
+                continue
+            work = folder.parent / f"segment-{index:02}" / "work"
+            for attempt in (2, 1):
+                marker = work / f'intake-{attempt}.json'
+                dispatch = work / f'api-dispatch-{attempt}.json'
+                if not marker.is_file() and not dispatch.is_file():
+                    continue
+                if sid in completed:
+                    # A crash after checkpointing but before the whole draft
+                    # was assembled still has a local receipt to resume from.
+                    finished.append((work, attempt))
+                    break
+                receipt = json.loads((marker if marker.is_file() else dispatch).read_bytes())
+                if (receipt.get('runId'), receipt.get('purpose')) != (run['id'], run['purpose']):
+                    return False
+                if not marker.is_file() and not (
+                        receipt.get('api') == 'responses' and receipt.get('responseId')
+                        and (receipt.get('state') == 'submitted' or receipt.get('responseStatus') == 'completed')):
+                    return False
+                candidates.append((work, attempt))
+                break
+        if not (candidates or finished):
+            return False
+        folder, number = (candidates or finished)[0]
     marker = folder / f'intake-{number}.json'
     dispatch = folder / f'api-dispatch-{number}.json'
     cold = False

@@ -38,6 +38,18 @@ def manuscripts(wb, db, art):
             start = v['id']
         elif v['origin'] == 'ai' and v['task_id'] and v['run_status']=='succeeded' and not v['inherited']:
             candidates[v['task_id']] = v
+        elif art['stage'] == 'asset_design' and candidates and v['inherited'] and v['origin'] == 'combined':
+            # The expert's registrations are the readable copy of the same checklist.
+            # Extend only its direct chain, never a sibling draft or a partial card batch.
+            from . import localrevision
+            task = next(reversed(candidates))
+            parent = candidates[task]
+            if localrevision.reminder_copy(v) and v['base_id'] == parent['id']:
+                before, after = json.loads(parent['content']), json.loads(v['content'])
+                before.pop(localrevision.NOTES, None)
+                after.pop(localrevision.NOTES, None)
+                if before == after:
+                    candidates[task] = v
     valid = []
     for v in candidates.values():
         content = json.loads(v['content'])
@@ -99,7 +111,7 @@ def release(wb, db, cid, art, *, candidate=None, failed=None):
             (SELECT id FROM review WHERE version_id=?) ORDER BY ordinal""", (selected,))
         detail['remainingIssues'] = [dict(r) for r in problems]
         if failed:
-            r = db.execute('SELECT diagnostic,manifest_relpath FROM run WHERE id=?',(failed,)).fetchone()
+            r = db.execute('SELECT diagnostic,manifest_relpath,reason FROM run WHERE id=?',(failed,)).fetchone()
             detail['diagnostic'] = r[0] if r else None
             if r and r['manifest_relpath']:
                 manifest, _ = wb.store.load_manifest(r['manifest_relpath'])
@@ -107,6 +119,20 @@ def release(wb, db, cid, art, *, candidate=None, failed=None):
                                    (manifest.get('repairDecision'), art['episode_id'])).fetchone()
                 if order:
                     detail['failedOrder'] = dict(reason=order['reason'], scope=json.loads(order['detail']))
+                batch = manifest.get('assetBatch')
+                if art['stage'] == 'asset_design' and batch:
+                    # The fallback is the last complete checklist. A card saved in
+                    # an unfinished batch is recoverable, but not in that checklist.
+                    detail['assetBatch'] = batch
+                    pending = batch['pendingAssetIds']
+                    failure = r['diagnostic'] or r['reason'] or '返修补正失败'
+                    summary = f"素材卡 {pending[0]} 补正失败，沿用上一份完整清单。{failure}"
+                    if len(pending) > 1:
+                        summary += ' 尚未处理：' + '、'.join(pending[1:]) + '。'
+                    if batch['completedAssetIds']:
+                        summary += ' 已保存但未采用：' + '、'.join(batch['completedAssetIds']) + '。'
+                    detail['remainingIssues'].append(dict(
+                        loc=dumps(dict(field='assets', ids=batch['assetIds'])), reason=summary))
         reason = '补正失败，沿用上一有效版' if failed else '按有效版本上限采用'
         db.execute('INSERT INTO ai_decision VALUES(?,?,?,?,?,?,?,?,NULL,?)',
                    (new_id(),cid,art['episode_id'],art['stage'],'decide_skip',selected,reason,dumps(detail),wb.clock()))

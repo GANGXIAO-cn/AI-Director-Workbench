@@ -1,3 +1,4 @@
+import { ExportPackage, useExportProject } from "./SocialPublisher";
 import {RoleModelSelect, remakeSlot} from "./RoleModelSelect";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, MessageSquare, Package, RefreshCw, SlidersHorizontal, X } from "lucide-react";
@@ -174,6 +175,7 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export default function RemakeWorkspace({ id }: { id: string }) {
   const [state, setState] = useState<RemakeState | null>(null);
+  const access=useExportProject("remake",state?.projectId || "");
   const [activeStep, setActiveStep] = useState<number>(1);
   const [busy, setBusy] = useState<string>("");
   const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress>();
@@ -1664,6 +1666,8 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                 <div style={{ height: 380, borderRadius: 10, background: "#1d2027", display: "flex", alignItems: "center", justifyContent: "center", color: "#9ea4b2" }}>尚未渲染成片</div>
               )}
               <a className="btn primary" href={`/api/remake/sessions/${state.id}/media/final`} download={`${state.title}_成片.mp4`} style={{ textAlign: "center", padding: "10px 12px" }}>⬇ 下载导出成片 MP4</a>
+              {access?.failed&&state.finecut.outputVideo&&<p role="alert">暂时无法读取导出设置，请刷新后重试。</p>}
+              {access?.project&&state.finecut.outputVideo&&<ExportPackage key={state.id+state.finecut.renderedAt} project={access.project} mode="remake" source={state.id} selected={String(state.finecut.renderedAt||"")} at={Number(state.finecut.renderedAt)}/>}
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
