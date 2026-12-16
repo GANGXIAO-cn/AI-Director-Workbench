@@ -244,7 +244,11 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         eid=self._continuous_record(cid)['episode_id'];old=self._continuous_version(vid)
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
         affected=set(affected)
+        from .videogroups import read
+        with connect(self.db_path) as db:plan=read(db,eid,plan)
         current_ids={s['id'] for s in plan['segments']}
+        source_to_group={p["segment"]:gid for gid,parts in plan.get("generationMap",{}).items() for p in parts}
+        affected={source_to_group.get(sid,sid) for sid in affected}
         resegmented=set(old['segments'])!=current_ids
         affected.intersection_update(current_ids)
         if affected:
@@ -260,6 +264,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             return vid
         content=new['content']
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
+        from .videogroups import read
+        with connect(self.db_path) as db:plan=read(db,eid,plan)
         current_ids={s['id'] for s in plan['segments']}
         # Preserve exact content, references and observation receipts outside the
         # affected scope, even when the model reformats its complete reply.
@@ -306,7 +312,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         ):
             return set()
         eid=self._continuous_record(cid)['episode_id']
-        with connect(self.db_path) as db:plan=self._adopted_content(db,eid,'plan')
+        from .videogroups import read
+        with connect(self.db_path) as db:plan=read(db,eid,self._adopted_content(db,eid,'plan'))
         ids={s['id'] for s in plan['segments']}
         from .planwriting import mentioned_plan_segments
         affected = set(mentioned_plan_segments(plan, reason))
@@ -424,6 +431,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
             vid=self._continuous_art(eid,'prompts')['versions'][-1]['id']
         self._set_prompt_candidate(cid,vid)
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
+        from .videogroups import read
+        with connect(self.db_path) as db:plan=read(db,eid,plan)
         if set(self._continuous_version(vid)['segments'])!={s['id'] for s in plan['segments']}:
             missing={s['id'] for s in plan['segments']} - self._continuous_version(vid)['segments'].keys()
             vid=self._continuous_prompt_revision(cid,vid,missing,'按已采用方案直接接续拆分后的生成段。',sync_layout=True)

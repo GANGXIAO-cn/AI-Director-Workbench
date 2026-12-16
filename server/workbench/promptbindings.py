@@ -11,11 +11,12 @@ def prompt_plan(db,eid,plan):
     if not plan or workflow.binding_candidate.get():return plan
     rows=db.execute("SELECT p.segment,p.asset_version,p.strategy FROM prompt_reference_strategy p JOIN artifact a "
                     "ON a.episode_id=p.episode_id AND a.adopted_version_id=p.plan_version WHERE p.episode_id=?",(eid,)).fetchall()
-    if not rows:return plan
+    from .videogroups import read
+    if not rows:return read(db,eid,plan)
     rules={r['versionId']:r for r in imagechoices.raw_requirements(db,eid)}
     selected={sid:strategy for sid,vid,strategy in rows if rules.get(vid,{}).get('selectedBy')=='user'
               and sid in rules[vid]['targetSegments']}
-    return dict(plan,segments=[dict(s,strategy=selected[s['id']]) if s['id'] in selected else s for s in plan['segments']])
+    return read(db,eid,dict(plan,segments=[dict(s,strategy=selected[s['id']]) if s['id'] in selected else s for s in plan['segments']]))
 
 
 def check_current(wb, cid, eid, *, segments=None):
@@ -179,7 +180,7 @@ def sync_shot_scopes(wb, cid, eid, vid, gaps):
     """If only shot assignments changed, keep the writer's exact prose and image labels."""
     with connect(wb.db_path) as db:
         plan_id=db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'",(eid,)).fetchone()[0]
-        plan = wb._adopted_content(db,eid,'plan')
+        plan = prompt_plan(db,eid,wb._adopted_content(db,eid,'plan'))
         ops,_ = referenceops.decisions(db,eid,plan)
         if not ops:return vid,set(gaps)
         basis = referenceops.binding_basis(db,eid,plan,gaps)
@@ -214,7 +215,7 @@ def sync_shot_scopes(wb, cid, eid, vid, gaps):
     with transaction(wb.db_path) as db:
         run=db.execute("SELECT state,pause_requested,cursor FROM continuous_run WHERE id=?",(cid,)).fetchone()
         cursor=json.loads(run['cursor'])
-        live=wb._adopted_content(db,eid,'plan')
+        live=prompt_plan(db,eid,wb._adopted_content(db,eid,'plan'))
         current_plan=db.execute("SELECT adopted_version_id FROM artifact WHERE episode_id=? AND stage='plan'",(eid,)).fetchone()[0]
         if (current_plan!=plan_id or run['state']!='running' or run['pause_requested'] or cursor.get('pendingUserChange')
                 or cursor.get('promptCandidate')!=vid or referenceops.binding_basis(db,eid,live,gaps)!=basis):

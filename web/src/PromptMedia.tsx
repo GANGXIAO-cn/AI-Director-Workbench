@@ -11,7 +11,8 @@ export function MediaPreview({episode, asset, label}:{episode:string; asset:Asse
     <a className="small" href={url} download={asset.name}>{asset.name}</a></>;
 }
 
-export function PromptMedia({episode, assets, reload, attach, busy}:{
+export function PromptMedia({episode, assets, reload, attach, busy,profile}:{
+  profile?:Record<string,any>;
   episode:string; assets:Asset[]; reload:()=>Promise<void>; attach:(id:string,purpose:string)=>Promise<unknown>; busy:boolean
 }) {
   const [selected, setSelected] = useState("");
@@ -37,7 +38,7 @@ export function PromptMedia({episode, assets, reload, attach, busy}:{
         if (await attach(selected, purpose)) {setSelected(""); setPurpose("");}
       }}>用于本段</button>
     </div>
-    <small>每份 2–15 秒。同段视频最多 1 份，音频最多 3 份，每类合计最多 15 秒。</small>
+    <small>每份 2–{profile?.format==="happywan"?45:15} 秒。每条最多 {profile?.maxVideos??1} 段视频（合计 {profile?.maxVideoSeconds??15} 秒），{profile?.maxAudios??3} 段音频（合计 {profile?.maxAudioSeconds??15} 秒）。{profile?.format==="happywan"?"视频 24–60 帧/秒，音频支持 WAV、MP3。":""}</small>
     {file && <div style={{maxWidth:300}}><MediaPreview episode={episode} asset={file} label="所选文件"/></div>}
     <ErrorLine error={act.error}/>
   </fieldset>;

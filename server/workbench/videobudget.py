@@ -12,6 +12,20 @@ CREATE TABLE IF NOT EXISTS video_round(delivery TEXT,segment TEXT,round INTEGER,
 """
 
 
+def check_sources(db, source, queue, episode, manifest):
+    # Trial and full packages share the original shot ranges. Never allocate a second
+    # allowance for a different grouping of an already produced episode.
+    current = manifest.get("generationSources")
+    if not current:
+        return
+    for (did,) in db.execute("SELECT delivery FROM video_scope WHERE episode=?", (episode,)):
+        row = source.execute("SELECT relpath FROM delivery WHERE id=?", (did,)).fetchone()
+        path = queue.data / row[0] / "episode.json" if row and row[0] else None
+        prior = json.loads(path.read_bytes()).get("generationSources") if path and path.is_file() else None
+        if prior != current:
+            raise ValueError("本集已有其他拍摄范围的制作记录，请沿用原交付及原次数")
+
+
 def register(queue, db, delivery, segments):
     if db.execute("SELECT 1 FROM video_scope WHERE delivery=?", (delivery,)).fetchone():
         return
@@ -19,19 +33,24 @@ def register(queue, db, delivery, segments):
     main = queue.data / "workbench.sqlite"
     if main.is_file():
         with closing(sqlite3.connect(main.as_uri() + "?mode=ro", uri=True)) as source:
-            (episode,) = source.execute(
-                "SELECT episode_id FROM delivery WHERE id=?", (delivery,)
-            ).fetchone()
-            # Trial deliveries contain just a subset. Use the episode's actual segment list.
-            row = source.execute(
-                "SELECT v.content FROM artifact a JOIN version v ON a.adopted_version_id=v.id "
-                "WHERE a.episode_id=? AND a.stage='plan'",
-                (episode,),
-            ).fetchone()
-            if row:
-                planned = [s["id"] for s in json.loads(row[0]).get("segments", [])]
-                if planned and set(segments).issubset(planned):
-                    segments = planned
+            source.row_factory = sqlite3.Row
+            row = source.execute("SELECT * FROM delivery WHERE id=?", (delivery,)).fetchone()
+            episode = row["episode_id"]
+            # Trial deliveries carry a subset. New deliveries pin the entire 09 list independently of 06.
+            planned = None
+            if "relpath" in row.keys() and row["relpath"]:
+                path = queue.data / row["relpath"] / "episode.json"
+                if path.is_file():
+                    manifest = json.loads(path.read_bytes())
+                    planned = manifest.get("generationOrder")
+                    check_sources(db,source,queue,episode,manifest)
+            if planned is None:
+                original = source.execute(
+                    "SELECT v.content FROM artifact a JOIN version v ON a.adopted_version_id=v.id "
+                    "WHERE a.episode_id=? AND a.stage='plan'", (episode,)).fetchone()
+                planned = [s["id"] for s in json.loads(original[0]).get("segments", [])] if original else []
+            if planned and set(segments).issubset(planned):
+                segments = planned
     db.execute(
         "INSERT INTO video_scope VALUES(?,?,?)",
         (delivery, episode, json.dumps(list(segments))),

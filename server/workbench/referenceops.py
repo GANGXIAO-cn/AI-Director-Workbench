@@ -12,6 +12,9 @@ def fingerprint(value):
 
 
 def shot_basis(shot):
+    if shot.get("sourceSegment"):
+        shot=dict(shot,segment=shot["sourceSegment"])
+        shot.pop("sourceSegment")
     return fingerprint({k:v for k,v in shot.items() if k != 'order'})
 
 
@@ -77,7 +80,7 @@ def scope_shots(rule,plan):
     if not targets and not bound and not rule.get('autoBindings'):
         targets=rule.get('targetSegments',[])
         if not targets and len(plan.get('segments',[]))==1:targets=[plan['segments'][0]['id']]
-    return [s['id'] for s in plan.get('shots',[]) if s['id'] in bound or s['segment'] in targets]
+    return [s['id'] for s in plan.get('shots',[]) if s['id'] in bound or s.get('sourceSegment',s['segment']) in targets]
 
 
 def requirements(db,eid,plan,raw):

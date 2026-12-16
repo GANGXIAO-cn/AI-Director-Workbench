@@ -84,7 +84,9 @@ class QuickStartMixin:
             overrides=selected.get('spec_overrides',selected.get('specOverrides',{}))
             spec=dict(preset['values'],**overrides)
             if not spec.get('aspectRatio'): raise Rejected('缺少开工默认项：aspectRatio')
-            validate_spec(spec)
+            from .videoprofiles import freeze,VIDEO_FIELDS
+            validated=freeze(self,db,project_id,validate_spec(spec))
+            video_snapshot={key:validated[key] for key in VIDEO_FIELDS if key in validated}
             def create():
                 numbers=[int(m[1]) for r in db.execute('SELECT display_code FROM episode WHERE project_id=?',(project_id,)) if (m:=re.fullmatch(r'E(\d+)',r[0]))]
                 code=f'E{max(numbers,default=0)+1:02d}';eid=new_id()
@@ -98,16 +100,16 @@ class QuickStartMixin:
                           source_intent=selected.get('source_intent','adapt'),relation=selected.get('relation','independent'),
                           predecessor_ids=selected.get('predecessor_ids',[]),leftover_facts=selected.get('leftover_facts',[]),
                           start_story=False)
-                cid=self._start_continuous_prekickoff(eid,args,db=db,frozen_files=frozen,image_options=selected.get('image_options',selected.get('imageOptions')))
+                cid=self._start_continuous_prekickoff(eid,args,db=db,frozen_files=frozen,image_options=selected.get('image_options',selected.get('imageOptions')),video_snapshot=video_snapshot)
                 return dict(episodeId=eid,continuousId=cid)
             return self._command(db,command_id,'quick_start',dict(project=project_id,idea=idea,selections=selected,pictures=pictures),create)
 
-    def _start_continuous_prekickoff(self, episode_id, start_args, db=None, frozen_files=(), image_options=None):
+    def _start_continuous_prekickoff(self, episode_id, start_args, db=None, frozen_files=(), image_options=None, video_snapshot=None):
         if db is None:
             with transaction(self.db_path) as connection:
-                return self._start_continuous_prekickoff(episode_id,start_args,db=connection,frozen_files=frozen_files,image_options=image_options)
+                return self._start_continuous_prekickoff(episode_id,start_args,db=connection,frozen_files=frozen_files,image_options=image_options,video_snapshot=video_snapshot)
         cid=new_id()
-        cursor=dict(imageOptions=image_options or {},phase='kickoff',startDefaults=self.executor_defaults(),startArgs=start_args,frozenFiles=list(frozen_files),base={},attempts={},rounds={},stressReports=0,queue=[],ownedRuns=[],userStamp=[],enableDirections=True)
+        cursor=dict(videoSnapshot=video_snapshot,imageOptions=image_options or {},phase='kickoff',startDefaults=self.executor_defaults(),startArgs=start_args,frozenFiles=list(frozen_files),base={},attempts={},rounds={},stressReports=0,queue=[],ownedRuns=[],userStamp=[],enableDirections=True)
         db.execute('INSERT INTO continuous_run(id,episode_id,target_stage,state,cursor,created_at,updated_at) VALUES(?,?,\'delivery\',\'running\',?,?,?)',(cid,episode_id,dumps(cursor),self.clock(),self.clock()))
         return cid
 

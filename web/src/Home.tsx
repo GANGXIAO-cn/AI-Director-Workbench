@@ -1,3 +1,4 @@
+import {SkipVideo,VideoProfiles} from "./VideoProfiles";
 import {RoleModelSelect, remakeSlot, type Slot} from "./RoleModelSelect";
 import { ArchiveControls } from "./ArchiveControls";
 import { nextEpisodeCode } from "./episodeNumbers";
@@ -7,7 +8,7 @@ import {useStoryImport} from "./storyExcerpt";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { ResourceBrowser, type Excerpt, type PaletteChoice } from "./Resources";
 import { ResearchReference, TopicResearch, type ReferenceDraft } from "./TopicResearch";
-import { Kickoff } from "./Project";
+import { Kickoff, kickoffVideo, type KickoffPreset } from "./Project";
 import { addDirectorFiles, clipboardFiles, DirectorFiles, useDirectorCommand, isPicture } from "./DirectorFiles";
 import { TopicRuntimeTag, runtimeLabel, useManualRuntime, type TopicRuntime } from "./TopicRuntime";
 import { isKickoffTopic } from "./topics";
@@ -85,6 +86,11 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
   const [topic, setTopic] = useState<any>(initialTopic);
   useEffect(() => { if (initialTopic) consumeTopic(); }, [initialTopic, consumeTopic]);
   const [previous, setPrevious] = useState("");
+  const [video,setVideo]=useState<Record<string,any>>({});
+  const [validVideo,setValidVideo]=useState(true);
+  const [preset,setPreset]=useState<KickoffPreset|null>(null);
+  const [cooperation,setCooperation]=useState("advanced");
+  const [runMode,setRunMode]=useState<"expert"|"manual">("expert");
   const [ratio, setRatio] = useState("");
   const {plan:executorPlan,setPlan:setExecutorPlan}=useExecutorPlan();
   const creator=executorPlan.create.provider, reviewer=executorPlan.review.provider;
@@ -120,10 +126,18 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
   const destination = opened.find((e: any) => e.id === targetEpisode) ?? opened[opened.length - 1];
   const kickoffMode = ["idea","episode","import"].includes(mode);
   const topicFor = async(pid:string) => topic && !topic.id ? (await cmd("add_topic",{project_id:pid,code:topic.code,premise:topic.premise,runtime:topic.runtime,command_id:topic.pending})).topicId : topic?.id;
-  const prefill = { style: styleNote, paletteCards, ratio, creator, reviewer, executorPlan, mode: "manual", predecessorId: previous };
+  const values=preset?.values ?? project.data?.project?.spec_preset;
+  const prefill = { video, style: styleNote, paletteCards, ratio, creator, reviewer, executorPlan,
+    mode:runMode, predecessorId:previous, presetName:preset?.name, cooperation };
+  const kickoffSettings = {
+    executor_plan:executorPlan, cooperation_mode:cooperation,
+    ...(preset ? {preset_name:preset.name,preset_revision:preset.rev} : {}),
+    palette_ids:paletteCards.map(c=>c.id),
+    spec_overrides:{...kickoffVideo(values,video),...(ratio?{aspectRatio:ratio}:{}),...(styleNote?{style:styleNote}:{})}
+  };
   const selectProject = (pid: string) => {
     if(pid===projectId)return;
-    setPictures([]); if(!pid.startsWith("__new"))rememberProject(pid); setProjectId(pid); setRecognized([]); setTopic(null); setPrevious(""); setTargetEpisode("");
+    setPreset(null);setVideo({});setValidVideo(true);setPictures([]); if(!pid.startsWith("__new"))rememberProject(pid); setProjectId(pid); setRecognized([]); setTopic(null); setPrevious(""); setTargetEpisode("");
   };
   const selectMode = (value: string) => { if (value !== mode) {setTopic(null); setPrevious("");} setMode(value); setPop(""); act.clear(); };
   const openKickoff = (pid:string, values:Record<string,unknown>) => {
@@ -163,8 +177,6 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
     }
   });
   const [quickStarting,setQuickStarting]=useState(false);
-  // 实测 114：运行模式“专家”即 AI 连续制作（默认）；“手工”为开工后逐阶段手动推进。
-  const [runMode,setRunMode]=useState<"expert"|"manual">("expert");
   const send = () => act.run(async () => {
     if (mode === "idea" || mode === "episode") {
       if(referenceDraft.value){setPop("topic");throw new Error("已选素材，请先选择按原文拍、研究备选题或取消引用。");}
@@ -183,8 +195,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
           const r=await startEpisode("start_episode",{episode_id:null,project_id:pid,display_code:displayCode,
             source_type:importId?"import":topic?"topic":"idea",source_import_id:importId,idea_text:topic||importId?undefined:text,topic_id:topicId,goal,
             relation:previous?"continue":"independent",predecessor_ids:previous?[previous]:[],
-            executor_plan:executorPlan,cooperation_mode:"advanced",
-            palette_ids:paletteCards.map(c=>c.id),spec_overrides:{...(ratio?{aspectRatio:ratio}:{}),...(styleNote?{style:styleNote}:{})},start_story:true},pictures);
+            ...kickoffSettings,start_story:true},pictures);
           showNewEpisode(pid);
           rememberProject(pid);referenceDraft.change(null);setText("");setPictures([]);newProjectRequest.current=null;go("#/e/"+r.episodeId+"/story");
         } catch(error) {
@@ -197,8 +208,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
       try {
         const result=await startEpisode("quick_start",{project_id:pid,idea:text,selections:{
           topicId,source_import_id:importId,source_intent:"adapt",goal,
-          executor_plan:executorPlan,cooperation_mode:"advanced",
-          palette_ids:paletteCards.map(c=>c.id),spec_overrides:{...(ratio?{aspectRatio:ratio}:{}),...(styleNote?{style:styleNote}:{})},
+          ...kickoffSettings,
           relation:previous?"continue":"independent",predecessor_ids:previous?[previous]:[]
         }},pictures);
         rememberProject(pid);referenceDraft.change(null);setText("");setPictures([]);newProjectRequest.current=null;
@@ -391,10 +401,10 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
               })()}
               {kickoffMode && <button className="btn ghost" onClick={() => setPop(pop === "style" ? "" : "style")}><Palette size={14} aria-hidden="true"/>风格{paletteCards.length ? " · "+paletteCards.map(c=>c.name).join("、") : styleNote && " · " + styleNote.slice(0,12)}</button>}
               {["idea","episode"].includes(mode) && <button className="btn ghost" onClick={() => setPop(pop === "topic" ? "" : "topic")}><NotebookPen size={14} aria-hidden="true"/>选题{topic && " · " + topic.code}</button>}
-              {kickoffMode && <><button className="chip" onClick={() => setPop("settings")}><Ratio size={14} aria-hidden="true"/>{ratio || project.data?.project?.spec_preset?.aspectRatio || "9:16"}</button>
-                <button className="btn ghost home-settings" title={`规格预设 · ${PROVIDER_LABEL[creator]} 写 / ${PROVIDER_LABEL[reviewer]} 审 · ${runMode === "manual" ? "手工" : "专家"}`} onClick={() => setPop(pop === "settings" ? "" : "settings")}><span>规格预设 · {PROVIDER_LABEL[creator]} 写 / {PROVIDER_LABEL[reviewer]} 审 · {runMode === "manual" ? "手工" : "专家"}</span></button></>}
+              {kickoffMode && <><button className="chip" onClick={() => setPop("settings")}><Ratio size={14} aria-hidden="true"/>{ratio || values?.aspectRatio || "9:16"}</button>
+                <button className="btn ghost home-settings" title={`规格预设 · ${PROVIDER_LABEL[creator]} 写 / ${PROVIDER_LABEL[reviewer]} 审 · ${runMode === "manual" ? "手工" : "专家"}`} onClick={() => setPop(pop === "settings" ? "" : "settings")}><span>规格预设{preset && preset.name!=="default"?" · "+preset.name:""}{video.skipVideoGeneration?" · 不生成视频":""} · {PROVIDER_LABEL[creator]} 写 / {PROVIDER_LABEL[reviewer]} 审 · {runMode === "manual" ? "手工" : "专家"}</span></button></>}
               {["idea","episode"].includes(mode)?<div className="quick-start-actions">
-                <button data-home-submit className="btn primary" disabled={act.busy || !projectReady} onClick={()=>send()}>{quickStarting?"正在开拍…":"一句话开拍"}</button>
+                <button data-home-submit className="btn primary" disabled={act.busy || !projectReady || !validVideo} onClick={()=>send()}>{quickStarting?"正在开拍…":"一句话开拍"}</button>
               </div>:<button className="btn primary" style={{ borderRadius: "50%", width: 34, height: 34, padding: 0 }} data-home-submit aria-label="继续" disabled={act.busy || !projectReady || (mode === "delivery" && !destination)} onClick={()=>send()}><ArrowUp size={17} aria-hidden="true"/></button>}
             </div>
             {pop && <Popover kind={pop} close={() => {setPop(choosingResearchOwner&&pop==="project"?"topic":"");if(pop!=="project")setChoosingResearchOwner(false);}} projects={list} projectId={projectId} setProjectId={selectProject}
@@ -408,7 +418,7 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
                 const r = await cmd("add_topic",{project_id:pid,code,premise,runtime});
                 referenceDraft.change(null);setOriginal(null);setTopic({id:r.topicId,code:r.code || code,premise,runtime}); if (pid === projectId) await topics.reload(); setPop("");
               }} styleNote={styleNote} paletteCards={paletteCards} saveStyle={(v: string,cards:PaletteChoice[]) => {setStyleNote(v); setPaletteCards(cards); setPop("");}}
-              settings={{ratio,executorPlan,setExecutorPlan,runMode,setRatio,setRunMode,quick:["idea","episode"].includes(mode),
+              settings={{video,setVideo,setValidVideo,preset:values,ratio,executorPlan,setExecutorPlan,runMode,setRatio,setRunMode,quick:["idea","episode"].includes(mode),
                 advanced:["idea","episode"].includes(mode)?()=>act.run(async()=>{
                   if(referenceDraft.value){setPop("topic");throw new Error("请先确定所选原文的用途");}
                   const pid=await ensureProject(projectId,text.trim().slice(0,12)||"新项目");
@@ -418,7 +428,15 @@ export default function Home({ tab, projects, rememberProject, referenceDraft, i
                 }):undefined}} />}
           </div>
           {existing && project.error && <p role="alert" className="error">当前项目读取失败 · {project.error} <button className="btn" onClick={project.reload}>重试当前项目</button></p>}
-          {imageKickoff && <Kickoff projectId={imageKickoff.projectId} prefill={imageKickoff} pictures={pictures} onClose={()=>setImageKickoff(null)}/>}
+          {imageKickoff && <Kickoff projectId={imageKickoff.projectId} prefill={imageKickoff} pictures={pictures}
+            onClose={()=>setImageKickoff(null)}
+            onReturn={s=>{
+              setPreset(s.preset);setVideo(s.video);setRatio(s.ratio);setRunMode(s.mode);
+              setCooperation(s.cooperation);setExecutorPlan(s.executorPlan);setValidVideo(s.validVideo);
+              setImageKickoff(null);setPop("settings");
+            }}/>}
+          {["idea","episode"].includes(mode) && !validVideo && !pop &&
+            <p role="alert" className="error">请打开本集生成设置，核对视频通道与画幅。</p>}
           <ErrorLine error={act.error} />
           {mode === "import" && recognized.some(r => r.projectId === projectId) && (
             <div className="card line" style={{ maxWidth: 900, margin: "14px auto", textAlign: "left" }}>
@@ -574,11 +592,14 @@ function Popover({ configs, listNotice, topicQuery, projectLabel, kind, close, p
         <ResourceBrowser kind="knowledge" storyPicker onChoose={part=>{referenceDraft.change(part);setBrowseDraft(false);}}/></Modal>}<ErrorLine error={act.error} />
     </div>);
   return <div className="pop col" style={style}><h3>本集生成设置</h3>
-    <label>画幅　<select value={settings.ratio} onChange={e => settings.setRatio(e.target.value)}><option value="">沿用项目预设</option>{["9:16","16:9","1:1","2:3","3:2","3:4","4:3","21:9"].map(v => <option key={v}>{v}</option>)}</select></label>
+    <div className="row" style={{gap:24}}><label>画幅　<select aria-label="画幅" value={settings.ratio} onChange={e => settings.setRatio(e.target.value)}><option value="">沿用预设（{settings.preset?.aspectRatio || "9:16"}）</option>{["9:16","16:9","1:1","2:3","3:2","3:4","4:3","21:9"].map(v => <option key={v}>{v}</option>)}</select></label>
+    <SkipVideo value={settings.video} change={settings.setVideo}/></div>
     <ExecutorPlanFields plan={settings.executorPlan} onChange={settings.setExecutorPlan}/>
     <NewEpisodeImageChannel/>
+    <VideoProfiles pid={projectId} value={{...settings.preset,...settings.video}} aspectRatio={settings.ratio || settings.preset?.aspectRatio || "9:16"}
+      onValidityChange={settings.setValidVideo} change={v=>settings.setVideo({...settings.video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId})}/>
     <label>运行模式　<select aria-label="运行模式" value={settings.runMode} onChange={e => settings.setRunMode(e.target.value)}><option value="expert">专家</option><option value="manual">手工</option></select></label>
-    {settings.quick && <p className="muted small">{settings.runMode==="manual"?"开工后进入本集，由你逐阶段推进。":"专家自动选稿、派返修并推进到交片。开拍后可以关闭页面。"}</p>}
+    {settings.quick && <p className="muted small">{settings.video.skipVideoGeneration?"保留本集的起草与审核设置。":settings.runMode==="manual"?"开工后进入本集，由你逐阶段推进。":"专家自动选稿、派返修并推进到交片。开拍后可以关闭页面。"}</p>}
     {settings.advanced && <button className="btn" onClick={settings.advanced}>调整完整开工设置…</button>}
     <button className="btn primary" onClick={close}>完成</button></div>;
 }

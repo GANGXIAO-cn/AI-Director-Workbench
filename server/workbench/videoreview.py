@@ -21,6 +21,18 @@ STORY_REVIEW = (
     "须说明观众会误解什么，不能把局部细节自行升级成核心情节。保留导演明确要求和锁定对白。"
 )
 
+FRAME_ONLY_REVIEW = (
+    "原声未核实。本轮只提供画面，没有提供原声。即使文件有音轨也不能证明听过。"
+    "禁止根据嘴型、口型、字幕或画面推断漏词、错词、缺失原声，禁止据此要求改词或重拍。"
+    "只对实际可见、影响关键情节且无法通过剪辑解决的缺陷提出局部返工。"
+)
+
+FRAME_ONLY_VERDICT = FRAME_ONLY_REVIEW + (
+    "独审有违反此限制的意见时，保留记录但不得据此派重拍。局部返工须填 reworkBasis=visual，"
+    "写明拍到的核心情节缺陷、镜号和可见事实。仅有声音疑问时按实际画面裁决，"
+    "采用或采用并附剪点填 none，不要求重拍。用中文说明理由。\n"
+)
+
 SEGMENT_REVIEW = STORY_REVIEW + (
     "按整集故事判断这一段。episodeOutcomes 是采用剧本中其他段的预期结果，只用来理解前因后果，不能当作已拍到的画面。"
     "先看本段给故事带来了什么新变化。假如观众没认出某个细节，整集里谁做了什么、为什么、结果怎样，会被理解错吗？"
@@ -122,8 +134,9 @@ def frame_sheets(video, directory, *, whole_movie=False):
         )
     )
     duration = float(info["format"]["duration"])
-    if duration <= 0 or (duration > 30 and not whole_movie):
-        raise ValueError("试审入口只接收单个 H3 短分段")
+    # A 45 s generation can include the boundary frame (1/24 s), plus container rounding.
+    if not duration > 0 or (duration > 45 + 1/24 + .001 and not whole_movie):
+        raise ValueError("试审入口仅接收单个不超过 45 秒的生成段")
     width, height = 224, 280
     interval = max(0.24, duration / 160) if whole_movie else 0.24
     filt = (
@@ -282,6 +295,7 @@ def _visual_review(
         "判返工前，先按观察到的时间尝试提前收尾或剪掉中间多余动作。若足以保留关键反应和剧情，"
         "给出可用区间与剪法；若仍须返工，在 reason 里说清观众会看错哪件核心事件、这会怎样改变对整集的理解、为何剪辑也救不了，"
         "不要把不影响成片理解的细节差异打包进 localChange。"
+        + FRAME_ONLY_REVIEW +
         "只能判断画面，这次没有向你发送声音。不得通过嘴型推断台词说完或推荐截短剧本对白。没有实测的对白起止时，有对白分段建议保留整段连续原速原声。区分剧本要求和实拍观察。"
         "只有剪辑也救不了核心剧情才建议局部返工，指出需要替换的一句话。通过时 localChange 留空。"
         "usableStart/End 为相对原片秒数，完全无可用范围填 0、0。"
@@ -294,7 +308,7 @@ def _visual_review(
         prompt += (
             "对照 future 里的后段要求，看本段真实画面是否产生必须继承的道具状态。"
             "有明确需要才填 carryForward，给目标段、目标图片位、可见该状态的准确原帧秒数、局部参考指令。"
-            "pictureSet 为 pictureSets 从 1 起的组号，组内顺序即图片位。planned 是已绑定的来源和图位。只补尚未覆盖的状态，避开已占用图位和受保护的图。追加从首个空位连续编号，最多九张。无需补图填空列表。"
+            f"pictureSet 为 pictureSets 从 1 起的组号，组内顺序即图片位。planned 是已绑定的来源和图位。只补尚未覆盖的状态，避开已占用图位和受保护的图。追加从首个空位连续编号，最多 {brief.get('maxImages',9)} 张。无需补图填空列表。"
         )
     if source_images:
         prompt += (
@@ -360,7 +374,7 @@ def _visual_review(
         media=media,
         frameTimes=times,
         visualReview=reply,
-        audioReview="未向本次独立评审通道提供声音",
+        audioReview="原声未核实",
         session=result.session_id,
     )
     write_atomic(receipt, canonical(record))
@@ -393,12 +407,21 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
         facts = media_context(data, delivery, stage)
         if facts:
             prompt = json.dumps(facts, ensure_ascii=False) + '\n' + prompt
-    basis = sha256_bytes(canonical([slot, prompt, schema, [file_sha256(p) for p in images]]))
+    image_hashes = [file_sha256(p) for p in images]
+    basis = sha256_bytes(canonical([slot, prompt, schema, image_hashes]))
     path = folder / (purpose + ".json")
     if path.is_file():
         saved = json.loads(path.read_bytes())
         if saved.get("basis") == basis:
             return saved
+        if purpose == "video_decision" and FRAME_ONLY_VERDICT in prompt:
+            # A completed verdict predating the audio notice is still tied to its exact
+            # video, prompt, model and images. Check it against today's rework rules below.
+            prior_fields = dict(schema["properties"])
+            prior_fields.pop("reworkBasis", None)
+            prior = [slot, prompt.replace(FRAME_ONLY_VERDICT, "", 1), dict(schema, properties=prior_fields), image_hashes]
+            if saved.get("basis") == sha256_bytes(canonical(prior)):
+                return saved
     folder.mkdir(parents=True, exist_ok=True)
     if facts:
         write_atomic(folder/(purpose+'-rule-input.json'),canonical(dict(basis=basis,prompt=prompt)))

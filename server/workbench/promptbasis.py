@@ -131,18 +131,21 @@ def record(db, vid, base_id, content, plan, scope=None, restored_from=None):
 def resolve(wb, db, eid, vid):
     version = db.execute("SELECT content,created_at FROM version WHERE id=?", (vid,)).fetchone()
     entries = json.loads(version["content"]).get("segments", {})
-    plan = wb._adopted_content(db, eid, "plan") or {}
+    from .videogroups import read
+    plan = read(db,eid,wb._adopted_content(db, eid, "plan") or {})
     current = hashes(plan)
     # Existing content/reference checks already run at adoption. This only
     # settles the source changes actually represented by this adopted version.
     matched = set(match_segments(db, eid, vid, plan, entries=entries)["matched"])
     order = [s["id"] for s in sorted(plan.get("segments", []), key=lambda s: s["order"])]
     joints = {"joint:" + a + "-" + b: {a, b} for a, b in zip(order, order[1:])}
+    lookup={p["segment"]:g for g,parts in plan.get("generationMap",{}).items() for p in parts}
+    joints.update({"joint:"+a+"-"+b:{lookup[a],lookup[b]} for a,b in zip(lookup,list(lookup)[1:])})
     for item in db.execute("SELECT * FROM impact WHERE episode_id=? AND state='pending' AND kind='plan_change'", (eid,)).fetchall():
         if item["created_at"] > version["created_at"]:
             continue
         target = item["target_ref"]
-        scope = {target[8:]} if target.startswith("prompts:") else joints.get(target, set())
+        scope = {lookup.get(target[8:],target[8:])} if target.startswith("prompts:") else joints.get(target, set())
         if not scope:
             continue
         valid = set(matched)

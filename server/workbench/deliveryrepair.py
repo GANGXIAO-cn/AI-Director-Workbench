@@ -230,7 +230,7 @@ def repair(wb,cid,problem):
     if ctx and problem.get('kind')=='total_duration':
         gap=61000-ctx['lay']['total_ms']
         if gap<=0:return True
-        maximum=int(ctx['spec']['segmentMaxSeconds'])*1000
+        maximum=int(ctx['spec'].get('videoProfile',{}).get('maxSeconds',ctx['spec']['segmentMaxSeconds']))*1000
         for candidate in reversed(ctx['segs']):
             needed=candidate['duration_ms']+gap
             if needed<=maximum and any(s['segment']==candidate['id'] and not s.get('dialogueCues') and not s.get('dialogue') for s in ctx['plan']['shots']):
@@ -241,8 +241,11 @@ def repair(wb,cid,problem):
         return False
     entry=ctx['prompts']['segments'][sid]
     shots=[s for s in ctx['plan']['shots'] if s['segment']==sid]
-    maximum=int(ctx['spec']['segmentMaxSeconds'])*1000
+    maximum=int(ctx['spec'].get('videoProfile',{}).get('maxSeconds',ctx['spec']['segmentMaxSeconds']))*1000
     timing=problem.get('kind') in ('segment_duration','total_duration')
+    if timing and ctx['plan'].get('generationMap'):
+        # Re-timing a merged unit would change the frozen source windows and music cues.
+        return False
     material=dict(segment=sid,problem=problem['problem'],shots=shots,current=entry,minimumMs=minimum,maximumMs=maximum,fixTiming=timing)
     stamp=sha256_bytes(canonical([key(ctx['adopted'],ctx['spec']),material]))
     work=wb.store.root/'runs'/'delivery-repairs'/cid/stamp
@@ -298,7 +301,7 @@ def repair(wb,cid,problem):
                     boundary_errors = non_timing_edit_errors(entry['txt'], revised_txt, problem.get('problem', ''), shots)
                     if boundary_errors:
                         raise ValueError('；'.join(boundary_errors))
-                errors=stages.check_segment_prompt(sid,revised,ms,seg['strategy'],seg['shots'])
+                errors=stages.check_segment_prompt(sid,revised,ms,seg['strategy'],seg['shots'],profile=ctx['spec'].get('videoProfile'))
                 if errors or not answer['reason'].strip():
                     raise ValueError(str(errors) or '缺少修正依据')
                 answer = dict(answer, txt=revised_txt)

@@ -28,13 +28,14 @@ class ProgressExpert:
         key = filmroles.settings_key(episode_id, stage)
         if role not in ("create", "review"):
             raise Rejected("请选择写稿或独立评审")
-        self.validate_selection(provider, model, effort)
-        slot = dict(provider=provider, model=model, effort=effort)
-        with transaction(self.db_path) as db:
-            def save():
-                self._episode_in(db, episode_id)
-                return filmroles.save_role(db,episode_id,role,slot)
-            return self._command(db, command_id, "save_film_executor", [key, role, slot], save)
+        with self._stage_selection_locks[episode_id,role]:
+            self.validate_selection(provider, model, effort)
+            slot = dict(provider=provider, model=model, effort=effort)
+            with transaction(self.db_path) as db:
+                def save():
+                    self._episode_in(db, episode_id)
+                    return filmroles.save_role(db,episode_id,role,slot)
+                return self._command(db, command_id, "save_film_executor", [key, role, slot], save)
 
     def executor_defaults(self):
         saved = self.get_setting('executor-defaults', {})

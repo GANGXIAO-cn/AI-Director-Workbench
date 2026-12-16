@@ -62,7 +62,8 @@ class PromptReviewMixin(ImageAssessmentMixin):
 
     def prompt_scene_sources(self, episode_id):
         with connect(self.db_path) as db:
-            return self._script_scene_packets(db, episode_id, self._adopted_plan(db, episode_id) or {})
+            from .videogroups import read
+            return self._script_scene_packets(db, episode_id, read(db,episode_id,self._adopted_plan(db, episode_id) or {}))
 
     def _review_context(self, db, art, version):
         episode = art["episode_id"]

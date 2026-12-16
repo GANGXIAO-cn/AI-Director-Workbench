@@ -11,7 +11,7 @@ import httpx
 
 from .executors.base import supports_images
 from .production_steps import step
-from .cloudtask import GenerationTimedOut, fetch_output, timing
+from .cloudtask import GenerationTimedOut, fetch_output, timing, VIDEO_GENERATION_TIMEOUT, VIDEO_WAIT_MESSAGE
 from .h3online import RunningHub, overrides, prompt_for_segment
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 
@@ -48,18 +48,39 @@ def load_segment(data, delivery, sid):
     project = packager.load_project(str(root / "00_图文对照.html"))
     if sha256_bytes(project["raw"]) != manifest["files"]["episode.json"]:
         raise ValueError("交付剧集版本已改变")
+    episode = project["data"]
+    if episode.get("videoChannel") == "none":
+        raise ValueError("本集已选择不生成视频")
+    if episode.get("videoChannel","h3") != "h3":
+        from . import falvideo
+        return falvideo.load(project, manifest, sid)
     _, package, inputs = packager.package_contents(project, [sid])
     seg = package["segments"][0]
     source = next(x for x in project["data"]["segments"] if x["id"] == sid)
     if file_sha256(root / source["prompt"]) != manifest["files"][source["prompt"]]:
         raise ValueError("提示词与采用版本不同")
     assets = {a["id"]: a for a in package["assets"]}
-    seg["prompt"] = prompt_for_segment(
-        seg["prompt"],
-        seg["refs"],
-        {k: v["kind"] for k, v in assets.items()},
-        source.get("prompt_format") == "h3_official",
-    )
+    if source.get("prompt_format") == "happywan":
+        # Keep the selected manuscript intact. Only the transport/graph is H3.
+        from . import h3export
+        from .videoformats import native_label
+        paths = {a["id"]:root/a["path"] for a in episode["assets"]}
+        totals = {"audio":0, "video":0}
+        for ref in seg["refs"]:
+            ref["label"] = native_label(ref["label"])
+            asset = assets[ref["assetId"]]
+            kind = asset["kind"]
+            if kind in totals:
+                totals[kind] += h3export.media_duration(paths[asset["id"]],kind,asset["name"])
+                if totals[kind] > 15:
+                    raise ValueError("H3 同类参考音视频总时长不能超过 15 秒")
+    else:
+        seg["prompt"] = prompt_for_segment(
+            seg["prompt"], seg["refs"], {k: v["kind"] for k, v in assets.items()},
+            source.get("prompt_format") == "h3_official",
+        )
+    if project["data"].get("videoProfile"):
+        seg["videoProfile"] = project["data"]["videoProfile"]
     return seg, assets, inputs
 
 
@@ -166,7 +187,7 @@ def release_video(data, delivery, segment, out):
 def review(
     data, delivery, segment, out, continuity=None, source_images=(), future=None
 ):
-    from workbench.videoreview import visual_review, media_verdict, SEGMENT_REVIEW
+    from workbench.videoreview import visual_review, media_verdict, SEGMENT_REVIEW, FRAME_ONLY_VERDICT
 
     state = json.loads((out / "trial.json").read_bytes())
     if state.get("status") != "downloaded" or file_sha256(
@@ -186,8 +207,13 @@ def review(
 
     script, board = source("剧本.json"), source("制作方案.json")
     segments = script_segments(script, board)
+    from .videochannels import max_images
+    episode_path = root / "episode.json"
+    limit = max_images(json.loads(episode_path.read_bytes())) if episode_path.is_file() else 9
     seg_meta = next((s for s in board.get("segments", []) if s.get("id") == segment), {})
     brief = dict(
+        **({"maxImages":limit} if limit!=9 else {}),
+        **({"sources":board["generationMap"][segment]} if board.get("generationMap") else {}),
         script=[s for s in segments if s["id"] == segment],
         shots=[
             {
@@ -226,7 +252,8 @@ def review(
                 lineups.append(refs)
             planned = [{k:d[k] for k in ("source","slot","note") if k in d} for d in future[sid]["planned"]]
             targets.append(dict(id=sid, start=item.get("startState"), action=purposes.get(sid) or item.get("action"),
-                                pictureSet=lineups.index(refs)+1, planned=planned))
+                                pictureSet=lineups.index(refs)+1, planned=planned,
+                                **({"maxImages": future[sid]["maxImages"]} if "maxImages" in future[sid] else {})))
         brief["future"] = targets
         brief["pictureSets"] = lineups
     if continuity:
@@ -262,8 +289,9 @@ def review(
         reworkRound=rework_round,
         remainingReworks=max(0, 2 - rework_round) if rework_round is not None else None,
         script=brief["script"],
+        **({"sources":brief["sources"]} if brief.get("sources") else {}),
         shots=brief["shots"],
-        review=opinion,
+        review=json.loads(canonical(opinion)),
     )
     if edition:
         decision_payload["currentResult"] = edition
@@ -285,7 +313,7 @@ def review(
     )
     duration_note = f"原片总时长 {duration} 秒。" if duration > 0 else ""
     decision_prompt = (
-        "你是本集视频审片的最终拍板专家。" + SEGMENT_REVIEW +
+        "你是本集视频审片的最终拍板专家。" + FRAME_ONLY_VERDICT + SEGMENT_REVIEW +
         "请综合剧本、本段目的（purpose）、可省略过程（omit）和独立评审观察，"
         + ("并直接对照附带的采样帧画面，" if expert_images else "")
         + "独立权衡并决定采用、采用并附剪点，还是局部返工。"
@@ -300,11 +328,14 @@ def review(
         "若决定采用或采用并附剪点，affectedShots、useIndependentShots 与 localChange 可省略；若要覆盖独审的可用时段则填 usableStart 和 usableEnd，沿用独审区间可省略或填 null。"
         + json.dumps(decision_payload, ensure_ascii=False)
     )
+    if state.get("binding", {}).get("protocol") == "fal-queue":
+        decision_prompt = decision_prompt.replace("H3 每次返工", "HappyWan 每次返工", 1)
     video_decision_schema = dict(
         type="object",
         properties=dict(
             action={"enum": options},
             reason={"type": "string", "minLength": 1},
+            reworkBasis={"enum": ["visual", "audio", "none"]},
             affectedShots={"type": "array", "items": {"type": "integer"}},
             useIndependentShots={"type": ["boolean", "null"]},
             localChange={"type": "string"},
@@ -337,6 +368,33 @@ def review(
         video_decision_schema,
         images=expert_images,
     )
+    # Reviewers currently only receive images. A model cannot certify that it
+    # heard dialogue by reporting a stream, a waveform, or a mouth movement.
+    has_dialogue = any(s.get("dialogueCues") or s.get("dialogue") for s in board["shots"]
+                       if s.get("segment") == segment) or any(s.get("dialogue") for s in brief["script"])
+
+    def unsupported_rework(decision):
+        if decision["action"] != "局部返工":
+            return False
+        basis = decision.get("reworkBasis")
+        if basis in ("audio", "none") or (not basis and has_dialogue):
+            return True
+        # Also reject an explicit contradiction in the requested change, including
+        # older receipts without reworkBasis. Preserve ordinary visual corrections.
+        change = decision.get("localChange", "").strip() or opinion.get("localChange", "")
+        claim = decision["reason"] + " " + change
+        return any(t in claim for t in ("漏词", "缺失原声", "原声缺失", "补回原声", "嘴型判断", "口型判断",
+                                         "漏说台词", "漏掉台词", "对白缺失", "缺少对白", "漏掉对白"))
+
+    if unsupported_rework(verdict["result"]):
+        # Correct only the invalid expert decision. Keep the initial receipt and
+        # reuse the correction on resume even when neither can authorize a reshoot.
+        correction = decision_prompt + "\n仅补正本次裁决。原声未核实，不能执行此前的返工决定。" \
+            "请基于可见事实重新裁决，不能沿用独审中依据声音作出的改法。前次答复：" + json.dumps(verdict["result"], ensure_ascii=False, sort_keys=True)
+        verdict = media_verdict(data, delivery, "expert", "video_decision", out / "expert" / "evidence-correction",
+                                correction, video_decision_schema, images=expert_images)
+        if unsupported_rework(verdict["result"]):
+            raise ValueError("原声未核实，缺少可执行的画面返工依据，已保留原片和审片结果，未派重拍")
     v = verdict["result"]
     chosen = dict(opinion, decision=v["action"], reason=v["reason"])
     # Preserve the independent opinion in its own receipt; only the expert list executes.
@@ -393,7 +451,7 @@ def review(
             and not chosen["usableStart"] <= chosen["stateSecond"] <= chosen["usableEnd"]
         ):
             chosen["stateSecond"] = None
-    final = dict(result, visualReview=chosen, independentReview=opinion, expertDecision=verdict)
+    final = dict(result, visualReview=chosen, independentReview=opinion, expertDecision=verdict, audioReview="原声未核实")
     write_atomic(out/"expert/visual-review.json",canonical(final))
     return final
 
@@ -402,16 +460,16 @@ class CloudCapacity(Exception):
     """Provider has explicitly declined admission without creating a task."""
 
 
-VIDEO_GENERATION_TIMEOUT = 30 * 60
 VIDEO_QUERY_MESSAGES = {
     "cancelled": "视频生成已取消（原任务查询返回 807）",
-    "timed_out": "视频生成已超时（工作台已等候 30 分钟），可恢复核对原任务",
+    "timed_out": VIDEO_WAIT_MESSAGE,
 }
 
 
 def video_query_status(receipt):
     status = receipt.get("status")
-    if status == "query_error" and receipt.get("task") and str(receipt.get("code")) == "807":
+    if (status == "query_error" and receipt.get("task") and str(receipt.get("code")) == "807"
+            and receipt.get("binding", {}).get("protocol") != "fal-queue"):
         return "cancelled"
     return status
 
@@ -421,6 +479,8 @@ def _record_video_outcome(out, state, clock, status, when, code=None):
     # The clock can then be restored if a restart occurs between the two writes.
     if state.get("status") != status or "outcomeAt" not in state:
         state.update(status=status, outcomeAt=when, message=VIDEO_QUERY_MESSAGES[status])
+        if status == "cancelled" and state.get("binding", {}).get("protocol") == "fal-queue":
+            state["message"] = "视频服务已取消原任务"
         if code is not None:
             state["code"] = code
         write_atomic(out / "trial.json", canonical(state))
@@ -491,6 +551,22 @@ def generate(
     workbench_video=False,
 ):
     seg, assets, inputs = prepared or load_segment(data, delivery, segment)
+    profile = seg.get("videoProfile") or {}
+    if profile.get("maxChars") and len(seg["prompt"]) > profile["maxChars"]:
+        raise ValueError("本轮实投正文超过提示词方案的字符上限")
+    if account.get("channel"):
+        from . import falvideo
+        return falvideo.generate(data, delivery, segment, out, account, (seg, assets, inputs), stop, submit)
+    if profile.get("format") == "happywan":
+        from .videochannels import H3
+        duration = seg["params"]["duration"]
+        if not 5 <= duration <= H3["maxSeconds"] or int(duration) != duration:
+            raise ValueError("H3 视频通道仅支持 5–15 秒整数")
+        if len(seg["refs"]) > H3["maxTotal"] or any(
+            sum(assets[r["assetId"]]["kind"]==kind for r in seg["refs"]) > H3[field]
+            for kind,field in (("image","maxImages"),("video","maxVideos"),("audio","maxAudios"))
+        ):
+            raise ValueError("参考数量超出 H3 视频通道限制")
     key, site = account["key"], account["site"]
     receipt = out / "trial.json"
     saved = json.loads(receipt.read_bytes()) if receipt.exists() else None
@@ -617,6 +693,10 @@ def receive_existing(delivery, segment, out, account, stop):
             delivery, segment, account['site'], sha256_bytes(account['key'].encode())[:16]):
         raise ValueError('已提交任务与当前交付、分段或账号不符')
     with httpx.Client(timeout=120) as client:
+        if binding.get("protocol") == "fal-queue":
+            from .falvideo import FalQueue
+            return _receive_submitted(FalQueue(client, account["key"], state), account["key"], out, state,
+                                      stop, workbench_video=True)
         return _receive_submitted(RunningHub(client,account['site'],account['key']),account['key'],out,state,stop,
                                   workbench_video=True)
 
@@ -625,6 +705,7 @@ def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
     receipt = out/'trial.json'
     if (
         state["status"] == "downloaded"
+        and (out / "result.mp4").is_file()
         and file_sha256(out / "result.mp4") == state["sha256"]
     ):
         return
@@ -644,19 +725,23 @@ def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
         state.pop("message", None)
         write_atomic(receipt, canonical(state))
     try:
-        result = fetch_output(hub, state["task"], pending, "214", file_type="mp4",
+        is_fal = state.get("binding", {}).get("protocol") == "fal-queue"
+        result = fetch_output(hub, state["task"], pending, "video" if is_fal else "214", file_type="mp4",
                               submitted_at=submitted_at, stop=stop,
                               generation_timeout=VIDEO_GENERATION_TIMEOUT if workbench_video else None)
     except GenerationTimedOut as exc:
         _record_video_outcome(out, state, timing(out), "timed_out", exc.deadline, exc.query_code)
         raise ValueError(VIDEO_QUERY_MESSAGES["timed_out"]) from exc
     code = str(result.get("code"))
-    if workbench_video and code == "807":
+    if workbench_video and is_fal and code == "CANCELLED":
+        _record_video_outcome(out, state, timing(out), "cancelled", time.time(), code)
+        raise ValueError(state["message"])
+    if workbench_video and not is_fal and code == "807":
         _record_video_outcome(out, state, timing(out), "cancelled", time.time(), code)
         raise ValueError(VIDEO_QUERY_MESSAGES["cancelled"])
     if code != "0":
         state.update(
-            status="cloud_failed" if code == "805" else "query_error", code=code
+            status="cloud_failed" if code == ("FAILED" if is_fal else "805") else "query_error", code=code
         )
         reason = result.get("data") or {}
         if isinstance(reason, dict):
@@ -697,6 +782,10 @@ def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
         raise ValueError("缺少视频轨")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(pending),
                     "-map", "0:v:0", "-f", "null", "-"], check=True, timeout=90, capture_output=True)
+    if is_fal:
+        info["hasAudio"] = any(s["codec_type"] == "audio" for s in info["streams"])
+        info["requestedAudio"] = state["params"]["audio"]
+        info["requestedDuration"] = state["params"]["duration"]
     dest = out / "result.mp4"
     pending.replace(dest)
     if workbench_video:
@@ -716,6 +805,10 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     saved = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
     images = [r for r in seg["refs"] if assets[r["assetId"]]["kind"] == "image"]
     original_count = len(images)
+    from .videochannels import max_images
+    profile = seg.get("videoProfile") or {}
+    happywan = profile.get("format") == "happywan"
+    image_limit = min(max_images(seg), profile.get("maxTotal", 70 if happywan else 12) - len(seg["refs"]) + original_count)
     frame_paths = {}
     bindings = []
     skipped = []
@@ -756,9 +849,9 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
         slot = dep["slot"]
         if slot > original_count:
             slot -= sum(s["slot"] > original_count for s in skipped)
-        if slot == len(images) + 1 and slot <= 9:
+        if slot == len(images) + 1 and slot <= image_limit:
             # An earlier optional append may have no usable frame. Number only actual images.
-            ref = {"label": f"图片{slot}"}
+            ref = {"label": f"Image {slot}" if happywan else f"图片{slot}"}
             seg["refs"].append(ref)
             images.append(ref)
             old = {"name": ""}
@@ -788,6 +881,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
                 source=dep["source"],
                 slot=slot,
                 **({"plannedSlot": dep["slot"]} if slot != dep["slot"] else {}),
+                **({"format": "happywan", "label": ref["label"]} if happywan else {}),
                 replaced=old["name"],
                 sourceHash=frame["sourceHash"],
                 imageHash=aid,

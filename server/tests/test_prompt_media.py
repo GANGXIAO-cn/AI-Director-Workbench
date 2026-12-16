@@ -98,3 +98,13 @@ def test_unknown_h3_tag_names_the_segment_and_reference():
     segment = dict(id="G03",prompt="图片1 后使用 @Audio2",refs=[dict(label="图片1",assetId="picture")])
     with pytest.raises(ValueError,match="G03.*@Audio2"):
         h3export.check_prompt(segment, {"picture":"image"})
+
+
+def test_happywan_reference_duration_and_invalid_track(tmp_path):
+    from workbench.falvideo import _duration
+    asset=dict(kind="audio",name="reference.wav")
+    assert _duration(asset,wav(tmp_path,"long.wav",16).read_bytes())==16
+    with pytest.raises(ValueError):
+        _duration(asset,b"not a media file")
+    with pytest.raises(ValueError):
+        _duration(asset,wav(tmp_path,"short.wav",1).read_bytes())

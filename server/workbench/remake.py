@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import finecutmedia as media, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress
+from . import finecutmedia as media, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress, spcreative
 from .errors import Rejected
 from .storage import canonical, write_atomic
 
@@ -2370,7 +2370,7 @@ class RemakeStore:
         import secrets
         import httpx
         from .h3online import RunningHub, overrides
-        from .cloudtask import fetch_output
+        from .cloudtask import (fetch_output, GenerationTimedOut, VIDEO_GENERATION_TIMEOUT, VIDEO_WAIT_MESSAGE)
 
         sdir = self._dir(session_id)
         vdir = sdir / "generated_videos"
@@ -2399,61 +2399,65 @@ class RemakeStore:
 
         with sem:
             try:
-                state = self.load(session_id)
-                seg = next((s for s in state["segments"] if s["id"] == segment_id), None)
-                snapshot_file = run_dir/"input.json"
-                snapshot = remake_compare.read(snapshot_file) if snapshot_file.is_file() else {}
-                p_entry = snapshot.get("prompt") or (state.get("prompts") or {}).get(segment_id)
-                seg = snapshot.get("segment") or seg
-                if not seg or not p_entry:
-                    raise ValueError("缺少该分段提示词，请先完成第 3 步")
-                bindings = list(p_entry.get("bindings") or [])
-                if not bindings:
-                    raise ValueError("该分段没有绑定参考单图")
-
-                assets_by_id = {a["id"]: a for a in state.get("assets") or []}
-                assets_map: dict[str, dict[str, Any]] = {}
-                inputs_bytes: dict[str, bytes] = {}
-                refs: list[dict[str, str]] = []
-                for idx, b in enumerate(bindings, 1):
-                    src_a = assets_by_id.get(b["assetId"])
-                    if not src_a and b.get("sha256"):
-                        src_a = {"id":b["assetId"]}
-                    if not src_a:
-                        raise ValueError(f"未找到绑定素材 {b['assetId']}")
-                    if b.get("sha256") and b.get("imagePath"):
-                        src_a = dict(src_a,boundImagePath=b["imagePath"])
-                    raw, fname, sha = self._resolve_asset_image_bytes(src_a)
-                    aid = f"{src_a['id']}_{idx}"
-                    assets_map[aid] = {"id": aid, "name": fname, "kind": "image", "sha256": sha}
-                    inputs_bytes[aid] = raw
-                    refs.append({"assetId": aid, "label": f"图片{idx}"})
-
-                aspect = snapshot.get("targetAspect") or self._target_aspect(state)
-                dur_int = max(5, min(15, int(round(float(seg.get("duration") or 10.0)))))
-                seg_payload = {
-                    "id": segment_id,
-                    "prompt": str(p_entry.get("promptText") or "").strip(),
-                    "params": {
-                        "ratio": aspect,
-                        "duration": dur_int,
-                        "audio": True,
-                        "instanceType": account.get("instance") or "default",
-                    },
-                    "refs": refs,
-                }
-
                 trial = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {"files": {}, "seed": secrets.randbelow(2**50)}
-                # If a previous cloud task explicitly failed with code 805, clear taskId so manual retry can resubmit while keeping uploaded files
+                # Only an explicit terminal failure allows another submission.
                 if trial.get("cloudFailed"):
                     trial.pop("taskId", None)
                     trial.pop("cloudFailed", None)
+
+                # Recovery uses the original receipt even if the project cards have since changed.
+                if not trial.get("taskId"):
+                    state = self.load(session_id)
+                    seg = next((s for s in state["segments"] if s["id"] == segment_id), None)
+                    snapshot_file = run_dir/"input.json"
+                    snapshot = remake_compare.read(snapshot_file) if snapshot_file.is_file() else {}
+                    p_entry = snapshot.get("prompt") or (state.get("prompts") or {}).get(segment_id)
+                    seg = snapshot.get("segment") or seg
+                    if not seg or not p_entry:
+                        raise ValueError("缺少该分段提示词，请先完成第 3 步")
+                    bindings = list(p_entry.get("bindings") or [])
+                    if not bindings:
+                        raise ValueError("该分段没有绑定参考单图")
+
+                    assets_by_id = {a["id"]: a for a in state.get("assets") or []}
+                    assets_map: dict[str, dict[str, Any]] = {}
+                    inputs_bytes: dict[str, bytes] = {}
+                    refs: list[dict[str, str]] = []
+                    for idx, b in enumerate(bindings, 1):
+                        src_a = assets_by_id.get(b["assetId"])
+                        if not src_a and b.get("sha256"):
+                            src_a = {"id":b["assetId"]}
+                        if not src_a:
+                            raise ValueError(f"未找到绑定素材 {b['assetId']}")
+                        if b.get("sha256") and b.get("imagePath"):
+                            src_a = dict(src_a,boundImagePath=b["imagePath"])
+                        raw, fname, sha = self._resolve_asset_image_bytes(src_a)
+                        aid = f"{src_a['id']}_{idx}"
+                        assets_map[aid] = {"id": aid, "name": fname, "kind": "image", "sha256": sha}
+                        inputs_bytes[aid] = raw
+                        refs.append({"assetId": aid, "label": f"图片{idx}"})
+
+                    aspect = snapshot.get("targetAspect") or self._target_aspect(state)
+                    dur_int = max(5, min(15, int(round(float(seg.get("duration") or 10.0)))))
+                    seg_payload = {
+                        "id": segment_id,
+                        "prompt": str(p_entry.get("promptText") or "").strip(),
+                        "params": {
+                            "ratio": aspect,
+                            "duration": dur_int,
+                            "audio": True,
+                            "instanceType": account.get("instance") or "default",
+                        },
+                        "refs": refs,
+                    }
 
                 def _save_trial() -> None:
                     write_atomic(receipt_path, canonical(trial))
 
                 with httpx.Client(timeout=120) as client:
                     hub = RunningHub(client, account["site"], account["key"])
+                    if not trial.get("taskId") and trial.get("submitting"):
+                        raise ValueError("云端可能已接单，请核对任务号，不会重复提交")
                     if not trial.get("taskId"):
                         _patch_video({"status": "uploading", "statusText": "正在上传参考单图至 RunningHub…", "error": ""})
                         graph = hub.graph(workflow_id)
@@ -2501,7 +2505,13 @@ class RemakeStore:
                                 "statusText": "正在提交 H3 云端生成任务…" + (f"（第 {cap_try} 次）" if cap_try > 1 else ""),
                                 "error": "",
                             })
+                            trial.update(submitting=True, account=account["name"], workflowId=workflow_id,
+                                         site=account["site"], keyFingerprint=hashlib.sha256(account["key"].encode()).hexdigest()[:16])
+                            _save_trial()
                             res = hub.submit(workflow_id, nodes, instance)
+                            if res.get("code") not in (None, 0, "0"):
+                                trial["submitting"] = False
+                                _save_trial()
                             reply = res.get("data") or {}
                             tid = reply.get("taskId") if isinstance(reply, dict) else None
                             code_str = str(res.get("code") or "")
@@ -2519,6 +2529,7 @@ class RemakeStore:
                             msg = str(res.get("msg") or code_str or "云端未返回任务号").replace(account["key"], "[hidden]")[:300]
                             raise ValueError(f"RunningHub 提交失败：{msg}")
 
+                        trial.update(submitting=False, submittedAt=time.time())
                         trial["taskId"] = str(task_id)
                         trial["workflowId"] = workflow_id
                         trial["account"] = account["name"]
@@ -2537,7 +2548,9 @@ class RemakeStore:
                                 "account": account["name"],
                                 "error": "",
                             })
-                            result = fetch_output(hub, task_id, pending, "214", file_type="mp4")
+                            result = fetch_output(hub, task_id, pending, "214", file_type="mp4",
+                                                  submitted_at=trial.get("submittedAt"),
+                                                  generation_timeout=VIDEO_GENERATION_TIMEOUT)
                             last_fetch_err = None
                             break
                         except (httpx.TransportError, httpx.HTTPStatusError, TimeoutError, ConnectionError) as exc:
@@ -2554,9 +2567,11 @@ class RemakeStore:
 
                     code_str = str(result.get("code"))
                     if code_str != "0":
-                        if code_str == "805":
+                        if code_str in ("805", "807"):
                             trial["cloudFailed"] = True
                             _save_trial()
+                        if code_str == "807":
+                            raise ValueError("视频生成已取消（原任务查询返回 807）")
                         raise ValueError(f"H3 云端生成失败（返回码 {code_str}）")
 
                     probe_out = json.loads(
@@ -2581,6 +2596,14 @@ class RemakeStore:
                         "error": "",
                         "updatedAt": _now(),
                     })
+            except GenerationTimedOut as exc:
+                from .cloudtask import timing
+                clock = timing(run_dir)
+                clock.update(endedAt=exc.deadline, generationStatus="timed_out", nextCheck=0, failures=0, retryMessage="")
+                write_atomic(run_dir / "cloud-task.json", canonical(clock))
+                _patch_video({"status": "error", "statusText": VIDEO_WAIT_MESSAGE, "error": VIDEO_WAIT_MESSAGE,
+                              "finishedAt": exc.deadline, "elapsedSec": round(max(0, exc.deadline - started_at), 1),
+                              "updatedAt": _now()})
             except Exception as exc:
                 finished_at = time.time()
                 _patch_video({
@@ -2631,7 +2654,31 @@ class RemakeStore:
                 int(prev.get("version", 0)) + 1,
                 max((int(x["version"]) for x in (prev.get("versions") or [])), default=0) + 1,
             )
-            account, workflow_id = (None, "") if dry_run else self._resolve_runninghub_account(state)
+            original = {}
+            if resume_same_version and not dry_run:
+                trial_path = remake_compare.run_dir(self, session_id, segment_id, version_no) / "trial.json"
+                if trial_path.is_file():
+                    original = json.loads(trial_path.read_bytes())
+                if original.get("submitting") and not original.get("taskId"):
+                    raise Rejected("云端可能已接单，请先核对任务号，不会重复提交")
+                if prev.get("taskId") and not original.get("taskId"):
+                    raise Rejected("缺少原任务回执，不能重新提交")
+            pinned = (original.get("account") or prev.get("account")) if original.get("taskId") else None
+            source = dict(state, models=dict(state.get("models") or {}, videoChannel=pinned)) if pinned else state
+            account, workflow_id = (None, "") if dry_run else self._resolve_runninghub_account(source)
+            if original.get("taskId"):
+                if not account or (pinned and account["name"] != pinned):
+                    raise Rejected("原任务所属的 RunningHub 账号不可用，请检查账号设置")
+                workflow_id = original.get("workflowId") or workflow_id
+                fingerprint = original.get("keyFingerprint")
+                if fingerprint and fingerprint != hashlib.sha256(account["key"].encode()).hexdigest()[:16]:
+                    from .videoqueue import VideoQueue
+                    previous_key = VideoQueue(self.data_root).key({"fingerprint":fingerprint})
+                    if not previous_key:
+                        raise Rejected("原任务所属的 RunningHub 密钥不可用，保留原任务等待恢复")
+                    account = dict(account, key=previous_key)
+                if original.get("site") in ("https://www.runninghub.ai", "https://www.runninghub.cn"):
+                    account = dict(account, site=original["site"])
 
             if comparison_version is not None:
                 if account is None:
@@ -2696,7 +2743,7 @@ class RemakeStore:
                 "channel": account["name"],
                 "account": account["name"],
                 "workflowId": workflow_id,
-                "taskId": prev.get("taskId", "") if resume_same_version else "",
+                "taskId": (original.get("taskId") or prev.get("taskId", "")) if resume_same_version else "",
                 "startedAt": started_at,
                 "finishedAt": None,
                 "elapsedSec": 0.0,
@@ -2734,7 +2781,11 @@ class RemakeStore:
                 if not isinstance(v, dict):
                     continue
                 task_id = str(v.get("taskId") or "").strip()
-                if task_id and v.get("status") in ("generating", "queued", "retrying"):
+                if not task_id and v.get("status") == "submitting":
+                    trial = remake_compare.run_dir(self, session_id, sid, int(v.get("version", 1))) / "trial.json"
+                    if trial.is_file():
+                        task_id = str(json.loads(trial.read_bytes()).get("taskId") or "")
+                if task_id and v.get("status") in ("generating", "queued", "retrying", "submitting"):
                     try:
                         self.retry_segment_video(session_id, sid)
                         resumed.append({"sessionId": session_id, "kind": "video", "segmentId": sid, "taskId": task_id})
@@ -3146,6 +3197,35 @@ class RemakeStore:
         with media.exclusive(fc_dir, wait=True):
             return self._render_final_cut(session_id, fc_dir, caption_style, captions, include_brand_outro, auto_captions)
 
+    def _adapted_beats(self, state, clips):
+        """Use only the generation inputs of the exact clips going into this cut."""
+        if not getattr(self.wb, "db_path", None) or not state.get("projectId"):
+            return []
+        from .db import connect
+        with connect(self.wb.db_path) as db:
+            if not db.execute("SELECT 1 FROM project WHERE id=? AND config_id='puggy'",
+                              (state["projectId"],)).fetchone():
+                return []
+        beats = []
+        for seg, clip in zip(state["segments"], clips):
+            sid = seg["id"]
+            video = state["videos"].get(sid) or {}
+            number = video.get("selectedVersion")
+            if type(number) is not int or video.get("videoPath") != clip:
+                return []
+            folder = remake_compare.run_dir(self, state["id"], sid, number)
+            if Path(clip) != folder.parent / f"{sid}_R{number:02d}.mp4":
+                return []
+            try:
+                prompt = remake_compare.read(folder / "input.json")["prompt"]["promptText"]
+                match = re.search(r"(?ms)^\s*summary\s*:\s*(.+?)^\s*retention_analysis\s*:", prompt)
+            except (OSError, ValueError, KeyError, TypeError):
+                return []
+            if not match or not match[1].strip():
+                return []
+            beats.append(" ".join(match[1].split())[:500])
+        return beats if len(beats) == len(state["segments"]) else []
+
     def _render_final_cut(self, session_id, fc_dir, caption_style, captions, include_brand_outro, auto_captions):
         state = self.load(session_id)
 
@@ -3284,6 +3364,7 @@ class RemakeStore:
             "outputVideo": str(final_mp4),
             "renderedAt": _now(),
             "renderClips": clip_files,
+            "adaptedBeats": self._adapted_beats(state, clip_files),
             "renderSha256": _sha256_file(candidate),
             "renderMix": mix,
             "renderCheck": verified,
@@ -3313,6 +3394,13 @@ class RemakeStore:
             clips = [(state["videos"].get(s["id"]) or {}).get("videoPath") or s.get("clipPath")
                      for s in state["segments"]]
             cut = state.get("finecut", {})
+            digest = cut.get("renderSha256")
+            current = latest.get("finecut", {})
+            if current.get("renderSha256") != digest:
+                return latest
+            card = spcreative.clean(copy.pop("creative", None))
+            if card and digest and cut.get("adaptedBeats") and current.get("creativeRender") != digest:
+                current.update(creative=card, creativeRender=digest)
             latest["publishCopyRender"] = cut.get("renderedAt") if cut.get("renderClips") == clips else None
             latest["publishCopy"] = copy
             latest.pop("publishCopyError",None)
@@ -3323,6 +3411,10 @@ class RemakeStore:
         target_aspect = self._target_aspect(state)
         is_long_16_9 = target_aspect == "16:9"
         timeline = self._compute_final_timeline(state)
+        cut = state.get("finecut") or {}
+        beats = cut.get("adaptedBeats") or []
+        classify = (bool(beats) and len(beats) == len(timeline) and cut.get("renderSha256")
+                    and cut.get("creativeRender") != cut["renderSha256"])
         total_dur = timeline[-1]["t1"] if timeline else float(state["video"].get("duration") or 0)
 
         def _mmss(sec: float) -> str:
@@ -3333,6 +3425,8 @@ class RemakeStore:
         default_chapters = []
         for idx, item in enumerate(timeline):
             ts = _mmss(item["t0"])
+            if beats and len(beats) == len(timeline):
+                item = dict(item, label=f"Segment {idx + 1}", summary=beats[idx])
             beat_lines.append(f"- {item['label']} ({ts} – {_mmss(item['t1'])}): {item['summary']}")
             if idx == 0 or idx % max(1, len(timeline) // 6) == 0 or idx == len(timeline) - 1:
                 short_lbl = item["summary"].split(".")[0][:42].strip() or item["label"]
@@ -3397,8 +3491,12 @@ class RemakeStore:
             try:
                 from . import publishintake
                 from dataclasses import replace
+                card = None
+                extra = ("\n仅顶层 creative 用中文，仅按以上改编成片的剧情判断，不放进平台文案。"
+                         + spcreative.INSTRUCTION) if classify else ""
                 request = ExecRequest(run_id="rmk_pub_" + uuid.uuid4().hex[:8],purpose="create",kind="draft",
-                    prompt=prompt,schema=schema,session_mode="ephemeral",workdir=workdir,
+                    prompt=prompt + extra,schema=spcreative.model_schema(schema) if classify else schema,
+                    session_mode="ephemeral",workdir=workdir,
                     model=model_name,timeout=120,reply_format="fields-v2")
                 kept = {}
                 for attempt in range(2):
@@ -3408,6 +3506,8 @@ class RemakeStore:
                     try:
                         raw = outcome.text if outcome.text is not None else outcome.structured
                         res = publishintake.merge(kept,publishintake.read(raw,remake=True))
+                        if classify and isinstance(res, dict) and not attempt:
+                            card = spcreative.clean(res.pop("creative", None))
                     except ValueError:
                         res = {}
                     kept,remaining,missing=publishintake.partition(res,schema,{})
@@ -3437,6 +3537,7 @@ class RemakeStore:
                         "platforms": platforms,
                         "markdown": publishing.format_unified_platforms_markdown(platforms),
                         "aiWritten": True,
+                        **({"creative": card} if card else {}),
                         "updatedAt": _now(),
                     }
             except Rejected:

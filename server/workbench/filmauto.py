@@ -8,7 +8,24 @@ from .db import connect, transaction, dumps as json_scope
 from . import expertrules, videoplan
 
 
+def skips_video(db, episode):
+    return bool(db.execute("SELECT 1 FROM kickoff WHERE episode_id=? AND json_extract(spec,'$.skipVideoGeneration')=1",
+                           (episode,)).fetchone())
+
+
+def delivery_skips_video(db_path, delivery):
+    if not db_path.is_file():
+        return False
+    with connect(db_path) as db:
+        if db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('kickoff','delivery')").fetchone()[0] != 2:
+            return False
+        found = db.execute("SELECT episode_id FROM delivery WHERE id=?", (delivery,)).fetchone()
+        return bool(found and skips_video(db, found[0]))
+
+
 def register(db, episode, publish):
+    if skips_video(db, episode):
+        return
     db.execute(
         "INSERT INTO film_start(episode_id,publish,state) VALUES(?,?,'待开工') "
         "ON CONFLICT(episode_id) DO UPDATE SET publish=excluded.publish,state='待开工',delivery=NULL,error='' "
@@ -21,6 +38,8 @@ def resume_delivery(wb, delivery, *, authorize_unknown=False, manual_retry=False
     """Entering production resumes only the current adopted full delivery."""
     from .videoqueue import VideoQueue
     from . import mediarequests
+    if delivery_skips_video(wb.db_path, delivery):
+        return {"state": "不生成视频", "error": ""}
     q = VideoQueue(wb.store.root, wb.credentials)
     if q.is_ended(delivery):
         return {"state": "已结束", "error": ""}
@@ -70,6 +89,8 @@ def recover_existing(wb):
             SELECT a.episode_id,a.adopted_version_id,'待开工' FROM artifact a
             JOIN episode_cooperation c ON c.episode_id=a.episode_id AND c.mode='expert'
             WHERE a.stage='publish' AND a.adopted_version_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM kickoff k WHERE k.episode_id=a.episode_id
+                            AND json_extract(k.spec,'$.skipVideoGeneration')=1)
             AND NOT EXISTS (SELECT 1 FROM film_start f WHERE f.episode_id=a.episode_id)
             AND EXISTS (SELECT 1 FROM delivery d WHERE d.episode_id=a.episode_id AND d.scope='full'
                         AND d.state='deliverable' AND json_extract(d.versions,'$.publish')=a.adopted_version_id)
@@ -93,6 +114,8 @@ _CANDIDATES = """
            OR (f.state IN ('开工受阻','等待自动重试') AND current_delivery IS NOT NULL AND current_delivery IS NOT r.delivery)
            OR (f.state IN ('开工受阻','等待自动重试')
                AND ((c.mode='expert' AND r.attempts IS NULL) OR r.retry_at<=?)))
+      AND NOT EXISTS (SELECT 1 FROM kickoff k WHERE k.episode_id=f.episode_id
+                      AND json_extract(k.spec,'$.skipVideoGeneration')=1)
       AND NOT EXISTS (SELECT 1 FROM expert_rule_item i WHERE i.episode_id=f.episode_id AND i.action='pause' AND i.released=0)
       AND NOT EXISTS (SELECT 1 FROM continuous_run run WHERE run.episode_id=f.episode_id
                       AND run.state IN ('running','waiting_external','paused'))

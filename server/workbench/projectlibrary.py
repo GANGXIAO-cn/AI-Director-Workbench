@@ -390,6 +390,9 @@ class ProjectLibraryMixin:
             else:
                 plan = self._adopted_content(db, episode_id, "plan") or {}
             prompts = candidate if candidate is not None else self._adopted_content(db, episode_id, "prompts") or {}
+            from .videogroups import read
+            groups=read(db,episode_id,plan).get("generationMap",{}) if check_prompt_refs and prompts else {}
+            by_source={p["segment"]:gid for gid,parts in groups.items() for p in parts}
             products = {p["code"]:json.loads(p["source"]) for p in db.execute("SELECT * FROM episode_product WHERE episode_id=?", (episode_id,))}
             product_versions = dict(db.execute("SELECT code,version_id FROM episode_product WHERE episode_id=?", (episode_id,)))
             from .imagechoices import requirements
@@ -419,6 +422,9 @@ class ProjectLibraryMixin:
             shot = shots.get(item["shot_id"])
             shot_matches = item.pop('_shotMatches', False)
             sid = shot.get("segment") if shot else None
+            if sid in by_source:
+                item["sourceSegment"]=sid
+                sid=by_source[sid]
             version = item["scene_version"]
             item['inactive']=bool(version and not referenceops.permitted(operations,version,[item['shot_id']]))
             refs = prompts.get("segments", {}).get(sid, {}).get("refs", [])

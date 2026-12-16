@@ -43,7 +43,8 @@ H3_EXPORT_FIELDS = {"h3Resolution":"resolution", "h3Candidates":"candidates", "h
 
 
 def creative_spec(spec):
-    return {k:v for k,v in spec.items() if k not in H3_EXPORT_FIELDS}
+    from .videoprofiles import VIDEO_FIELDS
+    return {k:v for k,v in spec.items() if k not in H3_EXPORT_FIELDS and k not in VIDEO_FIELDS}
 
 
 def h3_preset_defaults(spec):

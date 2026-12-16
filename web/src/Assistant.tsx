@@ -164,7 +164,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
       .filter((r:any)=>r?.canResubmitUnknown && !expertRuns.has(r.id)).at(-1)
     : null;
   const deliveryFinished = continuous.data?.run?.state === "done" && continuous.data.run.target_stage === "delivery";
-  const continuousStatus = <ContinuousStatus data={continuous.data?{...continuous.data,episodeId:view.episode.id,projectId:view.episode.project_id}:null} error={continuous.error} reload={async()=>{await continuous.reload();await reload();}}/>;
+  const continuousStatus = <ContinuousStatus data={continuous.data?{...continuous.data,episodeId:view.episode.id,projectId:view.episode.project_id,skipVideoGeneration:view.kickoff?.spec?.skipVideoGeneration,textDelivered:view.productionStatus?.delivery}:null} error={continuous.error} reload={async()=>{await continuous.reload();await reload();}}/>;
   return (
     <aside className="assistant">
       <div className="head"><strong>导演助手</strong><button className="btn focus-toggle" aria-pressed={focusChat} onClick={()=>setFocusChat(!focusChat)}>{focusChat ? "返回成果文档" : "专注对话"}</button>

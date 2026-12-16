@@ -8,10 +8,16 @@ from jsonschema import ValidationError, validate
 from .executors.base import supports_images, ExecRequest
 from .officialh3 import QUOTED_LITERAL, has_unquoted_chinese
 from .readable import WINDOW
+from . import videoformats
 from .storage import canonical, sha256_bytes, write_atomic
 
 
 def shot_ranges(text):
+    if text.startswith(videoformats.HAPPY_HEADER):
+        ranges = {}
+        for number, _, _, a, b in videoformats.window_spans(text):
+            ranges[number] = (ranges.get(number,(a,b))[0], b)
+        return ranges
     official = text.startswith("subject_definitions:")
     if official:
         start, ends = "detailed_description:", ("overall_soundscape:", "non_diegetic_music:")
@@ -76,6 +82,8 @@ def displaced_links(text, bindings):
 
 
 def sync_replaced_refs(text, bindings, *, detach=()):
+    if text.startswith(videoformats.HAPPY_HEADER):
+        return videoformats.sync_frames(text, bindings)
     links = displaced_links(text, bindings)
     if set(detach) - links.keys():
         raise ValueError("只能解除本段已换图且仍在镜头中使用的主体引用")
@@ -149,6 +157,8 @@ def _find_unique_shot_span(shot_text, old_snippet):
 def apply_shot_edits(text, edits, notes=(), slots=()):
     ranges = shot_ranges(text)
     original = text
+    happy = text.startswith(videoformats.HAPPY_HEADER)
+    media = set(videoformats.media_labels(text)) | {f"Image {n}" for n in slots} if happy else set()
     replacements = []
     refs = set(re.findall(r"<(?:Picture|Subject|Video|Audio) \d+>", text))
     refs.update(f"<Picture {n}>" for n in slots)
@@ -174,7 +184,12 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
             raise ValueError("修改必须对应镜头内唯一的原句和新的画面描述")
         if re.search(r"[\r\n]", new):
             raise ValueError(f"第 {edit['shot']} 镜的新正文含换行，镜头局部替换需要单段文字")
-        if text.startswith("subject_definitions:") and has_unquoted_chinese(new):
+        if happy:
+            if set(videoformats.media_labels(new)) - media or re.search(r"<(?:Picture|Video|Subject|Audio) \d+>",new):
+                raise ValueError("改句只能使用实际绑定的 Image、Video、Audio 编号")
+            if literal_text(new) != literal_text(text[a+span[0]:a+span[1]]):
+                raise ValueError("改句须保留原对白、歌词及画面文字")
+        if (happy or text.startswith("subject_definitions:")) and has_unquoted_chinese(new):
             raise ValueError(f"第 {edit['shot']} 镜的英文正文含引文以外的中文")
         if (
             any(n and n.strip() in new for n in notes)
@@ -193,6 +208,10 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
             raise ValueError(f"第 {edit['shot']} 镜局部返工不能改变既有镜头时间码。after 逐字保留 before 中的时间码，原句没有就不要新增。")
         replacements.append((a + span[0], a + span[1], new))
     for slot in slots:
+        if happy:
+            if not any(f"Image {slot}" in videoformats.media_labels(edit["after"]) for edit in edits):
+                raise ValueError(f"修改后的镜头正文缺少承接图引用 Image {slot}")
+            continue
         if not any(f"<Picture {slot}>" in edit["after"] for edit in edits):
             raise ValueError(f"修改后的镜头正文缺少承接图引用 <Picture {slot}>，请在对应镜头的 after 中写出该图号和实际画面状态")
     if not replacements:
@@ -204,6 +223,8 @@ def apply_shot_edits(text, edits, notes=(), slots=()):
         text = text[:a] + new + text[b:]
         last = a
     missing = []
+    if happy:
+        videoformats.check_window_edits(original, text, [], [])
     revised_ranges = shot_ranges(text)
     edited = {edit["shot"] for edit in edits}
     if ranges.keys() != revised_ranges.keys() or any(
@@ -253,6 +274,9 @@ def revision_inputs(source, changes, bindings):
 def compile_revision(data, delivery, source, changes, bindings, directory, *, assignment=None, frame_paths=None):
     from .videosegment import episode_expert
 
+    happy = source.startswith(videoformats.HAPPY_HEADER)
+    def reference(n):
+        return f"Image {n}" if happy else f"<Picture {n}>"
     materials = revision_inputs(source, changes, bindings)
     if assignment is not None:
         materials["本轮返工任务"] = assignment
@@ -271,9 +295,20 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
             raise ValueError(f"只改评审点名的镜号：{sorted(targets)}。本次漏改 {sorted(targets-edited)}，多改 {sorted(edited-targets)}")
         revised = apply_shot_edits(source, edits, notes, slots)
         for b in bindings:
-            ref = f"<Picture {b['slot']}>"
+            ref = reference(b["slot"])
+            if happy:
+                if (ref in videoformats.media_labels(videoformats.split_sections(source)[2]) and
+                        ref not in videoformats.media_labels(videoformats.split_sections(revised)[2])):
+                    raise ValueError("没有保留已绑定的承接图 " + ref)
+                continue
             if ref in source and ref not in revised:
                 raise ValueError("没有保留已绑定的承接图 " + ref)
+        if happy:
+            if assignment:
+                videoformats.check_window_edits(source, revised, assignment.get("board") or assignment.get("shots"),
+                                                 assignment.get("allowedWindows"))
+            if slots:
+                revised = videoformats.sync_frames(revised, bindings)
         return revised
 
     if record.is_file():
@@ -292,8 +327,10 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         "每镜须逐字保留的对白和画面文字见下表。改到包含它们的句子时，在同镜保留原文、引号和出现次数。\n"
         + json.dumps(protected, ensure_ascii=False) + "\n以下为原稿及工作台记录。\n" + canonical(materials).decode()
     )
+    if happy:
+        request += "\n沿用英文正文和 Image N、Video N、Audio N。每次只替换点名时间窗口内的原句，不把秒数、镜号、中文评语写进动作。保留原说话人、声音权限、引号及引文。"
     if slots:
-        request += "\n新绑定的承接图必须在对应镜头的 after 中逐字写出这些 H3 图号：" + "、".join(f"<Picture {n}>" for n in slots)
+        request += "\n新绑定的承接图必须在对应镜头的 after 中逐字写出这些图号：" + "、".join(reference(n) for n in slots)
     from .mediarequests import request_lock, run_call
     from .production_steps import step
     correction = ""
@@ -301,7 +338,8 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         for attempt in range(2):
             executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
             attachments = sorted((frame_paths or {}).items()) if supports_images(executor, slot.get("model")) else []
-            legend = "\n".join(f"附件 {i} 对应 H3 图号 <Picture {n}>" for i,(n,_) in enumerate(attachments, 1))
+            legend = "\n".join(f"附件 {i} 对应 " + ("" if happy else "H3 ") + "图号 " + reference(n)
+                               for i,(n,_) in enumerate(attachments, 1))
             if frame_paths and not attachments:
                 legend = "本次连接仅支持文字，按所附承接帧说明写作。"
             req = ExecRequest(
@@ -341,6 +379,13 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
 
 
 def submitted_prompt(receipt):
+    prompt = receipt.get("prompt")
+    if isinstance(prompt, str) and prompt.startswith(videoformats.HAPPY_HEADER):
+        videoformats.split_sections(prompt)
+        return prompt
+    if (receipt.get("binding",{}).get("protocol")=="fal-queue" and isinstance(prompt,str)
+            and prompt.startswith("subject_definitions:")):
+        return prompt
     texts = [n.get("fieldValue") for n in receipt.get("nodeInfoList", [])
              if str(n.get("nodeId")) == "263" and n.get("fieldName") == "text"]
     if len(texts) != 1 or not isinstance(texts[0], str) or not texts[0].strip():
@@ -362,7 +407,7 @@ def feedback_shots(data, delivery, out, last, allowed):
     schema = dict(type="object", additionalProperties=False, required=["shots"],
                   properties=dict(shots=dict(type="array", minItems=1,
                                              items=dict(type="integer", enum=allowed))))
-    prompt = ("只将这条已作出的退回意见中仍需改写的镜头登记为 H3 提示词镜号。"
+    prompt = ("只将这条已作出的退回意见中仍需改写的镜头登记为提示词镜号。"
               "已认可、要求保留或仅作对照的镜头不列入。沿用现有意见，不重新审稿。\n"
               + json.dumps(dict(allowedShots=allowed, feedback=last["reason"],
                                 reviewedPrompt=last["candidate"]), ensure_ascii=False))
@@ -414,6 +459,9 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
             indices = scope["shots"]
         change = " ".join(f"[Shot {i}]" for i in indices) + " " + change
     instructions = writer_changes(source, windows, [change])
+    happy = source.startswith(videoformats.HAPPY_HEADER)
+    if happy:
+        allowed_windows = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", review_prefix.match(change)[0])))
     basis = sha256_bytes(canonical([work, source, instructions, bindings]))
     feedback_path = out / "prompt-feedback.json"
     last = json.loads(feedback_path.read_bytes()) if feedback_path.is_file() else {}
@@ -433,6 +481,11 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
         source = last["candidate"]
         reason = review_prefix.sub("", last["reason"], count=1).strip()
         instructions = [" ".join(f"[Shot {n}]" for n in allowed) + " " + reason]
+    if happy:
+        if last.get("basis")==basis:
+            allowed_windows = last.get("repairWindows") or allowed_windows
+        mapping = shot_window_mapping(source, windows)
+        work["allowedWindows"] = [i for i in allowed_windows if mapping[i] in allowed]
     work["attempt"] = attempt
     candidate = compile_revision(data, delivery, source, instructions, bindings, out.parent, assignment=work, frame_paths=frame_paths)
     from . import expertrules
@@ -450,7 +503,8 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
                      reason="第三份有效返工词稿按上限采用", allowedShots=allowed)))
         return candidate
     review_base = "上一版实际提交稿" if attempt == 1 else "你上次退回的词稿"
-    prompt = (f"你是本集专家。提交 H3 前，对照{review_base}、本轮点名窗口和你的返工决定，"
+    prompt = (f"你是本集专家。提交视频前，对照{review_base}、本轮点名窗口和你的返工决定，"
+              "用中文说明裁决理由和退回要求。核对说话人、原话、画面字样、声音权限与素材用途。原句保持原文。"
               "核对新稿是否落实具体动作、保留未点名镜头和同镜内其余窗口。按本次提供的选项裁决；"
               "选退回补修时，必须在 repairShots 从本轮允许镜头中勾选仍需补修的镜号，并在 shotEdits 逐镜写清要改的动作或窗口；"
               "选确认提交时无需填写 repairShots 与 shotEdits。\n" +
@@ -475,6 +529,11 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
         required=["action", "reason"],
         additionalProperties=False,
     )
+    if happy:
+        confirm_schema["properties"]["repairWindows"] = dict(type="array", items=dict(
+            type="integer", enum=work["allowedWindows"]))
+        prompt += ("\n若需补修，在 repairWindows 只列仍未落实的分镜窗口（board 从 1 起算），"
+                   "repairShots 仍按正文镜号填写。允许的分镜窗口为 " + str(work["allowedWindows"]))
     try:
         verdict = media_verdict(data, delivery, "expert", "prompt_confirmation", out/"prompt-checks"/str(attempt),
                                 prompt, confirm_schema)["result"]
@@ -485,6 +544,14 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
     if verdict["action"] == "退回补修":
         shot_edits = verdict.get("shotEdits") or []
         raw_shots = verdict.get("repairShots") or [e["shot"] for e in shot_edits]
+        remaining = verdict.get("repairWindows") if happy else None
+        if remaining:
+            if not set(remaining) <= set(work["allowedWindows"]):
+                raise MediaCallError("退回补修的窗口超出本轮范围")
+            windows_shots = list(dict.fromkeys(mapping[i] for i in remaining))
+            if raw_shots and set(raw_shots) != set(windows_shots):
+                raise MediaCallError("退回窗口与正文镜号不对应")
+            raw_shots = windows_shots
         if raw_shots:
             repair_shots = list(dict.fromkeys(int(n) for n in raw_shots))
             if not (set(repair_shots) <= set(allowed)):
@@ -508,6 +575,7 @@ def confirmed_rework(data, delivery, segment, out, change, bindings, *, frame_pa
             basis=basis, attempt=attempt, reason=feedback_reason, candidate=candidate,
             allowedShots=allowed,
             **({"repairShots": repair_shots} if repair_shots else {}),
+            **({"repairWindows": remaining or work["allowedWindows"]} if happy else {}),
             **({"shotEdits": shot_edits} if shot_edits else {}),
         )
         write_atomic(feedback_path, canonical(record))

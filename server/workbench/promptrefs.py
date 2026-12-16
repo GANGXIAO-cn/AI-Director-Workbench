@@ -1,7 +1,7 @@
 """Edit the ordered inputs and the tag references in the same prompt version."""
 import re
 
-from . import readable, stages
+from . import readable, stages, videoformats
 from .errors import Rejected
 
 
@@ -21,6 +21,17 @@ def renumber(refs, text):
     for ref, label in zip(refs, stages.expected_labels(refs)):
         mapping[ref["label"]] = label
         ref["label"] = label
+    if text.startswith(videoformats.HAPPY_HEADER):
+        from .officialh3 import QUOTED_LITERAL
+        lookup = {videoformats.native_label(old): videoformats.native_label(new) for old,new in mapping.items()}
+        protected = re.compile(QUOTED_LITERAL.pattern + "|" + videoformats.MEDIA.pattern)
+        text = protected.sub(lambda m:lookup.get(m[0],m[0]), text)
+        definitions = videoformats.split_sections(text)[0]
+        indexed = {m[0]:line for line in definitions.splitlines()
+                   if (m:=videoformats.MEDIA.match(line.strip()))}
+        if set(indexed) == set(lookup.values()) and len(indexed) == len(definitions.splitlines()):
+            text = text.replace(definitions, "\n".join(indexed[label] for label in lookup.values()),1)
+        return text, mapping
     from .officialh3 import MEDIA, native_label
     native = {native_label(old):native_label(new) for old,new in mapping.items()}
     text = MEDIA.sub(lambda match: native.get(match[0], match[0]), text)
@@ -29,6 +40,12 @@ def renumber(refs, text):
 
 def add_definition(entry, label, purpose):
     text = entry["txt"]
+    if entry.get("prompt_format") == "happywan":
+        from .officialh3 import has_unquoted_chinese
+        if has_unquoted_chinese(purpose):
+            raise Rejected("请用英文说明这份参考的用途，原语言对白和画面文字保留引号")
+        definitions = videoformats.split_sections(text)[0]
+        return text.replace(definitions, definitions+"\n"+videoformats.native_label(label)+": "+purpose, 1)
     if entry.get("prompt_format") == "h3_official":
         from .officialh3 import native_label
         return text.replace("subject_definitions:", "subject_definitions:\n" + native_label(label) + " " + purpose, 1)
@@ -51,6 +68,13 @@ def without_reference(entry, ref, refs):
     # Only the generated definition may be dropped automatically. Keep every other user sentence.
     definition = re.compile(r"(?m)^" + re.escape(f"{label}：{ref.get('role', '')}") + r"\r?(?:\n|$)")
     text = entry["txt"]
+    if entry.get("prompt_format") == "happywan":
+        native = videoformats.native_label(label)
+        line = re.escape(native + ": " + ref.get("role",""))
+        text = re.sub(r"(?m)^" + line + r"\r?(?:\n|$)", "", text, count=1)
+        if native in videoformats.media_labels(text):
+            raise Rejected(f"正文仍在使用 {native}，请先改写相关用途及镜头")
+        return renumber(refs, text)[0]
     if entry.get("prompt_format") == "readable_v3":
         body = readable.regions(text, "flex").get(readable.FLEX[0], "")
         if body:

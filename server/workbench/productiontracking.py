@@ -29,7 +29,8 @@ def _decisions(wb, db, eid, version, doc):
     # A historical prompt must not pick up a different board's scene associations.
     plan = doc if stage == 'plan' else {}
     if stage == 'prompts' and records and doc.get('decisionNotes'):
-        board = wb._adopted_content(db, eid, 'plan') or {}
+        from .videogroups import read
+        board = read(db,eid,wb._adopted_content(db, eid, 'plan') or {})
         matched = promptbasis.match_segments(db, eid, version['id'], board, entries=doc.get('segments'))['matched']
         plan = dict(shots=[s for s in board.get('shots', []) if s.get('segment') in matched])
     evidence = decisions.valid_notes(records, stage, doc, plan)

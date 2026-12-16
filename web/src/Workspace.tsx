@@ -1,5 +1,5 @@
 import {ProductionChat} from "./ProductionChat";
-import {VideoProduction,FilmStatusScope} from "./VideoProduction";
+import {DirectorMovies,VideoProduction,FilmStatusScope} from "./VideoProduction";
 import {TopicRuntimeTag} from "./TopicRuntime";
 import {PreKickoffWorkspace} from "./Directions";
 import { RepairProgress } from "./RepairProgress";
@@ -153,7 +153,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
   const requestedFilm=viewedDelivery || v.filmStart?.delivery || null;
   const selectedFilm=filmSelection?.episode===id && filmSelection.requested===requestedFilm
     ? filmSelection.delivery : null;
-  const sharedDelivery=productionPage ? selectedFilm || (!viewedDelivery ? mediaDelivery : null)
+  const sharedDelivery=v.kickoff.spec.skipVideoGeneration ? null : productionPage ? selectedFilm || (!viewedDelivery ? mediaDelivery : null)
     : DELIVERY_STEPS.some(([k])=>k===stage) ? mediaDelivery : null;
   const status = (s: string) => {
     const map: Record<string, boolean> = { story: adopted("story"), script: adopted("script"), plan: adopted("plan"),
@@ -1651,11 +1651,40 @@ function BatchModal({ batch, assets, close }: { batch: any; assets: any[]; close
   );
 }
 
-// ---------------------------------------------------------------- 07 提示词 (J11)
+// ---------------------------------------------------------------- 09 提示词
+function PromptImagePicker({assets, english, disabled, add}: {
+  assets:{id:string;name:string;version_no:number}[]; english:boolean; disabled:boolean;
+  add:(id:string,purpose:string)=>Promise<unknown>;
+}) {
+  const [selected,setSelected]=useState("");
+  const [purpose,setPurpose]=useState("");
+  const image=assets.find(v=>v.id===selected);
+  return <div className="col" style={{gridColumn:"1 / -1",minWidth:0}}>
+    <select aria-label="添加图片参考" disabled={disabled} style={{maxWidth:"100%",alignSelf:"flex-start"}} value={image?.id ?? ""}
+      onChange={e=>{
+        const v=assets.find(x=>x.id===e.target.value);
+        if (v && !english) {void add(v.id,v.name.replace(/\.png$/i,""));return;}
+        setSelected(v?.id ?? "");setPurpose("");
+      }}>
+      <option value="">＋ 添加图片…</option>
+      {assets.map(x=><option key={x.id} value={x.id}>{x.name} v{x.version_no}</option>)}
+    </select>
+    {image && <div className="row" style={{flexWrap:"wrap"}}>
+      <label className="col small" style={{flex:"1 1 200px"}}>图片参考用途（英文）
+        <input aria-label="图片参考用途（英文）" placeholder="如 Use only the roof shape in shot 2."
+          value={purpose} disabled={disabled} onChange={e=>setPurpose(e.target.value)}/>
+      </label>
+      <button className="btn primary" disabled={disabled || !purpose.trim()} onClick={async()=>{
+        if(await add(image.id,purpose.trim())) {setSelected("");setPurpose("");}
+      }}>添加到本段</button>
+    </div>}
+  </div>;
+}
+
 function PromptsView({ ctx }: { ctx: Ctx }) {
   const { art, current } = useVersion(ctx, "prompts");
   const plan = artifactFor(ctx.view, "plan");
-  const planContent = plan?.versions.find((v:any)=>v.id===plan.adopted_version_id)?.content;
+  const planContent = ctx.view.generationPlan ?? plan?.versions.find((v:any)=>v.id===plan.adopted_version_id)?.content;
   const lay = layout(planContent);
   const supplements=useQuery<any[]>("production_supplements",{episode_id:ctx.eid});
   const sourcePackets=useQuery<any>("prompt_scene_sources",{episode_id:ctx.eid},[plan?.adopted_version_id,artifactFor(ctx.view,"script")?.adopted_version_id]);
@@ -1764,7 +1793,8 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         go(hash.split("?")[0]+"?"+params.toString());
       }}>{s.id} · {s.duration / 1000}s{progress?.saved[s.id] ? " · 已完成" : writing && progress.current===s.id ? " · 正在写" : ""}</button>)}</div>
       {progress && !current && <p role="status">已完成 {savedCount}/{progress.total} 段 · {writing ? (savedCount===progress.total ? "正在汇总" : "正在写 "+progress.current) : latest.status==="stopped" && !latest.canResubmitUnknown ? "已停止" : "停在 "+progress.current}</p>}
-        {(trial?.segments?.[seg] || trialRequested) && <section aria-label="官方 H3 技能对照稿">
+        {planContent?.generationMap?.[seg]&&<p className="small muted">来源拍摄段　{planContent.generationMap[seg].map((s:any)=>s.segment+"（"+s.startMs/1000+"–"+s.endMs/1000+" 秒）").join(" · ")}</p>}
+        {planContent?.videoProfile?.format!=="happywan"&&(trial?.segments?.[seg] || trialRequested) && <section aria-label="官方 H3 技能对照稿">
           <h2>MiniMax 官方 H3 提示词 · {seg}</h2>
           {trial?.segments?.[seg] ? <textarea className="prompt-main-text" readOnly
             aria-label={seg+" 官方 H3 提示词"} value={trial.segments[seg]} /> : <p>{trialError || "正在读取…"}</p>}
@@ -1783,9 +1813,9 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
       </details>}
       {entry && <div className="prompt-pair">
       <section aria-label="本段提示词">
-        <h2>{entry.prompt_format === "h3_official" ? "MiniMax 官方 H3 提示词 · " + seg : seg + " 提示词正文"}</h2>
+        <h2>{entry.prompt_format === "h3_official" ? "MiniMax 官方 H3 提示词 · " + seg : entry.prompt_format==="happywan"?"HappyWan 英文提示词 · "+seg:seg + " 提示词正文"}</h2>
         <textarea readOnly={ctx.locked} ref={editor} data-version={current.id} aria-label={seg+" 提示词正文"} className="prompt-main-text" value={txt} onChange={(e) => {setTxt(e.target.value);setSound(null);setPreview(null);}} />
-        {entry.prompt_format === "h3_official" && <details><summary>中文逐窗分镜对照</summary>
+        {["h3_official","happywan"].includes(entry.prompt_format) && <details><summary>中文逐窗分镜对照</summary>
           {segmentShots.map((shot:any) => <p key={shot.id}><b>{shot.id} · {shot.duration_ms/1000}秒</b>　{shot.camera}　{shot.action}　{shot.sound}</p>)}
         </details>}
         {typeof entry.notes==="string" && entry.notes.trim() && <details><summary>本段制作备注与核对依据</summary><p className="field">{entry.notes}</p></details>}
@@ -1806,10 +1836,10 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
               {segInfo?.strategy!=="grid" && (r.kind!=="image" || entry.refs.filter((ref:any)=>ref.kind==="image").length>1) &&
                 <button className="btn ghost" aria-label={"移出"+r.label} disabled={act.busy || ctx.locked} onClick={()=>editReference("remove",undefined,r.assetVersionId)}>移出本段</button>}
             </div>); })}
-          {segInfo?.strategy !== "grid" && <select aria-label="添加图片参考" disabled={act.busy || ctx.locked} style={{alignSelf:"center",width:130}} value="" onChange={e=>{
-            const v=ctx.assets.find(x=>x.id===e.target.value);
-            if (v) void editReference("add",v.id,undefined,v.name.replace(/\.png$/i,""));
-          }}><option value="">＋ 添加图片…</option>{ctx.assets.filter(x=>x.kind==="image" && !entry.refs.some((r:any)=>r.assetVersionId===x.id)).map(x=><option key={x.id} value={x.id}>{x.name} v{x.version_no}</option>)}</select>}
+          {segInfo?.strategy !== "grid" && <PromptImagePicker key={current.id+"/"+seg}
+            english={["happywan","h3_official"].includes(entry.prompt_format)} disabled={act.busy || ctx.locked}
+            assets={ctx.assets.filter(x=>x.kind==="image" && !entry.refs.some((r:any)=>r.assetVersionId===x.id))}
+            add={(id,purpose)=>editReference("add",id,undefined,purpose)}/>}
         </div>
         </section>
       </div>}
@@ -1819,7 +1849,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         {palette.error&&<p className="error">{palette.error}</p>}
         <fieldset className="edit-fields" disabled={ctx.locked}><ReferenceReview ctx={ctx} version={current.id} sid={seg} entry={entry} draft={draft} save={ctx.setFocus}/></fieldset>
         {palette.data&&<PaletteTrace cards={palette.data.cards} label={palette.data.direct?`${seg} 所在稿起草时参考`:`${seg} 上游稿 R${palette.data.displayNo} 起草时参考`}/>}
-        {segInfo?.strategy!=="grid" && <PromptMedia key={ctx.eid+"/"+seg+"/"+current.id} episode={ctx.eid} reload={ctx.reload} busy={act.busy || ctx.locked}
+        {segInfo?.strategy!=="grid" && <PromptMedia profile={ctx.view.kickoff.spec.videoProfile} key={ctx.eid+"/"+seg+"/"+current.id} episode={ctx.eid} reload={ctx.reload} busy={act.busy || ctx.locked}
           assets={ctx.assets.filter(x=>(x.kind==="audio" || x.kind==="video") && !entry.refs.some((r:any)=>r.assetVersionId===x.id))}
           attach={(id,purpose)=>editReference("add",id,undefined,purpose)}/>}
         {preview && <div className="card amber" style={{ marginBottom: 10 }}><b>重排预览</b> <span className="small">{Object.entries(preview.preview.mapping).map(([a, b]) => `${a}→${b}`).join("，")}</span>
@@ -1836,7 +1866,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
             {(entry.sound?.ambience ?? []).map((x: string) => <Tag key={x}>{x}</Tag>)}{(entry.sound?.dialogue ?? []).map((x: string) => <Tag key={x} tone="blue">{x}</Tag>)}
             {entry.sound?.silent && <Tag tone="amber">全静音</Tag>}</div>
           <div className="row">
-            {["h3_official","readable_v3"].includes(entry.prompt_format) && !entry.sound?.bgm && <input readOnly={ctx.locked} aria-label="本段配乐描述" placeholder="具体配乐描述" value={music} onChange={e=>setMusic(e.target.value)}/>}
+            {["h3_official","happywan","readable_v3"].includes(entry.prompt_format) && !entry.sound?.bgm && <input readOnly={ctx.locked} aria-label="本段配乐描述" placeholder="具体配乐描述" value={music} onChange={e=>setMusic(e.target.value)}/>}
             <button className="btn" disabled={act.busy || ctx.locked} onClick={() => applySound({bgm:!entry.sound?.bgm,music_description:music})}>{entry.sound?.bgm ? "去掉背景音乐" : "加背景音乐"}</button>
             <button className="btn" disabled={act.busy || ctx.locked} onClick={() => applySound({silent:!entry.sound?.silent})}>{entry.sound?.silent ? "解除全静音" : "全静音"}</button>
             <button className="btn primary" disabled={ctx.locked} onClick={() => save({ ...current.content, segments: { ...current.content.segments, [seg]: { ...entry, txt,
@@ -2105,12 +2135,14 @@ function DeliveryRecord({d,eid,projectId}:{d:any;eid:string;projectId:string}) {
     <div className="card line" style={{ marginBottom: 10 }}>
       <div className="spread"><span><Tag tone={d.scope === "full" ? "green" : "blue"}>{d.scope === "full" ? (d.versions?.publish ? "整集" : "交接 · 待发布文案") : "试验"}</Tag> {d.state==="needs_recheck" && <Tag tone="amber">待复核</Tag>} R{String(d.revision).padStart(2,"0")} · 交付号 <span className="mono">{d.id.slice(0, 8)}</span> · {d.segments.join("、")} · {Object.keys(d.files).length} 个文件</span>
         <div className="row">{d.cleanedAt ? <span className="muted">中间交付文件已清理，制作记录保留</span> : <><a className="btn" target="_blank" href={deliveryFile(d.id, "00_图文对照.html")}>打开图文页</a>
+          {d.scope==="full" && d.versions?.publish && d.state==="deliverable" &&
+            <a className="btn primary" download href={"/api/social/text-delivery/"+encodeURIComponent(d.id)}>下载图文包</a>}
           <button className="btn" onClick={() => navigator.clipboard.writeText(d.html)}>复制 HTML 绝对路径</button>
           <button className="btn" onClick={() => act.run(async () => setVerify(await q("verify_delivery", { delivery_id: d.id })))}>离线验包</button>
           {d.scope === "full" && <a className="btn primary" href={`#/p/${projectId}/closure-start/${d.id}`}>整理本集设定</a>}</>}</div></div>
       <div className="muted tiny mono" style={{ marginTop: 6 }}>{d.html}</div>
       <p className="small">图文包记录计划时长。实际生成视频后，在制作和剪辑工具中核对片长、画幅、动作与声音。</p>
-      {!d.cleanedAt && <a className="btn" href={`#/e/${eid}/package?delivery=${encodeURIComponent(d.id)}`}>将这次交付打包给 H3</a>}
+      {!d.cleanedAt && <a className="btn" href={`#/e/${eid}/package?delivery=${encodeURIComponent(d.id)}`}>{d.canvasMode==="happywan"?"导出画布项目包":"将这次交付打包给 H3 画布"}</a>}
       {verify && <div className={verify.ok ? "ok small" : "error small"}>{verify.ok ? "验包通过：文件与指纹一致" : verify.errors.map((e: any) => `${e.file} ${e.problem}`).join("；")}</div>}
       <ErrorLine error={act.error}/>
     </div>
@@ -2146,7 +2178,7 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
   const [showMissingFrames, setShowMissingFrames] = useState(false);
   const act = useAction();
   const plan = artifactFor(ctx.view, "plan");
-  const adoptedPlan = plan?.versions.find((v: any) => v.id === plan.adopted_version_id)?.content;
+  const adoptedPlan = ctx.view.generationPlan ?? plan?.versions.find((v: any) => v.id === plan.adopted_version_id)?.content;
   const lay = layout(adoptedPlan);
   const images = new Set(ctx.assets.filter(a => a.kind === "image").map(a => a.id));
   const missingFrames = (adoptedPlan?.shots ?? []).filter((shot:any) => scope === "full" || segs.includes(shot.segment))
@@ -2161,8 +2193,9 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
   };
   useEffect(() => { load(); }, [ctx.eid,adoptionKey,ctx.view.productionStatus?.delivery,ctx.view.expertAdvancing]);
   const list = problems.data?.problems ?? [];
-  const matching=deliveries.filter(d=>d.scope==="full" && d.state==="deliverable" && d.versions?.publish && !d.cleanedAt && Object.entries(d.versions).every(([k,v])=>adopted[k]===v));
+  const matching=deliveries.filter(d=>d.scope==="full" && d.state==="deliverable" && d.versions?.publish && !d.cleanedAt && Object.entries(d.versions).every(([k,v])=>(adopted[k]??null)===v));
   const registered=scope==="full" && (matching.find(d=>d.id===ctx.view.filmStart?.delivery) || matching.at(-1));
+  const textOnly=ctx.view.kickoff.spec.skipVideoGeneration;
   const purpose=scope==="trial"?"选段试验包":artifactFor(ctx.view,"publish")?.adopted_version_id?"正式图文包":"制作材料交接包";
   const byStage: Record<string, any[]> = {};
   list.forEach((p: any) => {
@@ -2171,13 +2204,14 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
   });
   let next="";
   if(list.length) next=automatic?"下一步由专家安排返修，修复后自动复核。":"按下面的问题返回对应步骤修复。";
+  else if(registered && textOnly) next="交付核验已完成 · 不生成视频。可在下方下载图文包。";
   else if(registered) next=ctx.view.filmStart?.delivery===registered.id && ctx.view.filmStart?.state==="已开工"
     ? "本版正式包已交给视频与配乐制作。" : "本版正式包已登记，下一步由工作台安排视频与配乐。";
   else if(automatic) next=ctx.view.expertAdvancing?"后台正在准备正式交付。":"专家启动后会自动完成正式交付。";
   else if(problems.data) next=scope==="trial"
     ? "下一步：由导演点击生成选段试验包。"
     : problems.data.includesPublish
-      ? "下一步：由导演点击生成正式图文包，登记后自动交给视频与配乐。"
+      ? textOnly?"生成正式图文包后即可下载。本集不生成视频。":"下一步：由导演点击生成正式图文包，登记后自动交给视频与配乐。"
       : "下一步：可先生成制作材料交接包，或先完成并采用发布文案后再登记正式图文包。";
   return (
     <div>
@@ -2265,7 +2299,12 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
   const setParams=(next:typeof emptyPackageParams)=>target?setIndividual(old=>({...old,[target]:next})):setBatch(next);
   const [out, setOut] = useState<any>(null);
   const [preview,setPreview]=useState<any>(null);
-  const inputKey=JSON.stringify([ctx.eid,did,segs,batch,individual]);
+  const [selectedMode,setSelectedMode] = useState("");
+  const d = deliveries.find((x) => x.id === did);
+  const mode = selectedMode || d?.canvasMode || "h3";
+  const happy = mode === "happywan";
+  const modelName = happy ? "HappyWan" : "H3";
+  const inputKey=JSON.stringify([ctx.eid,did,mode,segs,batch,individual]);
   const result=preview?.inputKey===inputKey?preview:null;
   const act = useAction();
   const requestedDelivery = new URLSearchParams(hash.split("?")[1]).get("delivery") || ctx.view.filmStart?.delivery;
@@ -2275,20 +2314,27 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
     if (!active) return;
     const pick = requestedDelivery ? ds.find(x => x.id === requestedDelivery) : ds[ds.length - 1];
     onSelectFilm?.({episode:ctx.eid,requested:requestedDelivery || null,delivery:pick && !pick.cleanedAt ? pick.id : null});
-    setBatch(emptyPackageParams);setIndividual({});setTarget("");setDeliveries(ds); setDid(pick?.id ?? ""); setSegs(pick?.segments ?? []); setOut(null);
+    setSelectedMode("");setPreview(null);setBatch(emptyPackageParams);setIndividual({});setTarget("");setDeliveries(ds); setDid(pick?.id ?? ""); setSegs(pick?.segments ?? []); setOut(null);
   })(); return () => { active = false; }; }, [ctx.eid, requestedDelivery,onSelectFilm]);
-  const d = deliveries.find((x) => x.id === did);
   function packageArgs(){
     const entries=segs.filter(s=>individual[s]).map(s=>[s,packageOverrides(individual[s])]);
-    return {delivery_id:did,segments:segs,overrides:packageOverrides(batch),segment_overrides:Object.fromEntries(entries)};
+    return {delivery_id:did,canvas_mode:mode,segments:segs,overrides:packageOverrides(batch),segment_overrides:Object.fromEntries(entries)};
   }
   const adoptedPublishId = artifactFor(ctx.view, "publish")?.adopted_version_id;
-  const finecutPublish = useQuery<any>(finecut && adoptedPublishId ? "compose_publish" : null, { episode_id: ctx.eid, version_id: adoptedPublishId }, [ctx.eid, adoptedPublishId, finecut]);
+  const textOnly=ctx.view.kickoff.spec.skipVideoGeneration;
+  const choice=ctx.view.directorChoice;
+  const copyVersion=choice?.publish || adoptedPublishId;
+  const finecutPublish = useQuery<any>(finecut && copyVersion ? "compose_publish" : null, { episode_id: ctx.eid, version_id: copyVersion }, [ctx.eid, copyVersion, finecut]);
   const [copied,setCopied]=useState("");
   if(finecut) return (
     <section style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div className="spread"><h1>13 导演精剪</h1></div>
-      {d && !d.cleanedAt ? <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/> : <p>等待本集采用的视频和配乐。</p>}
+      <DirectorMovies key={ctx.eid} episode={ctx.eid} publish={adoptedPublishId} choice={choice?.id} reload={ctx.reload}/>
+      {textOnly?<p>本集不生成视频。<a href={"#/e/"+ctx.eid+"/delivery"}>{ctx.view.productionStatus?.delivery?"查看正式图文包":"查看第 11 步核验进度"}</a></p>:
+        d && !d.cleanedAt ? <div><h2>工作台自动精剪</h2>
+          <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} finecut/></div>
+          : !choice && <p>自动精剪等待本集采用的视频和配乐。</p>}
+      {choice?.publish && choice.publish!==adoptedPublishId && <p>当前成片使用绑定的历史发布稿。第 10 步另有变更，发布包仍沿用原稿。</p>}
       {finecutPublish.data?.unifiedPlatforms && (
         <FourPlatformCopyPanel
           platforms={finecutPublish.data.unifiedPlatforms}
@@ -2300,17 +2346,26 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
     </section>
   );
   const controls=d && d.state!=="needs_recheck" && <div className="package-controls">
-    <h2>交给 H3 打包工具</h2>
+    <label className="row small">画布模型
+      <select aria-label="画布模型" value={mode} disabled={act.busy} onChange={e=>{
+        setSelectedMode(e.target.value);setOut(null);setPreview(null);
+        setBatch(emptyPackageParams);setIndividual({});setTarget("");
+      }}>
+        <option value="h3">H3 全能参考</option>
+        <option value="happywan">HappyWan · fal.ai</option>
+      </select>
+    </label>
+    <p className="small muted">{happy?"每段 2–45 秒，最多 50 张图、10 个视频和 10 个音频。未指定分辨率时用 480p。":"每段 5–15 秒，最多 9 张图、1 个视频和 3 个音频，合计最多 12 项。"}切换模型会重置本次出包参数，不改变本集制作设置。</p>
     <p>{d.scope==="full"?"整集交付":"试验交付"} · 本次选择 {segs.length} / {d.segments.length} 段</p>
         <div className="row" style={{ marginTop: 12 }}>{d.segments.map((s: string) => <button key={s} className={`pill ${segs.includes(s) ? "on" : ""}`} onClick={() => {if (target===s)setTarget("");setSegs(segs.includes(s) ? segs.filter((x) => x !== s) : [...segs, s]);setOut(null);}}>{s}</button>)}</div>
         <label className="row small">参数应用范围<select aria-label="参数应用范围" value={target} onChange={e=>setTarget(e.target.value)}>
           <option value="">本次选中的全部段</option>{segs.map(s=><option key={s} value={s}>仅 {s}</option>)}</select></label>
         <div className="grid3" style={{ marginTop: 12 }} onChange={()=>setOut(null)}>
-          <label className="col small">分辨率<select aria-label="出包分辨率" value={params.resolution} onChange={(e) => setParams({ ...params, resolution: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{["default", "480p", "768p", "1080p"].map((x) => <option key={x}>{x}</option>)}</select></label>
+          <label className="col small">分辨率<select aria-label="出包分辨率" value={params.resolution} onChange={(e) => setParams({ ...params, resolution: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{(happy?["480p","720p","1080p"]:["default", "480p", "768p", "1080p"]).map((x) => <option key={x}>{x}</option>)}</select></label>
           <label className="col small">候选<select aria-label="出包候选数" value={params.candidates} onChange={(e) => setParams({ ...params, candidates: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{[1, 2, 4].map((x) => <option key={x}>{x}</option>)}</select></label>
-          <label className="col small">档位<select value={params.instanceType} onChange={(e) => setParams({ ...params, instanceType: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{["default", "plus", "ultra"].map((x) => <option key={x}>{x}</option>)}</select></label>
+          {!happy && <label className="col small">档位<select value={params.instanceType} onChange={(e) => setParams({ ...params, instanceType: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{["default", "plus", "ultra"].map((x) => <option key={x}>{x}</option>)}</select></label>}
           <label className="col small">声音<select aria-label="出包声音" value={params.audio} onChange={(e) => setParams({ ...params, audio: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option><option value="on">开</option><option value="off">关</option></select></label>
-          <label className="col small">种子（留空沿用各段设置）<input value={params.seed} onChange={(e) => setParams({ ...params, seed: e.target.value })} /></label>
+          {!happy && <label className="col small">种子（留空沿用各段设置）<input value={params.seed} onChange={(e) => setParams({ ...params, seed: e.target.value })} /></label>}
         </div>
         <button className="btn" style={{marginTop:12}} disabled={!segs.length||act.busy} onClick={()=>act.run(async()=>{
           setPreview(null);
@@ -2318,8 +2373,8 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
         })}>预览所选段</button>
     {result && <button className="btn" onClick={()=>act.run(async()=>{
       const lines=result.segments.map((s:any)=>s.id+" · "+s.params.duration+" 秒 · "+s.params.ratio+
-        " · "+s.params.resolution+" · 声音"+(s.params.audio?"开":"关")+" · "+s.params.candidates+" 个候选 · "+s.params.instanceType+
-        " · 种子 "+(s.params.seed??"随机")+"\n"+s.refs.map((r:any)=>r.label+" "+r.name+" "+r.version+" "+r.sha256).join("\n"));
+        " · "+s.params.resolution+" · 声音"+(s.params.audio?"开":"关")+" · "+s.params.candidates+" 个候选 · "+modelName+
+        (happy?"":" · "+s.params.instanceType+" · 种子 "+(s.params.seed??"随机"))+"\n"+s.refs.map((r:any)=>r.label+" "+r.name+" "+r.version+" "+r.sha256).join("\n"));
       await navigator.clipboard.writeText([d.html,"交付 "+d.id,...lines].join("\n\n"));setCopied(result.previewHash);
     })}>{copied===result.previewHash?"已复制出包说明":"复制出包说明"}</button>}
     {d.scope==="full" && <div><a href={`#/p/${ctx.view.episode.project_id}/closure-start/${d.id}`}>整理本集设定</a></div>}
@@ -2332,19 +2387,20 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
         <div className="row"><select aria-label="选择交付版本" value={did} onChange={e=>go(`#/e/${ctx.eid}/package?delivery=${encodeURIComponent(e.target.value)}`)}>{deliveries.map((x) => <option key={x.id} value={x.id}>{x.scope === "full" ? (x.versions?.publish ? "正式图文包" : "材料交接包") : "试验 "+x.segments.join("、")} R{String(x.revision).padStart(2,"0")} · {x.id.slice(0, 8)}</option>)}</select>
           <button className="btn" onClick={()=>act.run(()=>navigator.clipboard.writeText(d.html))}>复制图文页路径</button>
           <details className="small"><summary>图文页位置</summary><code>{d.html}</code></details></div>
-        <p>{d.state==="needs_recheck"?"待复核":d.scope==="full"?(d.versions?.publish ? "整集图文已交付" : "H3 交接已就绪 · 待完成发布文案"):"试验图文已交付"} · {d.segments.length} 段</p>
-        {d.state==="deliverable" && <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} full={d.scope==="full" && Boolean(d.versions?.publish)}/>}
-        <details><summary>导出 H3 包</summary>
-        {!!d.packages?.length && <section aria-label="已生成的 H3 包"><h3>已生成的 H3 包</h3>{d.packages.map((p:any)=><p key={p.id}>{p.cleanedAt ? <span className="muted">{p.filename} · 旧包已清理</span> : <a download href={"/api/package-download/"+encodeURIComponent(p.id)}>下载 {p.filename}</a>}</p>)}</section>}
+        <p>{d.state==="needs_recheck"?"待复核":d.scope==="full"?(d.versions?.publish ? "整集图文已交付" : "材料交接已就绪 · 待完成发布文案"):"试验图文已交付"} · {d.segments.length} 段</p>
+        {textOnly && <p>本集不生成视频。<a href={"#/e/"+ctx.eid+"/delivery"}>查看图文交付</a> · <a href={"#/e/"+ctx.eid+"/finecut"}>上传精剪结果</a></p>}
+        {!textOnly && d.state==="deliverable" && <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} full={d.scope==="full" && Boolean(d.versions?.publish)}/>}
+        <details key={did} open={!!requestedDelivery}><summary>导出画布项目包 · {modelName}</summary>
+        {!!d.packages?.length && <section aria-label="已生成的画布项目包"><h3>已生成的画布项目包</h3>{d.packages.map((p:any)=><p key={p.id}>{p.cleanedAt ? <span className="muted">{p.filename} · 旧包已清理</span> : <a download href={"/api/package-download/"+encodeURIComponent(p.id)}>下载 {p.filename}</a>}</p>)}</section>}
         {controls}
         <div className="row package-links">{["00_图文对照.html","01_发布包.md","03_精剪交接.md","episode.json"].filter(file=>d.files[file]).map(file=>
           <a key={file} href={deliveryFile(did,encodeURIComponent(file))} target="_blank" rel="noreferrer">{file}</a>)}</div>
         {result && <section className="card" aria-label="出包预览">
-          <h3>出包预览 · {result.segments.length} 段</h3>
-          <div className="package-table"><table><thead><tr>{["段","时长","策略","分辨率","声音","候选","档位","种子","参考"].map(h=><th key={h}>{h}</th>)}</tr></thead>
+          <h3>出包预览 · {modelName} · {result.segments.length} 段</h3>
+          <div className="package-table"><table><thead><tr>{["段","时长","策略","分辨率","声音","候选",...(happy?[]:["档位","种子"]),"参考"].map(h=><th key={h}>{h}</th>)}</tr></thead>
             <tbody>{result.segments.map((s:any)=><tr key={s.id}><th>{s.id}</th><td>{s.params.duration} 秒</td>
               <td>{s.strategy==="grid"?"九宫格":"自由参考"}</td>
-              {["resolution","audio","candidates","instanceType","seed"].map(key=><td key={key}>
+              {["resolution","audio","candidates",...(happy?[]:["instanceType","seed"])].map(key=><td key={key}>
                 {key==="audio"?(s.params.audio?"开":"关"):s.params[key]??"随机"}<small>{s.origins[key]}</small></td>)}
               <td>{s.refs.map((r:any)=>r.label).join("、")}</td></tr>)}</tbody></table></div>
           <div className="package-files">{result.segments.map((s:any)=><details key={s.id} open><summary>{s.id} · {s.refs.length} 项参考 · {s.params.ratio}</summary>
@@ -2358,7 +2414,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
           setOut({...packed,inputKey});
           const link=document.createElement("a");link.href="/api/package-download/"+encodeURIComponent(packed.packageId);link.download="";link.click();
           const updated=await q("delivery_view",{delivery_id:did});setDeliveries(ds=>ds.map(x=>x.id===did?updated:x));
-        })}>下载 H3 包</button>
+        })}>下载 {modelName} 包</button>
         {out?.inputKey===inputKey && <div className="card" style={{ marginTop: 12, background: "#13261f" }}><b className="ok">已导出</b> <span className="mono small">{out.path}</span>
           <div className="small" style={{ marginTop: 6 }}>project.json schemaVersion {out.project.schemaVersion} · {out.project.scope} · {out.project.segments.length} 段 · {out.project.assets.length} 项素材</div>
           <div className="small">角色素材：{out.project.assets.some((a: any) => a.fixedRole) ? "含固定角色 fixedRole" : "均为普通资产（未伪装成 fixedRole）"}</div>

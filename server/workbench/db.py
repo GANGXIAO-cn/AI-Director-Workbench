@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS episode_completion(
 CREATE TABLE IF NOT EXISTS finecut_edit(
  turn TEXT PRIMARY KEY REFERENCES free_turn(id),delivery TEXT NOT NULL REFERENCES delivery(id),edits TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS finecut_edit_delivery ON finecut_edit(delivery);
+CREATE TABLE IF NOT EXISTS director_movie(
+ id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episode(id), publish TEXT NOT NULL REFERENCES version(id),
+ sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, duration REAL NOT NULL, created_at REAL NOT NULL,
+ platforms TEXT NOT NULL, UNIQUE(episode_id,publish,sha256));
+CREATE TABLE IF NOT EXISTS director_movie_choice(
+ episode_id TEXT PRIMARY KEY REFERENCES episode(id), movie TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS film_start(
  episode_id TEXT PRIMARY KEY REFERENCES episode(id),publish TEXT NOT NULL,state TEXT NOT NULL,
  delivery TEXT,error TEXT NOT NULL DEFAULT '');
@@ -557,6 +563,9 @@ CREATE TABLE IF NOT EXISTS sp_import(
 CREATE TABLE IF NOT EXISTS sp_package(
  project_id TEXT NOT NULL, uid TEXT NOT NULL, fingerprint TEXT NOT NULL, manifest TEXT NOT NULL,
  PRIMARY KEY(project_id,uid), UNIQUE(project_id,fingerprint));
+CREATE TABLE IF NOT EXISTS sp_creative(
+ project_id TEXT NOT NULL REFERENCES project(id), subject TEXT NOT NULL, body TEXT NOT NULL,
+ PRIMARY KEY(project_id,subject));
 CREATE TABLE IF NOT EXISTS sp_feedback_v2(
  project_id TEXT PRIMARY KEY REFERENCES sp_binding(project_id), remote TEXT NOT NULL,
  invalid_through INTEGER NOT NULL DEFAULT 0, latest TEXT NOT NULL, checked_at TEXT NOT NULL,

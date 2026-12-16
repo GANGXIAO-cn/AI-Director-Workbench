@@ -44,6 +44,13 @@ def test_parked_accepted_video_classified_after_restart(setup, monkeypatch, code
     restarted.dispatch()
     result = restarted.view("d")
     item, following = result["jobs"]
+    if expected == "已超时":
+        assert (item["state"], following["state"]) == ("待核对", "排队中")
+        assert launches == [] and not item["cloud"].get("endedAt")
+        (folder / "cloud-task.json").write_text(json.dumps(dict(task="accepted-A", startedAt=time.time()-3600)))
+        restarted.dispatch()
+        result = restarted.view("d")
+        item, following = result["jobs"]
     assert (item["state"], following["state"]) == (expected, "排队中")
     assert item["cloud"]["endedAt"] and launches == []
     assert result["budget"]["used"] == 0

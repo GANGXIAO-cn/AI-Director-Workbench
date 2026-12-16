@@ -30,11 +30,14 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
     blocks=json.loads(files.get("promptStandard","{}")).get("blocks",{})
     standards=json.loads(files.get("characterStandard","{}"))
     roles=standards.get("roles",{})
-    matrix = wb.cast_matrix(eid)
+    from .videogroups import matrix as group_cast
+    original_cast = wb.cast_matrix(eid)
+    original_cells = {r["segment"]:r["cells"] for r in original_cast["rows"]}
+    matrix = group_cast(plan,original_cast)
     cast={r["segment"]:r["cells"] for r in matrix["rows"]}
     assets={a["id"]:a for a in wb.episode_assets(eid) if a["kind"]=="image"}
     lay=timeline.layout(plan)
-    requirements = [a["requirement"] for a in assets.values() if "requirement" in a]
+    requirements = rules if plan.get("generationMap") else [a["requirement"] for a in assets.values() if "requirement" in a]
     used = {}
     limits_by_hash = {}
     for rule in requirements:
@@ -67,6 +70,8 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             shot_ids=referenceops.permitted(operations,vid,list(shot_ids) or seg['shots'])
             if not shot_ids:return
             if vid not in assets: raise Rejected(f"{sid} 的{use}不是本集可用图片")
+            if plan.get("generationMap"):
+                vid=next((old for old in refs if assets[old]["sha256"]==assets[vid]["sha256"]),vid)
             if vid in refs:
                 if use not in refs[vid]["role"].split("、"): refs[vid]["role"] += "、"+use
             else:
@@ -83,7 +88,7 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
         segment=next(s for s in plan['segments'] if s['id']==sid)
         for ref in segment.get('referenceImages',[]):
             if isinstance(ref,dict) and ref.get('imageId'):
-                add(ref['imageId'],ref.get('purpose') or '分镜指定参考',seg['shots'])
+                add(ref['imageId'],ref.get('purpose') or '分镜指定参考',ref.get("sourceShots",seg["shots"]))
         for s in seg["shots"]:
             shot=byid[s]; t=lay["shots"][s]
             if not grid:
@@ -103,7 +108,16 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             lines.append(f"{window}\n{marker}，{action}。")
         for role,binding in cast.get(sid,{}).items():
             if binding["status"]!="ok": continue
-            if not grid and binding.get("assetVersionId"): add(binding["assetVersionId"],role+"身份",board_scope.get((sid,role), ()),"identity",[role])
+            if not grid and binding.get("assetVersionId"):
+                parts=plan.get("generationMap",{}).get(sid,[])
+                if len(parts)>1:
+                    for part in parts:
+                        cell=original_cells.get(part["segment"],{}).get(role,{})
+                        if cell.get("status")=="ok" and cell.get("assetVersionId"):
+                            scope=[w["shot"] for w in part["shots"] if w["shot"] in board_scope.get((sid,role),seg["shots"])]
+                            if scope:add(cell["assetVersionId"],role+"身份",scope,"identity",[role])
+                else:
+                    add(binding["assetVersionId"],role+"身份",board_scope.get((sid,role), ()),"identity",[role])
             baseline = matrix["roster"].get(role, {})
             description = baseline.get("appearance")
             std=next((v for k,v in roles.items() if role.casefold() in (k.casefold(),v["name"].casefold())),None)
@@ -135,7 +149,9 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             if vid in assets and bool(assets[vid]["grid"])==grid and (wanted or shots.intersection(seg["shots"])):
                 if wanted:
                     vid = next((bound for bound in refs if assets[bound]["sha256"] == assets[vid]["sha256"]), vid)
-                add(vid,"本段九宫格" if grid else "镜头参考",[s for s in seg["shots"] if s in shots or (wanted and not shots)])
+                targets=requirement.get("bindingBase",{}).get("targetSegments",[]) if plan.get("generationMap") else []
+                ids=[s for s in seg["shots"] if s in shots or (wanted and not shots and (not targets or byid[s].get("sourceSegment") in targets))]
+                if ids:add(vid,"本段九宫格" if grid else "镜头参考",ids)
         if not refs:
             candidates=[a for a in assets.values() if not a.get('supersededProductReference') and bool(a["grid"])==grid and a["category"] != "product_reference"
                         and a["origin"] != "kickoff_reference" and referenceops.permitted(operations,a['id'],seg['shots'])]

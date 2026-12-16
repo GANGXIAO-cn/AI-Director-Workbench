@@ -288,6 +288,14 @@ class StressRepairMixin:
             goal='仅在当前审查项定位有问题的场次。逐条提交 [{id,sceneIds:[实际场号]}]，不改稿。'
         elif action=="verify":
             goal="只复核本单的问题编号，逐条给出结论。用 discussion，reply 填 JSON 数组，每项 id、status（已解决或仍存在）、note（依据和本轮变化）。"
+            from . import spcreative
+            if spcreative.project(db, eid):
+                previous = next((s["basis"].get("script") for s in reversed(steps)
+                                 if s["action"] == "revise" and s.get("basis")), None)
+                prior = spcreative.get(db, ep["project_id"],
+                                       spcreative.key(previous or versions.get("script"), plan["report_version_id"]))
+                goal += (" 仅在数组首项内附本版分类。只按原分类和本次所见变化更新，不扩大复核范围。"
+                         + spcreative.INSTRUCTION + " 上版分类：" + dumps(prior))
         else:
             goal="用故事审查方法做结构体检，只读 01–04。用 discussion，reply 填 JSON 对象，字段与 06 审查报告一致，scope 标明未含剧本。"
         extra=[dict(role="repair_scope",name="本轮核对事项",text=dumps(dict(issues=issues,impacts=impacts)))]
@@ -386,6 +394,10 @@ class StressRepairMixin:
             elif meta["action"]=="check":
                 db.executemany("UPDATE impact SET state='resolved' WHERE id=? AND state='pending'",[(i,) for i in step["impactIds"]])
             elif meta["action"]=="verify":
+                from . import spcreative
+                if answer and current.get("script") and plan["report_version_id"]:
+                    spcreative.record(db, eid, current["script"], plan["report_version_id"],
+                                      answer[0].pop("creative", None))
                 step["findings"]=answer
                 for finding in answer:
                     if finding["status"]=="已解决":

@@ -175,6 +175,15 @@ class Env:
         return result
 
 
+def saved_video_groups(env, eid, groups):
+    """Reproduce a historical grouping saved before the first manuscript dispatch."""
+    from workbench.videogroups import current, key
+    with env.db() as db:
+        plan = current(db, eid)[0]
+        db.execute("INSERT INTO app_setting(key,value) VALUES (?,?)",
+                   (key(eid,plan),json.dumps(dict(groups=groups,basis="prior-assignment"))))
+
+
 def assembled_english_prompts(request):
     """Use the same current English draft and frozen references as the offline writer."""
     from workbench.executors.fake import directed

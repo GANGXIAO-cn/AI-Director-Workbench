@@ -141,19 +141,34 @@ with queue.db() as db:
                    env={**os.environ, "PYTHONPATH":str(Path(__file__).resolve().parents[1])})
 
 
-def test_queued_and_mid_batch_writes_follow_episode_selection(tmp_path):
+def test_queued_and_mid_batch_writes_follow_episode_selection(tmp_path, monkeypatch):
+    from threading import Event
+    from workbench import requestimages
     from test_continuous_finishing import finishing_fixture
     from workbench.executors.fake import sections
     env,case,_,_=finishing_fixture(tmp_path,through_plan=True)
     wb,eid=env.wb,case['eid']
     job=wb.create_task(eid,'prompts','逐段起草',rebuild=True,prompt_images=False)
     wb.save_film_executor(eid,'finecut','create','antigravity','first')
+    # Force the save between preparation and dispatch. Neither a scheduler race nor
+    # a serial implementation can make this pass by accident.
+    prepared, saved = Event(), Event()
+    original = requestimages.executor_images
+    def before_dispatch(store, executor, req):
+        result = original(store, executor, req)
+        if req.run_id == job['runId'] and 'G02' in json.loads(sections(req.prompt)['prompt_scaffold']):
+            prepared.set()
+            assert saved.wait(5)
+        return result
+    monkeypatch.setattr(requestimages, 'executor_images', before_dispatch)
     seen=[]
     def write(req):
         sid,=json.loads(sections(req.prompt)['prompt_scaffold'])
         seen.append((sid,req.model))
         if sid=='G01':
+            assert prepared.wait(5)
             wb.save_stage_executor(env.art(eid,'plan')['id'],'create','codex','second')
+            saved.set()
         return draft(req,segments=json.dumps({sid:dict(txt=official_segment_text(json.loads(sections(req.prompt)["plan_layout"])["shots"], "The dog turns around."), sound={})}))
     env.ag.script=[write];env.codex.script=[write]
     env.drain(job['runId'])
@@ -250,3 +265,52 @@ def test_retired_cli_uses_default_for_each_role_at_dispatch(tmp_path, monkeypatc
     for role, expected in defaults.items():
         _, slot, _, _ = videosegment.episode_expert(wb.store.root, project["delivery"]["deliveryId"], role)
         assert slot == expected
+
+
+@pytest.mark.parametrize("channel,profile", [("h3", "h3"), ("fal", "happywan")])
+def test_two_inflight_writers_keep_receipts_next_pair_uses_new_selection(tmp_path, channel, profile):
+    from threading import Event
+    from workbench.executors.fake import directed, sections
+
+    env = Env(tmp_path)
+    wb = env.wb
+    ids = ["G01", "G02", "G03", "G04"]
+    groups = [[sid] for sid in ids]
+    if profile == "happywan":
+        # Four minimum groups with a real choice of cut, so the writer changes mid-draft.
+        groups = [[sid,sid+"b",sid+"c"] for sid in ids[:3]] + [[ids[3]]]
+        env.codex.prompt_groups = groups
+    length = 15000 if profile=="happywan" else 8000
+    case = env.full_episode(segments={sid:[length] for group in groups for sid in group}, through_plan=True,
+                            spec_overrides=dict(videoChannel=channel, videoProfileId=profile))
+    eid = case["eid"]
+    wb.save_film_executor(eid, "package", "create", "codex", "first")
+    job = wb.create_task(eid, "prompts", "逐段起草", prompt_images=False)
+    second_started, saved = Event(), Event()
+    seen = []
+
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        seen.append((sid, req.model))
+        if sid == ids[0]:
+            assert second_started.wait(5)
+            wb.save_film_executor(eid, "finecut", "create", "antigravity", "second")
+            saved.set()
+        elif sid == ids[1]:
+            second_started.set()
+            assert saved.wait(5)
+        return directed(req, "codex")
+
+    env.codex.script = [write, write]
+    env.ag.script = [write, write]
+    env.drain(job["runId"])
+    assert sorted(seen) == [(sid, "first" if i < 2 else "second") for i, sid in enumerate(ids)]
+    with env.db() as db:
+        assert db.execute("SELECT status FROM run WHERE id=?", (job["runId"],)).fetchone()[0] == "succeeded"
+        records = [json.loads(r[0]) for r in db.execute("SELECT payload FROM event WHERE run_id=? ORDER BY seq", (job["runId"],))]
+    sent = [e for e in records if e.get("type") == "model_dispatch"]
+    assert [e["model"] for e in sent if e["purpose"] != "prompt_grouping"] == ["first","first","second","second"]
+    assert sum(e["purpose"] == "prompt_grouping" for e in sent) == int(profile == "happywan")
+    assert all(e["attempt"] == 1 for e in sent)
+    versions = env.art(eid, "prompts")["versions"]
+    assert len(versions) == 1 and list(versions[0]["content"]["segments"]) == ids

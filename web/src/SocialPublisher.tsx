@@ -459,12 +459,14 @@ export function ExportPackage({
   selected,
   project,
   at,
+  label,
 }: {
   mode: string;
   source: string;
   selected: string;
   project: ExportProject;
   at?: number;
+  label?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [result, setResult] = useState<any>();
@@ -484,7 +486,7 @@ export function ExportPackage({
         }}
       >
         <PackageOpen size={16} aria-hidden="true" />
-        导出发布包
+        {label || "导出发布包"}
       </button>
       {open && (
         <Modal
@@ -498,7 +500,7 @@ export function ExportPackage({
             {!result ? (
               <>
                 <p>
-                  {mode === "remake" ? "上次渲染成片" : "已选中的正式交片"}
+                  {mode === "remake" ? "上次渲染成片" : mode === "director" ? "导演手动上传的整片及上传时绑定的文案" : "已选中的正式交片"}
                   {at ? " · " + date(new Date(at * 1000).toISOString()) : ""}。确认后将下载 ZIP 文件，不会发帖。
                 </p>
                 {!project.bound && (

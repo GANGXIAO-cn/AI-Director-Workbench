@@ -340,7 +340,10 @@ class ImagesMixin:
             raise Rejected("参考文件名无效")
         try:
             kind = h3export.media_kind(name)
-            limit = h3export.media_size_limit(kind)
+            with connect(self.db_path) as db:
+                kickoff=db.execute("SELECT spec FROM kickoff WHERE episode_id=?",(episode_id,)).fetchone()
+                happy=kickoff and json.loads(kickoff[0]).get("videoProfile",{}).get("format")=="happywan"
+            limit = ((100 if kind=="video" else 15)*1_000_000 if happy else h3export.media_size_limit(kind))
             data = stream.read(limit + 1)
             if len(data) > limit:
                 raise ValueError(f"{name} 超出 {limit // h3export.MIB} MiB 的限制")
@@ -351,9 +354,13 @@ class ImagesMixin:
                 if prior is not None:
                     return prior
             stream.seek(0)
-            duration = h3export.media_duration(Path("/dev/stdin"), kind, name, stream)
-        except ValueError as exc:
-            raise Rejected(str(exc)) from exc
+            if happy:
+                from .falvideo import _duration
+                duration=_duration(dict(kind=kind,name=name),data)
+            else:
+                duration = h3export.media_duration(Path("/dev/stdin"), kind, name, stream)
+        except (ValueError,subprocess.SubprocessError,KeyError,OSError,ZeroDivisionError) as exc:
+            raise Rejected(str(exc) if isinstance(exc,ValueError) else "请核对音视频文件、格式和时长") from exc
         with transaction(self.db_path) as db:
             def register():
                 result = self.register_asset(episode["project_id"], name, data, "reference", kind=kind,

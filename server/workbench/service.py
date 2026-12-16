@@ -1,11 +1,14 @@
 """Workbench commands. Models only submit results; adoption, waivers and settings stay with the user."""
+from contextlib import nullcontext
 from contextvars import ContextVar
+from collections import defaultdict
+from threading import Lock
 import hashlib
 import json
 from pathlib import Path
 import time
 
-from . import productfacts, stressrouting, intake
+from . import productfacts, stressrouting, intake, spcreative
 from .topicruntime import read_runtime
 from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
@@ -104,6 +107,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         self.clock = clock
         self._continuous_wake_pending = {}
         self._recovery_probe_lock = __import__("threading").Lock()
+        self._stage_selection_locks = defaultdict(Lock)
         self._recovery_identity_cache = {}
         initialize(self.db_path)
         from .filmroles import inherit_saved_roles
@@ -530,7 +534,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     raise Rejected("所选预设不属于本项目")
                 if preset_revision is not None and preset_revision != preset["rev"]:
                     raise Conflict("开工预览使用的预设已更新，请刷新后重新核对")
+                from .videoprofiles import freeze,VIDEO_FIELDS
                 spec = validate_spec(dict(preset["values"], **(spec_overrides or {})))
+                saved=None
+                if isinstance(command_id,str) and command_id.endswith(":start"):
+                    pending=db.execute("SELECT cursor FROM continuous_run WHERE id=? AND episode_id=?",
+                                       (command_id[:-6],episode_id)).fetchone()
+                    if pending:
+                        # A pre-upgrade kickoff without a snapshot predates video selections.
+                        saved=json.loads(pending[0]).get("videoSnapshot",{})
+                if saved is not None:
+                    spec={**{k:v for k,v in spec.items() if k not in VIDEO_FIELDS},**saved}
+                else:
+                    spec=freeze(self,db,ep["project_id"],spec)
                 revision, settings = self._settings(db, ep["project_id"])
                 if db.execute("SELECT 1 FROM kickoff_check WHERE project_id=? AND display_code=? LIMIT 1",
                               (ep["project_id"], ep["display_code"])).fetchone():
@@ -712,8 +728,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         return [*methods, dict(role="story_group", name="本集连续故事记录", text=dumps(groups))]
 
     def _writing_inputs(self, db, task, pack, profile, settings_text, kickoff_text, base_content, request, upstream):
+        kickoff = self._kickoff(db,task["episode_id"])
         entries = prompts.creation_inputs(pack, settings_text, kickoff_text, task["stage"], base_content,
-                                          request, upstream, profile, self._kickoff(db,task["episode_id"])["sourceIntent"])
+                                          request, upstream, profile, kickoff["sourceIntent"],
+                                          video_profile=kickoff["spec"].get("videoProfile"))
+        if task["stage"]=="prompts" and kickoff["spec"].get("videoProfile"):
+            project = db.execute("SELECT production FROM project WHERE id=?",(task["project_id"],)).fetchone()
+            silent = json.loads(project[0]).get("silentRoles",[]) if project else []
+            if silent:
+                entries.append(dict(role="stage_contract",name="项目角色声音要求",
+                                    text="以下角色不说台词，只能发出项目允许的声音，不得按模板要求替其他角色说话。"+dumps(silent)))
         disabled = self.get_setting(f"method-options:{task['episode_id']}:{task['stage']}", [])
         entries = [e for e in entries if e["role"] != "method" or e["name"] not in disabled]
         entries.extend(self._group_inputs(db, task["episode_id"], task["stage"], pack))
@@ -950,7 +974,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 else:
                     extra_header = None
                     if prompt_segments:
-                        extra_header = {"promptSegments": payload["promptSegments"], "promptNotesOnly": prompt_notes_only}
+                        from .videogroups import read as generation_plan
+                        board = generation_plan(db,episode_id,self._adopted_plan(db,episode_id)) or {}
+                        index = {part["segment"]:gid for gid,parts in board.get("generationMap",{}).items() for part in parts}
+                        selected = sorted({index.get(sid,sid) for sid in payload["promptSegments"]})
+                        extra_header = {"promptSegments": selected, "promptNotesOnly": prompt_notes_only}
                     elif prompt_notes_only:
                         extra_header = {"promptNotesOnly": True}
                     elif plan_segments:
@@ -1160,6 +1188,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 # Read-only illustration panels retain the original diagrams and source lines.
                 examples = load_pack("short-film@v7")
                 return dict(ref=examples["id"], sections=method_entries(examples, stage, profile), disabled=[])
+            if stage == "prompts" and (self._kickoff(db, episode_id)["spec"].get("videoProfile") or {}).get("format") == "happywan":
+                return dict(ref=pack["id"], sections=method_entries(pack, "happywan", profile), disabled=[])
             sections = ([dict(item, **{"pass":step}) for step in ("cold_read","comparison")
                          for item in method_entries(pack, step, profile)]
                         if stage == "review" else method_entries(pack, stage, profile))
@@ -1410,6 +1440,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                       reviewedVersionId=target_version_id,
                       sessionMode="ephemeral" if purpose in (*REVIEW_PASSES,"image_assess") else "new", allowClarify=bool(selection) or initial_idea,
                       isolationLevel="session" if purpose in (*REVIEW_PASSES,"image_assess") else None, **(extra_header or {}))
+        if task["stage"] in ("script", "stress") and bounded_judgment is None and not discussion_only:
+            creative_script = spcreative.manual_request(db, task, purpose, header)
+            if creative_script:
+                header["creativeScript"] = creative_script
         if task["stage"] == "prompts" and purpose == "revise" and base_version_id and bounded_judgment is None:
             header["promptRevisionIndex"] = True
             if not discussion_only:
@@ -1875,7 +1909,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                             mode="document" if document else "changes", dialogue=bool(dialogue),
                                             writable_fields=writable_fields)
             if task["stage"] == "prompts":
-                trailer += ("\n官方 H3 的 txt 使用英文。项目方法中的 video_zh、同框和制作固定段落是内容依据，"
+                trailer += ("\n本集视频提示词的 txt 使用英文。项目方法中的 video_zh、同框和制作固定段落是内容依据，"
                             "逐字引用中文的要求只适用于旧中文格式。在英文正文中沿用基稿的英文表达或准确翻译。"
                             "原语言对白和画面上实际出现的文字用引号标明。")
                 if run["base_version_id"]:
@@ -1974,10 +2008,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         "复述由工作台自动继承，无需重新填写；"
                         "再对照本集开工要求与上游材料完成 diagnosis、issues、options、productionNotes。")
         purpose = "bounded_judgment" if manifest.get("contextProfile") == "bounded_judgment" else run["purpose"]
+        if manifest.get("creativeScript"):
+            trailer += "\n" + spcreative.INSTRUCTION + "放在本次回复顶层，与 changes 或 decision 并列。"
         prompt = prompts.prompt_from(entries, trailer, purpose, document=document)
         schema = publish_schema
         if not schema and not document:
             schema = contracts.writing_schema(dialogue, clarify) if kind == "draft" else contracts.review_content_schema(review_pass)
+        if manifest.get("creativeScript") and schema:
+            schema = spcreative.model_schema(schema)
         return prompt, schema, document, clarify, publish_schema, publish_config, trailer
 
     def _reply_contract(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
@@ -1998,13 +2036,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             return self.active_selection(dict(provider='codex'))
         if run["purpose"] == "proposal":
             return self.episode_expert(task["episode_id"])
-        from .filmroles import saved_roles
         with connect(self.db_path) as db:
-            role = self._dispatch_role(db, task, run["purpose"], manifest, run["id"])
-            slot = saved_roles(db, task["episode_id"]).get(role)
+            return self._saved_run_slot(db, run, task, manifest)
+
+    def _saved_run_slot(self, db, run, task, manifest):
+        from .filmroles import saved_roles
+        role = self._dispatch_role(db, task, run["purpose"], manifest, run["id"])
+        slot = saved_roles(db, task["episode_id"]).get(role)
         return self.active_selection(slot, role) if slot else None
 
-    def _send_run_request(self, run, task, manifest, request, *, slot=None):
+    def _send_run_request(self, run, task, manifest, request, *, slot=None, verify_writer=False):
         from dataclasses import replace
         from .executors.base import ExecOutcome
         if dict(run).get('reason') == '取回原请求' and request.attempt == 1 and request.workdir == self.store.run_dir(run["id"]) / "work":
@@ -2044,8 +2085,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         executor = self.executors[provider]
         prepared = executor_images(self.store, executor, request)
         from .parallelunits import check_dispatch, notify_dispatch
-        with transaction(self.db_path) as db:
+        # A saved selection and the dispatch record must have one order. Preparation and
+        # the external call stay outside this short critical section so writers overlap.
+        lock = self._stage_selection_locks[task["episode_id"], "create"] if verify_writer else nullcontext()
+        with lock, transaction(self.db_path) as db:
             check_dispatch(db)
+            if verify_writer and (self._saved_run_slot(db, run, task, manifest) or {}) != (slot or {}):
+                from .filmroles import SelectionChanged
+                raise SelectionChanged()
             if not db.execute("UPDATE run SET provider=?,requested_model=?,requested_effort=? WHERE id=? AND status='running'",
                               (provider, request.model, request.effort, run["id"])).rowcount:
                 return ExecOutcome(False, error_class="stopped", diagnostic="本次派工已停止")
@@ -2158,6 +2205,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if prompt_initial or prompt_revision and manifest.get("promptSegments"):
             if any(e["role"] == "prompt_scaffold" for e in entries):
                 from .segmentwriting import write_segments
+                if prompt_initial:
+                    from .videogroups import prepare
+                    entries=prepare(self,run,task,manifest,entries)
                 return write_segments(self, run, task, manifest, entries)
         prompt_index = prompt_revision and not manifest.get("legacyPromptReplyRepair")
         if manifest.get("legacyPromptReplyRepair"):
@@ -2479,9 +2529,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             except Exception as exc:
                 record_validation([redact(str(exc),500)], 'executor')
                 return self._finish(run_id,"failed",reason="执行器修正回包时中断",diagnostic=failure_diagnostic(),attempts=attempts)
+        creative = None
         while outcome.ok:
             problems = []
             envelope_error = False
+            if manifest.get("creativeScript") and isinstance(outcome.structured, dict):
+                creative = spcreative.clean(outcome.structured.pop("creative", None))
             if manifest.get("replyFormat")=="fields-v2":
                 try:
                     outcome.structured = intake.business_reply(outcome)
@@ -2586,7 +2639,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 input=digest,raw=raw,document=document,attempts=attempts,executor=metadata)))
         (self.store.run_dir(run_id) / "result.json").write_text(json.dumps(outcome.structured, ensure_ascii=False, indent=2))
         try:
-            return self._ingest(run_id, kind, outcome, attempts, dialogue)
+            return self._ingest(run_id, kind, outcome, attempts, dialogue, creative=creative)
         except Conflict:
             raise
         except Exception as exc:
@@ -2862,13 +2915,17 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
             frozen=next((e for e in self.store.manifest_texts(manifest) if e['role']=='prompt_scaffold'),None)
             scaffold=json.loads(frozen['text']) if frozen else {}
+            actual=self.store.run_dir(run["id"])/"grouping"/"inputs.json"
+            if actual.is_file():
+                scaffold=json.loads(self.store.read_blob(json.loads(actual.read_bytes())["prompt_scaffold"]))
             from .promptassembly import assemble
             updates['segments']={sid:assemble(entry,scaffold.get(sid,{})) if isinstance(entry,dict) else entry
                                  for sid,entry in updates['segments'].items()}
         if task['stage']=='prompts' and base and isinstance(updates.get('segments'),dict):
             previous=content.get('segments',{})
             plan=db.execute("SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id WHERE a.episode_id=? AND a.stage='plan'",(task['episode_id'],)).fetchone()
-            plan_ids={s['id'] for s in json.loads(plan[0]).get('segments',[])} if plan else set()
+            from .videogroups import read as generation_board
+            plan_ids={s['id'] for s in generation_board(db,task["episode_id"],json.loads(plan[0])).get('segments',[])} if plan else set()
             if plan_ids and set(updates['segments']) < plan_ids:
                 if 'decisionNotes' in updates:
                     from .decisions import revised_segment_notes
@@ -2884,7 +2941,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _precheck(self, run, task, kind, result) -> list[str]:
         return _precheck_classified(self, run, task, kind, result)[0]
 
-    def _ingest(self, run_id, kind, outcome, attempts, dialogue=None):
+    def _ingest(self, run_id, kind, outcome, attempts, dialogue=None, *, creative=None):
         result = outcome.structured
         body = canonical(result)
         follow = []
@@ -2893,6 +2950,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if run["status"] == "stopped":
                 return []
             task = _row(db, "SELECT * FROM task WHERE id=?", run["task_id"])
+            if creative and kind in ("draft", "review"):
+                header, _ = self.store.load_manifest(run["manifest_relpath"])
+                if header.get("creativeScript"):
+                    spcreative.put(db, task["project_id"], "run:" + run_id,
+                                   dict(script=header["creativeScript"], card=creative))
             if kind == "discussion":
                 thread = _row(db, "SELECT id FROM thread WHERE task_id=?", task["id"])
                 if dialogue and dialogue.get("manualStoryProposal"):
@@ -3073,7 +3135,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if art["stage"] == "prompts":
             self._record_prompt_sources(db,vid,art["episode_id"],run_id,baseline_from)
             from . import promptbasis
-            promptbasis.record(db,vid,base_id,content,self._adopted_content(db,art['episode_id'],'plan'),
+            from .videogroups import read as generation_board
+            promptbasis.record(db,vid,base_id,content,generation_board(db,art['episode_id'],self._adopted_content(db,art['episode_id'],'plan')),
                                restored_from=baseline_from if note.startswith('恢复完整稿') else None)
         if art["stage"] == "publish":
             cfg, basis = self._publish_run_basis(db, art, run_id)
@@ -3236,6 +3299,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             errors.extend(acting.prompt_errors(plan, segments))
             from .referenceops import input_errors
             errors.extend(input_errors(db,episode_id,plan,segments))
+        from .videogroups import matrix as group_cast
         binding_matrix = None
         strategies = {s["id"]:s["strategy"] for s in (plan or {}).get("segments", [])}
         kickoff = db.execute("SELECT spec FROM kickoff WHERE episode_id=?", (episode_id,)).fetchone()
@@ -3289,7 +3353,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if standards and entry.get("prompt_format") == "readable_v3" and isinstance(entry.get("txt"), str):
                 from . import readable
                 if binding_matrix is None:
-                    binding_matrix=self._cast_matrix(db,episode_id)
+                    binding_matrix=group_cast(plan,self._cast_matrix(db,episode_id))
                 cells=next((r['cells'] for r in binding_matrix['rows'] if r['segment']==sid),{})
                 present={role.casefold() for role,cell in cells.items() if cell['status']=='ok'}
                 try:
@@ -3299,7 +3363,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     errors.append(f"{sid}：{exc}")
             if plan and shotrefs.plan_enabled(plan) and len(errors)==error_start:
                 try:
-                    if binding_matrix is None:binding_matrix=self._cast_matrix(db,episode_id)
+                    if binding_matrix is None:binding_matrix=group_cast(plan,self._cast_matrix(db,episode_id))
                     packet=shotrefs.segment_packet(self,db,episode_id,plan,binding_matrix,sid,entry)
                     shotrefs.check_binding_structure(packet['files'].__getitem__, packet['manifest'], require_role_summary=False)
                 except (ValueError,KeyError,TypeError) as exc:
@@ -3319,6 +3383,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             board=content if art["stage"]=="plan" else plan
             spec=self._kickoff(db,art["episode_id"])["spec"]
             maximum=validate_spec(spec)["segmentMaxSeconds"]
+            if art["stage"]=="prompts":maximum=spec.get("videoProfile",{}).get("maxSeconds",maximum)
             for seg in timeline.layout(board)["segments"]:
                 if seg["duration_ms"]>maximum*1000:
                     gate["formatErrors"].append(f"{seg['id']} 时长超过本集每段 {maximum} 秒上限，请在分镜拆段")
@@ -3482,6 +3547,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if actor == "user":
                     self._continuous_changed(db,art["episode_id"],art["stage"])
                 result = dict(adoptionId=aid, adoptedVersionId=version_id)
+                spcreative.on_adopt(self, db, art, version_id, gate, continuous_id)
                 result["impacts"] = self._after_adopt(db, art, version_id, expected_adopted_version_id)
                 from .completion import adopted as record_completion
                 record_completion(self, db, art, version_id)
@@ -3588,6 +3654,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if chat_page is not None:view['chatPage']=chat_page
             message_ids={m['id'] for m in chat_page['messages']} if chat_page is not None else None
             start = db.execute("SELECT state,delivery,error FROM film_start WHERE episode_id=?", (episode_id,)).fetchone()
+            if kick and view["kickoff"]["spec"].get("skipVideoGeneration"):
+                start = None
             view["filmStart"] = dict(start) if start else None
             if start and not start["delivery"]:
                 formal = db.execute("SELECT d.id FROM delivery d JOIN film_start f ON f.episode_id=d.episode_id "
@@ -3720,6 +3788,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     view["pendingShotImages"].append(sid + " 九宫格")
             view["pendingShotImages"].extend(s["role"] + " · " + s["stateId"] + " 状态图待出或待对图确认"
                                             for s in matrix["roleStates"] if not s["confirmed"] and not s.get("textOnly"))
+        if adopted_plan and (view.get("kickoff") or {}).get("spec",{}).get("videoProfile"):
+            from .videogroups import read as generation_board
+            with connect(self.db_path) as db:
+                adopted_plan=generation_board(db,episode_id,adopted_plan)
+            view["generationPlan"]=adopted_plan
+            required=imagechoices.grouped_rules(required,adopted_plan)
         expected={s["id"] for s in adopted_plan.get("segments",[])}
         missing_images = imagechoices.check_scope(required, adopted_plan, "full", expected, used)[1] if expected else []
         complete=bool(expected) and expected==set(entries)
@@ -3745,7 +3819,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             deliveries = current_deliveries(db, episode_id, adopted_versions)
             film = film_progress(self, db, episode_id, deliveries)
             view["completion"] = current(self, db, episode_id, film)
-            view["productionStatus"].update(delivery=bool(deliveries), package=film[1], finecut=bool(film[2]))
+            from .externalfilm import chosen
+            choice = chosen(self, db, episode_id)
+            view["directorChoice"] = choice
+            text_only = (view.get("kickoff") or {}).get("spec", {}).get("skipVideoGeneration")
+            view["productionStatus"].update(
+                delivery=bool(deliveries) and (not text_only or bool(adopted_versions.get("publish"))),
+                package=film[1] and not text_only, finecut=choice["available"] if choice else bool(film[2]))
             active=db.execute("SELECT state FROM continuous_run WHERE episode_id=? AND state IN ('running','waiting_external') LIMIT 1",(episode_id,)).fetchone()
             view['deliveryInProgress']=bool(active and active['state']=='running')
             view['expertAdvancing']=bool(active)
@@ -4179,6 +4259,11 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                         from . import readable
                         timing = next(i for i in manifest["inputs"] if i["role"] == "plan_layout")
                         frozen_plan = json.loads(wb.store.read_blob(timing["sha256"]))
+                        grouped=wb.store.run_dir(run["id"])/"grouping"/"inputs.json"
+                        if grouped.is_file():
+                            actual=json.loads(grouped.read_bytes())
+                            frozen_plan=json.loads(wb.store.read_blob(actual["plan_layout"]))
+                            bound=json.loads(wb.store.read_blob(actual["prompt_scaffold"]))
                         frozen_layout = frozen_plan["layout"]["segments"]
                         layout = {s["id"]: s for s in frozen_layout}
                         if value.keys()!=layout.keys() or not bound.keys()<=value.keys():
@@ -4190,11 +4275,13 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                                             json.loads(base["content"]).get("segments", {}).items()
                                             if isinstance(entry, dict)}
                         for sid, segment in bound.items():
-                            if value[sid].get("prompt_format") == "h3_official":
+                            if value[sid].get("prompt_format") in ("h3_official", "happywan"):
+                                if value[sid].get("prompt_format") != segment.get("prompt_format"):
+                                    errors.append(f"{sid} 的正文格式与本轮绑定不符")
                                 from .officialh3 import has_unquoted_chinese
                                 txt = value[sid].get("txt")
                                 if isinstance(txt, str) and has_unquoted_chinese(txt) and txt != previous_txt.get(sid):
-                                    errors.append(f"{sid} 的 H3 正文含中文描述，请翻译为英文，仅原语言对白与画面文字放入引号。")
+                                    errors.append(f"{sid} 的视频提示词正文含中文描述，请翻译为英文，仅原语言对白与画面文字放入引号。")
                             elif value[sid].get("prompt_format") != "readable_v3":
                                 errors.append(f"{sid} 须声明 prompt_format=readable_v3")
                             else:

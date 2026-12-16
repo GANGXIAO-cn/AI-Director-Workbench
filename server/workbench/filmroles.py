@@ -4,6 +4,10 @@ import json
 from .errors import NotFound, Rejected
 
 
+class SelectionChanged(Exception):
+    """A different writer was saved while preparing an unsent request."""
+
+
 def settings_key(episode_id, stage):
     if stage not in ("package", "finecut"):
         raise Rejected("请选择视频与配乐或精剪阶段")

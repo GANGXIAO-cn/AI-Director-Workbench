@@ -11,8 +11,11 @@ TRAILER = """直接交这一段的完整 H3 英文正文。从 subject_definitio
 【工作台备注】只放本段说明。
 【制作补充】只在新增事实时提交 subject、statement、scenes 的对象数组。无附注直接结束。"""
 
+HAPPY_TRAILER = """直接交这一段的完整英文正文。依次用 Reference media:、Story and camera:、Shots:、Sound: 和 Music:。素材每行从 Image 1、Video 1 或 Audio 1 等实际编号开始，按类别分别从 1 编号。每个分镜窗口独占一行，如 [Shot 1] 0–2 s | The cat turns. 同镜延续只写下一时间段与动作，如 2–3 s | He stops. 切镜再写 [Shot 2]。原语言对白和画面文字用引号。保留既定声音，关闭配乐时写 Music: None。附注可在正文后另起一行写独立标题。
+""" + TRAILER[TRAILER.index("【声音明细】"):]
+
 HEAD = re.compile(r'^【(声音明细|工作台备注|制作补充)】[ \t]*\r?$', re.M)
-AUDIO = re.compile(r'^(overall_soundscape|non_diegetic_music):[ \t]*', re.M)
+AUDIO = re.compile(r'^(overall_soundscape|non_diegetic_music|Sound|Music):[ \t]*', re.M)
 
 
 def unbox(raw):
@@ -23,9 +26,10 @@ def unbox(raw):
 
 def split_body(raw):
     text = unbox(raw)
-    if len(re.findall(r'^subject_definitions:',text,re.M)) != 1:
+    happy = text.startswith('Reference media:')
+    if len(re.findall(r'^Reference media:' if happy else r'^subject_definitions:',text,re.M)) != 1:
         raise ValueError('须提供本段唯一的英文正文')
-    music = re.search(r'^non_diegetic_music:',text,re.M)
+    music = re.search(r'^Music:' if happy else r'^non_diegetic_music:',text,re.M)
     heads = []
     for m in HEAD.finditer(text):
         if not music or m.start()<music.end():
@@ -77,8 +81,11 @@ def sound_for(text, explicit, seed, original=None):
         value = text[m.end():sections[i+1].start() if i+1<len(sections) else None].strip()
         if not value:
             continue
-        if m[1]=='non_diegetic_music':
+        if m[1] in ('non_diegetic_music', 'Music'):
             sound['bgm'] = value.upper() not in ('N/A','NONE','NO MUSIC','NO BGM')
+        elif value.upper() == 'SILENT':
+            sound['silent'] = True
+            sound['ambience'] = []
         elif value.upper()!='N/A':
             sound['ambience'] = [value]
     sound.update({k:v for k,v in explicit.items() if k not in ('dialogue','ambience') or v})
@@ -94,7 +101,7 @@ def preserve_audio(entry, original):
     if 'sound' in original:
         entry['sound']=original['sound']
     previous=original.get('txt','')
-    if not previous.startswith('subject_definitions:'):
+    if not previous.startswith(('subject_definitions:', 'Reference media:')):
         return
     old=list(AUDIO.finditer(previous))
     new=list(AUDIO.finditer(entry['txt']))
@@ -143,6 +150,18 @@ def named_shots(shots, request, *, single_segment, source=None):
     # References embedded in system-supplied evidence are not revision instructions.
     request = re.split(r'\{|\[(?!Shot\s+\d+\])', request, 1, flags=re.I)[0]
     ids = [s['id'] for s in shots if re.search(r'(?<![\w-])'+re.escape(s['id'])+r'(?![a-zA-Z0-9_-])',request,re.ASCII)]
+    if not ids:
+        # Explicit original segment numbers refer to local 08 windows, even in a long 09 prompt.
+        by_source = {}
+        for shot in shots:
+            if shot.get("sourceSegment"):
+                by_source.setdefault(shot["sourceSegment"], []).append(shot)
+        for sid, origin in by_source.items():
+            pattern = r'(?<![a-zA-Z0-9_-])'+re.escape(sid)+r'\s*(?:的|[，,：:])?\s*第\s*(\d+)\s*(?:个\s*)?镜'
+            for n in re.findall(pattern, request, re.I):
+                if not 1 <= int(n) <= len(origin):
+                    raise ValueError('点名镜号不属于原拍摄段')
+                ids.append(origin[int(n)-1]["id"])
     if single_segment and not ids:
         for n in re.findall(r'\[Shot\s+(\d+)\]', request, re.I):
             mapping = shot_window_mapping(source or '', shots)
@@ -167,6 +186,12 @@ def edit_shot(source,shots,ids,edits):
         number = mapping[index]
         start,end = ranges[number]
         if list(mapping.values()).count(number)>1:
+            if source.startswith('Reference media:'):
+                from .videoformats import window_spans
+                board = sorted(shots, key=lambda s:s.get('order',0))
+                start, end = window_spans(source)[board.index(shot)][3:]
+                spans.append((start,end,shot['id']))
+                continue
             anchor = shot.get('txtAnchor')
             if not anchor or source[start:end].count(anchor)!=1:
                 raise ValueError('连续镜头中缺少唯一的获准原句')

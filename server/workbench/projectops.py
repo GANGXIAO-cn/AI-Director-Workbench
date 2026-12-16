@@ -74,7 +74,10 @@ def bigrams(text):
     return {t[i:i + 2] for i in range(len(t) - 1)}
 
 
-class ProjectOpsMixin(HistoryMixin):
+from .videoprofiles import VideoProfiles, VIDEO_FIELDS, freeze
+
+
+class ProjectOpsMixin(HistoryMixin, VideoProfiles):
     # ============================================================ closure (整理本集设定)
     def start_closure(self, delivery_id, command_id, provider=None):
         """Older callers may supply provider. The episode expert owns this proposal."""
@@ -319,7 +322,11 @@ class ProjectOpsMixin(HistoryMixin):
                     raise Conflict("预设已更新，请重新载入后核对")
                 if not isinstance(values,dict):
                     raise Rejected("规格值须为对象")
+                if (VIDEO_FIELDS-{"videoProfileId","videoChannel"}) & values.keys():
+                    raise Rejected("开工选项仅对本集有效")
                 updated = validate_spec({**base["values"], **values})
+                if updated.get("videoProfileId") or updated.get("videoChannel"):
+                    freeze(self,db,project_id,updated)
                 target = name
                 if copy_as is not None:
                     if not isinstance(copy_as,str) or not 1 <= len(copy_as.strip()) <= 80 or not copy_as.strip().isprintable():
@@ -339,8 +346,20 @@ class ProjectOpsMixin(HistoryMixin):
         with transaction(self.db_path) as db:
             k = self._kickoff(db, episode_id)
             ep = self._episode_in(db,episode_id)
-            value = validate_spec(dict(k["spec"], **{key:value}))[key]
-            old = k["spec"].get(key)
+            if key in VIDEO_FIELDS or key=="videoSelection":
+                if key!="videoSelection" or not isinstance(value,dict):
+                    raise Rejected("请从本集视频提示词设置更换方案，不生成视频只在开工时选择")
+                if db.execute("SELECT 1 FROM task WHERE episode_id=? AND stage='prompts' LIMIT 1",(episode_id,)).fetchone() or db.execute(
+                    "SELECT 1 FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? AND a.stage='prompts'",(episode_id,)).fetchone():
+                    raise Rejected("09 已开始，保留起草时的方案和通道")
+                before = k["spec"]
+                requested = {f:value[f] for f in ("videoChannel","videoProfileId") if f in value}
+                selection = freeze(self,db,ep["project_id"],{**before, **requested},previous=before)
+                value = {f:selection[f] for f in VIDEO_FIELDS if f in selection}
+            else:
+                value = validate_spec(dict(k["spec"], **{key:value}))[key]
+            old = ({f:k["spec"][f] for f in VIDEO_FIELDS if f in k["spec"]}
+                   if key=="videoSelection" else k["spec"].get(key))
             impacts, kept = [], []
             if key=="aspectRatio" and old!=value:
                 plan = self._adopted_content(db, episode_id, "plan") or {}
@@ -373,7 +392,8 @@ class ProjectOpsMixin(HistoryMixin):
                     raise Conflict("本集规格或依赖已变化，请重新预览")
                 if value==old:
                     return dict(preview=preview, spec=k["spec"])
-                spec = dict(k["spec"], **{key: value})
+                spec = ({**{f:v for f,v in k["spec"].items() if f not in VIDEO_FIELDS},**value}
+                        if key=="videoSelection" else dict(k["spec"], **{key: value}))
                 db.execute("UPDATE kickoff SET spec=? WHERE episode_id=?", (dumps(spec), episode_id))
                 db.execute("INSERT INTO spec_change VALUES(?,?,?,?,?,?,?)", (new_id(), episode_id, key, dumps(old),
                                                                              dumps(value), dumps(impacts), self.clock()))
@@ -817,14 +837,19 @@ class ProjectOpsMixin(HistoryMixin):
     def save_stage_executor(self, artifact_id, role, provider, model=None, effort=None, command_id=None):
         if role not in ("create","review"):
             raise Rejected("请选择创作或独审")
-        self.validate_selection(provider,model,effort)
-        slot = dict(provider=provider,model=model,effort=effort)
-        with transaction(self.db_path) as db:
-            art = row(db,"SELECT episode_id,stage FROM artifact WHERE id=?",artifact_id)
-            def save():
-                from .filmroles import save_role
-                return save_role(db, art["episode_id"], role, slot)
-            return self._command(db,command_id,"save_stage_executor",dict(artifact=artifact_id,role=role,slot=slot),save)
+        # A prompt worker about to dispatch must see a selection already being saved.
+        # The role belongs to the episode even when changed from a different stage.
+        with connect(self.db_path) as db:
+            eid = row(db,"SELECT episode_id FROM artifact WHERE id=?",artifact_id)["episode_id"]
+        with self._stage_selection_locks[eid,role]:
+            self.validate_selection(provider,model,effort)
+            slot = dict(provider=provider,model=model,effort=effort)
+            with transaction(self.db_path) as db:
+                art = row(db,"SELECT episode_id,stage FROM artifact WHERE id=?",artifact_id)
+                def save():
+                    from .filmroles import save_role
+                    return save_role(db, art["episode_id"], role, slot)
+                return self._command(db,command_id,"save_stage_executor",dict(artifact=artifact_id,role=role,slot=slot),save)
 
     def set_task_executor(self, task_id, role, provider, model=None, effort=None):
         if role not in ("create","review"):

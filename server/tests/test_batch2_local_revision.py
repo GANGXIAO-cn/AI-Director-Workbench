@@ -1120,7 +1120,8 @@ def test_local_card_compresses_attached_png_and_keeps_catalog_original(episode, 
     assert json.loads(version(env, job)['content'])['assets'][-1]['description'] == '保留测试商品外观'
 
 
-def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episode):
+@pytest.mark.parametrize("wrong_scene", [False, True])
+def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episode, wrong_scene):
     from test_continuous_wake import run_record
     from test_revision_review import discussion
     from workbench.continuous import UserChange
@@ -1142,6 +1143,7 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
     env.drain(wb.submit_review(pvid, 'rv-p01')['runId'])
     cid = run_record(env, eid)
     prompts_seen = []
+    scenes = []
 
     def respond(req):
         m = wb.run_manifest(req.run_id)['manifest']
@@ -1156,6 +1158,16 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
                 ),
             )
         if m.get('judgmentKind') == '采用决定':
+            packet = json.loads(sections(req.prompt)['judgment_materials'])
+            scene = packet['reviewScene']
+            scenes.append(scene)
+            assert scene in ('S01', 'S02')
+            if scene == 'S02':
+                assert '抬起龙虾盘' not in json.dumps(packet, ensure_ascii=False)
+                if not wrong_scene:
+                    return discussion(req, action='adopt', reason='上车离开的镜头成立')
+            else:
+                assert '上车离开' not in json.dumps(packet, ensure_ascii=False)
             return discussion(
                 req,
                 action='revise',
@@ -1167,14 +1179,25 @@ def test_expert_direct_plan_note_local_edit_omits_shot_writing_boilerplate(episo
             return discussion(req, action='adopt', reason='登记与原镜一致')
         raise AssertionError(m)
 
-    env.codex.script = [respond] * 3
+    env.codex.script = [respond] * 6
     art = env.art(eid, 'plan')
+    if wrong_scene:
+        from workbench.continuous import Halt
+        with pytest.raises(Halt):
+            wb._stage_ruling(cid, 'plan', next(v for v in art['versions'] if v['id'] == pvid), wb.adoption_gate(pvid))
+        run = wb._continuous_record(cid)
+        assert run['state'] == 'waiting_external' and '登记修改须使用本场实际落点' in run['reason']
+        assert scenes.count('S01') == 1 and scenes.count('S02') > 1
+        assert env.art(eid, 'plan')['adopted_version_id'] == pvid
+        assert all(k=='采用决定' and not local for k,local,_ in prompts_seen)
+        return
     with pytest.raises(UserChange):
         wb._stage_ruling(cid, 'plan', next(v for v in art['versions'] if v['id'] == pvid), wb.adoption_gate(pvid))
     wb._expert_repair_step(cid)
-    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False)]
+    assert sorted(scenes) == ['S01', 'S02']
+    assert [(k, l) for k, l, _ in prompts_seen] == [('采用决定', False)] * 2
     wb._expert_repair_step(cid)
-    assert len(prompts_seen) == 1
+    assert len(prompts_seen) == 2
     saved = wb._continuous_version(env.art(eid,'plan')['adopted_version_id'])
     assert saved['shots'] == plan['shots'] and saved['productionNoteResponses'][0]['reason'] == '核实S01动作'
 

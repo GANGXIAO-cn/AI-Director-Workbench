@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import production_steps, cuthistory
@@ -360,12 +361,23 @@ def authorize_recovery(folder):
     return True
 
 
-def advance(wb, queue):
+def _scan_notes(db, deliveries):
+    """Materialize one poll's notes in edit order, leaving no open read cursor."""
+    grouped = {}
+    for delivery, text, edits in db.execute(
+        "SELECT e.delivery,f.text,e.edits FROM finecut_edit e JOIN free_turn f ON f.id=e.turn "
+        "WHERE e.delivery IN (SELECT value FROM json_each(?)) ORDER BY e.rowid",
+        (json.dumps(deliveries),),
+    ):
+        grouped.setdefault(delivery, []).append(dict(text=text, edits=json.loads(edits)))
+    return grouped
+
+
+def advance(wb, queue, *, scan_db=None):
     with queue.db() as db:
         ready = db.execute("SELECT delivery,handoff FROM soundtrack s WHERE handoff IS NOT NULL AND NOT EXISTS (SELECT 1 FROM episode_control c WHERE c.delivery=s.delivery AND (c.paused=1 OR c.ended=1))").fetchall()
-    from . import finecutmedia as media
-    with queue.db() as db:
         ended = db.execute("SELECT handoff FROM soundtrack JOIN episode_control USING(delivery) WHERE ended=1 AND handoff IS NOT NULL").fetchall()
+    from . import finecutmedia as media
     for row in ended:
         folder = (queue.data/row[0]).parent
         ledger = folder/media.WORK/media.LEDGER
@@ -376,10 +388,25 @@ def advance(wb, queue):
                     media.finish_publication(folder)
                     media.finish_cleanup(folder)
                     media.close_comparison(folder)
-    from .expertrules import media_hold
+    if not ready:
+        return
+    from .expertrules import held_deliveries, media_hold
+    held = held_deliveries(queue.data)
+    ready = [(d, h) for d, h in ready if d not in held]
+    if not ready:
+        return
+    with (nullcontext(scan_db) if scan_db is not None else connect(wb.db_path)) as db:
+        # Never dispatch editing for text-only episodes, even during recovery.
+        skip = {r[0] for r in db.execute(
+            "SELECT d.id FROM delivery d JOIN kickoff k ON k.episode_id=d.episode_id "
+            "WHERE d.id IN (SELECT value FROM json_each(?)) AND json_extract(k.spec,'$.skipVideoGeneration')=1",
+            (json.dumps([d for d, _ in ready]),))} if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kickoff'").fetchone() else set()
+        ready = [(d, h) for d, h in ready if d not in skip]
+        if not ready:
+            return
+        changes = _scan_notes(db, [d for d, _ in ready])
     for delivery, handoff in ready:
-        if media_hold(queue.data, delivery):
-            continue
         source = queue.data/handoff
         folder = source.parent
         if not folder.is_dir():
@@ -390,11 +417,12 @@ def advance(wb, queue):
         if (saved.get("state") == "已出片" and (folder/"final.mp4").is_file()
                 and not (pending.is_file() and pending.stat().st_size > 2)
                 and not (ledger.is_file() and media.read(ledger)["files"])):
-            with connect(wb.db_path) as db:
-                if saved.get("published") == revision_for(source, notes(db, delivery)):
-                    continue
+            if saved.get("published") == revision_for(source, changes.get(delivery, [])):
+                continue
         with media.exclusive(folder) as acquired:
-            if acquired and not queue.is_ended(delivery):
+            # A preceding render may have taken minutes. Recheck live holds before
+            # doing work. _advance_delivery reads the latest edits under the lock.
+            if acquired and not queue.is_ended(delivery) and not media_hold(queue.data, delivery):
                 try:
                     _advance_delivery(wb, queue, delivery, source)
                 except (OSError, ValueError, KeyError) as exc:

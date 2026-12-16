@@ -99,7 +99,8 @@ def review_checks(wb, db, eid, version):
 
 
 def asset_checks(wb, db, eid):
-    plan = wb._adopted_plan(db,eid) or {}
+    from .videogroups import read
+    plan = read(db,eid,wb._adopted_plan(db,eid) or {})
     segments = [s["id"] for s in plan.get("segments",[])]
     if not segments:
         return [check("素材对应的生成段",False,"须先采用制作方案")]
@@ -119,7 +120,7 @@ def asset_checks(wb, db, eid):
                                "AND a.kind='image' AND (a.episode_id IS NULL OR a.episode_id=e.id)",(eid,ref.get("assetVersionId"))).fetchone()
             if asset:
                 used.setdefault(asset[0],set()).add(sid)
-    rules = imagechoices.requirements(db,eid)
+    rules = imagechoices.requirements(db,eid,plan)
     if rules:
         _,problems = imagechoices.check_scope(rules,plan,"full",segments,used)
         checks += checks_for_errors("必用图覆盖",[p["file"]+" · "+p["problem"] for p in problems],f"{len(rules)} 张必用图均已用于指定范围")

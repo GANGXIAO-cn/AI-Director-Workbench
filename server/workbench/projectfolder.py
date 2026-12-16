@@ -69,7 +69,7 @@ def copy_records(source, dest, pid):
             continue
         if table in ("app_setting","api_provider","backup","command","storage_backup","storage_removed","storage_baseline"):
             continue
-        if table in ("project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch",
+        if table in ("director_movie","director_movie_choice","project_series_file","topic_runtime","topic_summary","film_start_recovery","request_image_dispatch",
                      "expert_rule_item","expert_rule_media","expert_rule_release","delivery_segment_patch","delivery_reference",
                      "prompt_reference_strategy") and not source.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             continue
@@ -77,9 +77,9 @@ def copy_records(source, dest, pid):
         marks = ",".join("?" for _ in rows.description)
         dest.executemany(f'INSERT INTO "{table}" VALUES({marks})', rows)
     episodes = {r[0] for r in dest.execute("SELECT id FROM episode")}
-    keys = {f"publish:{pid}", f"palette-selection:{pid}"} | {f"contact:{eid}" for eid in episodes}
+    keys = {f"publish:{pid}", f"palette-selection:{pid}", f"video-profiles:{pid}"} | {f"contact:{eid}" for eid in episodes}
     keys.update("decision-dismissed:"+r[0] for r in dest.execute("SELECT id FROM artifact"))
-    scoped = {"step","palette","method-options","uploaded-methods"}
+    scoped = {"step","palette","method-options","uploaded-methods","video-group"}
     for key, value in source.execute("SELECT key,value FROM app_setting"):
         parts = key.split(":")
         if key in keys or (len(parts)==3 and parts[0] in scoped and
@@ -158,6 +158,9 @@ def copy_materials(source, dest, db):
     if "request_image_dispatch" in tables:
         from .requestimages import referenced_hashes
         for digest in set(referenced_hashes(db)):
+            blob(digest)
+    if "director_movie" in tables:
+        for (digest,) in db.execute("SELECT DISTINCT sha256 FROM director_movie"):
             blob(digest)
     if "project_series_file" in tables:
         for (digest,) in db.execute("SELECT DISTINCT sha256 FROM project_series_file"):

@@ -1,4 +1,4 @@
-"""Persistent H3 dispatch queue. The elected dispatcher owns the live worker threads."""
+"""Persistent video dispatch queue. The elected dispatcher owns the live worker threads."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 
-from . import production_steps
+from . import production_steps, videochannels
 from .cloudtask import PollInterrupted, timing
 from .videoreview import MediaCallError, MediaSubmissionUnknown
 from . import mediarequests
@@ -104,7 +104,7 @@ class VideoQueue:
         db = sqlite3.connect(self.root / "queue.sqlite", timeout=20)
         db.row_factory = sqlite3.Row
         try:
-            db.executescript(SCHEMA + productionmusic.SCHEMA + videobudget.SCHEMA + videoimports.SCHEMA)
+            db.executescript(SCHEMA + videochannels.SCHEMA + productionmusic.SCHEMA + videobudget.SCHEMA + videoimports.SCHEMA)
             cols = {r[1] for r in db.execute("PRAGMA table_info(episode_control)")}
             if "ended" not in cols:
                 db.execute("ALTER TABLE episode_control ADD COLUMN ended INTEGER NOT NULL DEFAULT 0")
@@ -255,6 +255,7 @@ class VideoQueue:
                 "SELECT * FROM job WHERE delivery=? ORDER BY rowid", (delivery,)
             ).fetchall()
             accounts = self.account_profiles(db)
+            route = db.execute("SELECT * FROM video_route WHERE delivery=?", (delivery,)).fetchone()
             music = db.execute(
                 "SELECT state,account,error,audio,handoff,task,attempted FROM soundtrack WHERE delivery=?",
                 (delivery,),
@@ -292,7 +293,9 @@ class VideoQueue:
                 else:
                     item["action"] = production_steps.read_step(current).get("label", "")
                     if item["state"] == "生成中" and item["cloud"].get("task"):
-                        item["action"] = "工作台正在取回视频" if item["cloud"].get("phase") == "下载" else "H3 已接单，等候视频"
+                        item["action"] = "工作台正在取回视频" if item["cloud"].get("phase") == "下载" else (
+                            "视频服务已接单，" + (item["cloud"].get("phase") or "等候视频")
+                            if route and route["channel"] != "h3" else "H3 已接单，等候视频")
                     elif not item["action"]:
                         item["action"] = "工作台正在准备本轮视频" if item["state"] == "生成中" else "视频已取回，等待审片"
             ledger = folder / "bindings.json"
@@ -347,7 +350,13 @@ class VideoQueue:
             if cut.get("state") == "已出片":
                 cut["state"] = "等待恢复成片文件"
         from .expertrules import media_editions
-        return dict(jobs=items, cut=cut, editions=media_editions(self.data,delivery), expertRuleHold=expert_hold, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
+        max_slots = route["max_images"] if route else 9
+        if not route and not rows and (self.data / "workbench.sqlite").is_file():
+            with sqlite3.connect((self.data / "workbench.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+                row = db.execute("SELECT relpath FROM delivery WHERE id=? AND state='deliverable'", (delivery,)).fetchone()
+            if row and (self.data / row[0] / "episode.json").is_file():
+                max_slots = videochannels.max_images(json.loads((self.data / row[0] / "episode.json").read_bytes()))
+        return dict(maxImageSlots=max_slots, jobs=items, cut=cut, editions=media_editions(self.data,delivery), expertRuleHold=expert_hold, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
 
     def segments(self, delivery):
         safe_id(delivery)
@@ -382,8 +391,14 @@ class VideoQueue:
         from .videoplan import material
 
         safe_id(delivery)
+        from .filmauto import delivery_skips_video
+        if delivery_skips_video(self.data / "workbench.sqlite", delivery):
+            raise ValueError("本集已选择不生成视频")
         slots, read = material(self.data, delivery)
-        music = productionmusic.brief(read("episode.json")) if whole_episode else None
+        episode = read("episode.json") if read else {}
+        if episode.get("skipVideoGeneration"):
+            raise ValueError("本集已选择不生成视频")
+        music = productionmusic.brief(episode) if whole_episode else None
         if whole_episode and set(slots) != {i["segment"] for i in items}:
             raise ValueError("整集派发需要完整分段清单")
         if not items or len({i["segment"] for i in items}) != len(items):
@@ -397,6 +412,7 @@ class VideoQueue:
             if respect_pause and ctrl and ctrl["paused"]:
                 raise PollInterrupted()
             self.register_old_deliveries(db)
+            max_images = videochannels.bind(self, db, delivery, episode)
             videobudget.register(self, db, delivery, slots)
             if music:
                 other = db.execute(
@@ -420,7 +436,8 @@ class VideoQueue:
                     ).fetchone()
                 ):
                     continue
-                deps = self.validate_deps(slots, segment, item["dependencies"])
+                allowed = min(max_images, getattr(slots, "limits", {}).get(segment, max_images))
+                deps = self.validate_deps(slots, segment, item["dependencies"], allowed)
                 old = db.execute(
                     "SELECT * FROM job WHERE delivery=? AND segment=?",
                     (delivery, segment),
@@ -450,7 +467,7 @@ class VideoQueue:
         self.wake.set()
 
     @staticmethod
-    def validate_deps(slots_by_segment, segment, dependencies):
+    def validate_deps(slots_by_segment, segment, dependencies, max_images=9):
         order = list(slots_by_segment)
         if segment not in order or not isinstance(dependencies, list):
             raise ValueError("分段不在这份交付中")
@@ -460,7 +477,7 @@ class VideoQueue:
             if (
                 src not in order[: order.index(segment)]
                 or type(slot) is not int
-                or not 1 <= slot <= 9
+                or not 1 <= slot <= max_images
                 or slot in slots
             ):
                 raise ValueError("请从较早的分段选择来源，且每个替换图位只能绑定一次")
@@ -729,7 +746,12 @@ class VideoQueue:
         # A local timeout leaves the remote outcome unknown and its round reserved.
         if result == "cancelled":
             videobudget.mark(db, *key, "failed")
-        job.update(state=VIDEO_STOP_STATES[result], error=videosegment.VIDEO_QUERY_MESSAGES[result])
+        message = videosegment.VIDEO_QUERY_MESSAGES[result]
+        if result == "cancelled" and db.execute(
+            "SELECT 1 FROM video_route WHERE delivery=? AND channel<>'h3'", (job["delivery"],)
+        ).fetchone():
+            message = "视频服务已取消原任务"
+        job.update(state=VIDEO_STOP_STATES[result], error=message)
         db.execute("UPDATE job SET state=?,error=? WHERE delivery=? AND segment=? AND round=?",
                    (job["state"], job["error"], *key))
 
@@ -833,6 +855,9 @@ class VideoQueue:
             }
             workflows = dict(db.execute("SELECT kind,workflow FROM online_workflow"))
             deferred={(r["delivery"],r["segment"],r["round"]) for r in db.execute("SELECT * FROM media_retry WHERE until>?",(time.time(),))}
+            routes = {r["delivery"]: r for r in db.execute("SELECT * FROM video_route WHERE channel<>'h3'")}
+            active_fal = list(db.execute(
+                "SELECT fp,pool FROM video_assignment JOIN job USING(delivery,segment) WHERE state IN ('生成中','待核对')"))
             launches = []
             for job in jobs:
                 ident = (job["delivery"], job["segment"])
@@ -862,17 +887,35 @@ class VideoQueue:
                 if any((ident[0], d["source"]) not in adopted for d in deps):
                     continue
                 account = None
+                route = routes.get(ident[0]) if job["segment"] is not None else None
+                if route and job["state"] in ("排队中", "生成中"):
+                    path = self.directory(*ident, job["round"]) / "trial.json"
+                    try:
+                        saved = json.loads(path.read_bytes()) if path.is_file() else None
+                        account = videochannels.account(self, db, route, saved)
+                    except ValueError as exc:
+                        db.execute("UPDATE job SET state='需处理',error=? WHERE delivery=? AND segment=?",
+                                   (str(exc), *ident))
+                        continue
+                    if saved and saved.get("task"):
+                        job["receiveOnly"] = True
                 if job["state"] == "排队中":
-                    # Same ordering as the settings page, including legacy accounts without an explicit default.
-                    if not accounts:
-                        continue
-                    account = accounts[0]
-                    name = account["name"]
-                    if not self.key(account) or name in cooldown or active[name] >= account["capacity"]:
-                        continue
-                    if account["pool"] and sum(active[a["name"]] for a in accounts
-                                               if a["pool"] == account["pool"]) >= account["pool_capacity"]:
-                        continue
+                    if route:
+                        fp, pool = account["fingerprint"], account["pool"]
+                        if (account["name"] in cooldown or sum(a == fp for a, _ in active_fal) >= account["capacity"]
+                                or pool and sum(p == pool for _, p in active_fal) >= account["pool_capacity"]):
+                            continue
+                    else:
+                        # Music always uses the RunningHub default, independently of the video connection.
+                        if not accounts:
+                            continue
+                        account = accounts[0]
+                        name = account["name"]
+                        if not self.key(account) or name in cooldown or active[name] >= account["capacity"]:
+                            continue
+                        if account["pool"] and sum(active[a["name"]] for a in accounts
+                                                   if a["pool"] == account["pool"]) >= account["pool_capacity"]:
+                            continue
                     if job["segment"] is not None:
                         reason = videobudget.reserve(
                             db, ident[0], ident[1], job["round"]
@@ -892,8 +935,12 @@ class VideoQueue:
                             "UPDATE job SET state='生成中',account=?,error='' WHERE delivery=? AND segment=?",
                             (account["name"], *ident),
                         )
-                    active[account["name"]] += 1
-                elif job["state"] == "生成中":
+                    if route:
+                        db.execute("INSERT OR REPLACE INTO video_assignment VALUES(?,?,?,?)", (*ident, fp, pool))
+                        active_fal.append((fp, pool))
+                    else:
+                        active[account["name"]] += 1
+                elif job["state"] == "生成中" and not route:
                     account = next(
                         (
                             a
@@ -905,9 +952,10 @@ class VideoQueue:
                     if not account:
                         continue
                 if account:
-                    account = dict(account, key=self.key(account))
+                    if not route:
+                        account = dict(account, key=self.key(account))
                     if job["segment"] is not None:
-                        job["workflow"] = workflows["h3"]
+                        job["workflow"] = route["model"] if route else workflows["h3"]
                 sources = {d["source"]: adopted[(ident[0], d["source"])] for d in deps}
                 launches.append((ident, job, account, deps, sources))
         for ident, job, account, deps, sources in launches:
@@ -941,7 +989,9 @@ class VideoQueue:
             return {}
         slots, _ = material(self.data, delivery)
         later = list(slots)[list(slots).index(segment) + 1 :]
-        return {s: dict(references=slots[s], planned=targets[s]) for s in later if s in targets}
+        return {s: dict(references=slots[s], planned=targets[s],
+                        **({"maxImages": slots.limits[s]} if getattr(slots, "limits", {}).get(s) is not None else {}))
+                for s in later if s in targets}
 
     @staticmethod
     def _ended_in(db, delivery):
@@ -1072,7 +1122,9 @@ class VideoQueue:
                 order = {d["source"]: [] for d in deps}
                 order.update({segment: [], target: future[target]["references"]})
                 try:
-                    revised = self.validate_deps(order, target, [*deps, dep])
+                    route = db.execute("SELECT max_images FROM video_route WHERE delivery=?", (delivery,)).fetchone()
+                    cap = route[0] if route else 9
+                    revised = self.validate_deps(order, target, [*deps, dep], min(cap, future[target].get("maxImages", cap)))
                 except ValueError:
                     continue
                 db.execute(
@@ -1244,6 +1296,8 @@ class VideoQueue:
                         (delivery, segment),
                     )
                     return
+                if account.get("channel"):
+                    db.execute("INSERT OR REPLACE INTO cooldown VALUES(?,?)", (account["name"], time.time() + 30))
                 for a in db.execute(
                     "SELECT name FROM account WHERE name=? OR (pool<>'' AND pool=?)",
                     (account["name"], account["pool"]),

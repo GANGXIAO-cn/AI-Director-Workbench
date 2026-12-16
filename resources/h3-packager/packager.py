@@ -51,12 +51,18 @@ def read_asset(project,a):
     if a.get('fixed_role'):
         lock=project['snapshot'].get(a['fixed_role'])
         if not lock or lock.get('sha256')!=a.get('sha256') or lock.get('version')!=a.get('version') or Path(lock['path']).resolve()!=p: raise ValueError('固定角色与本集快照不一致：'+a['id'])
-    if not p.is_file() or not 0<p.stat().st_size<=MAX_FILE: raise ValueError(f"素材缺失或超过30MB：{a['id']}")
+    maximum = MAX_FILE
+    if project.get("canvas_mode") == "happywan":
+        maximum = {"video":100_000_000, "audio":15_000_000}.get(a["type"], MAX_FILE)
+    if not p.is_file() or not 0<p.stat().st_size<=maximum:
+        raise ValueError(f"素材缺失或超过{maximum}字节：{a['id']}")
     data=p.read_bytes()
     if digest(data)!=a.get('sha256'): raise ValueError(f"素材指纹不符：{a['id']}")
     return p,data
 
 def package_contents(project,selected,overrides=None):
+    # Only the explicit canvas export sets this flag. Production H3 stays on the H3 rules.
+    happy = project.get("canvas_mode") == "happywan"
     if project['manifest'].read_bytes()!=project['raw']: raise ValueError('清单已变化，请重新读取项目')
     if project.get('snapshot_path') and project['snapshot_path'].read_bytes()!=project['snapshot_raw']: raise ValueError('角色快照已变化，请重新读取项目')
     d=project['data']; wanted=set(selected)
@@ -78,7 +84,9 @@ def package_contents(project,selected,overrides=None):
     packed_segments=[]
     for s in segments:
         duration=s['duration_s']
-        if isinstance(duration,bool) or not isinstance(duration,(int,float)) or int(duration)!=duration or not 5<=duration<=15: raise ValueError(f"第{s['id']}段需为5–15秒整数")
+        low, high = (2, 45) if happy else (5, 15)
+        if type(duration) not in (int,float) or not low<=duration<=high or int(duration)!=duration:
+            raise ValueError(f"第{s['id']}段需为{low}–{high}秒整数")
         refs=sorted(s['references'],key=lambda r:r['upload_order'])
         if [r['upload_order'] for r in refs]!=list(range(1,len(refs)+1)): raise ValueError('上传顺序不连续')
         if len({r['asset_id'] for r in refs})!=len(refs): raise ValueError('同段参考重复')
@@ -87,12 +95,32 @@ def package_contents(project,selected,overrides=None):
             kind=by_id[r['asset_id']]['type']; counts[kind]+=1
             n=counts[kind]; expected=(dict(image='图片',video='视频',audio='音频')[kind]+str(n)) if s.get('label_style','chinese')=='chinese' else '@'+dict(image='Image',video='Video',audio='Audio')[kind]+str(n)
             if r['label']!=expected: raise ValueError('参考标签与顺序不符')
-        if not refs or len(refs)>12 or counts['image']>9 or counts['video']>1 or counts['audio']>3: raise ValueError('参考数量超出H3限制')
+        if happy:
+            if counts['image']>50 or counts['video']>10 or counts['audio']>10:
+                raise ValueError(f"{s['id']} 的 HappyWan 参考最多为 50 张图片、10 个视频、10 个音频")
+        elif not refs or len(refs)>12 or counts['image']>9 or counts['video']>1 or counts['audio']>3:
+            raise ValueError('参考数量超出H3限制')
         p=(project['root']/s['prompt']).resolve()
         if not within(p,project['root']) or not p.is_file() or p.stat().st_size>200000: raise ValueError('提示词路径或大小无效')
         prompt=p.read_text(encoding='utf-8')
         labels={r['label'] for r in refs}
         if not prompt.strip() or len(prompt)>50000: raise ValueError('提示词为空或过长')
+        if happy:
+            settings = {**(s.get("generation_settings") or {}), **(overrides or {})}
+            resolution = settings.get("resolution") or (d.get("videoProfile") or {}).get("resolution")
+            params = dict(ratio=d["aspect_ratio"], duration=int(duration), audio=settings.get("audio", True),
+                          resolution="480p" if resolution in (None,"default") else resolution,
+                          candidates=settings.get("candidates", 1))
+            if params["ratio"] not in ("adaptive","21:9","16:9","4:3","1:1","3:4","9:16"):
+                raise ValueError(f"{s['id']} 的画幅不适用于 HappyWan")
+            if params["resolution"] not in ("480p","720p","1080p"):
+                raise ValueError(f"{s['id']} 请为 HappyWan 选择 480p、720p 或 1080p")
+            if type(params["audio"]) is not bool or type(params["candidates"]) is not int or params["candidates"] not in (1,2,4):
+                raise ValueError("HappyWan 声音或候选数无效")
+            packed_segments.append(dict(id=s["id"], title=s.get("name") or s["id"], mode="happywan",
+                                        prompt=prompt, params=params,
+                                        refs=[dict(assetId=r["asset_id"],label=r["label"]) for r in refs]))
+            continue
         for label in re.findall(r'(?:图片|视频|音频)\d+|@(?:Image|Video|Audio)\d+',prompt):
             if label not in labels: raise ValueError('提示词包含未知参考标签：'+label)
         params=dict(DEFAULTS); settings=s.get('generation_settings') or {}

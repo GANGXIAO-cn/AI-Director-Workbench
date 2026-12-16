@@ -105,7 +105,7 @@ def test_workbench_deadline_and_director_recheck_keep_the_original_task(tmp_path
     from types import SimpleNamespace
     from workbench import videosegment
 
-    now = [1899.]
+    now = [3699.]
     timer = SimpleNamespace(time=lambda: now[0])
     monkeypatch.setattr(cloudtask, "time", timer)
     monkeypatch.setattr(videosegment, "time", timer)
@@ -131,22 +131,22 @@ def test_workbench_deadline_and_director_recheck_keep_the_original_task(tmp_path
         videosegment._receive_submitted(SimpleNamespace(query=query), "sample", tmp_path,
                                         json.loads(receipt.read_bytes()), Clock(), workbench_video=True)
 
-    with pytest.raises(ValueError, match="超时"):
+    with pytest.raises(ValueError, match="已等待 1 小时"):
         receive()
-    assert queried == [("original", 1899., 1.)]
+    assert queried == [("original", 3699., 1.)]
     assert json.loads(receipt.read_bytes())["status"] == "timed_out"
-    assert cloudtask.timing(tmp_path)["endedAt"] == 1900.
-    now[0] = 2000.
-    with pytest.raises(ValueError, match="超时"):
+    assert cloudtask.timing(tmp_path)["endedAt"] == 3700.
+    now[0] = 3800.
+    with pytest.raises(ValueError, match="已等待 1 小时"):
         receive()
     with pytest.raises(ValueError, match="已取消"):
         receive()
     with pytest.raises(ValueError, match="已取消"):
         receive()
-    assert queried[1:] == [("original", 2000., 5.)] * 2
+    assert queried[1:] == [("original", 3800., 5.)] * 2
     saved = json.loads(receipt.read_bytes())
     assert (saved["task"], saved["status"], saved["code"]) == ("original", "cancelled", "807")
-    assert cloudtask.timing(tmp_path)["endedAt"] == 2000.
+    assert cloudtask.timing(tmp_path)["endedAt"] == 3800.
 
 
 def test_parked_old_807_survives_restart_without_query_or_duplicate_writes(tmp_path):
@@ -221,19 +221,19 @@ def test_parked_deadline_uses_only_the_current_unfinished_generation(tmp_path, m
     from types import SimpleNamespace
     from workbench import videosegment
 
-    monkeypatch.setattr(videosegment, "time", SimpleNamespace(time=lambda: 3000))
+    monkeypatch.setattr(videosegment, "time", SimpleNamespace(time=lambda: 4800))
     receipt = tmp_path / "trial.json"
     receipt.write_text(json.dumps(dict(task="current", status="query_error", code="unknown")))
     stamp = receipt.stat().st_mtime_ns
     clock = tmp_path / "cloud-task.json"
-    for fields in [dict(task="older", startedAt=10), dict(task="current", startedAt=1201),
+    for fields in [dict(task="older", startedAt=10), dict(task="current", startedAt=1201), dict(task="current", startedAt=3000),
                    dict(task="current", startedAt=10, endedAt=15, phase="下载")]:
         clock.write_text(json.dumps(fields))
         assert videosegment.reconcile_waiting_video(tmp_path) is None
         assert receipt.stat().st_mtime_ns == stamp
     clock.write_text(json.dumps(dict(task="current", startedAt=1200, observedOnly=True)))
     assert videosegment.reconcile_waiting_video(tmp_path) == "timed_out"
-    assert cloudtask.timing(tmp_path)["endedAt"] == 3000
+    assert cloudtask.timing(tmp_path)["endedAt"] == 4800
     assert json.loads(receipt.read_bytes())["code"] == "unknown"
 
 

@@ -98,7 +98,8 @@ class ContinuousSupplements:
             if key and valid and isinstance(text, str) and text.strip():
                 targets[key] = dict(scenes=valid, text=text)
         if item["origin_stage"] == "prompts":
-            plan = self._adopted_content(db,eid,"plan") or {}
+            from .videogroups import read
+            plan = read(db,eid,self._adopted_content(db,eid,"plan") or {})
             for sid, entry in doc.get("segments", {}).items():
                 linked = [(r.get("origin") or {}).get("scene") for r in plan.get("shots", [])
                           if r.get("segment") == sid]

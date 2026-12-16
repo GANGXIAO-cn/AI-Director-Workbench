@@ -57,7 +57,8 @@ def manuscripts(wb, db, art):
             continue
         if art['stage'] == 'prompts':
             eid = art['episode_id']
-            plan = wb._adopted_content(db, eid, 'plan') or {}
+            from .videogroups import read
+            plan = read(db,eid,wb._adopted_content(db, eid, 'plan') or {})
             if set(content.get('segments', {})) != {row['id'] for row in plan.get('segments', [])}:
                 continue
             if wb._continuous_reference_gaps(eid, content):

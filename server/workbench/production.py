@@ -767,6 +767,8 @@ class ProductionMixin:
             plan = self._adopted_content(db, task["episode_id"], "plan") or {}
             from .promptbindings import prompt_plan
             plan=prompt_plan(db,task['episode_id'],plan)
+            from . import videogroups
+            profile=plan.get("videoProfile",{})
             packets = self._script_scene_packets(db, task["episode_id"], plan)
             scenes, bindings = {}, {}
             for sid, packet in packets.items():
@@ -786,7 +788,7 @@ class ProductionMixin:
             assets = [dict(assetVersionId=a["id"], name=a["name"], kind=a["kind"], category=a["category"],
                            grid=bool(a["grid"]), marks=a["marks"]) for a in self.episode_assets(task["episode_id"])]
             extra.append(dict(role="episode_assets", name="assets.json", text=dumps(assets)))
-            extra.append(dict(role="cast_bindings", name="cast.json", text=dumps(self.cast_matrix(task["episode_id"]))))
+            extra.append(dict(role="cast_bindings", name="cast.json", text=dumps(videogroups.matrix(plan,self.cast_matrix(task["episode_id"])))))
             binding = db.execute("SELECT include_images FROM prompt_draft_task WHERE task_id=?", (task["id"],)).fetchone()
             reads_images = task.get("reads_images")
             try:
@@ -805,7 +807,7 @@ class ProductionMixin:
             extra.append(dict(role='stage_contract',name='分镜时间标注整理',text='以本段分镜窗口为准。原文重复标注同一动作的全片或段内秒数时，合并为一次动作描述，不在正文内另起时间线；保留镜头顺序、动作、对白和声音节拍。'))
             if scaffold:
                 frozen = {sid: dict(refs=entry["refs"], materialUses=entry.get("materialUses", []),
-                                    sound=entry.get("sound", {}), prompt_format="h3_official")
+                                    sound=entry.get("sound", {}), prompt_format="happywan" if profile.get("format")=="happywan" else "h3_official")
                           for sid,entry in scaffold.items()}
                 extra.append(dict(role="prompt_scaffold", name="本段实际参考与用途.json", text=dumps(frozen)))
                 extra.append(dict(role="shot_rhythm", name="分镜窗口与切镜.json", text=dumps(rhythm.plan_table(plan))))
@@ -820,7 +822,8 @@ class ProductionMixin:
             downstream = [dict(s, refs=[r for r in s.get("refs", []) if r.get("mode") != "D"]) for s in plan.get("shots", [])]
             extra.append(dict(role="plan_layout", name="layout.json",
                               text=json.dumps(dict(layout=timeline.layout(plan), shots=downstream,
-                                                   rhythmTable=plan.get("rhythmTable","")), ensure_ascii=False)))
+                                                   rhythmTable=plan.get("rhythmTable",""),
+                                                   **({k:plan[k] for k in ("videoProfile","generationMap") if k in plan})), ensure_ascii=False)))
         return extra
 
     def _plan_review_refs(self, db, eid, content):
@@ -1316,7 +1319,7 @@ class ProductionMixin:
                     errors.append(prefix + "使用其他图片须选本段状态图或九宫格并填写与基准的对照观察")
                 elif r["opening"] != segment:
                     errors.append(prefix + "身份来源尚未核对为本段开场")
-            if entry.get("prompt_format") != "h3_official" and standards.get(r["role"].casefold(),{}).get("text",r["appearance"]) not in (entry.get("txt") or ""):
+            if entry.get("prompt_format") not in ("h3_official","happywan") and standards.get(r["role"].casefold(),{}).get("text",r["appearance"]) not in (entry.get("txt") or ""):
                 errors.append(prefix + "提示词缺少已登记的本集外观短描述")
         return errors
 
@@ -1364,16 +1367,23 @@ class ProductionMixin:
                 if any(a["sha256"] == asset["sha256"] for a in peers):
                     raise Rejected("本段已引用相同文件内容")
                 matching = [a for a in peers if a["kind"] == kind]
-                if len(peers) >= 12 or len(matching) >= {"image":9, "video":1, "audio":3}[kind]:
-                    raise Rejected("本段最多 12 份参考，其中图片 9 张、视频 1 段、音频 3 段")
+                profile=self._kickoff(db,eid)["spec"].get("videoProfile",{})
+                maximum=profile.get("max"+kind.title()+"s",{"image":9, "video":1, "audio":3}[kind])
+                if len(peers) >= profile.get("maxTotal",12) or len(matching) >= maximum:
+                    raise Rejected(f"本段最多 {profile.get('maxTotal',12)} 份参考，当前类型上限 {maximum}")
                 if kind != "image":
                     try:
-                        duration = sum(h3export.media_duration(self.store.blob_path(a["sha256"]), kind, a["name"])
-                                       for a in matching + [asset])
+                        if profile.get("format")=="happywan":
+                            from .falvideo import _duration
+                            duration=sum(_duration(a,self.store.read_blob(a["sha256"])) for a in matching+[asset])
+                        else:
+                            duration = sum(h3export.media_duration(self.store.blob_path(a["sha256"]), kind, a["name"])
+                                           for a in matching + [asset])
                     except ValueError as exc:
                         raise Rejected(str(exc)) from exc
-                    if duration > 15:
-                        raise Rejected("本段同类型音视频参考的总时长须在 15 秒以内")
+                    limit=profile.get("max"+kind.title()+"Seconds",15)
+                    if duration > limit:
+                        raise Rejected(f"本段同类型音视频参考的总时长须在 {limit} 秒以内")
                 if old is None:
                     if not isinstance(purpose, str) or not purpose.strip() or len(purpose.strip().splitlines()) != 1:
                         raise Rejected("请用一行填写参考用途")
@@ -1464,10 +1474,27 @@ class ProductionMixin:
             def run():
                 content = json.loads(json.dumps(v["content"]))
                 updated = dict(entry, sound=sound)
-                if entry.get("prompt_format") == "h3_official":
-                    from .officialh3 import set_audio
+                if entry.get("prompt_format") in ("h3_official","happywan"):
+                    from .officialh3 import audio_sections, restore_audio, set_audio
+                    text = entry["txt"]
+                    prior_sound = entry.get("sound") or {}
+                    if sound["silent"] and not prior_sound.get("silent"):
+                        updated["beforeMute"] = dict(sections=audio_sections(text), sound=prior_sound)
                     try:
-                        updated["txt"] = set_audio(entry["txt"], change, sound["silent"])
+                        if prior_sound.get("silent") and not sound["silent"]:
+                            previous = updated.pop("beforeMute", None)
+                            if previous is None and v["base_id"] and v["note"] == f"{segment_id} 声音":
+                                # A mute saved before snapshots existed still has its original parent.
+                                base = self._version_of(db, v["base_id"], v["artifact_id"])
+                                old = json.loads(base["content"])["segments"].get(segment_id, {})
+                                if old.get("prompt_format") == entry["prompt_format"]:
+                                    previous = dict(sections=audio_sections(old["txt"]), sound=old.get("sound", {}))
+                            previous = previous or {}
+                            text = restore_audio(text, previous.get("sections"))
+                            for key, value in previous.get("sound", {}).items():
+                                if key not in change and key != "silent" and not prior_sound.get(key):
+                                    sound[key] = value
+                        updated["txt"] = set_audio(text, change, sound["silent"])
                     except ValueError as exc:
                         raise Rejected(str(exc)) from exc
                     if "audio" in entry.get("generation_settings", {}):

@@ -10,6 +10,7 @@ from .storage import sha256_bytes
 
 MIB = 1024 * 1024
 OPTIONS = {"resolution", "audio", "candidates", "instanceType", "seed"}
+HAPPY_OPTIONS = {"resolution", "audio", "candidates"}
 EXTENSIONS = {"image": {".jpeg", ".jpg", ".png", ".webp"}, "audio": {".wav", ".flac", ".mp3"},
               "video": {".mp4", ".mov", ".avi", ".mkv"}}
 
@@ -93,10 +94,62 @@ def unique_inputs(project, selected, overrides=None, segment_overrides=None):
     return dict(project, data=dict(data, segments=segments))
 
 
+def canvas_mode(episode):
+    """Prefer the frozen output route. Text-only deliveries have a template but no route."""
+    channel = episode.get("videoChannel")
+    if channel == "h3":
+        return "h3"
+    if (channel == "fal" or episode.get("videoModel") == "alibaba/happy-wan/reference-to-video"
+            or (episode.get("videoProfile") or {}).get("format") == "happywan"
+            or any(s.get("prompt_format") == "happywan" for s in episode.get("segments", []))):
+        return "happywan"
+    return "h3"
+
+
+# Match the canvas tokenizer, including its exclusion of quoted speech and signs.
+HAPPY_TOKEN = re.compile(r'"(?:\\.|[^"\\\n])*"|“[^”\n]*”|\b(Image|Video|Audio) [0-9]+\b', re.ASCII)
+OTHER_TOKEN = re.compile(r'"(?:\\.|[^"\\\n])*"|“[^”\n]*”|<(Picture|Video|Audio) ([0-9]+)>|(图片|视频|音频)([0-9]+)|@(Image|Video|Audio)([0-9]+)')
+
+
+def canvas_prompt(text, source_format, mode):
+    from .officialh3 import package_text
+    if mode == "happywan":
+        if source_format == "happywan":
+            return text
+        def to_happy(m):
+            kind = m[1] or m[3] or m[5]
+            if not kind:
+                return m[0]
+            name = {"Picture":"Image", "图片":"Image", "视频":"Video", "音频":"Audio"}.get(kind, kind)
+            return name + " " + (m[2] or m[4] or m[6])
+        return OTHER_TOKEN.sub(to_happy, text)
+    if source_format == "happywan":
+        names = {"Image":"图片", "Video":"视频", "Audio":"音频"}
+        return HAPPY_TOKEN.sub(lambda m: names[m[1]] + m[0].split()[1] if m[1] else m[0], text)
+    return package_text(text) if source_format == "h3_official" else text
+
+
 def check_prompt(seg, kinds):
     text = seg["prompt"]
     if re.search(r"<(?:Picture|Video|Audio)\s+\d+>", text, re.I|re.ASCII):
         raise ValueError(f"{seg['id']} 含手写的 H3 素材编号，请使用参考栏中的标签")
+    if seg.get("mode") == "happywan":
+        labels = {ref["label"] for ref in seg["refs"]}
+        nodes = 1
+        for line in text.replace("\r\n", "\n").split("\n"):
+            nodes += 1
+            start = 0
+            for match in HAPPY_TOKEN.finditer(line):
+                if not match[1]:
+                    continue
+                if match[0] not in labels:
+                    raise ValueError(f"{seg['id']} 的正文引用了不存在的素材 {match[0]}")
+                nodes += 1 + (match.start() > start)
+                start = match.end()
+            nodes += start < len(line)
+        if nodes > 10000:
+            raise ValueError(f"{seg['id']} 的提示词结构超过画布限制")
+        return
     labels = {}
     numbers = {"image":0, "video":0, "audio":0}
     for ref in seg["refs"]:
@@ -119,6 +172,9 @@ def check_prompt(seg, kinds):
 
 def prepare(package, files, project, legacy_origin):
     sources = {a["id"]:a for a in project["data"]["assets"]}
+    happy = all(s.get("mode") == "happywan" for s in package["segments"])
+    if not package["assets"]:
+        raise ValueError("画布项目包至少需要一项参考素材")
     if not 1 <= length(package["title"]) <= 120:
         raise ValueError("H3 项目包标题须为 1–120 个字符")
     if len(package["assets"]) > 1000:
@@ -135,10 +191,13 @@ def prepare(package, files, project, legacy_origin):
         rel = asset["path"]
         if (Path(rel).suffix.lower() not in EXTENSIONS[kind] or Path(asset["name"]).suffix.lower() not in EXTENSIONS[kind]):
             raise ValueError(f"{source.get('name',aid)} 的格式不受 H3 的 {kind} 参考支持")
-        if len(files[rel]) > media_size_limit(kind):
+        if happy and kind in ("video","audio"):
+            from .falvideo import _duration
+            durations[aid] = (kind, _duration(asset, files[rel]))
+        elif len(files[rel]) > media_size_limit(kind):
             raise ValueError(f"{asset['name']} 超出 H3 {kind} 参考文件大小限制")
         kinds[aid] = kind
-        if kind != "image":
+        if not happy and kind != "image":
             durations[aid] = (kind, media_duration(project["root"]/source["path"], kind, asset["name"]))
     for seg in package["segments"]:
         sid = seg["id"]
@@ -151,9 +210,10 @@ def prepare(package, files, project, legacy_origin):
             if aid in durations:
                 kind, duration = durations[aid]
                 totals[kind] += duration
-        if any(value > 15 for value in totals.values()):
-            raise ValueError(f"{sid} 的音频或视频参考总时长超过 15 秒")
-        if all(kinds[r["assetId"]] == "audio" for r in seg["refs"]):
+        limit = 45 if happy else 15
+        if any(value > limit for value in totals.values()):
+            raise ValueError(f"{sid} 的音频或视频参考总时长超过 {limit} 秒")
+        if not happy and all(kinds[r["assetId"]] == "audio" for r in seg["refs"]):
             raise ValueError(f"{sid} 至少需要一个图片或视频参考")
 
 
@@ -169,6 +229,8 @@ def verify_zip(path, package):
             raise ValueError("H3 清单超过 2 MiB 或解压总大小超过 256 MiB，请分段导出")
         if json.loads(archive.read("project.json")) != package:
             raise ValueError("ZIP 中的 project.json 与本次导出不一致")
+        happy = all(s.get("mode") == "happywan" for s in package["segments"])
         for name, asset in assets.items():
-            if archive.getinfo(name).file_size > 30*MIB or sha256_bytes(archive.read(name)) != asset["sha256"]:
+            maximum = 100_000_000 if happy and asset["kind"] == "video" else 30*MIB
+            if archive.getinfo(name).file_size > maximum or sha256_bytes(archive.read(name)) != asset["sha256"]:
                 raise ValueError(f"ZIP 素材指纹或大小有误：{name}")

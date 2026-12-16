@@ -1,5 +1,6 @@
 import { ModelPick } from "./Project";
 import { nextEpisodeCode } from "./episodeNumbers";
+import {VideoTemplates} from "./VideoTemplates";
 import {ThirdPartyPlatforms} from "./ThirdPartyPlatforms";
 import { GeminiImageSettings, ImageAPISettings } from "./ImageAPISettings";
 import { SeriesArchive } from "./SeriesArchive";
@@ -615,12 +616,12 @@ function RefFilm({ id, packId, p }: any) {
 export function SystemPage({ sub }: { sub: string }) {
   if (sub === "tasks") return <div className="page"><Tasks/></div>;
   const groups:[string,[string,string][]][] = [
-    ["执行与生成", [["providers","我的模型服务"],["images","图像通道"],["platforms","第三方AI平台管理"],["packager","H3 打包器"]]],
+    ["执行与生成", [["providers","我的模型服务"],["images","图像通道"],["platforms","视频与配乐通道"],["video-templates","视频提示词模板"],["packager","H3 打包器"]]],
     ["制作资料", [["knowledge","剧本知识库与索引"],["palette","色卡资料位置"],["skills","方法包版本"]]],
     ["本机工作台", [["storage","服务、数据与备份"],["display","界面与快捷键"],["about","关于导演工作台"]]],
   ];
   const panels:Record<string,React.ReactNode> = {providers:<Providers/>,executors:<Providers/>,images:<ImageConnections/>,
-    platforms:<ThirdPartyPlatforms initialSection="keys"/>,runninghub:<ThirdPartyPlatforms initialSection="keys"/>,workflows:<ThirdPartyPlatforms initialSection="workflows"/>,
+    "video-templates":<VideoTemplates/>,platforms:<ThirdPartyPlatforms initialSection="keys"/>,runninghub:<ThirdPartyPlatforms initialSection="keys"/>,workflows:<ThirdPartyPlatforms initialSection="workflows"/>,
     packager:<PackagerStatus/>,knowledge:<ResourceBrowser kind="knowledge" settingsOnly/>,palette:<ResourceBrowser kind="palette" settingsOnly/>,
     skills:<Skills/>,storage:<Storage/>,display:<DisplaySettings/>,about:<About/>};
   const activeKey = sub === "executors" ? "providers" : (Object.prototype.hasOwnProperty.call(panels,sub)?sub:"providers");

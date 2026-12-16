@@ -99,6 +99,14 @@ class ContinuousJudgments:
         key = kind + ':' + object_id
         receipts = value['cursor'].get('judgmentReceipts', {})
         receipt = receipts.get(key, {})
+        if receipt and stage in ('stress', 'script') and receipt.get('basisHash') != basis:
+            # An optional attachment alone must not redispatch a pre-upgrade decision on resume.
+            from . import spcreative
+            if instruction.endswith(spcreative.RULING):
+                previous = instruction[:-len(spcreative.RULING)]
+                old_basis = fingerprint(dict(inputs, instruction=previous))
+                if receipt.get('basisHash') == old_basis:
+                    instruction, basis = previous, old_basis
         def save_receipt(new_run=None):
             from .continuous_images import cursor_lock
             with cursor_lock(cid):
@@ -557,8 +565,9 @@ class ContinuousJudgments:
     def _continuous_reference_gaps(self, eid, content, *, cid=None):
         """A finishing receipt cannot hide newly changed required scope."""
         with connect(self.db_path) as db:
-            rules=imagechoices.requirements(db,eid)
-            plan=self._adopted_content(db,eid,'plan') or {}
+            from .videogroups import read
+            plan=read(db,eid,self._adopted_content(db,eid,'plan') or {})
+            rules=imagechoices.requirements(db,eid,plan)
             ops,_=referenceops.decisions(db,eid,plan)
         byid={s['id']:s['segment'] for s in plan.get('shots',[])}
         if cid:

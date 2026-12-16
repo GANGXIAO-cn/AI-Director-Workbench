@@ -80,6 +80,9 @@ class FakeExecutor(Executor):
 
     def start(self, req: ExecRequest) -> ExecOutcome:
         self.calls.append(req)
+        if req.purpose == 'prompt_grouping':
+            ids=[s["id"] for s in _json.loads(req.prompt.splitlines()[-1])["segments"]]
+            return ExecOutcome(ok=True,structured=dict(groups=getattr(self,"prompt_groups",[[s] for s in ids])))
         if req.purpose == 'manuscript_scope':
             material=_json.loads(req.prompt.splitlines()[-1])
             fields=material['fields']
@@ -171,6 +174,22 @@ def official_segment_text(shots, action):
              "summary:", action, "detailed_description:"]
     lines.extend(f"[Shot {i}] {action}" for i, _ in enumerate(shots, 1))
     lines.extend(["overall_soundscape: Footsteps.", "non_diegetic_music: N/A"])
+    return "\n".join(lines)
+
+
+def happywan_segment_text(shots, refs):
+    from ..videoformats import native_label
+    lines = ["Reference media:"]
+    lines.extend(native_label(ref["label"]) + " establishes the subject's appearance." for ref in refs)
+    lines.extend(["Story and camera:", "A pedestrian steps into the street in a wide shot.", "Shots:"])
+    number = end = 0
+    for shot in sorted(shots,key=lambda s:s.get("order",0)):
+        cut = not number or shot.get("continuation") != "same"
+        number += int(cut)
+        start, end = end, end + shot["duration_ms"]
+        prefix = f"[Shot {number}] " if cut else ""
+        lines.append(f"{prefix}{start/1000:g}–{end/1000:g} s | The subject moves into frame.")
+    lines.extend(["Sound:", "Footsteps on pavement.", "Music: None"])
     return "\n".join(lines)
 
 
@@ -384,7 +403,8 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         plan=_json.loads(sec["plan_layout"])
         for sid,item in segments.items():
             shots=[shot for shot in plan["shots"] if shot["segment"]==sid]
-            item["txt"] = official_segment_text(shots, "The subject moves into frame.")
+            item["txt"] = (happywan_segment_text(shots,item["refs"]) if item.get("prompt_format")=="happywan"
+                           else official_segment_text(shots, "The subject moves into frame."))
 
         return draft(req,segments=_json.dumps(segments,ensure_ascii=False))
     props = (req.schema or {}).get("properties", {})

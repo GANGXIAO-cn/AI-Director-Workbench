@@ -2,11 +2,14 @@
 import json
 import re
 import subprocess
+import tempfile
+from urllib.parse import quote
+from starlette.background import BackgroundTask
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
-from . import spfeedback, spworks, spexport
+from . import spfeedback, spworks, spexport, externalfilm
 from .db import connect, transaction
 from .errors import Rejected, Conflict, row
 
@@ -73,6 +76,40 @@ def router(wb, external=False):
     def retired_metrics(pid: str):
         raise HTTPException(status_code=404, detail="原始运营明细仅在发布系统提供")
 
+    @api.get("/films/{eid}")
+    def films(eid: str):
+        return externalfilm.listing(wb, eid)
+
+    @api.post("/films/{eid}")
+    def upload_film(eid: str, publish: str = Form(...), file: UploadFile = File(...)):
+        try:
+            return externalfilm.upload(wb, eid, publish, file.filename, file.file)
+        except OSError as exc:
+            raise Rejected("整片保存失败，请检查文件、解码工具和可用空间") from exc
+
+    @api.post("/films/{eid}/select")
+    def choose_film(eid: str, data: dict = Body(...)):
+        return externalfilm.select(wb, eid, data.get("id"))
+
+    @api.get("/films/{eid}/{ident}")
+    def play_film(eid: str, ident: str):
+        with connect(wb.db_path) as db:
+            _, path = externalfilm.uploaded(wb, db, eid, ident)
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
+
+    @api.get("/text-delivery/{did}")
+    def text_delivery(did: str):
+        stream = tempfile.SpooledTemporaryFile(max_size=4 * 1024**2, mode="w+b")
+        try:
+            name = spexport.text_delivery(wb, did, stream)
+            return StreamingResponse(iter(lambda: stream.read(1024 * 1024), b""), media_type="application/zip",
+                                     background=BackgroundTask(stream.close),
+                                     headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name),
+                                              "Cache-Control": "private, no-store"})
+        except Exception:
+            stream.close()
+            raise
+
     @api.get("/enabled/{mode}/{key}")
     def enabled(mode: str, key: str):
         with connect(wb.db_path) as db:
@@ -82,8 +119,11 @@ def router(wb, external=False):
                     (key,),
                 ).fetchone()
                 key = found[0] if found else ""
+            elif mode == "director":
+                found = db.execute("SELECT project_id FROM episode WHERE id=?", (key,)).fetchone()
+                key = found[0] if found else ""
             project = db.execute("SELECT config_id,name FROM project WHERE id=?", (key,)).fetchone()
-            if mode not in ("episode", "remake") or not project or project["config_id"] != "puggy":
+            if mode not in ("episode", "remake", "director") or not project or project["config_id"] != "puggy":
                 return {"enabled": False}
             return dict(enabled=True, bound=spworks.bound(db, key), projectId=key, name=project["name"])
 
@@ -110,8 +150,10 @@ def router(wb, external=False):
     def download(uid: str, name: str = ""):
         path = spexport.archive_path(wb, uid)
         with connect(wb.db_path) as db:
-            record = row(db, "SELECT manifest FROM sp_package WHERE uid=?", uid, missing="未找到该发布包")
-        spexport.verify_archive(path, json.loads(record["manifest"]))
+            record = row(db, "SELECT project_id,manifest FROM sp_package WHERE uid=?", uid, missing="未找到该发布包")
+            from . import spcreative
+            attachment = spcreative.get(db, record["project_id"], "zip:" + uid)
+        spexport.verify_archive(path, json.loads(record["manifest"]), attachment)
         return FileResponse(
             path,
             media_type="application/zip",

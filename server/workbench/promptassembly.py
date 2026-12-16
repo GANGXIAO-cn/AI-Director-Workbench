@@ -4,8 +4,8 @@ from . import readable
 
 
 def assemble(entry, scaffold):
-    if scaffold.get("prompt_format") == "h3_official":
-        return dict(entry, prompt_format="h3_official", refs=deepcopy(scaffold["refs"]),
+    if scaffold.get("prompt_format") in ("h3_official", "happywan"):
+        return dict(entry, prompt_format=scaffold["prompt_format"], refs=deepcopy(scaffold["refs"]),
                     materialUses=deepcopy(scaffold.get("materialUses", [])))
     if 'authoredBlocks' not in entry:return entry
     if 'txt' in entry:raise ValueError('authoredBlocks 与 txt 不可同时提交')

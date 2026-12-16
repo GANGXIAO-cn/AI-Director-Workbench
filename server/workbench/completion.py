@@ -224,7 +224,14 @@ def episode_progress(wb, db, eid):
     spaces = [r[0] for r in db.execute("SELECT status FROM space_item WHERE episode_id=?", (eid,))]
     space_pending = bool(spaces) and any(s != "confirmed" for s in spaces)
     adopted_versions = {k: v for k, v in adopted.items() if v}
+    from .externalfilm import chosen
+    from .filmauto import skips_video
+    choice = chosen(wb, db, eid)
+    has_choice = bool(choice and choice["available"])
+    text_only = skips_video(db, eid)
     deliveries_cur = current_deliveries(db, eid, adopted_versions)
+    if text_only and not adopted_versions.get("publish"):
+        deliveries_cur = []
     film = film_progress(wb, db, eid, deliveries_cur)
     vid_started = video_started(wb, db, eid, deliveries_cur, film)
     run = db.execute(
@@ -246,14 +253,15 @@ def episode_progress(wb, db, eid):
         elif key == "delivery":
             states[key] = "done" if deliveries_cur else "pending"
         elif key == "package":
-            states[key] = "done" if film[1] else "pending"
+            states[key] = "skipped" if text_only else ("done" if film[1] else "pending")
         elif key == "finecut":
-            states[key] = "done" if film[2] else "pending"
+            states[key] = "done" if (has_choice if choice else film[2]) else "pending"
         else:
             states[key] = "done" if adopted.get(key) else "pending"
 
     first_pending = next((k for k, _ in applicable_steps if states[k] == "pending"), None)
-    all_completed = first_pending is None
+    # A director can deliver a finished movie while the separate text check is still pending.
+    all_completed = has_choice or first_pending is None
     current_step = None
     current_route = start_stage
 
@@ -272,6 +280,8 @@ def episode_progress(wb, db, eid):
         elif all_completed:
             current_route = "finecut"
             current_step = None
+        elif text_only and deliveries_cur:
+            current_route = "delivery"
         else:
             current_step = first_pending
             if first_pending == "asset_design":
@@ -308,6 +318,8 @@ def episode_progress(wb, db, eid):
         currentStage=current_route,
         currentStageLabel="已成片" if (kickoff and all_completed) else (STAGE_LABELS.get(current_route, current_route) if kickoff else "尚未开工"),
         allCompleted=kickoff and all_completed,
+        directorChoice=choice,
+        skipVideoGeneration=text_only,
     )
 
 
@@ -326,6 +338,11 @@ def episode_status_badge(db, episode_id, kickoff_id, prog, deliveries=None, clos
     current_delivered = bool(prog["currentDeliveries"])
     _, film_ready, _ = prog["film"]
     run_state = prog["runState"]
+    choice = prog.get("directorChoice")
+    if choice:
+        if not choice["available"]:
+            return "所选成片文件缺失", "amber"
+        return ("已成片 · 导演手动上传" if choice["manual"] else "已成片 · 导演已选"), "green"
     if (full or deliveries) and (full or deliveries)[-1]["state"] == "needs_recheck":
         return "交付待复核", "amber"
     if prog["allCompleted"]:
@@ -333,6 +350,8 @@ def episode_status_badge(db, episode_id, kickoff_id, prog, deliveries=None, clos
             return "已成片 · 待收尾", "blue"
         return "已成片", "green"
     if current_delivered:
+        if prog.get("skipVideoGeneration"):
+            return "交付核验已完成 · 不生成视频", "green"
         if film_ready:
             return ("已暂停 · 精剪中", "amber") if run_state == "paused" else ("精剪中", "blue")
         if prog["videoStarted"]:

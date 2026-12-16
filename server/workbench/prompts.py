@@ -109,15 +109,21 @@ def story_guidance(profile, source_intent, stage, purpose, *, judgment=None, dis
 
 
 def creation_inputs(pack: dict, settings_text: str, kickoff_text: str, stage: str,
-                    base_content: dict | None, request: str, adopted_story: str | None = None, profile=None, source_intent=None) -> list[dict]:
+                    base_content: dict | None, request: str, adopted_story: str | None = None, profile=None, source_intent=None, *, video_profile=None) -> list[dict]:
     if stage == "prompts":
         from . import unifiedmethods
         pack = unifiedmethods.load()
-    items = method_entries(pack, stage, profile)
+    happy = stage == "prompts" and (video_profile or {}).get("format") == "happywan"
+    items = method_entries(pack, "happywan" if happy else stage, profile)
+    if stage == "prompts" and video_profile:
+        from .videoformats import writing_contract
+        items.append(dict(role="stage_contract",name="本集视频写作要求",text=writing_contract(video_profile)))
     if stage == "script" and source_intent == "locked_screenplay":
         items = [item for item in items if item.get("methodSource") != pack["files"].get("script_contract")]
     settings_text = stage_settings(pack, stage, profile, settings_text)
-    if stage != "story":
+    if happy:
+        items.append(dict(role="stage_contract", name="prompts.txt", text="segments 按段号提交，每段写 txt 英文正文和 sound（bgm、silent 布尔值，ambience、dialogue 字符串数组）。引用和窗口由程序继承。"))
+    elif stage != "story":
         items.append(dict(role="stage_contract", name=f"{stage}.txt", text=SCRIPT_LOCKED_CONTRACT if stage=="script" and source_intent=="locked_screenplay" else STAGE_CONTRACT[stage]))
     items += [dict(role="project_settings", name="settings.txt", text=settings_text),
               dict(role="kickoff", name="kickoff.txt", text=kickoff_text)]

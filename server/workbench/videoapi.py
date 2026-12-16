@@ -6,12 +6,12 @@ from typing import Literal
 
 from .errors import Rejected, NotFound
 from .videoqueue import safe_id
-from . import videoplan
+from . import videoplan, videochannels
 
 
 class Binding(BaseModel):
     source: str
-    slot: int = Field(ge=1, le=9)
+    slot: int = Field(ge=1, le=50)
     seconds: float | None = Field(default=None, ge=0)
     note: str
 
@@ -52,6 +52,18 @@ def router(queue, external, wb=None, worker=None):
         from .skillarchive import archive
         path = call(archive, queue.data.parent/"output"/"技能包")
         return FileResponse(path, media_type="application/zip", filename=path.name)
+
+    @api.get("/channels")
+    def channels():
+        return call(videochannels.catalog, queue)
+
+    @api.put("/channels")
+    def save_channel(body: dict):
+        return call(videochannels.save, queue, body)
+
+    @api.put("/channels/{cid}/default")
+    def default_channel(cid: str):
+        return call(videochannels.set_default, queue, cid)
 
     @api.get("/workflows")
     def workflows():
@@ -110,19 +122,27 @@ def router(queue, external, wb=None, worker=None):
         slots, _ = call(videoplan.material, queue.data, delivery)
         return slots
 
+    def require_generation(delivery):
+        from .filmauto import delivery_skips_video
+        if call(delivery_skips_video, queue.data / "workbench.sqlite", delivery):
+            raise Rejected("本集选择不生成视频，请在图文交付中下载素材或上传成片")
+
     @api.post("/{delivery}/plan")
     def suggest(delivery: str):
+        require_generation(delivery)
         return call(
             videoplan.plan, queue.data, delivery, queue.root / call(safe_id, delivery)
         )
 
     @api.post("/{delivery}/queue")
     def submit(delivery: str, body: list[Segment]):
+        require_generation(delivery)
         call(queue.enqueue_batch, delivery, [s.model_dump() for s in body])
         return call(queue.view, delivery)
 
     @api.post("/{delivery}/production")
     def production(delivery: str, body: list[Segment]):
+        require_generation(delivery)
         call(
             queue.enqueue_batch,
             delivery,
@@ -140,6 +160,7 @@ def router(queue, external, wb=None, worker=None):
 
     @api.post("/{delivery}/bgm/retry")
     def retry_music(delivery: str):
+        require_generation(delivery)
         call(safe_id, delivery)
         if queue.is_ended(delivery):
             raise Rejected("本集制作已结束，无法恢复配乐任务")
@@ -207,11 +228,13 @@ def router(queue, external, wb=None, worker=None):
 
     @api.post("/{delivery}/finecut/undo")
     def undo_finecut(delivery: str):
+        require_generation(delivery)
         from . import filmedit
         return call(filmedit.undo_last_edit, wb, queue, call(safe_id, delivery))
 
     @api.post("/{delivery}/finecut/retry")
     def retry_finecut(delivery: str):
+        require_generation(delivery)
         from . import filmedit
         did = call(safe_id, delivery)
         if call(queue.is_ended, did):
@@ -222,12 +245,14 @@ def router(queue, external, wb=None, worker=None):
 
     @api.post("/{delivery}/finecut/remix")
     def remix_finecut(delivery: str):
+        require_generation(delivery)
         from .audioremix import remix_existing_music
         call(remix_existing_music, queue, call(safe_id, delivery))
         return status(delivery)
 
     @api.post("/{delivery}/start/retry")
     def retry_start(delivery: str):
+        require_generation(delivery)
         from . import filmauto
         did = call(safe_id, delivery)
         if wb is None:
@@ -240,6 +265,8 @@ def router(queue, external, wb=None, worker=None):
     @api.post("/{delivery}/pause/{value}")
     def pause(delivery: str, value: bool, expected_hold: str | None = None, release_text: str | None = Body(default=None,embed=True)):
         did = call(safe_id, delivery)
+        if not value:
+            require_generation(delivery)
         if expected_hold and not value and wb and worker:
             from .db import transaction
             with transaction(wb.db_path) as db:
@@ -282,27 +309,32 @@ def router(queue, external, wb=None, worker=None):
 
     @api.post("/{delivery}/{segment}/retry")
     def retry(delivery: str, segment: str):
+        require_generation(delivery)
         call(queue.retry, delivery, segment)
         return call(queue.view, delivery)
 
     @api.post("/{delivery}/{segment}/expert-retry")
     def retry_expert(delivery: str, segment: str):
+        require_generation(delivery)
         call(queue.retry, delivery, segment, resubmit_expert=True)
         return call(queue.view, delivery)
 
     @api.post("/{delivery}/{segment}/adopt/{round_no}")
     def adopt(delivery: str, segment: str, round_no: int):
+        require_generation(delivery)
         call(queue.adopt_round, delivery, segment, round_no)
         return call(queue.view, delivery)
 
     @api.post('/{delivery}/{segment}/import')
     def import_video(delivery: str, segment: str, file: UploadFile = File(...)):
+        require_generation(delivery)
         from .videoimports import import_clip
         call(import_clip, queue, delivery, segment, file.file, file.filename)
         return status(delivery)
 
     @api.post('/{delivery}/{segment}/keep-join')
     def keep_import_join(delivery: str, segment: str):
+        require_generation(delivery)
         from .videoimports import keep_join
         call(keep_join, queue, delivery, segment)
         return status(delivery)

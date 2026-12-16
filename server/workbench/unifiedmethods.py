@@ -32,6 +32,7 @@ SOURCES = {
     "product_placement": (),
     "publish": (),
     "assets": ("film-lira-assets/references/asset-strategy.md",),
+    "happywan": (),
     "h3_guides": ("film-cinedance/references/h3BaseGuide.txt", "film-cinedance/references/h3ReferenceGuide.txt"),
 }
 
@@ -46,7 +47,7 @@ def load():
         return key
     common = add(LOCAL / "SKILL.md", "unified_rules", "local adaptation of bundled benchmark")
     for stage, sources in SOURCES.items():
-        keys = [] if stage in ("cold_read", "h3_guides") else [common]
+        keys = [] if stage in ("cold_read", "h3_guides", "happywan") else [common]
         for n, source in enumerate(sources):
             key=add(SOURCE / source, stage + "_source_" + str(n), "yoko-1fa924b4abd6/" + source)
             # Provenance stays in the catalog; adapted execution must not also

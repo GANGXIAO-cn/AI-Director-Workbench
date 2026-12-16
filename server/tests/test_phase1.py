@@ -247,7 +247,16 @@ def test_review_runs_in_new_isolated_session_with_manifest_only(env):
     assert m["isolationLevel"] == "session" and m["sessionMode"] == "ephemeral"
     # 01 review loads SKILL.md + story_review.md only (benchmark stress test dropped 2026-11-11)
     assert [e["role"] for e in m["inputs"]] == ["method"] * 2 + [
-        "reviewed_version", "project_settings", "requirements", "characterStandard","review_boundary"]
+        "reviewed_version", "project_settings", "requirements", "characterStandard",
+        "review_boundary", "review_boundary"]
+    boundaries = [e for e in wb.store.manifest_texts(m) if e["role"] == "review_boundary"]
+    assert [e["name"] for e in boundaries] == ["本轮审查职责与既有结论", "开头、第一次回报和中段"]
+    for entry, required in zip(boundaries, (
+        ("不重新选优已采用的上游方案", "已有导演决定"),
+        ("开头静音能看懂的钩子", "第一次可见回报", "中段带来新看点的动作", "只有整项动作缺失"),
+    ), strict=True):
+        assert all(part in entry["text"] for part in required)
+        assert req.prompt.count(entry["text"]) == 1
     assert [e["name"] for e in m["inputs"] if e["role"] in ("method", "project_method")] == [
         "SKILL.md", "story_review.md",
     ]

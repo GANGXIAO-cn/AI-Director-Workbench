@@ -53,14 +53,16 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
         <a className="btn" href={`#/e/${data.episodeId}/assets`}>查看素材</a></div>)}
     </details>}
     {run?.mode==="fix" && run.cursor.fixStatus && <p>{run.cursor.fixStatus}</p>}
-    {run?.state==="done" && run.target_stage==="delivery"?<p>{run.reason}</p>:!run || ["done","cancelled"].includes(run.state)?<>
+    {data.skipVideoGeneration && data.textDelivered && (!run || ["done","cancelled"].includes(run.state))?
+      <p>交付核验已完成 · 不生成视频。<a href={`#/e/${data.episodeId}/delivery`}>查看图文交付</a></p>:
+      run?.state==="done" && run.target_stage==="delivery"?<p>{run.reason}</p>:!run || ["done","cancelled"].includes(run.state)?<>
       {run && <p>{run.reason}</p>}
       <b className="continuous-start-title">交给 AI 往下做</b>
       <div className="continuous-start">
         <button className="btn" disabled={act.busy} onClick={()=>execute("start_continuous")}>继续做到 06 故事审查</button>
-        <button className="btn primary" disabled={act.busy} onClick={()=>execute("start_continuous","delivery")}>继续到精剪</button>
+        <button className="btn primary" disabled={act.busy} onClick={()=>execute("start_continuous","delivery")}>{data.skipVideoGeneration?"继续到 11 交付核验":"继续到精剪"}</button>
       </div>
-      <p className="muted small">选定目标后，专家自动选稿、审片并推进到目标阶段。</p>
+      <p className="muted small">{data.skipVideoGeneration?"完成 11 后可下载图文包，可自行生成和剪辑。":"选定目标后，专家自动选稿、审片并推进到目标阶段。"}</p>
       {data.methodNotice && <div><p>{data.methodNotice}</p><details><summary>查看本集方法</summary>{FILM_STAGES.slice(0,6).map(([stage])=><ProjectMethodSync key={stage} pid={data.projectId} eid={data.episodeId} stage={stage}/>)}</details></div>}
     </>:run.state==="running"?<>
       <p>专家自动推进 · {stage} · {action} · 本步已用 {clock}</p>

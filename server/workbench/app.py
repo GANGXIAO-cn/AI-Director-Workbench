@@ -116,7 +116,7 @@ COMMANDS = {
     "save_system_image_channel", "save_image_provider_settings", "copy_to_episode", "create_batch", "authorize_batch", "authorize_batches", "cancel_batch", "reconcile_request", "resubmit_request",
     "set_grid_cell", "mark_image", "redraw_cells", "adopt_image", "start_prompt_review", "start_prompt_review_batch", "waive_segment_issue", "set_publish_settings",
     "fix_after_delivery", "deliver", "package", "package_preview", "start_closure", "decide_items", "confirm_closure", "propose_setting_change",
-    "choose_episode_settings", "update_preset", "episode_spec_change", "cite", "take_source_topic", "add_topic", "drop_topic",
+    "choose_episode_settings", "save_video_profile", "update_preset", "episode_spec_change", "cite", "take_source_topic", "add_topic", "drop_topic",
     "create_group", "continue_in_group", "set_task_executor", "save_stage_executor", "adopt_pack", "backup", "restore",
 }
 QUERIES = {
@@ -130,7 +130,7 @@ QUERIES = {
     "step_history", "prompt_scene_sources", "segment_palette_trace", "rhythm_review", "shot_reference_view",
     "project_role_assets", "historical_episodes", "historical_receipt", "historical_review_inputs", "product_placements", "project_resources", "project_section", "episode_project_sections", "available_configs", "groups", "project_knowledge",
     "resource_mounts", "browse_scripts", "search_script_bodies", "script_excerpt", "browse_palettes", "palette_detail", "project_palettes", "episode_palettes", "step_config", "step_form",
-    "project_presets", "episode_owner", "archive_items", "list_projects", "project_view", "episode_view", "episode_messages", "kickoff_preview", "read_import", "compare", "continue_check",
+    "video_profiles", "project_presets", "episode_owner", "archive_items", "list_projects", "project_view", "episode_view", "episode_messages", "kickoff_preview", "read_import", "compare", "continue_check",
     "grid_bindings", "draft_prompts", "plan_preview", "adoption_preview", "impacts", "ref_frames", "episode_bookmarks", "pack_view", "trace_shot", "blocked_segments", "cast_matrix", "episode_assets",
     "asset_version", "library", "image_providers", "system_image_channel", "episode_image_channel", "batch_view", "episode_batches", "compare_cells", "image_references",
     "prompt_signals", "prompt_review_status", "publish_settings", "compose_publish", "delivery_checklist", "delivery_problems", "delivery_view", "verify_delivery",
@@ -158,6 +158,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
     from .videoapi import router as video_router
     from .remakeapi import router as remake_router
     videos = VideoQueue(wb.store.root,wb.credentials)
+    wb.video_queue = videos
     from .folderserver import FolderServers
     folders = None if external else FolderServers(wb)
     @asynccontextmanager
@@ -190,16 +191,20 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
                         return
         def start_films():
             from . import filmedit
+            from .db import connect
             from .filmauto import advance, recover_existing
             recover_existing(wb)
             import fcntl
             videos.root.mkdir(parents=True, exist_ok=True)
-            with (videos.root/"start.lock").open("a") as lock:
+            # One thread-local autocommit reader keeps SQLite's WAL index alive
+            # between polls. Do not hold a transaction across a render or wait.
+            with (videos.root/"start.lock").open("a") as lock, connect(wb.db_path) as scan_db:
+                scan_db.execute("PRAGMA query_only=ON")
                 while not stopped.is_set():
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         advance(wb, videos)
-                        filmedit.advance(wb, videos)
+                        filmedit.advance(wb, videos, scan_db=scan_db)
                     except BlockingIOError:
                         pass
                     except Exception:

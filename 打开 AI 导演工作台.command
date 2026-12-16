@@ -5,8 +5,26 @@ unset ADW_FAKE
 url="http://127.0.0.1:$ADW_PORT"
 export PATH="/Library/Frameworks/Python.framework/Versions/3.11/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 desktop_codex="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
-if [[ -z "${ADW_CODEX_PATH:-}" && -x "$desktop_codex" ]]; then
-  export ADW_CODEX_PATH="$desktop_codex"
+if [[ -z "${ADW_CODEX_PATH:-}" ]]; then
+  # 从访达启动时，PATH 里可能没有 nvm 默认版本安装的 Codex。
+  nvm_root="${NVM_DIR:-$HOME/.nvm}"
+  codex_candidates=()
+  if [[ -r "$nvm_root/alias/default" ]]; then
+    node_default="$(<"$nvm_root/alias/default")"
+    codex_candidates+=("$nvm_root/versions/node/v${node_default#v}/bin/codex")
+  fi
+  codex_candidates+=("${commands[codex]:-}")
+  for candidate in "${codex_candidates[@]}"; do
+    [[ -x "$candidate" && "$candidate" != "$desktop_codex" ]] || continue
+    cli_version=$("$candidate" --version 2>/dev/null) || continue
+    if [[ "$cli_version" == "codex-cli "<->.<->.<-> ]]; then
+      export ADW_CODEX_PATH="$candidate"
+      break
+    fi
+  done
+  if [[ -z "${ADW_CODEX_PATH:-}" && -x "$desktop_codex" ]]; then
+    export ADW_CODEX_PATH="$desktop_codex"
+  fi
 fi
 
 # 只打开使用这个项目数据目录的实例。

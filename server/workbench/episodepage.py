@@ -84,6 +84,9 @@ def episode_page(wb, db, project_id, page, page_size, search, status, sort):
         candidates = {r[0] for r in db.execute(
             "SELECT d.episode_id FROM delivery d JOIN episode e ON e.id=d.episode_id "
             "WHERE e.project_id=? AND d.scope='full' AND d.state='deliverable'", (project_id,))}
+    candidates.update(r[0] for r in db.execute(
+        "SELECT c.episode_id FROM director_movie_choice c JOIN episode e ON e.id=c.episode_id "
+        "WHERE e.project_id=?", (project_id,)))
     progress = {}
 
     def progress_for(eid):

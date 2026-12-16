@@ -98,7 +98,7 @@ def expected_labels(refs: list[dict]) -> list[str]:
     return out
 
 
-def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=(), *, windows=None) -> list[dict]:
+def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=(), *, windows=None, profile=None) -> list[dict]:
     problems = []
     refs = entry.get("refs", [])
     txt = entry.get("txt", "")
@@ -119,15 +119,43 @@ def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: s
     if [r.get("label") for r in refs] != expected_labels(refs):
         problems.append(dict(segment=seg_id, problem="参考标签与上传顺序不符"))
     labels = {r.get("label") for r in refs}
-    for label in sorted(set(LABEL_RE.findall(txt)) - labels):
+    happy = entry.get("prompt_format") == "happywan"
+    profile = profile or {}
+    if profile and (profile.get("format") == "happywan") != happy:
+        problems.append(dict(segment=seg_id, problem="正文格式与本集选择的方案不符"))
+    for label in sorted(set() if happy else set(LABEL_RE.findall(txt)) - labels):
         problems.append(dict(segment=seg_id, problem=f"正文引用了不存在的参考 {label}"))
     counts = {k: sum(1 for r in refs if r["kind"] == k) for k in KIND_LABEL}
-    if not 1 <= counts["image"] <= 9 or len(refs) > 12 or counts["video"] > 1 or counts["audio"] > 3:
+    if profile or happy:
+        from .videochannels import H3, FAL
+        from .officialh3 import package_text
+        cap = FAL if happy else H3
+        for key, actual, name in (("maxImages",counts["image"],"图片"), ("maxVideos",counts["video"],"视频"),
+                                  ("maxAudios",counts["audio"],"音频"), ("maxTotal",len(refs),"参考合计"),
+                                  ("maxSeconds",duration_ms/1000,"秒数")):
+            limit = min(cap[key], profile.get(key,cap[key]))
+            if actual > limit:
+                problems.append(dict(segment=seg_id,problem=f"{name}需要 {actual:g}，上限 {limit}"))
+        if counts["image"] < 1:
+            problems.append(dict(segment=seg_id,problem="请提供本段实际参考图"))
+        if duration_ms < profile.get("minSeconds",0)*1000:
+            problems.append(dict(segment=seg_id,problem="本段低于所选方案最短时长"))
+        size = len(txt if happy else package_text(txt))
+        if profile.get("maxChars") and size > profile["maxChars"]:
+            problems.append(dict(segment=seg_id,problem=f"正文含引用共 {size} 字符，超过上限 {profile['maxChars']}，精简重复描述，保留原话、时序及引用"))
+    elif not 1 <= counts["image"] <= 9 or len(refs) > 12 or counts["video"] > 1 or counts["audio"] > 3:
         problems.append(dict(segment=seg_id, problem="参考数量超出限制（1–12 项，图片1–9、视频≤1、音频≤3）"))
     if strategy == "grid" and (len(refs) != 1 or not refs[0].get("grid")):
         problems.append(dict(segment=seg_id, problem="grid 段的交付输入只能是本段一张九宫格"))
     if len({r.get("assetVersionId") for r in refs}) != len(refs):
         problems.append(dict(segment=seg_id, problem="同段参考重复"))
+    if happy:
+        from .videoformats import validate_happywan
+        try:
+            validate_happywan(txt, refs, duration_ms, windows)
+        except ValueError as exc:
+            problems.append(dict(segment=seg_id,problem=str(exc)))
+        return problems
     if entry.get("prompt_format") in ("h3_official", "readable_v3"):
         from .h3rework import shot_ranges, shot_window_mapping
         from .officialh3 import package_text
@@ -202,7 +230,7 @@ def check_content(stage: str, content: dict, plan: dict | None = None) -> list[s
                 errors.append(f"{seg_id}：缺少提示词")
                 continue
             errors += [f"{p['segment']}：{p['problem']}" for p in check_segment_prompt(seg_id, entry, seg["duration_ms"],
-                                                                                       seg["strategy"], seg["shots"], windows=[s for s in plan["shots"] if s["segment"] == seg_id])]
+                                                                                       seg["strategy"], seg["shots"], profile=plan.get("videoProfile"), windows=[s for s in plan["shots"] if s["segment"] == seg_id])]
         if not errors:
             try:
                 rhythm.check(plan,content["segments"])

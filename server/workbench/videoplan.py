@@ -71,7 +71,11 @@ def material(data, delivery, legacy_index=False):
     if not legacy_index:
         packets = episode.get("workbench", {}).get("shotReferencePackets", packets)
     assets = {a["id"]: a for a in episode["assets"]}
-    slots = {}
+    from .videochannels import max_images
+    class Slots(dict):
+        limit = max_images(episode)
+    slots = Slots()
+    slots.limits = {}
     for s in episode["segments"]:
         packet_path = packets.get(s["id"])
         packet = read(packet_path) if packet_path else {}
@@ -91,6 +95,10 @@ def material(data, delivery, legacy_index=False):
                 windows=ref.get("windows", []),
                 observation={k: evidence[k] for k in ("observed", "prominent_props", "other_uses") if k in evidence},
             ))
+        profile = episode.get("videoProfile") or {}
+        if profile:
+            others = len(s["references"]) - len(slots[s["id"]])
+            slots.limits[s["id"]] = min(slots.limit, profile.get("maxTotal", slots.limit + others) - others)
     return slots, read
 
 
@@ -102,7 +110,8 @@ def validate_plan(slots, dependencies):
         grouped.setdefault(dep["target"], []).append(dep)
     for target, group in grouped.items():
         try:
-            VideoQueue.validate_deps(slots, target, group)
+            limit = getattr(slots, "limits", {}).get(target, getattr(slots, "limit", 9))
+            VideoQueue.validate_deps(slots, target, group, limit)
         except ValueError as exc:
             positions = ", ".join(str(d["slot"]) for d in group)
             raise ValueError(f"{target}（图位 {positions}）：{exc}") from exc
@@ -118,7 +127,7 @@ def plan_context(slots, read, slot):
         prompt = read(segment["prompt"])
         # Exact reference mentions only; this is extraction, not a continuity judgment.
         prompt_refs[segment["id"]] = [line for line in prompt.splitlines()
-            if re.search(r"<(?:Picture|Subject) \d+>|图片\s*\d+|图\s*\d+", line)]
+            if re.search(r"Image\s*\d+|<(?:Picture|Subject) \d+>|图片\s*\d+|图\s*\d+", line)]
     context = dict(
         segments=script_segments(script, board),
         segmentPurposes=[{k: s[k] for k in ("id", "purpose", "omit") if k in s}
@@ -130,6 +139,8 @@ def plan_context(slots, read, slot):
         images=slots,
         promptReferences=prompt_refs,
     )
+    if getattr(slots, "limits", None):
+        context["maxImagesBySegment"] = slots.limits
     return context, sha256_bytes(canonical([PLAN_VERSION, context]))
 
 
@@ -263,7 +274,7 @@ def plan(data: Path, delivery, folder):
             "独立段 dependencies 填 []，reason 写明依据。必要承接须说明具体状态 note、本段镜号 shots、现有输入为何不足 insufficient、观众会看错什么 impact。"
             "不要用减少依赖条数作为目标，也不能将没有绑定到本段的标准素材当成已提供的参考。"
             "slot 是目标段的图片编号，从1开始，优先替换承担同一道具状态的旧图，保留固定身份图、分镜九宫格、场景与其他必需参考；"
-            "适合追加时用下一个空位，最多九张，无法合理安放时不要猜换。note 说明需要从来源原片观察、承接的具体状态，供工作台核对和改写镜头。"
+            f"适合追加时用下一个空位，最多 {getattr(slots,'limit',9)} 张；有 maxImagesBySegment 时按该段更小上限。无法合理安放时不要猜换。note 说明需要从来源原片观察、承接的具体状态，供工作台核对和改写镜头。"
             + json.dumps(context, ensure_ascii=False),
             schema,
             "ephemeral",

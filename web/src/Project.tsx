@@ -161,7 +161,26 @@ function EpisodeCard({ e, projectId, archived, onKick, reload }: { e: any; archi
 }
 
 
-export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectId: string; prefill: any; onClose: () => void; pictures?:File[] }) {
+import {SkipVideo, VideoProfiles} from "./VideoProfiles";
+type VideoChoice = {videoChannel?:string;videoProfileId?:string;skipVideoGeneration?:boolean};
+export type KickoffPreset = {name:string;rev:number;values:Record<string,any>};
+type KickoffSettings = {
+  preset:KickoffPreset; video:VideoChoice; ratio:string; mode:"manual"|"expert";
+  executorPlan:any; cooperation:string; validVideo:boolean;
+};
+
+// Resolve each field independently. Older presets did not store a template.
+export function kickoffVideo(preset:VideoChoice | undefined, video:VideoChoice) {
+  return {
+    videoChannel:video.videoChannel || preset?.videoChannel || "default",
+    videoProfileId:video.videoProfileId || preset?.videoProfileId || "h3",
+    skipVideoGeneration:!!video.skipVideoGeneration,
+  };
+}
+
+export function Kickoff({ projectId, prefill, onClose, onReturn, pictures=[] }: {
+  projectId: string; prefill: any; onClose: () => void; onReturn?:(settings:KickoffSettings)=>void; pictures?:File[]
+}) {
   const { go } = useProjectRoute();
   const submit = useDirectorCommand();
   const storyImport=useStoryImport();
@@ -173,7 +192,7 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
   const [pre, setPre] = useState(prefill.predecessorId ?? "");
   const [importId, setImportId] = useState(prefill.importId ?? "");
   const [topicId, setTopicId] = useState(prefill.topicId ?? "");
-  const [cooperation, setCooperation] = useState("advanced");
+  const [cooperation, setCooperation] = useState(prefill.cooperation ?? "advanced");
   const [mode, setMode] = useState<"manual" | "expert">(prefill.mode ?? "manual");
   const {plan:executorPlan,setPlan:setExecutorPlan}=useExecutorPlan(prefill.executorPlan);
   const creator=executorPlan.create.provider, reviewer=executorPlan.review.provider;
@@ -181,8 +200,10 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
   const [conflictBlocked,setConflictBlocked]=useState(false);
   const [sourceIntent,setSourceIntent]=useState("adapt");
   const [managePresets,setManagePresets]=useState(false);
+  const [video,setVideo]=useState<VideoChoice>(prefill.video||{});
+  const [validVideo,setValidVideo]=useState<boolean|null>(null);
   const [ratioOverride,setRatioOverride]=useState(prefill.ratio || "");
-  const [presetName,setPresetName]=useState("default");
+  const [presetName,setPresetName]=useState(prefill.presetName ?? "default");
   const preview = useQuery<any>("kickoff_preview", { episode_id: prefill.episodeId ?? null, project_id:projectId, display_code:prefill.displayCode, relation: relation === "continue" && pre ? "continue" : "independent", predecessor_ids: relation === "continue" && pre ? [pre] : [] });
   const topics = useQuery<{items:any[]}>("topics", { project_id: projectId, picker:true });
   const catalog = useQuery<any>("model_catalog");
@@ -192,7 +213,7 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
   if (!preview.data) return null;
   const p = preview.data;
   const chosen=p.presets.find((item:any)=>item.name===presetName) ?? p.presets[0];
-  const effectiveSpec={...chosen.values,...(prefill.style?{style:prefill.style}:{}),...(ratioOverride?{aspectRatio:ratioOverride}:{})};
+  const effectiveSpec={...chosen.values,...kickoffVideo(chosen.values,video),...(prefill.style?{style:prefill.style}:{}),...(ratioOverride?{aspectRatio:ratioOverride}:{})};
   const validRatio=Object.keys(specChoices.aspectRatio).includes(effectiveSpec.aspectRatio);
   const duration=Number(effectiveSpec.segmentMaxSeconds ?? 15);
   const validDuration=Number.isInteger(duration)&&duration>=5&&duration<=15;
@@ -206,7 +227,7 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
       episode_id: prefill.episodeId ?? null, project_id:projectId, display_code:prefill.displayCode, leftover_facts:prefill.leftoverFacts, source_type: source, executor_plan: executorPlan,
       palette_ids:prefill.paletteCards?.map((c:{id:string})=>c.id),
       preset_name:chosen.name,preset_revision:chosen.rev,cooperation_mode:cooperation,start_story:mode==="manual",
-      spec_overrides: { ...(prefill.style ? { style: prefill.style } : {}), ...(ratioOverride ? {aspectRatio:ratioOverride} : {}) },
+      spec_overrides: { ...kickoffVideo(chosen.values,video), ...(prefill.style ? { style: prefill.style } : {}), ...(ratioOverride ? {aspectRatio:ratioOverride} : {}) },
       goal: source === "idea" ? "" : goal,
       source_import_id: source === "import" ? importId : undefined, idea_text: source === "idea" ? idea : undefined,
       source_intent: source === "import" ? sourceIntent : "adapt",
@@ -255,10 +276,13 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
         {relation === "continue" && pre && <span className="muted small">已带入 {p.predecessorsAvailable.find((e: any) => e.id === pre)?.display_code} 的遗留：{p.carriedFacts.join("；") || "无（可回项目页补录或改为独立）"}</span>}
       </div></div>
       <div className="formrow"><span className="muted">规格预设</span><div className="col">
-        <div className="row"><select aria-label="本集使用的规格预设" value={chosen.name} onChange={e=>setPresetName(e.target.value)}>
+        <div className="row"><select aria-label="本集使用的规格预设" value={chosen.name} onChange={e=>{setPresetName(e.target.value);setVideo({skipVideoGeneration:!!video.skipVideoGeneration});}}>
           {p.presets.map((item:any)=><option value={item.name} key={item.name}>{item.name==="default"?"项目默认":item.name} · {item.values.aspectRatio}</option>)}</select>
           <select aria-label="本集画幅覆盖" value={ratioOverride} onChange={e=>setRatioOverride(e.target.value)}><option value="">沿用预设画幅</option>{Object.keys(specChoices.aspectRatio).map(r=><option key={r} value={r}>{r}</option>)}</select>
+          <SkipVideo value={video} change={setVideo}/>
           <button className="pill" onClick={()=>setManagePresets(true)}>管理预设</button></div>
+        <VideoProfiles pid={projectId} value={{...chosen.values,...video}} aspectRatio={effectiveSpec.aspectRatio}
+          onValidityChange={setValidVideo} change={v=>setVideo({...video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId})}/>
         <span className="muted small">{!!prefill.paletteCards?.length && <span>本集色卡 · {prefill.paletteCards.map((c:{name:string})=>c.name).join("、")}　</span>}{prefill.style ? "本集风格：" + prefill.style : "沿用项目风格"}</span></div></div>
       <div className="formrow"><CooperationSelect value={cooperation} onChange={setCooperation}/></div>
       <div className="formrow"><span className="muted">运行模式</span><Pills value={mode} onChange={setMode} options={[["manual", "手工"], ["expert", "专家"]]} /></div>
@@ -271,10 +295,19 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
         <ul className="small" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
           <li>设定 {p.settings.length} 条：{p.settings.length ? `每集必须遵守 ${required} 条会进入故事独审的检查项` : "设定为空，首集可独立成集"}</li>
           {relation === "continue" && pre && <li>前集遗留：{p.carriedFacts.join("；") || "无"}</li>}
-          <li>规格：{Object.entries(effectiveSpec).map(([k,v])=>(specLabels[k] ?? k)+" "+(specChoices[k]?.[String(v)] ?? String(v))).join(" · ")}</li>
+          <li>规格：{Object.entries(effectiveSpec).filter(([k])=>!["videoProfileId","videoChannel","skipVideoGeneration"].includes(k)).map(([k,v])=>(specLabels[k] ?? k)+" "+(specChoices[k]?.[String(v)] ?? String(v))).join(" · ")}</li>
         </ul>
       </div>
-      <div className="card"><Tag tone={validRatio && validDuration?"green":"red"}>{validRatio && validDuration?"画幅与段长符合 H3 规格":"请修正规格"}</Tag><p className="small">{!validRatio && "画幅不受支持。"}{!validDuration && "每段上限须为 5–15 之间的整数秒。"}</p></div>
+      <div className="card">
+        <Tag tone={validRatio && validDuration && validVideo?"green":validVideo===null?"":"red"}>
+          {validVideo===null?"正在核对本集规格…":!validRatio || !validDuration || !validVideo?"请核对本集规格":
+            video.skipVideoGeneration?"本集只交付图文包":"画幅和原拍摄段时长符合要求"}
+        </Tag>
+        {(!validRatio || !validDuration || validVideo===false) && <p className="small">
+          {!validRatio && "画幅不受支持。"}{!validDuration && "原拍摄段上限须为 5–15 之间的整数秒。"}
+          {validVideo===false && "请检查所选视频通道与画幅。"}
+        </p>}
+      </div>
       {required>0 && hasSource && <KickoffCheck key={JSON.stringify([checkSource,p.settingsRevision])} source={checkSource}
         provider={creator} model={cm.model} effort={cm.effort} onBlock={setConflictBlocked}/>}
       {managePresets&&<Modal width={1040} onClose={()=>{setManagePresets(false);preview.reload();}}>
@@ -282,8 +315,11 @@ export function Kickoff({ projectId, prefill, onClose, pictures=[] }: { projectI
         <ProjectPresets pid={projectId}/></Modal>}
       <ErrorLine error={act.error} />{act.error&&<button className="btn" onClick={()=>preview.reload()}>刷新开工预览</button>}
       <div className="row" style={{ justifyContent: "flex-end", marginTop: 16 }}>
-        <button className="btn" disabled={act.busy} onClick={onClose}>取消</button>
-        <button className="btn primary" disabled={act.busy || conflictBlocked || !validRatio || !validDuration || !hasSource} onClick={start}>{mode==="manual"?"开工并开始创作":"开工，进入专家模式"}</button>
+        {onReturn && <button className="btn" disabled={act.busy || validVideo===null}
+          title="只带回规格、画幅、视频、分工和运行模式，故事来源与正文保持首页原样"
+          onClick={()=>onReturn({preset:chosen,video,ratio:ratioOverride,mode,executorPlan,cooperation,validVideo:!!validVideo})}>保留设置并返回</button>}
+        <button className="btn" disabled={act.busy} onClick={onClose} title="放弃本次开工调整">取消</button>
+        <button className="btn primary" disabled={act.busy || conflictBlocked || !validRatio || !validDuration || !validVideo || !hasSource} onClick={start}>{mode==="manual"?"开工并开始创作":"开工，进入专家模式"}</button>
       </div>
     </Modal>
   );

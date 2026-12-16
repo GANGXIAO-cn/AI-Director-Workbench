@@ -110,8 +110,9 @@ def _queue_received(wb, db, run):
         _, path = max(receipts)
         folder, number = path.parent, int(path.stem.rsplit('-',1)[-1])
     if segment:
-        from .segmentwriting import checkpoint_basis
-        entries=wb.store.manifest_texts(manifest)
+        from .segmentwriting import checkpoint_basis, segment_work
+        from .videogroups import frozen_inputs
+        entries=frozen_inputs(wb,run,wb.store.manifest_texts(manifest))
         if checkpoint_basis(entries)!=progress["basis"]:
             return False
         plan=json.loads(next(e['text'] for e in entries if e["role"]=='plan_layout'))
@@ -130,7 +131,7 @@ def _queue_received(wb, db, run):
         for index, sid in enumerate(ids, 1):
             if deferred and sid != deferred['pending']:
                 continue
-            work = folder.parent / f"segment-{index:02}" / "work"
+            work = segment_work(folder.parent,plan,index,sid)
             for attempt in (2, 1):
                 marker = work / f'intake-{attempt}.json'
                 dispatch = work / f'api-dispatch-{attempt}.json'

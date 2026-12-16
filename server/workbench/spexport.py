@@ -12,7 +12,7 @@ from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_STORED
 
 from PIL import Image
 
-from . import cuthistory, spworks
+from . import cuthistory, spworks, spcreative
 from .db import connect, transaction, dumps
 from .errors import Conflict, Rejected, row
 from .remake import RemakeStore, probe_video
@@ -82,6 +82,7 @@ def source(wb, mode, key, selected, *, bind_project=""):
     root = wb.store.root
     warnings = []
     saved = topic = None
+    creative = None
     if mode == "episode":
         with connect(wb.db_path) as db:
             d = row(
@@ -92,6 +93,8 @@ def source(wb, mode, key, selected, *, bind_project=""):
                 key,
                 missing="没有本次正式交付记录",
             )
+            versions = json.loads(d["versions"])
+            creative = spcreative.for_publish(db, d["project_id"], versions.get("publish"), versions)
         pid, topic = d["project_id"], d["topic_id"]
         name, origin = d["display_code"], "episode:" + d["episode_id"]
         folder = root / "video-production" / key / "finecut"
@@ -102,6 +105,16 @@ def source(wb, mode, key, selected, *, bind_project=""):
         when = item["at"]
         copy = frozen_copy(root, d)
         label = "本次交付的第 10 步文案"
+    elif mode == "director":
+        from .externalfilm import uploaded
+        with connect(wb.db_path) as db:
+            record, movie = uploaded(wb, db, key, selected)
+            creative = spcreative.for_publish(db, record["project_id"], record["publish"])
+        pid, topic = record["project_id"], record["topic_id"]
+        name, origin = record["display_code"], "episode:" + key
+        selected, when = record["sha256"], record["created_at"]
+        copy = json.loads(record["platforms"])
+        label = "导演手动上传时绑定的第 10 步文案"
     elif mode == "remake":
         store = RemakeStore(root, wb)
         state = store.load(key)
@@ -115,6 +128,8 @@ def source(wb, mode, key, selected, *, bind_project=""):
         if selected and str(selected) != str(when):
             raise Conflict("成片已更新，请重新选择")
         selected = cut.get("renderSha256")
+        if selected and cut.get("creativeRender") == selected:
+            creative = spcreative.clean(cut.get("creative"))
         clips = [
             (state["videos"].get(s["id"]) or {}).get("videoPath") or s.get("clipPath")
             for s in state["segments"]
@@ -173,6 +188,7 @@ def source(wb, mode, key, selected, *, bind_project=""):
         at=when,
         seconds=info["duration"],
         label=label if copy else "没有确认对应的文案",
+        creative=creative,
         copy=copy,
         warnings=warnings,
     )
@@ -223,13 +239,20 @@ def export(wb, mode, key, selected, *, cover=b"", kind="reel", bind_project=""):
             covers=covers,
             platforms=platforms,
         )
-        fp = spworks.digest(m)
+        creative = src.get("creative")
+        fp = spworks.digest(dict(manifest=m, creative=creative) if creative else m)
         prior = db.execute(
             "SELECT uid FROM sp_package WHERE project_id=? AND fingerprint=?", (pid, fp)
         ).fetchone()
         m["delivery_uid"] = prior[0] if prior else uuid4().hex
+        attachment = None
+        if creative:
+            attachment = dict(schema_version="1.0", project_id=m["project_id"], work_uid=work,
+                              version_uid=version, delivery_uid=m["delivery_uid"], video_sha256=src["sha"],
+                              series=m["series"], purpose=m["purpose"], creative=creative)
         if not prior:
             db.execute("INSERT INTO sp_package VALUES(?,?,?,?)", (pid, m["delivery_uid"], fp, dumps(m)))
+            spcreative.put(db, pid, "zip:" + m["delivery_uid"], attachment)
     dest = archive_path(wb, m["delivery_uid"])
     dest.parent.mkdir(exist_ok=True)
     if not dest.exists():
@@ -238,6 +261,8 @@ def export(wb, mode, key, selected, *, cover=b"", kind="reel", bind_project=""):
             pending = Path(scratch) / "package.zip"
             with ZipFile(pending, "x", compression=ZIP_STORED, allowZip64=True) as archive:
                 archive.writestr("manifest.json", manifest_bytes(m))
+                if attachment:
+                    archive.writestr("creative.json", manifest_bytes(attachment))
                 if cover:
                     archive.writestr(covers["common"], cover)
                 entry = ZipInfo.from_file(movie, video["path"], strict_timestamps=False)
@@ -252,7 +277,7 @@ def export(wb, mode, key, selected, *, cover=b"", kind="reel", bind_project=""):
                 os.link(pending, dest)
             except FileExistsError:
                 pass
-    verify_archive(dest, m)
+    verify_archive(dest, m, attachment)
     return dict(
         filename=download_name(src["name"], m["delivery_uid"]),
         manifest=m,
@@ -278,23 +303,26 @@ def manifest_bytes(manifest):
     return json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode()
 
 
-def verify_archive(path, manifest):
+def verify_archive(path, manifest, attachment=None):
     if not path.is_file() or path.resolve() != path:
         raise Rejected("未找到 ZIP 发布包，请重新导出")
     st = path.stat()
     try:
-        _check_zip(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), dumps(manifest))
+        _check_zip(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), dumps(manifest),
+                   dumps(attachment) if attachment else None)
     except (BadZipFile, ValueError, RuntimeError, EOFError) as exc:
         raise Conflict("原 ZIP 发布包内容发生变化，已保留原文件，请核对") from exc
 
 
 @lru_cache(maxsize=32)
-def _check_zip(path, file_identity, serialized):
+def _check_zip(path, file_identity, serialized, attachment=None):
     """Reuse verification across the download and range requests until file metadata changes."""
     manifest = json.loads(serialized)
     raw = manifest_bytes(manifest)
     video = manifest["video"]
     expected = {"manifest.json": sha256_bytes(raw), "movie.mp4": video["sha256"]}
+    if attachment:
+        expected["creative.json"] = sha256_bytes(manifest_bytes(json.loads(attachment)))
     if cover := manifest["covers"].get("common"):
         expected[cover] = cover.removeprefix("cover-").split(".")[0]
     with ZipFile(path) as archive:
@@ -309,3 +337,40 @@ def _check_zip(path, file_identity, serialized):
                     digest.update(chunk)
             if digest.hexdigest() != expected[info.filename]:
                 raise ValueError("content changed")
+
+
+def text_delivery(wb, did, output):
+    """Archive the verified local handoff verbatim without running an H3 exporter."""
+    with connect(wb.db_path) as db:
+        delivery = row(db, "SELECT d.*, e.display_code FROM delivery d JOIN episode e ON e.id=d.episode_id "
+                       "WHERE d.id=?", did)
+    if (delivery["scope"] != "full" or delivery["state"] != "deliverable"
+            or not json.loads(delivery["versions"]).get("publish")):
+        raise Rejected("仅可下载已通过核验的正式图文包")
+    root = wb.store.root / delivery["relpath"]
+    if root.resolve() != root or not root.is_relative_to(wb.store.root):
+        raise Rejected("图文交付位置异常")
+    status = wb.verify_delivery(did)
+    if not status["ok"]:
+        raise Rejected("本次交付文件未通过核验，请在第 11 步查看缺项", detail=status["errors"])
+    raw = (root / "manifest.json").read_bytes()
+    manifest = json.loads(raw)
+    if sha256_bytes(canonical(manifest)) != delivery["manifest_hash"] or manifest["deliveryId"] != did:
+        raise Conflict("交付清单已变化，请重新核验")
+    with ZipFile(output, "w", compression=ZIP_STORED, allowZip64=True) as archive:
+        archive.writestr("manifest.json", raw)
+        for rel, expected in manifest["files"].items():
+            path = root / rel
+            if (not path.is_relative_to(root) or path.resolve() != path or Path(rel).is_absolute()
+                    or "\\" in rel or ".." in Path(rel).parts or rel == "manifest.json"):
+                raise Rejected("图文交付中存在无效路径")
+            entry = ZipInfo.from_file(path, rel, strict_timestamps=False)
+            digest = hashlib.sha256()
+            with path.open("rb") as original, archive.open(entry, "w") as dest:
+                for data in iter(lambda: original.read(1024 * 1024), b""):
+                    digest.update(data)
+                    dest.write(data)
+            if digest.hexdigest() != expected:
+                raise Conflict("图文交付文件已变化，请重新核验")
+    output.seek(0)
+    return re.sub(r"[^\w .-]+", "_", delivery["display_code"]) + "-图文包-" + did[:8] + ".zip"

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useProjectRoute } from "./projectNavigation";
 import { WorkbenchDialog } from "./Drawer";
-import { importVideo, videoApi } from "./api";
+import { importVideo, videoApi, socialApi } from "./api";
 import { ErrorLine, useAction } from "./ui";
 
 import {ReworkNotes,type Rework} from "./ReworkNotes";
@@ -49,7 +49,7 @@ type Planning = {
   retries:number; startedAt?:number; timeout?:number; retryAt?:number|null;
   confirmed?:number; total?:number|null; complete?:boolean;
 };
-type Status = {planning?:Planning;editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
+type Status = {maxImageSlots?:number;planning?:Planning;editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
 
 const emptyStatus:Status={jobs:[],accounts:[],paused:false,ended:false};
 function useFilmStatus(delivery:string|null,conversation?:string) {
@@ -164,6 +164,70 @@ export function SharedFilmProgress() {
   })}/>}<ErrorLine error={act.error || (error?{message:error}:null)}/></>;
 }
 
+type FinishedMovie = {id:string; manual:boolean; at:number; delivery?:string; available:boolean; sha256:string; edition:number; duration?:number};
+type FinishedMovies = {items:FinishedMovie[]; selected:string|null};
+export function DirectorMovies({episode,publish,choice,reload}:{episode:string;publish?:string;choice?:string;reload:()=>void}) {
+  const path="films/"+encodeURIComponent(episode);
+  const input=useRef<HTMLInputElement>(null);
+  const [list,setList]=useState<FinishedMovies>();
+  const [error,setError]=useState("");
+  const [preview,setPreview]=useState("");
+  const action=useAction();
+  const sequence=useRef(0);
+  const published=useFilmSession()?.status?.cut?.published;
+  const access=useExportProject("director",episode);
+  useEffect(()=>{
+    const token=++sequence.current;
+    socialApi<FinishedMovies>("GET",path).then(result=>{
+      if(sequence.current===token){setList(result);setError("");}
+    }).catch(e=>{if(sequence.current===token)setError(String(e));});
+    return ()=>{sequence.current++;};
+  },[path,published,choice]);
+  const apply=(result:FinishedMovies)=>{
+    sequence.current++;setList(result);setPreview("");setError("");reload();
+  };
+  const chosen=list?.items.find(v=>v.id===list.selected);
+  const selected=list?.items.find(v=>v.id===preview) || chosen;
+  const link=(v:FinishedMovie)=>v.manual?"/api/social/"+path+"/"+v.id:"/api/video/"+v.delivery+"/history/"+v.sha256;
+  const detail=(v:FinishedMovie)=>(v.manual?"导演手动上传":"工作台自动交片")+" · "+new Date(v.at*1000).toLocaleString()+" · 发布稿第 "+v.edition+" 版";
+  return <section className="card" aria-label="导演整片">
+    <div className="row">
+      <input hidden type="file" aria-label="选择 MP4 整片" ref={input} accept=".mp4,video/mp4" disabled={!publish||action.busy}
+        onChange={e=>{
+          const f=e.currentTarget.files?.[0];e.currentTarget.value="";
+          if(f && publish)void action.run(async()=>{
+            if(!f.size||f.size>8*1024**3||!f.name.toLowerCase().endsWith(".mp4"))throw new Error("请选择不超过 8 GiB 的 MP4 整片");
+            const form=new FormData();form.append("publish",publish);form.append("file",f);
+            apply(await socialApi<FinishedMovies>("POST",path,undefined,form));
+          });
+        }}/>
+      <button className="btn primary" disabled={!publish||action.busy} onClick={()=>input.current?.click()}>上传精剪结果</button>
+      {!publish?<a href={"#/e/"+episode+"/publish"}>请先到第 10 步采用发布文案</a>:
+        <span className="muted small">MP4 整片，最多 8 GiB。上传成功即采用，保留历史版本。</span>}
+    </div>
+    {action.busy&&<p role="status">正在核对整片与发布稿…</p>}
+    <ErrorLine error={action.error || (error?{message:error}:null)}/>
+    {selected && <><h3>{selected===chosen?"当前精剪结果":"历史成片预览"} · {detail(selected)}</h3>
+      {selected.available?<><video key={selected.id} controls playsInline aria-label="导演整片预览" preload="metadata"
+        style={{maxWidth:"100%",maxHeight:"54vh"}} src={link(selected)}/>
+        <div className="row">
+          {selected===chosen?access?.project&&<ExportPackage mode={selected.manual?"director":"episode"}
+            key={selected.id} source={selected.delivery||episode} selected={selected.manual?selected.id:selected.sha256}
+            project={access.project} at={selected.at} label="下载发布包"/>:
+            <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{
+              apply(await socialApi<FinishedMovies>("POST",path+"/select",{id:selected.id}));
+            })}>采用此版</button>}
+          <a className="btn" download="精剪结果.mp4" href={link(selected)}>下载成片</a>
+          {selected!==chosen&&<button className="btn" onClick={()=>setPreview("")}>返回当前版</button>}
+          {access?.failed&&<span role="alert">暂时无法读取导出设置，请刷新后重试。</span>}
+        </div></>:<p className="error">该版文件缺失或已被修改，原记录保留。</p>}</>}
+    {chosen && list && list.items.length>1&&<details><summary>切换成片 · 共 {list.items.length} 版</summary>
+      {list.items.map(v=><p className="row small" key={v.id}>{detail(v)}
+        {v===chosen?<strong>当前采用</strong>:v.available?<button className="btn" onClick={()=>setPreview(v.id)}>预览此版</button>:"文件缺失"}</p>)}
+    </details>}
+  </section>;
+}
+
 export function CutHistory({base,versions}:{base:string;versions:CutVersion[]}) {
   const [selected,setSelected]=useState("");
   const [copied,setCopied]=useState("");
@@ -251,7 +315,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   const available=(refs[edit]??[]).map((r,i)=>({slot:i+1,label:`图 ${i+1} · ${r.name}`,disabled:r.protected}));
   const occupied=new Set(deps(edit).map(d=>d.slot));
   const originalCount=available.length;
-  const lastAppend=Math.min(9,Math.max(originalCount,...occupied)+1);
+  const lastAppend=Math.min(status.maxImageSlots??9,Math.max(originalCount,...occupied)+1);
   for(let n=originalCount+1;n<=lastAppend;n++) available.push({slot:n,label:`追加图 ${n}`,disabled:false});
   async function change(path:string,body?:unknown) {
     setStatus(await videoApi<Status>("POST",base+"/"+path,body));

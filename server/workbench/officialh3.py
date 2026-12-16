@@ -28,7 +28,44 @@ def native_label(label):
     return label
 
 
+def audio_sections(text):
+    """Return only the editable audio suffix, leaving all picture edits in place."""
+    header = r"^Sound:" if text.startswith("Reference media:") else r"^overall_soundscape:"
+    boundary = re.search(header, text, re.M)
+    return text[boundary.start():] if boundary else ""
+
+
+def restore_audio(text, previous):
+    current = audio_sections(text)
+    if not current:
+        raise ValueError("请先补齐本段声音栏目")
+    # Don't overwrite a new sound direction entered manually while muted.
+    muted = (r"Sound:\s*Silent\s*Music:\s*None" if current.startswith("Sound:") else
+             r"overall_soundscape:\s*(?:N/A|Silent)\s*non_diegetic_music:\s*N/A")
+    if not re.fullmatch(muted, current.strip(), re.I):
+        return text
+    if (previous and previous.partition(":")[0] == current.partition(":")[0]
+            and not re.fullmatch(muted, previous.strip(), re.I)):
+        return text[:-len(current)] + previous
+    # Originally silent drafts have no earlier take. Refer to the approved
+    # shot directions without inventing new dialogue, music, or effects.
+    cue = "Follow the approved shot-by-shot sound design."
+    return text[:-len(current)] + ("Sound:\n" + cue + "\nMusic: None" if current.startswith("Sound:") else
+                                   "overall_soundscape:\n" + cue + "\n\nnon_diegetic_music:\nN/A")
+
+
 def set_audio(text, change, silent):
+    if change.get("silent") is False and not silent:
+        return restore_audio(text, None)
+    if text.startswith("Reference media:"):
+        if silent:
+            text = re.sub(r"(?ms)^Sound:.*?(?=^Music:)", "Sound:\nSilent\n", text)
+        if "bgm" in change or silent:
+            music = (change.get("music_description") or "").strip() if change.get("bgm") and not silent else "None"
+            if not music or has_unquoted_chinese(music):
+                raise ValueError("请填写本段英文配乐描述")
+            text = re.sub(r"(?ms)^Music:.*\Z", lambda _: "Music: " + music, text)
+        return text
     if silent:
         text = re.sub(r"(?ms)^overall_soundscape:[^\n]*\n?.*?(?=^non_diegetic_music:)", "overall_soundscape:\nN/A\n\n", text)
     if "bgm" in change or silent:

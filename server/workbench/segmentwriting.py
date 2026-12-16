@@ -1,6 +1,7 @@
-"""Write each H3 segment in its own request and checkpoint validated replies."""
+"""Write each video segment in its own request and checkpoint validated replies."""
 import json
 import re
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from . import contracts, formatrepair, prompts, shotrefs, segmentintake, intake
 from .decisions import valid_notes
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
+from .filmroles import SelectionChanged
 from .officialh3 import has_unquoted_chinese
 from .parallelunits import ordered_pair_map, pause_requested, requeue_paused
 from .promptassembly import assemble
@@ -25,6 +27,7 @@ def scope_outline(plan):
     for shot in plan.get("shots", []):
         result.setdefault(shot["segment"], []).append({
             "id": shot["id"], "action": str(shot.get("action") or "")[:160],
+            **({"sourceSegment":shot["sourceSegment"]} if shot.get("sourceSegment") else {}),
         })
     return result
 
@@ -166,6 +169,13 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
             continue
         if role.startswith("adopted_") or role in {"required_images", "format_repair_source"}:
             continue
+        if role == "project_method" and segment.get("prompt_format") == "happywan":
+            # Keep the uploaded edition intact. Only adapt legacy format headings
+            # in the writer's copy, preserving the project's character and sound rules.
+            text = re.sub(r"(?m)^(#{1,6})[ \t]+(?:官方[ \t]+)?(?:MiniMax[ \t]+)?H3[ \t]*英文稿[ \t]*\r?$",
+                          r"\1 项目英文描述要求", e["text"], flags=re.I)
+            text = re.sub(r"(?m)^(#{1,6})[ \t]+readable_v3[^\n]*$", r"\1 项目内容参考", text)
+            e = dict(e, text="沿用项目角色、画面、动作、声音与原文要求。旧格式的分栏、固定块和语言指令不适用，按本集 HappyWan 模板组织英文正文。\n"+text)
         if role in {"director_decisions", "production_notes", "production_supplements"}:
             rows = (handoff["notes"] if handoff is not None and role == "production_notes" else
                     [r for r in json.loads(e["text"]) if applies(r)])
@@ -192,6 +202,9 @@ def scoped_entries(entries, sid, segment, layout, *, shots=()):
             if role in {"prompt_scaffold", "material_use_conclusions"}:
                 data = {sid:data.get(sid)}
             elif role == "plan_layout":
+                if data.get("videoProfile") and segment.get("sound",{}).get("dialogue"):
+                    result.append(dict(role="stage_contract",name="本段已锁定声音",
+                                       text="本段保留已采用对白，开启输出音轨。模板中的静音或禁言要求不能覆盖已锁定的说话人、原话、发声时间和项目声音权限。"))
                 data = dict(layout=dict(segments=[layout]), shots=[s for s in data["shots"] if s["segment"] == sid])
             elif role == "script_scene_source":
                 bindings = data["segments"].get(sid, [])
@@ -330,15 +343,20 @@ def decode_fields(run, task, result, *, document, notes_only=False):
     return fields
 
 
-def validate_entry(wb, db, eid, fields, scaffold, layout, shots):
+def validate_entry(wb, db, eid, fields, scaffold, layout, shots, profile=None):
     sid = layout["id"]
     entry = assemble(fields["segments"][sid], scaffold)
     errors = [p["problem"] for p in check_segment_prompt(
-        sid, entry, layout["duration_ms"], layout["strategy"], layout["shots"], windows=shots)]
+        sid, entry, layout["duration_ms"], layout["strategy"], layout["shots"], windows=shots, profile=profile)]
     if has_unquoted_chinese(entry.get("txt", "")):
         errors.append("正文须为英文，仅原语言对白和画面文字可保留中文")
     errors.extend(wb._prompt_reference_errors(db, eid, {sid:entry}, require_observations=False))
     if errors:
+        if profile and profile.get("maxChars") and isinstance(entry.get("txt"),str):
+            from .officialh3 import package_text
+            text=entry["txt"] if entry.get("prompt_format")=="happywan" else package_text(entry["txt"])
+            if len(text)>profile["maxChars"]:
+                raise _OverLength("；".join(errors))
         raise ValueError("；".join(errors))
 
 
@@ -365,13 +383,14 @@ def reusable_reply(wb, db, run, task, manifest, saved):
     sid = saved["segment"]
     fields = decode_fields(run, task, raw, document=isinstance(raw, dict) and "changes" not in raw)
     fields["segments"] = segment_map(fields.get("segments"), sid)
-    entries = wb.store.manifest_texts(manifest)
+    from .videogroups import frozen_inputs
+    entries = frozen_inputs(wb,run,wb.store.manifest_texts(manifest))
     source = {e["role"]:e["text"] for e in entries}
     plan = json.loads(source["plan_layout"])
     layout, = [r for r in plan["layout"]["segments"] if r["id"] == sid]
     shots = [r for r in plan["shots"] if r["segment"] == sid]
     scaffold = json.loads(source["prompt_scaffold"])[sid]
-    validate_entry(wb, db, task["episode_id"], fields, scaffold, layout, shots)
+    validate_entry(wb, db, task["episode_id"], fields, scaffold, layout, shots, plan.get("videoProfile"))
     scope_path = wb.store.run_dir(run["id"])/"prompt-scope.json"
     scope = json.loads(scope_path.read_bytes()) if scope_path.is_file() else manifest.get("promptSegments")
     refreshed = refresh_retry_inputs(wb, db, task, dict(manifest,promptSegments=scope), entries)
@@ -452,6 +471,17 @@ def checkpoint_basis(entries):
     return sha256_bytes(canonical([(e["role"], e["name"], e["sha256"]) for e in entries]))
 
 
+def segment_work(root, plan, number, sid):
+    # The same ordinal can be reassigned after a length split. Never reclaim another scope's reply.
+    parts = plan.get("generationMap",{}).get(sid)
+    suffix = "-" + sha256_bytes(canonical(parts))[:16] if parts else ""
+    return root / f"segment-{number:02d}{suffix}" / "work"
+
+
+class _OverLength(ValueError):
+    pass
+
+
 class _Paused(Exception):
     pass
 
@@ -520,7 +550,8 @@ def write_segments(wb, run, task, manifest, entries):
             previous = dict(segments={sid:base.get("segments",{}).get(sid)},
                             notes=base.get("notes","") if legacy_notes else note_blocks.get(sid,""))
             scoped.append(dict(role="base_version", name="本段原稿", text=render("prompts",previous)))
-        direct = scaffold[sid].get("prompt_format") == "h3_official"
+        happy = scaffold[sid].get("prompt_format") == "happywan"
+        direct = happy or scaffold[sid].get("prompt_format") == "h3_official"
         original = base.get('segments',{}).get(sid)
         targets = segmentintake.named_shots(shots, instruction, single_segment=len(layouts)==1,
                                              source=original["txt"]) if direct and original and not notes_only else []
@@ -555,7 +586,7 @@ def write_segments(wb, run, task, manifest, entries):
                         db.execute("INSERT OR IGNORE INTO prompt_segment_result VALUES(?,?,?,?)",
                                    (tid,basis,sid,dumps(dict(saved, _segmentInput=segment_key))))
                 return saved, None
-        work = wb.store.run_dir(rid) / f"segment-{number:02d}" / "work"
+        work = segment_work(wb.store.run_dir(rid),plan,number,sid)
         work.mkdir(parents=True, exist_ok=True)
         images = []
         images_loaded = False
@@ -586,17 +617,22 @@ def write_segments(wb, run, task, manifest, entries):
         if not cross_run_format_only:
             load_segment_images()
         repair_error = None
+        shortening = (work/"shortening.json").is_file()
         repair_format_only = False
         last_attempt = 1 if manifest.get("_savedUnit") or repair.get("segment") == sid else 2
         recovering = direct or run['reason'] == '取回分段'
         first_attempt = 2 if recovering and any((work/name).is_file() for name in ("intake-2.json","api-dispatch-2.json")) else 1
-        for attempt in range(first_attempt, max(first_attempt,last_attempt) + 1):
+        attempts = deque(range(first_attempt, max(first_attempt,last_attempt) + 1))
+        while attempts:
+            attempt = attempts.popleft()
             with connect(wb.db_path) as db:
                 guard(db, stopped)
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     raise _Stopped()
-            slot = wb._current_run_slot(run, task, manifest) or {}
-            document = wb._document_mode(run, task, slot)
+            # Direct manuscripts have one wire format on CLI and API. Resolve the writer only
+            # when dispatching, after preparing the segment and checking for an existing receipt.
+            slot = None if direct else wb._current_run_slot(run, task, manifest) or {}
+            document = False if direct else wb._document_mode(run, task, slot)
             trailer = prompts.draft_trailer("prompts",scoped,
                                             mode="document" if document else "changes")
             trailer += f"\n仅提交本段 {sid}，segments 只含这一段，系统自动绑定段号。txt 为完整官方 H3 英文正文，从 subject_definitions: 起笔，在 detailed_description: 下按播放顺序逐镜另起一行，用 [Shot 1]、[Shot 2] 等连续编号并写出对应动作。保留冻结分镜的连续镜头关系。原语言对白和画面文字用引号。按本段冻结的镜头、时间和图片顺序编写。素材限制和审查意见是写作依据，把它们落实到对应画面，不把评语或修改要求写进正文。"
@@ -609,12 +645,12 @@ def write_segments(wb, run, task, manifest, entries):
             material = scoped
             if direct:
                 material = [e for e in scoped if not (e["role"]=="stage_contract" and e["name"] in ("prompts.txt","制作补充登记要求"))]
-                trailer = f"仅提交本段 {sid}。"+segmentintake.TRAILER
+                trailer = f"仅提交本段 {sid}。"+(segmentintake.HAPPY_TRAILER if happy else segmentintake.TRAILER)
                 if notes_only:
                     trailer = ("只交【原句】与【改句】两行，唯一定位原备注。" if legacy_notes else "只交本段修改后的完整备注正文。")
                 if targets:
                     trailer = ("只修改点名镜头 "+dumps(targets)+" 的原句，交 edits 数组，每项为 shotId、before、after。"
-                               "before 逐字摘录原句，共用连续镜头时只改本镜 txtAnchor。不要重写整段。")
+                               "before 逐字摘录原句，共用连续镜头时只改点名窗口的英文动作，保留时间与原话。不要重写整段。")
             prompt = prompts.prompt_from(material, trailer, run["purpose"], document=document)
             req_images = list(images)
             if repair.get("segment") == sid:
@@ -656,7 +692,16 @@ def write_segments(wb, run, task, manifest, entries):
                 )
                 response_file = work.parent / f"raw-response-{attempt}.txt"
                 fresh = not response_file.exists()
-                outcome = wb._send_run_request(run, task, manifest, request, slot=slot)
+                if direct:
+                    with wb._stage_selection_locks[task["episode_id"],"create"]:
+                        slot = wb._current_run_slot(run, task, manifest) or {}
+                    document = wb._document_mode(run, task, slot)
+                try:
+                    outcome = wb._send_run_request(run, task, manifest, request, slot=slot, verify_writer=True)
+                except SelectionChanged:
+                    # Nothing was sent or counted. Rebuild this attempt for the new transport.
+                    attempts.appendleft(attempt)
+                    continue
                 if document and not notes_only and not outcome.ok and outcome.error_class == "schema" and fresh and response_file.is_file():
                     repaired = repair_segment_document(response_file.read_text(encoding="utf-8"), sid)
                     if repaired is not None:
@@ -716,7 +761,7 @@ def write_segments(wb, run, task, manifest, entries):
                         if original:
                             segmentintake.preserve_audio(entry,original)
                 with connect(wb.db_path) as db:
-                    validate_entry(wb, db, task["episode_id"], fields, scaffold[sid], layout, shots)
+                    validate_entry(wb, db, task["episode_id"], fields, scaffold[sid], layout, shots, plan.get("videoProfile"))
                 retain_segment_evidence(fields, sid, scaffold[sid], decisions, plan)
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -735,11 +780,19 @@ def write_segments(wb, run, task, manifest, entries):
                     writable=WRITABLE["prompts"],
                 )
                 if attempt >= last_attempt:
+                    if (isinstance(exc,_OverLength) and shortening
+                            and run["purpose"]=="create" and not base_id and not scope and not deferred
+                            and not manifest.get("stageDialogue") and not manifest.get("_savedUnit")
+                            and len(plan.get("generationMap",{}).get(sid,[]))>1):
+                        return sid, None
                     receipt = dict(segment=sid, error=str(exc), initialError=repair_error or repair.get("error"), previousResponse=previous, formatOnly=format_ok)
                     if parallel:
                         (work.parent / "segment-repair.json").write_bytes(canonical(receipt))
                     raise _SegmentFailure(sid, "分段提示词校验失败", f"{sid}：{exc}", outcome, receipt)
                 repair_error = str(exc)
+                shortening = isinstance(exc,_OverLength)
+                if shortening:
+                    write_atomic(work/"shortening.json",canonical(dict(segment=sid,limit=plan["videoProfile"]["maxChars"])))
                 repair_format_only = format_ok and not direct
         with transaction(wb.db_path) as db:
             status = db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0]
@@ -803,6 +856,11 @@ def write_segments(wb, run, task, manifest, entries):
     with connect(wb.db_path) as db:
         if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
             return []
+    split = [part for part,_ in results if isinstance(part,str)]
+    if split:
+        from .videogroups import split_unfinished
+        fresh = split_unfinished(wb,run,task,manifest,entries,plan,split)
+        return write_segments(wb,run,task,manifest,fresh) if fresh else []
     parts = [part for part, _ in results]
     outcome = next((out for _, out in reversed(results) if out is not None), ExecOutcome(ok=True))
     fields = combined_fields(parts)

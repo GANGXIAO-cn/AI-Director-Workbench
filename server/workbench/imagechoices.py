@@ -45,7 +45,15 @@ def raw_requirements(db, eid, *, include_inactive=False):
 
 def requirements(db,eid,plan=None):
     from . import referenceops
-    return referenceops.requirements(db,eid,plan or referenceops.current_plan(db,eid),raw_requirements(db,eid))
+    rules=referenceops.requirements(db,eid,plan or referenceops.current_plan(db,eid),raw_requirements(db,eid))
+    return grouped_rules(rules,plan)
+
+
+def grouped_rules(rules,plan):
+    lookup={p["segment"]:g for g,parts in (plan or {}).get("generationMap",{}).items() for p in parts}
+    if not lookup:return rules
+    return [dict(r,bindingBase=r.get("bindingBase",dict(targetSegments=r["targetSegments"])),
+                 targetSegments=list(dict.fromkeys(lookup.get(s,s) for s in r["targetSegments"]))) for r in rules]
 
 
 def drifted_shots(rule, by_shot, selected):

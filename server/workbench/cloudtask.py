@@ -9,6 +9,8 @@ import httpx
 from .storage import canonical, write_atomic
 
 EXPIRED_TASK_QUERY_SECONDS = 5
+VIDEO_GENERATION_TIMEOUT = 60 * 60
+VIDEO_WAIT_MESSAGE = "视频生成已等待 1 小时，可继续查询原任务"
 
 
 class PollInterrupted(Exception):
@@ -94,13 +96,15 @@ def fetch_output(
                 result = hub.query(task, timeout=timeout)
             code = str(result.get("code"))
             last_code = code
-            if code in ("804", "813") or (code == "0" and not result.get("data")):
+            if code in ("804", "813", "IN_QUEUE", "IN_PROGRESS", "RESULT_PENDING") or (code == "0" and not result.get("data")):
                 check_deadline(code)
+                if code in ("IN_QUEUE", "IN_PROGRESS", "RESULT_PENDING"):
+                    update(phase={"IN_QUEUE": "云端排队", "IN_PROGRESS": "正在生成", "RESULT_PENDING": "正在取结果"}[code])
                 update(failures=0, retryMessage="", nextCheck=0)
                 wait(remaining_wait(12))
                 continue
             if code != "0":
-                if code == "805":
+                if code in ("805", "FAILED", "CANCELLED"):
                     finish_generation()
                 elif code != "807":
                     check_deadline(code)
@@ -134,6 +138,8 @@ def fetch_output(
             if isinstance(exc, httpx.HTTPStatusError):
                 status = exc.response.status_code
                 if status not in (408, 425, 429) and not 500 <= status < 600:
+                    if getattr(hub, "protocol", "") == "fal-queue":
+                        raise ValueError(f"{phase}失败（HTTP {status}），请核对原任务") from None
                     raise
                 reason = f"HTTP {status}"
             else:

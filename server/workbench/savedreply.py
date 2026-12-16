@@ -65,6 +65,22 @@ def whole(wb, run, task, manifest):
             if not raw:
                 continue
             dialogue = manifest.get('stageDialogue')
+            creative = None
+            if manifest.get('creativeScript') and isinstance(raw, dict):
+                from . import spcreative
+                creative = spcreative.clean(raw.pop('creative', None))
+                if name == 'result.json' and not creative:
+                    # The normalized manuscript deliberately excludes the private fields.
+                    for attempt in (2, 1):
+                        source = directory / f'raw-response-{attempt}.txt'
+                        if source.is_file():
+                            try:
+                                original = formatrepair.extract_complete_json(source.read_text())
+                                if isinstance(original, dict):
+                                    creative = spcreative.clean(original.get('creative'))
+                            except (OSError, ValueError, TypeError):
+                                pass
+                            break
             if dialogue:
                 if 'fields' in raw:
                     result = document_to_internal(run,task,raw,dialogue,WRITABLE[stage])
@@ -98,7 +114,7 @@ def whole(wb, run, task, manifest):
                 result = document_to_internal(run,task,raw,None,WRITABLE[stage])
             kind = 'review' if review else 'draft'
             if result.get('kind') == kind and not wb._precheck(run,task,kind,result):
-                return dict(kind=kind,result=result)
+                return dict(kind=kind,result=result,**({'creative':creative} if creative else {}))
         except (OSError,ValueError,TypeError,KeyError,IndexError,Rejected,Conflict):
             continue
 
@@ -118,7 +134,7 @@ def unit(db, wb, run, reason, *, repair_prompt_body):
         from .segmentwriting import repair_segment_document
         raw = repair_segment_document(receipt.get('previousResponse'), label)
         text = receipt.get('previousResponse')
-        if raw is None and isinstance(text,str) and 'subject_definitions:' in text:
+        if raw is None and isinstance(text,str) and ('subject_definitions:' in text or 'Reference media:' in text):
             from .segmentintake import document
             raw = document(text,label)
     if reason=='分段独审校验失败' and not formatrepair.has_complete_content(raw,kind='review'):
@@ -226,7 +242,8 @@ def ingest(wb, run, saved):
                           session_id=run['session_id'], reported_model=run['reported_model'],
                           reported_effort=run['reported_effort'], executable=run['executable'])
     write_atomic(wb.store.run_dir(run['id'])/'result.json',canonical(result))
-    return wb._ingest(run['id'],saved['kind'],outcome,run['format_attempts'],saved.get('dialogue'))
+    return wb._ingest(run['id'],saved['kind'],outcome,run['format_attempts'],saved.get('dialogue'),
+                      creative=saved.get('creative'))
 
 
 def take_unit(manifest,basis,label):

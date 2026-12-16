@@ -188,9 +188,11 @@ class ContinuousDelivery:
         delivery=self.delivery_view(result['deliveryId'])
         # A resumed episode may already have its adopted publication copy from an older workbench.
         from .filmauto import resume_delivery
-        resume_delivery(self, delivery['id'])
+        start = resume_delivery(self, delivery['id'])
         self._continuous_cursor(cid,stage='delivery',phase='done',deliveryId=delivery['id'])
-        self._continuous_update(cid,state='done',reason='发布文案与图文交付已完成，视频和配乐由后台接续，专家将自动选材精剪',choice=None)
+        reason = ('交付核验已完成 · 不生成视频，可在第 11 步下载图文包' if start.get('state') == '不生成视频'
+                  else '发布文案与图文交付已完成，视频和配乐由后台接续，专家将自动选材精剪')
+        self._continuous_update(cid,state='done',reason=reason,choice=None)
         return True
 
     def _publication_prompt_changes(self,eid,vid):

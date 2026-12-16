@@ -10,7 +10,7 @@ import hashlib
 import tempfile
 import zipfile
 
-from . import finecut, h3export, readable, shotrefs, imagechoices, referenceops, publishing, stages, timeline, rhythm, deliverypage, promptreceipt, acting
+from . import videogroups, finecut, h3export, readable, shotrefs, imagechoices, referenceops, publishing, stages, timeline, rhythm, deliverypage, promptreceipt, acting
 from .db import connect, dumps, new_id, transaction
 from .methodpack import load_config
 from .images import image_size
@@ -184,11 +184,16 @@ class DeliveryMixin:
         aspect_ratio = spec.get("aspectRatio") or "9:16"
         shots = {s["id"]:s for s in plan.get("shots", [])}
         rows = []
+        grouped=videogroups.read(db,episode_id,plan)
+        windows={part["segment"]:(gid,part) for gid,parts in grouped.get("generationMap",{}).items() for part in parts}
         for seg in timeline.layout(plan)["segments"]:
-            sound = prompts.get("segments", {}).get(seg["id"], {}).get("sound") or {}
+            gid,part=windows.get(seg["id"],(seg["id"],None))
+            sound = prompts.get("segments", {}).get(gid, {}).get("sound") or {}
             rows.append(dict(segment=seg["id"], at=fmt(seg["start_ms"])+"–"+fmt(seg["end_ms"]),
                              nativeBgm=bool(sound.get("bgm")), silent=bool(sound.get("silent")),
                              actions=[dict(shot=s, action=shots[s].get("action","")) for s in seg["shots"]]))
+            if part:
+                rows[-1].update(generation=gid,sourceWindow=part)
         return dict(versions=versions, aspectRatio=aspect_ratio, synopsis=story.get("synopsis",""), segments=rows)
 
     def compose_publish(self, episode_id, version_id=None, *, package_basis=None):
@@ -464,6 +469,7 @@ class DeliveryMixin:
                 return problems, None
             plan = self._adopted_content(db, episode_id, "plan")
             from .promptbindings import prompt_plan
+            original=plan
             plan=prompt_plan(db,episode_id,plan)
             if self.adoption_gate(adopted['plan'],db).get('bindingPending'):
                 problems.append(dict(stage='plan',kind='binding_acceptance',planVersionId=adopted['plan'],
@@ -471,16 +477,17 @@ class DeliveryMixin:
             story = self._adopted_content(db, episode_id, "story") or {}
             directions = finecut.directions(db, episode_id) if scope == "full" else None
             script = self._adopted_content(db, episode_id, "script") or {}
-            cast = self._cast_matrix(db, episode_id)
+            cast = videogroups.matrix(plan,self._cast_matrix(db, episode_id))
+            script=videogroups.script_view(script,plan)
             pr = self._adopted_content(db, episode_id, "prompts") or {}
             spec = json.loads(row(db, "SELECT spec FROM kickoff WHERE episode_id=?", episode_id)["spec"])
-            required = imagechoices.requirements(db, episode_id)
+            required = imagechoices.requirements(db, episode_id,plan)
             from . import deliveryrepair
             deliveryrepair.apply_saved(db,episode_id,adopted,spec,plan,pr)
             package_references(db, episode_id, adopted, required, plan, pr)
             package_state=deliveryrepair.snapshot(db,episode_id,adopted,spec)
             cue_basis=self._publish_basis(db,episode_id) if scope=='full' and adopted['publish'] else None
-            if cue_basis:
+            if cue_basis and not plan.get("generationMap"):
                 for cue,seg in zip(cue_basis['segments'],timeline.layout(plan)['segments']):
                     cue['at']=fmt(seg['start_ms'])+'–'+fmt(seg['end_ms'])
             pending = [dict(r) for r in db.execute("SELECT * FROM impact WHERE episode_id=? AND state='pending'", (episode_id,))]
@@ -511,11 +518,17 @@ class DeliveryMixin:
             maximum = 15
         if scope == "full" and spec.get("targetDuration") == "over_60" and lay["total_ms"] <= 60000:
             problems.append(dict(stage="spec", kind="total_duration", segment=None, file=None, problem="本集目标时长要求严格超过 60 秒"))
+        checked_sources={p["segment"] for s in segs for p in plan.get("generationMap",{}).get(s["id"],[])}
+        if checked_sources:
+            for source in timeline.layout(original)["segments"]:
+                if source["id"] in checked_sources and source["duration_ms"]>maximum*1000:
+                    problems.append(dict(stage="plan",kind="segment_duration",segment=source["id"],file=None,problem=f"原拍摄段超过本集设定的 {maximum} 秒上限"))
+        maximum=spec.get("videoProfile",{}).get("maxSeconds",maximum)
         for seg in segs:
             if seg["duration_ms"] > maximum * 1000:
                 problems.append(dict(stage="plan", kind="segment_duration",segment=seg["id"], file=None, problem=f"超过本集设定的 {maximum} 秒上限"))
-        for p in timeline.check(plan):
-            if p["segment"] is None or any(s["id"] == p["segment"] for s in segs):
+        for p in timeline.check(original if plan.get("generationMap") else plan):
+            if p["segment"] is None or p["segment"] in checked_sources or any(s["id"] == p["segment"] for s in segs):
                 problems.append(dict(stage="plan", segment=p["segment"], file=None, problem=p["problem"]))
         try:
             baselines = self.project_role_assets(ep["project_id"])["roles"]
@@ -553,17 +566,37 @@ class DeliveryMixin:
         decoded_images = {}
         order=[s['id'] for s in sorted(plan.get('segments',[]),key=lambda s:s['order'])]
         joints={'joint:'+a+'-'+b:[a,b] for a,b in zip(order,order[1:])}
+        source_to_group={part["segment"]:gid for gid,parts in plan.get("generationMap",{}).items() for part in parts}
+        if source_to_group:
+            base_order=[s["id"] for s in timeline.layout(original)["segments"]]
+            joints.update({"joint:"+a+"-"+b:list(dict.fromkeys([source_to_group[a],source_to_group[b]]))
+                           for a,b in zip(base_order,base_order[1:])})
+            blocked={gid:[reason for p in parts for reason in blocked.get(p["segment"],[])] for gid,parts in plan["generationMap"].items()}
         for seg in segs:
             entry = (pr.get("segments") or {}).get(seg["id"])
             if not entry:
                 problems.append(dict(stage="prompts", segment=seg["id"], file=None, problem="缺少提示词"))
                 continue
-            for p in stages.check_segment_prompt(seg["id"], entry, seg["duration_ms"], seg["strategy"], seg["shots"]):
+            for p in stages.check_segment_prompt(seg["id"], entry, seg["duration_ms"], seg["strategy"], seg["shots"],profile=plan.get("videoProfile")):
                 problems.append(dict(stage="prompts", segment=seg["id"], file=f"prompts/{seg['id']}.txt", problem=p["problem"]))
+            profile=spec.get("videoProfile",{})
+            totals={"audio":0,"video":0}
             for ref in entry.get("refs", []):
                 try:
                     data = self.asset_bytes(ref["assetVersionId"])
-                    if len(data) > MAX_FILE:
+                    kind=ref.get("kind")
+                    if kind in totals and profile:
+                        asset=self.asset_version(ref["assetVersionId"])
+                        if profile["format"]=="happywan":
+                            from .falvideo import _duration
+                            duration=_duration(asset,data)
+                        else:
+                            duration=h3export.media_duration(self.store.blob_path(asset["sha256"]),kind,asset["name"])
+                        totals[kind]+=duration
+                        limit=profile.get("max"+kind.title()+"Seconds",45 if profile["format"]=="happywan" else 15)
+                        if totals[kind]>limit:
+                            raise ValueError(f"同类参考累计 {totals[kind]:g} 秒，上限 {limit} 秒")
+                    elif len(data) > MAX_FILE:
                         problems.append(dict(stage="assets", segment=seg["id"], file=ref["label"], problem="单素材超过 30 MiB"))
                     elif ref.get("kind") == "image":
                         image_usage.setdefault(sha256_bytes(data), set()).add(seg["id"])
@@ -580,6 +613,7 @@ class DeliveryMixin:
             for imp in pending:
                 t = imp["target_ref"]
                 affected=joints.get(t,[])
+                if t.startswith("prompts:") and t[8:] in source_to_group:affected=[source_to_group[t[8:]]]
                 if t == f"prompts:{seg['id']}" or seg['id'] in affected:
                     problems.append(dict(stage="recheck", targetStage="prompts", impactId=imp["id"], segment=seg["id"], affectedSegments=affected or [seg['id']], file=None, problem=f"待复核：{imp['reason']}"))
         if spec.get("aspectRatio") not in RATIOS:
@@ -662,11 +696,11 @@ class DeliveryMixin:
             raise Rejected('待交付段或引用已更新，请按当前文件重新核验')
         if self._kickoff(db, episode_id)["spec"] != ctx["spec"]:
             raise Rejected("写入交付期间本集规格发生变化，请重新核验")
-        if imagechoices.requirements(db, episode_id) != ctx["allRequirements"]:
+        if imagechoices.requirements(db, episode_id,ctx["plan"]) != ctx["allRequirements"]:
             raise Rejected("写入交付期间必用图发生变化，请重新核验")
         if scope == "full" and finecut.directions(db, episode_id) != ctx["directions"]:
             raise Rejected("写入交付期间交接要求发生变化，请重新核验")
-        if self._cast_matrix(db, episode_id) != ctx["cast"]:
+        if videogroups.matrix(ctx["plan"],self._cast_matrix(db, episode_id)) != ctx["cast"]:
             raise Rejected("写入交付期间角色设定发生变化，请重新核验")
 
     def _deliver(self, episode_id, scope, command_id, segments=None, pre_publication=False):
@@ -814,15 +848,28 @@ class DeliveryMixin:
             prompt_paths.add(prompt_file.casefold())
             put(prompt_file, entry["txt"].encode())
             settings = dict(entry.get("generation_settings") or {})
-            inherited = {key:value for key,value in h3_preset_defaults(spec).items() if key not in settings}
+            inherited = {} if spec.get("videoChannel","h3") not in ("h3","none") else {key:value for key,value in h3_preset_defaults(spec).items() if key not in settings}
             settings.update(inherited)
             settings.setdefault("audio", not (entry.get("sound") or {}).get("silent", False))
+            if spec.get("videoProfile"):
+                sound=entry.get("sound") or {}
+                locked=bool(sound.get("dialogue") or any(s.get("dialogueCues") for s in plan["shots"] if s["segment"]==seg["id"]))
+                output=spec.get("videoOutput",{})
+                profile=spec["videoProfile"]
+                audio=profile.get("audio",True)
+                if profile.get("soundMode")=="inherit":
+                    audio=output.get("audio",audio)
+                settings["audio"]=bool(locked or (audio and not sound.get("silent")))
+                if output.get("resolution") and spec.get("videoChannel")!="h3":
+                    settings["resolution"]=output["resolution"]
             seg_entries.append(dict(id=seg["id"], name=seg["id"], duration_s=seg["duration_ms"] / 1000
                                     if seg["duration_ms"] % 1000 else seg["duration_ms"] // 1000,
                                     start=fmt(package_ms), references=refs, prompt=prompt_file,
                                     generation_settings=settings, label_style="chinese", strategy=seg["strategy"]))
-            if entry.get("prompt_format") == "h3_official":
-                seg_entries[-1]["prompt_format"] = "h3_official"
+            if entry.get("prompt_format") in ("h3_official","happywan"):
+                seg_entries[-1]["prompt_format"] = entry["prompt_format"]
+            if plan.get("generationMap"):
+                seg_entries[-1]["sources"]=plan["generationMap"][seg["id"]]
             if inherited:
                 seg_entries[-1]["workbenchPresetParams"] = list(inherited)
             package_ms += seg["duration_ms"]
@@ -835,6 +882,12 @@ class DeliveryMixin:
                         design_duration_s=package_ms / 1000, video_check=dict(status="not_tested"),
                         assets=[{k: a[k] for k in ("id", "path", "type", "sha256", "origin", "version", "name", "category")} for a in assets],
                         workbench=dict(deliveryId=did, adopted=ctx["adopted"], requiredImages=ctx["requiredImages"], flow="storyboard-translation-v1"))
+        if spec.get("videoProfile"):
+            manifest.update(videoChannel=spec["videoChannel"],videoModel=spec["videoModel"],
+                            videoProfile=spec["videoProfile"],generationOrder=[s["id"] for s in ctx["lay"]["segments"]],
+                            generationSources={s["id"]:dict(
+                                segments=[p["segment"] for p in plan.get("generationMap",{}).get(s["id"],[])] or [s["id"]],
+                                shots=s["shots"]) for s in ctx["lay"]["segments"]})
         if scope == "full":
             from .workflow import STAGES, METHOD_REF
             documents = {}
@@ -1012,6 +1065,13 @@ class DeliveryMixin:
         manifest = json.loads((root / "manifest.json").read_text())
         d["files"] = manifest["files"]
         d["html"] = str(root / "00_图文对照.html")
+        if not d["cleanedAt"]:
+            try:
+                episode = json.loads((root / "episode.json").read_bytes())
+                d["canvasMode"] = h3export.canvas_mode(episode)
+            except (OSError, ValueError, AttributeError, TypeError):
+                # Keep damaged deliveries visible to the existing offline verifier.
+                pass
         return d
 
     def verify_delivery(self, delivery_id):
@@ -1132,7 +1192,9 @@ class DeliveryMixin:
         except (OSError, SyntaxError, ImportError, ValueError) as exc:
             raise Rejected(f"无法加载本地打包器 {path}：{exc}") from exc
 
-    def _prepare_package(self, delivery_id, segments, overrides, segment_overrides):
+    def _prepare_package(self, delivery_id, segments, overrides, segment_overrides, canvas_mode=None):
+        if canvas_mode not in (None, "h3", "happywan"):
+            raise Rejected("画布模型只能选择 H3 或 HappyWan")
         if overrides is not None and (not isinstance(overrides, dict) or overrides.keys() - h3export.OPTIONS):
             raise Rejected("导出覆盖项仅支持分辨率、声音、候选、档位和种子")
         if not isinstance(segments, list) or not 1 <= len(segments) <= 200 or not all(isinstance(s,str) for s in segments):
@@ -1153,18 +1215,34 @@ class DeliveryMixin:
         registry = dict(deliveryId=delivery_id, scope=d["scope"], files=d["files"])
         if sha256_bytes(canonical(registry)) != d["manifest_hash"]:
             raise Rejected("交付文件清单已变化")
+        # The packager checks the requested segments, regardless of writing style.
         mod, tool_sha = self._packager()
         try:
             project = mod.load_project(str(root / "00_图文对照.html"))
             if sha256_bytes(project["raw"]) != d["files"]["episode.json"]:
                 raise ValueError("集清单与登记版本不同")
+            mode = canvas_mode or h3export.canvas_mode(project["data"])
+            if mode == "happywan":
+                for values in [overrides or {}, *(segment_overrides or {}).values()]:
+                    if values.keys() - h3export.HAPPY_OPTIONS:
+                        raise ValueError("HappyWan 不支持设置 H3 档位或种子")
+                    if "resolution" in values and values["resolution"] not in ("480p", "720p", "1080p"):
+                        raise ValueError("HappyWan 分辨率请选择 480p、720p 或 1080p")
             inputs = h3export.unique_inputs(project, segments, overrides, segment_overrides)
+            inputs["canvas_mode"] = mode
             filename, package, files = mod.package_contents(inputs, segments, None)
             if d["scope"] == "trial":
                 package["scope"] = "segments"
             sources = {s["id"]:s for s in project["data"]["segments"]}
             for packed in package["segments"]:
                 seg = sources[packed["id"]]
+                if mode == "happywan" and packed.get("mode") != mode:
+                    raise ValueError("当前自定义打包器不支持 HappyWan，请使用工作台内置打包器")
+                packed["mode"] = mode
+                if mode == "happywan":
+                    from .videoformats import native_label
+                    for ref in packed["refs"]:
+                        ref["label"] = native_label(ref["label"])
                 if seg.get("prompt_format") == "readable_v3":
                     readable.check_audio_switch(seg["id"], packed["params"]["audio"], seg.get("full_silence"),
                                                 seg.get("native_bgm") == "generate")
@@ -1175,15 +1253,14 @@ class DeliveryMixin:
                 text = raw.decode("utf-8")
                 if packed["prompt"] != text.replace("\r\n", "\n").replace("\r", "\n"):
                     raise ValueError(f"{name} 与打包器读入的内容不同")
-                from .officialh3 import package_text
-                packed["prompt"] = package_text(text) if seg.get("prompt_format") == "h3_official" else text
+                packed["prompt"] = h3export.canvas_prompt(text, seg.get("prompt_format"), mode)
             h3export.prepare(package, files, project, lambda aid:h3export.asset_origin(self.asset_version(aid)))
         except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             raise Rejected(f"打包器拒绝：{exc}") from exc
         return d, mod, tool_sha, filename, package, files, project
 
-    def package_preview(self, delivery_id, segments, overrides=None, segment_overrides=None):
-        _, _, tool_sha, _, package, _, project = self._prepare_package(delivery_id, segments, overrides, segment_overrides)
+    def package_preview(self, delivery_id, segments, overrides=None, segment_overrides=None, canvas_mode=None):
+        _, _, tool_sha, _, package, _, project = self._prepare_package(delivery_id, segments, overrides, segment_overrides, canvas_mode)
         assets = {a["id"]:a for a in project["data"]["assets"]}
         sources = {s["id"]:s for s in project["data"]["segments"]}
         preview = []
@@ -1193,21 +1270,23 @@ class DeliveryMixin:
             ordered = sorted(source["references"], key=lambda r:r["upload_order"])
             for ref, packed in zip(ordered, seg["refs"], strict=True):
                 asset = assets[ref["asset_id"]]
-                refs.append(dict(label=ref["label"], role=ref.get("role", ""), name=asset.get("name") or asset["path"],
+                refs.append(dict(label=packed["label"], role=ref.get("role", ""), name=asset.get("name") or asset["path"],
                                  sourceId=asset["id"], packedId=packed["assetId"], path=asset["path"], kind=asset["type"],
                                  version=asset["version"], sha256=asset["sha256"]))
             origins = {key:"本次单段覆盖" if key in (segment_overrides or {}).get(seg["id"], {}) else
                        "本次覆盖" if key in (overrides or {}) else
                        "本集有效规格" if key in source.get("workbenchPresetParams", []) else
                        "单段设置" if key in source.get("generation_settings", {}) else "打包器默认"
-                       for key in h3export.OPTIONS}
+                       for key in seg["params"]}
             origins.update(ratio="本集画幅", duration="单段时长")
-            preview.append(dict(id=seg["id"], strategy=source.get("strategy") or source.get("reference_strategy"), params=seg["params"], origins=origins, refs=refs))
+            preview.append(dict(id=seg["id"], mode=seg["mode"], strategy=source.get("strategy") or source.get("reference_strategy"), params=seg["params"], origins=origins, refs=refs))
         return dict(deliveryId=delivery_id, manifestHash=package["manifestSha256"], toolHash=tool_sha, segments=preview,
                     previewHash=sha256_bytes(canonical([delivery_id, tool_sha, package])))
 
-    def package(self, delivery_id, segments, command_id, overrides=None, expected_preview=None, segment_overrides=None):
+    def package(self, delivery_id, segments, command_id, overrides=None, expected_preview=None, segment_overrides=None, canvas_mode=None):
         payload = dict(delivery=delivery_id, segments=segments, overrides=overrides or {})
+        if canvas_mode is not None:
+            payload["canvasMode"] = canvas_mode
         if segment_overrides:
             payload["segmentOverrides"] = segment_overrides
         if expected_preview is not None:
@@ -1217,7 +1296,7 @@ class DeliveryMixin:
             prior = self._existing_command(db, command_id, "package", payload)
             if prior:
                 return self._local_output(db, prior)
-        d, mod, tool_sha, filename, package, files, _ = self._prepare_package(delivery_id, segments, overrides, segment_overrides)
+        d, mod, tool_sha, filename, package, files, _ = self._prepare_package(delivery_id, segments, overrides, segment_overrides, canvas_mode)
         if expected_preview is not None and expected_preview != sha256_bytes(canonical([delivery_id, tool_sha, package])):
             raise Rejected("打包器或出包内容已变化，请重新预览")
         pid = new_id()

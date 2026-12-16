@@ -1400,7 +1400,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         self._expert_rule_inspect(cid,item)
 
     def _stage_ruling(self,cid,stage,version,gate,revision=None):
-        from . import productionnotes
+        from . import productionnotes, spcreative
         vid=version['id']
         self._inspect_manuscript(cid,vid)
         review=gate.get('review')
@@ -1410,6 +1410,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 version=dict(version,content=productionnotes.effective_design(db,eid,vid,version['content']))
             upstream={'characters':'story','world':'story','treatment':'story','script':'treatment','stress':'script','asset_design':'script','plan':'script','prompts':'plan'}.get(stage)
             source=self._adopted_content(db,eid,upstream) if upstream else None
+            creative_script = None
+            if stage in ('script', 'stress') and spcreative.project(db, eid):
+                if stage == 'stress':
+                    creative_script = adopted(db, eid).get('script')
+                elif spcreative.skipped(db, eid):
+                    creative_script = vid
             settings=self._kickoff(db,eid).get('settings_snapshot')
             if review:
                 opinion=db.execute('SELECT observations,reviewer FROM review WHERE id=?',(review['id'],)).fetchone()
@@ -1814,6 +1820,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 marketing = productfacts.enabled(db, eid)
         else:
             marketing = False
+        if creative_script:
+            instruction += spcreative.RULING
         ruling_material = material
         if stage == 'plan':
             from . import boardsegments
@@ -1866,6 +1874,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 answer = dict(action='adopt',reason='沿用已采用镜长，排除文字估时或非整秒要求：'+answer['reason'])
         reason=publishreview.repair_reason(answer) if stage=='publish' and answer['action']=='revise' else answer['reason']
         detail=dict(versionId=vid,review=review,decision=answer['action'],segments=answer.get('segments',[]))
+        if creative_script and answer['action'] == 'adopt':
+            card = spcreative.clean(answer.get('creative'))
+            if card:
+                detail.update(creativeScript=creative_script, creative=card)
         if stage in ('asset_design','plan') and (answer.get('reminderEdits') or answer.get('reminderEdit')
                 or answer.get('sceneNoteEdits') or any(isinstance(e,dict) and e.get('field')==localrevision.NOTES
                     for e in (answer['localEdit'] if isinstance(answer.get('localEdit'),list) else [answer.get('localEdit')]))):
@@ -1936,6 +1948,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                           'report_ruling',[vid,answer],record_ruling)
         else:
             decision_id=self._continuous_log(cid,stage,'expert_judgment',vid,reason,detail)
+            # A previously adopted script can receive its first final review after 06 is skipped.
+            if stage == 'script' and detail.get('creative'):
+                with transaction(self.db_path) as db:
+                    if adopted(db, eid).get('script') == vid and spcreative.skipped(db, eid):
+                        spcreative.record(db, eid, vid, None, detail['creative'])
         if stage == 'asset_design' and self._continuous_record(cid)['cursor'].get('resumeProductDraft'):
             self._continuous_cursor(cid, resumeProductDraft=None)
         if answer['action'] in ('revise','revise_report'):

@@ -72,7 +72,7 @@ def resolve_missing(data, delivery, segment, out, prompt, missing, sources, bind
     material["prompt"] = source
     try:
         decision = decision or media_verdict(data, delivery, "expert", "continuity_resolution", decision_dir,
-            "你是本集专家。先前判定的必要承接未取得合适帧，程序不能据此自动放弃承接。"
+            "你是本集专家。用中文写明判断和修改要求。先前判定的必要承接未取得合适帧，程序不能据此自动放弃承接。"
             "请对照前段真实审片结果、附带画面（如有）、后段实际绑定图及采用分镜，决定可执行的接法。"
             "若现有输入仍能保住核心事件和接点，选沿用本段输入，reason 说明为何无需该帧，shots 填 []、change 填空。"
             "否则仅局部调整后段对应镜头的起始状态、动作或衔接表现，选局部调整本段，shots 按 shots 数组从1编号，"
@@ -97,6 +97,8 @@ def resolve_missing(data, delivery, segment, out, prompt, missing, sources, bind
     note = " ".join(f"[Shot {n}]" for n in allowed) + " " + feedback.get("reason", decision["change"])
     instructions = h3rework.writer_changes(source, windows, [note])
     assignment = dict(decision=decision, shots=windows, references=references, feedback=feedback)
+    if source.startswith("Reference media:"):
+        assignment["allowedWindows"] = allowed
     try:
         candidate = h3rework.compile_revision(data, delivery, source, instructions, bindings, folder,
                                               assignment=assignment, frame_paths=frame_paths)
@@ -123,7 +125,7 @@ def resolve_missing(data, delivery, segment, out, prompt, missing, sources, bind
     schema = decision_schema(["确认提交", "退回补修"])
     schema["properties"]["repairWindows"] = dict(type="array", items=dict(type="integer", enum=allowed))
     links = list(h3rework.displaced_links(candidate, bindings))
-    check = ("核对承接缺帧后的局部补修是否落实专家改法，保留未点名镜头、剧情和对白。"
+    check = ("用中文写明裁决理由。核对说话人、原话、画面文字和声音权限。核对承接缺帧后的局部补修是否落实专家改法，保留未点名镜头、剧情和对白。"
              "只决定确认提交或退回本轮补修，不扩大范围。退回时 repairWindows 仅列仍需修改的分镜窗口"
              "（shots 数组从1编号），确认时填 []。")
     if links:
