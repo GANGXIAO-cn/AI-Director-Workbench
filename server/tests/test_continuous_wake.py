@@ -400,14 +400,18 @@ def test_restart_recovers_interrupted_direct_image_receipt(tmp_path, previous_st
     original, = wb.batch_view(bid)['requests']
     assert original['state'] == 'unknown' and original['ended_at'] is not None
     assert wb.changed_continuous_runs(original['ended_at'] + 29) == ([cid] if saved_result else [])
-    assert wb.changed_continuous_runs(original['ended_at'] + 31) == ([] if saved_result else [cid])
+    assert wb.changed_continuous_runs(original['ended_at'] + 31) == []
     requests = wb.batch_view(bid)['requests']
     if saved_result:
         assert len(requests) == 1 and requests[0]['state'] == 'succeeded'
     else:
-        original, replacement = requests
+        original, = requests
         assert original['state'] == 'unknown' and original['error'] == 'interrupted'
-        assert replacement['state'] == 'pending' and replacement['replaces_id'] == original['id']
+        assert not original['replaced'] and env.images.sent == 1
+        (job/'result.png').write_bytes(png_bytes(*map(int,batch['size'].split('x'))))
+        assert wb.changed_continuous_runs(original['ended_at'] + 65) == [cid]
+        recovered, = wb.batch_view(bid)['requests']
+        assert recovered['state'] == 'succeeded' and recovered['id'] == original['id']
 
 
 def test_lost_image_replacement_wakes_once_and_keeps_original(tmp_path):

@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from . import finecutmedia as media, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress, spcreative
+from . import finecutmedia as media, fixedvideo, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress, spcreative
 from .errors import Rejected
 from .storage import canonical, write_atomic
 
@@ -47,16 +47,16 @@ PUGGY_FIXED_ROLES = [
     {
         "id": "role_milo",
         "name": "MILO",
-        "subtitle": "黄短袖T恤胖橘猫",
-        "promptDesc": "MILO, chubby orange cat wearing a yellow short-sleeved T-shirt",
+        "subtitle": "胖橘猫 · 外观和服装以身份原图为准",
+        "promptDesc": fixedvideo.description("milo", {}) + " " + fixedvideo.MATCH,
         "vocalRule": "仅喵喵叫，不分配人声编号",
         "noHumanSpeech": True,
     },
     {
         "id": "role_leo",
         "name": "LEO",
-        "subtitle": "蓝短袖T恤花猫 · 无白色头带",
-        "promptDesc": "LEO, tabby cat wearing a blue short-sleeved T-shirt, without any white headband",
+        "subtitle": "精瘦棕灰虎斑猫 · 外观和服装以身份原图为准",
+        "promptDesc": fixedvideo.description("leo", {}) + " " + fixedvideo.MATCH,
         "vocalRule": "仅喵喵叫，不分配人声编号",
         "noHumanSpeech": True,
     },
@@ -64,7 +64,7 @@ PUGGY_FIXED_ROLES = [
         "id": "role_owner",
         "name": "女主人",
         "subtitle": "PUGGY ROOM 独立可选角色",
-        "promptDesc": "Female owner in casual warm home attire",
+        "promptDesc": fixedvideo.description("woman", {}),
         "vocalRule": "可选独立角色（按指定场次出场）",
         "noHumanSpeech": False,
     },
@@ -757,6 +757,12 @@ class RemakeStore:
             "createdAt": _now(),
             "updatedAt": _now(),
         }
+        if project_id and hasattr(self.wb,"_current_baseline"):
+            from .db import connect
+            with connect(self.wb.db_path) as db:
+                if db.execute("SELECT 1 FROM project WHERE id=?",(project_id,)).fetchone():
+                    source,_ = self.wb._current_baseline(db,project_id,"characterStandard")
+                    state["roleSnapshot"] = self.wb.store.put_blob(source[1]) if source else ""
         # Reserve the number and publish the new state together, including archived sessions.
         with remake_catalog.catalog_lock(self):
             code = remake_catalog.next_code(self, project_id)
@@ -1339,8 +1345,23 @@ class RemakeStore:
         provider = self.wb.image_providers_map.get(provider_key)
         if not provider:
             raise Rejected("所选生图通道不可用：" + str(provider_key))
-        prompt = self._build_asset_image_prompt(target, custom_prompt)
-        prompt = remake_language.translate(self,state_snapshot,[prompt],english=True).get(prompt,prompt)
+        standards = self._standards(state_snapshot)
+        from .roleassembly import paired, image_text, exact
+        name = (target.get("boundAssetName") or target.get("title") or "").strip().casefold()
+        found = next(((k,r) for k,r in standards.get("roles",{}).items() if name in
+                     {s.casefold() for s in [k,r.get("name"),*r.get("aliases",[])] if s}),None)
+        portrait = []
+        if paired(standards) and found and target.get("category") in ("character","added_role"):
+            key,record = found
+            if not record.get("sha256") or not self.wb.store.blob_path(record["sha256"]).is_file():
+                raise Rejected(f"{key} 缺少身份参考原图")
+            portrait = [str(self.wb.store.blob_path(record["sha256"]))]
+            variable = custom_prompt.strip() or "Single character portrait on a neutral studio background."
+            variable = remake_language.translate(self,state_snapshot,[variable],english=True).get(variable,variable)
+            prompt = image_text(variable,[dict(en=exact(record,key,"en"))],english=True)
+        else:
+            prompt = self._build_asset_image_prompt(target, custom_prompt)
+            prompt = remake_language.translate(self,state_snapshot,[prompt],english=True).get(prompt,prompt)
         req_id = f"rmk_{session_id}_{target['id']}_{int(time.time() * 1000)}"
         caps = self.wb._image_capabilities(provider_key)
         avail_sizes = caps.get("sizes") or []
@@ -1366,7 +1387,7 @@ class RemakeStore:
             "prompt": prompt,
             "size": size,
             "quality": "medium",
-            "inputs": [],
+            "inputs": portrait,
         }
         if provider_key in ("gemini-image-api","openai-image-api"):
             from .remake_images import dispatch
@@ -1596,6 +1617,49 @@ class RemakeStore:
             return self.save(state)
 
     # ---------- Step 3: Build All-Image Ref2VA Prompts (no 9-grid, <= 9 images, strict label isolation) ----------
+    def _standards(self,state):
+        return json.loads(self.wb.store.read_blob(state["roleSnapshot"])) if state.get("roleSnapshot") else {}
+
+    def _fixed_roles(self, state, bindings):
+        standards = self._standards(state)
+        pid = state.get("projectId")
+        if "roleSnapshot" not in state and pid and hasattr(self.wb, "_current_baseline"):
+            from .db import connect
+            with connect(self.wb.db_path) as db:
+                if db.execute("SELECT 1 FROM project WHERE id=?", (pid,)).fetchone():
+                    baseline, _ = self.wb._current_baseline(db, pid, "characterStandard")
+                    if baseline:
+                        standards = json.loads(baseline[1])
+        if not standards and "puggy" not in (state.get("projectName") or "").casefold():
+            return []
+        try:
+            return fixedvideo.remake_rules(standards, bindings)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+
+    def _bind_prompt(self, state, entry, text):
+        bindings = entry.get("bindings", [])
+        fixed = entry.get("fixedRoles")
+        if fixed is None:
+            fixed = self._fixed_roles(state, bindings)
+        try:
+            if entry.get("assembly"):
+                from .roleassembly import check
+                for ref,binding in zip(entry["refs"],bindings,strict=True):
+                    if binding["assetId"] != ref["assetVersionId"] or (binding.get("sha256") and
+                            ref.get("sha256") and binding["sha256"] != ref["sha256"]):
+                        raise ValueError("实投图片与本版素材顺序或指纹不符")
+                check(dict(entry,txt=text),entry)
+                entry = dict(entry,txt=text)
+            else:
+                text = fixedvideo.apply(text, fixed, "h3_official")
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+        result = dict(entry, promptText=text, validation=validate_ref2va_prompt(text, len(bindings)))
+        if fixed:
+            result["fixedRoles"] = fixed
+        return result
+
     def _write_segment_prompt_with_model(
         self,
         state: dict[str, Any],
@@ -1675,6 +1739,8 @@ class RemakeStore:
             + "\n\nExact 2-second time slots to cover in detailed_description:\n"
             + interval_lines
             + "\n\nSTRICT NON-NEGOTIABLE RULES:\n"
+            + fixedvideo.WRITER + "\n"
+            + "Keep the bound Subject and Picture numbering. In retention_analysis state what the reference preserves, not audience attention.\n"
             "1. **100% PURE ENGLISH ONLY**: Zero Chinese characters anywhere in your output. Translate every Chinese target asset description into crisp, concrete visual English.\n"
             "2. **EXACT 6 SECTIONS**: Output plain text with these exact 6 headers in order: `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`.\n"
             "3. **STRICT LABEL ISOLATION, TARGET FIDELITY & CROSS-SEGMENT PROP CONSISTENCY**: `<Picture N>` may ONLY appear inside `subject_definitions:` (format: `<Subject N>: <concrete English appearance of ONE SINGLE fixed target asset>, defined by <Picture N>.`). **CRITICAL**: (a) Describe ONLY the TARGET replacement asset, NEVER copy the old original video's background or old prop appearance; (b) **NEVER write 'or' / multiple alternative options** (e.g., NEVER write 'blue basin or green basket' or 'green jujubes or golden dates' — commit to ONE single exact color, material, and shape that matches `<Picture N>` so cross-segment appearance stays 100% identical!). In ALL OTHER 5 sections, refer to them EXCLUSIVELY as `<Subject N>` — NEVER write `<Picture N>` outside `subject_definitions`, NEVER write `<Video 1>`, and NEVER call a replaced character/scene/prop by its old original name.\n"
@@ -1694,6 +1760,15 @@ class RemakeStore:
             "additionalProperties": False,
         }
         from .executors.base import ExecRequest
+        from .roleassembly import GUIDE, paired
+        modern = paired(self._standards(state))
+        if modern:
+            prompt = (GUIDE + "\n按下列每个两秒窗口分别交一项，最后一项按剩余时长。每个事件另交 visible 数组，"
+                      "写实际同框的固定角色键，画外、道具归属除外。全单图，配乐关闭。\n" + cat_rule + reframe_note
+                      + adaptation_block + analysis + "\n" + interval_lines + "\n" + state.get("initialInstructions","")
+                      + json.dumps([dict(asset=b["assetId"],name=b["name"],category=b["category"],action=b.get("addedAction"))
+                                    for b in bindings],ensure_ascii=False)
+                      + "\n固定角色键 " + json.dumps([r["role"] for r in self._fixed_roles(state,bindings)]))
         workdir = self._dir(state["id"]) / "prompt_runs" / sid
         workdir.mkdir(parents=True, exist_ok=True)
         try:
@@ -1711,6 +1786,8 @@ class RemakeStore:
             if not outcome.ok:
                 raise Rejected(f"{sid} 提示词：{outcome.diagnostic}")
             if outcome.ok and isinstance(outcome.structured, dict):
+                if modern:
+                    return outcome.structured if "draft" in outcome.structured else json.loads(outcome.structured["promptText"])
                 txt = str(outcome.structured.get("promptText") or "").strip()
                 if txt and "subject_definitions:" in txt and "detailed_description:" in txt:
                     return txt
@@ -1735,6 +1812,22 @@ class RemakeStore:
             a for a in state["assets"]
             if sid in (a.get("segments") or []) and a.get("actionMode") in ("replace", "generate")
         ]
+        from .roleassembly import paired
+        standards = self._standards(state)
+        if paired(standards):
+            names = {name.casefold():key for key,r in standards["roles"].items()
+                     for name in [key,r.get("name"),*r.get("aliases",[])] if name}
+            required = []
+            for a in all_bound_candidates:
+                if a.get("category") not in ("character","added_role"):
+                    continue
+                key = names.get((a.get("boundAssetName") or a.get("title") or "").casefold())
+                if not key:
+                    continue
+                digest = standards["roles"][key].get("sha256")
+                if not digest or (a.get("boundImageUrl") or "").removeprefix("/api/blob/") != digest:
+                    raise Rejected(f"{key} 缺少本集标准身份原图，补充图不能替代")
+                required.append(a["id"])
         if len(all_bound_candidates) > MAX_REF_IMAGES:
             from . import remake_plan
             bound_assets = remake_plan.select_segment_references(
@@ -1742,6 +1835,8 @@ class RemakeStore:
             )
         else:
             bound_assets = all_bound_candidates
+        if paired(standards) and set(required)-{a["id"] for a in bound_assets}:
+            raise Rejected("全单图上限不能挤掉固定角色身份原图")
         kept_assets = [
             a for a in state["assets"]
             if sid in (a.get("segments") or []) and a.get("actionMode") == "keep"
@@ -1771,10 +1866,38 @@ class RemakeStore:
                 "promptDesc": target_desc,
                 "addedAction": added_act,
             })
+        fixed = self._fixed_roles(state, bindings)
+        for role in fixed:
+            binding = bindings[int(role["label"][2:]) - 1]
+            binding["promptDesc"] = role["text"]
+            if role["source"]:
+                binding["promptDesc"] += " Project video standard: " + role["source"] + role.get("pairSource", "")
         ai_prompt_text = self._write_segment_prompt_with_model(state, seg, bindings, kept_assets)
 
         if not ai_prompt_text:
             raise Rejected(f"{sid} 写文字型号未返回有效分段提示词，保留原稿")
+        if isinstance(ai_prompt_text,dict) and "draft" in ai_prompt_text:
+            from . import roleassembly
+            from .promptassembly import assemble
+            windows = [dict(id=str(i),duration_ms=round((v["t1"]-v["t0"])*1000))
+                       for i,v in enumerate(_two_second_intervals(seg["duration"]))]
+            raw = ai_prompt_text["draft"]
+            raw["music"]="N/A"
+            try:
+                scopes = {r["role"]:[w["id"] for w,event in zip(windows,raw["events"],strict=True)
+                                      if r["role"] in event["visible"]] for r in fixed}
+                labels = {r["role"]:r["label"] for r in fixed if scopes[r["role"]]}
+                fixed = fixedvideo.rules(self._standards(state),labels,scopes=scopes)
+                refs = [dict(assetVersionId=b["assetId"],kind="image",grid=False,label=f"图片{i}",
+                             sha256=b.get("sha256") or b.get("imageUrl","").removeprefix("/api/blob/") or None)
+                        for i,b in enumerate(bindings,1)]
+                spec = dict(prompt_format="h3_official",refs=refs,assembly=roleassembly.scaffold(fixed,refs,windows))
+                result = assemble(dict(draft=raw),spec)
+            except (ValueError,KeyError,TypeError) as exc:
+                raise Rejected(f"{sid} 出镜范围、素材或事件不符：{exc}") from exc
+            kept = [{k:v for k,v in b.items() if k not in ("promptDesc","addedAction","origName")} for b in bindings]
+            return self._bind_prompt(state,dict(result,bindings=kept,segmentId=sid,duration=seg["duration"],
+                                    fixedRoles=fixed,aiWritten=True),result["txt"])
         prompt_text = ai_prompt_text
 
         # Director rule: ALL remake segment prompts MUST have NO BGM (non_diegetic_music: N/A)
@@ -1794,15 +1917,13 @@ class RemakeStore:
             }
             for b in bindings
         ]
-        validation = validate_ref2va_prompt(prompt_text, len(clean_bindings))
-        return {
+        return self._bind_prompt(state, {
             "segmentId": sid,
             "duration": seg["duration"],
             "bindings": clean_bindings,
-            "promptText": prompt_text,
-            "validation": validation,
+            "fixedRoles": fixed,
             "aiWritten": bool(ai_prompt_text),
-        }
+        }, prompt_text)
 
     def build_prompts(self, session_id: str) -> dict[str, Any]:
         with (self._dir(session_id)/"prompt-build.lock").open("a") as lock:
@@ -1866,8 +1987,7 @@ class RemakeStore:
         if segment_id not in state["prompts"]:
             raise Rejected(f"未找到分段 {segment_id} 的提示词")
         entry = state["prompts"][segment_id]
-        entry["promptText"] = prompt_text
-        entry["validation"] = validate_ref2va_prompt(prompt_text, len(entry.get("bindings", [])))
+        state["prompts"][segment_id] = self._bind_prompt(state, entry, prompt_text)
         return self.save(state)
 
     # ---------- AI Director Assistant Chat (Step 3 & Step 4: Summarize, Local Edit, Global Edit) ----------
@@ -1898,6 +2018,7 @@ class RemakeStore:
 
         prompt = (
             "You are an expert MiniMax Hailuo H3 (All-Image Ref2VA) prompt editor. "
+            f"{fixedvideo.WRITER}\n"
             "Apply the director's exact edit instruction to this segment's existing 6-section English H3 prompt while keeping all unrelated parts intact.\n\n"
             f"Segment: {segment_id} ({entry.get('duration', 10.0):.1f}s)\n"
             f"Bound Reference Images for this segment (DO NOT alter picture/subject numbering):\n{binding_desc or '- None'}\n\n"
@@ -1919,6 +2040,11 @@ class RemakeStore:
             "required": ["promptText"],
             "additionalProperties": False,
         }
+        if entry.get("lockedHeader"):
+            prompt = ("Edit only the supplied editable section. Return it in promptText without the fixed opening. "
+                      "Keep every existing reference, shot boundary, time, spoken line and sign unchanged. "
+                      "Keep appearance changes before summary. Never describe looks in shots. "
+                      "Keep non_diegetic_music as N/A.\n"+instruction+"\n"+entry["promptText"][len(entry["lockedHeader"]):])
         if explain:
             prompt += "\nIn changeNote explain in Chinese which original sentence changed, and why."
             schema["properties"]["changeNote"] = {"type":"string"}
@@ -1940,11 +2066,11 @@ class RemakeStore:
             ))
             if outcome.ok and isinstance(outcome.structured, dict):
                 txt = str(outcome.structured.get("promptText") or "").strip()
+                if entry.get("lockedHeader") and txt and not txt.startswith("subject_definitions:"):
+                    txt=entry["lockedHeader"]+txt
                 if txt and "subject_definitions:" in txt and "detailed_description:" in txt:
                     txt = officialh3.set_audio(txt, {"bgm": False}, False)
-                    updated = dict(entry)
-                    updated["promptText"] = txt
-                    updated["validation"] = validate_ref2va_prompt(txt, len(bindings))
+                    updated = self._bind_prompt(state, entry, txt)
                     updated["aiWritten"] = True
                     if not updated["validation"]["ok"]:
                         raise Rejected("；".join(updated["validation"]["errors"]))
@@ -2643,10 +2769,10 @@ class RemakeStore:
                 snapshot = remake_compare.read(comparison_dir/"input.json")
                 from .officialh3 import set_audio
                 prompt = set_audio((suggested_prompt or report["suggestion"]).strip(), {"bgm":False},False)
-                validation = validate_ref2va_prompt(prompt,len(snapshot["prompt"]["bindings"]))
-                if not validation["ok"]:
-                    raise Rejected("；".join(validation["errors"]))
-                state["prompts"][segment_id] = dict(snapshot["prompt"],promptText=prompt,validation=validation)
+                corrected = self._bind_prompt(state, snapshot["prompt"], prompt)
+                if not corrected["validation"]["ok"]:
+                    raise Rejected("；".join(corrected["validation"]["errors"]))
+                state["prompts"][segment_id] = corrected
             if not resume_same_version and prev.get("status") in ("queued", "uploading", "submitting", "generating", "retrying"):
                 return state
 
@@ -2703,7 +2829,8 @@ class RemakeStore:
                             ref.parent.mkdir(exist_ok=True)
                             write_atomic(ref,raw)
                         frozen.append(dict(binding,imagePath=str(ref),sha256=sha))
-                    remake_compare.record(run/"input.json",dict(segment=seg,prompt=dict(entry,bindings=frozen),
+                    prepared = self._bind_prompt(state, dict(entry, bindings=frozen), entry["promptText"])
+                    remake_compare.record(run/"input.json",dict(segment=seg,prompt=prepared,
                         targetAspect=self._target_aspect(state),
                         instructions=state.get("initialInstructions","")))
             if account is None:

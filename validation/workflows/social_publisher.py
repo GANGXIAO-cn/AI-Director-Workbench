@@ -58,7 +58,7 @@ class DirectorExport(Integration):
         grant=feedback.grant('puggy-room',1,'2.0')
         auth={'Authorization':'Bearer '+grant['token']}
         def read(path):
-            resp=self.client.get(BASE+'/v2'+path,headers=auth)
+            resp=self.client.get(BASE+'/v2'+path,headers=auth if path=='/status' else dict(auth,Accept='application/vnd.socialpublisher.weights+json'))
             self.assertEqual(resp.status_code,200)
             return resp.json
         status=read('/status')
@@ -190,8 +190,7 @@ def check(sp):
         payload = fixture(version)
         uid = package["manifest"]["work_uid"]
         payload["works"][0]["work_uid"] = uid
-        for group in payload["directions"]:
-            group["example_work_uids"][0] = uid
+        assert all("example_work_uids" not in d for d in payload["directions"])
         replies = {"/status": status(version), f"/versions/{version}": payload}
         with patch.object(env.wb.credentials, "get", return_value="isolated"), patch.object(
             spfeedback, "fetch", side_effect=lambda token, path: (replies[path], None)
@@ -202,7 +201,7 @@ def check(sp):
         with env.db() as db:
             result = spanalysis.evidence(db, pid, root=env.wb.store.root)
             assert result["directions"] == payload["directions"]
-            assert result["references"] == payload["references"]
+            assert "references" not in result and "references" not in payload
             assert result["works"][0]["work_uid"] == uid
             assert {d["scope"] for d in result["directions"]} == {"all", "facebook", "instagram"}
         assert not env.codex.calls and not env.ag.calls

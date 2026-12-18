@@ -17,6 +17,9 @@ from .errors import Rejected, row
 BASE = "https://socpub.puggyroom.com/api/feedback/projects/" + spworks.PROJECT + "/v2"
 TZ = ZoneInfo("Asia/Shanghai")
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts"
+FORMAT = "weights-1"
+ACCEPT = "application/vnd.socialpublisher.weights+json"
+WEIGHTS = Draft202012Validator(json.loads((CONTRACTS / "socialpublisher-weights.v1.schema.json").read_text()))
 STATUS, RESULT = (
     Draft202012Validator(json.loads((CONTRACTS / f"socialpublisher-{kind}.v2.schema.json").read_text()))
     for kind in ("status", "result")
@@ -48,8 +51,11 @@ class Withdrawn(Exception):
 def fetch(token, path):
     if not re.fullmatch(r"/(?:status|versions/[1-9][0-9]*)", path):
         raise Rejected("未知的反馈读取地址")
+    headers = {"Authorization": "Bearer " + token}
+    if path.startswith("/versions/"):
+        headers["Accept"] = ACCEPT
     response = httpx.get(
-        BASE + path, headers={"Authorization": "Bearer " + token}, timeout=30, follow_redirects=False
+        BASE + path, headers=headers, timeout=30, follow_redirects=False
     )
     if response.status_code == 410 and path.startswith("/versions/"):
         raise Withdrawn()
@@ -95,33 +101,72 @@ def validate_status(data):
 
 
 def validate(body, version):
-    if (
-        not RESULT.is_valid(body)
-        or body["project_id"] != spworks.PROJECT
-        or type(body["version"]) is not int
-        or body["version"] != version
-    ):
-        raise Rejected("反馈格式、项目或版本不符，已保留本地记录")
+    if (not WEIGHTS.is_valid(body) or body["project_id"] != spworks.PROJECT
+            or type(body["version"]) is not int or body["version"] != version):
+        raise Rejected("权重格式、项目或版本不符，已保留本地记录")
     valid_time(body["generated_at"])
-    works = {w["work_uid"] for w in body["works"]}
-    if len(works) != len(body["works"]) or len({r["ref_uid"] for r in body["references"]}) != len(
-        body["references"]
-    ):
-        raise Rejected("作品或参考编号重复")
+    works = set()
+    for work in body["works"]:
+        uid = work["work_uid"]
+        if uid in works:
+            raise Rejected("作品编号重复")
+        works.add(uid)
+        seen = set()
+        for item in work["outcomes"]:
+            key = item["scope"], item["window"]
+            weight = item["weight"]
+            if (key in seen or (weight is None) != (item["state"] == "unavailable")
+                    or (weight is not None and not math.isfinite(weight))):
+                raise Rejected("单片权重重复或状态不符")
+            seen.add(key)
+    seen = set()
     for d in body["directions"]:
-        ids = set(d["example_work_uids"])
-        if d["counter_work_uid"] is not None:
-            ids.add(d["counter_work_uid"])
-        if not ids.issubset(works):
-            raise Rejected("示例或反例在本版作品中不存在")
+        key = tuple(d[k] for k in ("scope","window","series","purpose","form","band_start_sec")) + tuple(d["labels"])
         state, weight = d["state"], d["weight"]
-        if (
-            d["scope"] == "youtube"
-            or (state == "insufficient" and weight is not None)
-            or (state == "neutral" and weight != 0)
-            or (state == "signal" and (not weight or not math.isfinite(weight)))
-        ):
-            raise Rejected("建议状态或权重格式不符")
+        if (key in seen or (state == "insufficient" and weight is not None)
+                or (state == "neutral" and weight != 0)
+                or (state == "signal" and (not weight or not math.isfinite(weight)))):
+            raise Rejected("方向权重重复或状态不符")
+        seen.add(key)
+
+
+def remember(db, pid, body):
+    # Presence precedes score filtering. Never copy the old result text.
+    db.executemany("INSERT OR IGNORE INTO sp_received VALUES(?,?,?)",
+                   ((pid, spworks.PROJECT, w["work_uid"]) for w in body["works"] if w["outcomes"]))
+
+
+def backfill(db, *, source=None):
+    history = source if source is not None else db
+    for (pid,) in db.execute("SELECT project_id FROM sp_binding WHERE remote=?", (spworks.PROJECT,)):
+        key = "sp-received-migrated:" + pid
+        if db.execute("SELECT 1 FROM app_setting WHERE key=?", (key,)).fetchone():
+            continue
+        rec = cached(history, pid)
+        if rec.get("body") and rec["version"] > rec["invalid_through"]:
+            body = json.loads(rec["body"])
+            if (body.get("project_id") == spworks.PROJECT and body.get("version") == rec["version"]
+                    and (RESULT.is_valid(body) or WEIGHTS.is_valid(body))):
+                remember(db, pid, body)
+        for (raw,) in history.execute("""SELECT s.evidence FROM sp_research s JOIN free_turn t ON t.id=s.turn
+                JOIN topic_research r ON r.thread_id=t.thread_id
+                WHERE s.project_id=? AND r.project_id=?""", (pid,pid)):
+            data = json.loads(raw)
+            if data.get("version") and data.get("schema_version") in ("2.0", FORMAT):
+                validator = RESULT if data["schema_version"] == "2.0" else WEIGHTS
+                shape = validator.schema["properties"]["works"]["items"]
+                for w in data.get("works", []):
+                    record = {k:w.get(k) for k in ("work_uid","outcomes")}
+                    if Draft202012Validator(shape).is_valid(record):
+                        remember(db, pid, {"works":[record]})
+        db.execute("INSERT INTO app_setting VALUES(?,?)", (key, "true"))
+
+
+def received_sources(db, pid):
+    return {r[0] for r in db.execute("""SELECT w.source FROM sp_received r
+            JOIN sp_work w ON w.project_id=r.project_id AND w.uid=r.work
+            JOIN sp_binding b ON b.project_id=r.project_id AND b.remote=r.remote
+            WHERE r.project_id=? AND r.remote=?""", (pid,spworks.PROJECT))}
 
 
 def cached(db, pid):
@@ -132,7 +177,8 @@ def cached(db, pid):
 
 
 def usable(rec):
-    return bool(rec and rec["version"] and rec["version"] > rec["invalid_through"] and rec["body"])
+    return bool(rec and rec["version"] and rec["version"] > rec["invalid_through"] and rec["body"]
+                and json.loads(rec["body"]).get("schema_version") == FORMAT)
 
 
 def snapshot(wb, pid):
@@ -150,18 +196,31 @@ def sync(wb, pid, progress):
     token = wb.credentials.get(token_name(pid))
     if not token:
         raise Rejected("请先配置项目读取授权")
+    def check_binding(db):
+        if not spworks.bound(db, pid) or wb.credentials.get(token_name(pid)) != token:
+            raise Rejected("绑定或读取授权已改变，请重新同步")
+
     progress("检查版本")
+    started = now()
     status, _ = fetch(token, "/status")
     validate_status(status)
     version = status["version"]
     # A withdrawal must survive a subsequent failed download. Never move the floor backwards.
     with transaction(wb.db_path) as db:
+        check_binding(db)
+        backfill(db)
+        current = cached(db, pid)
+        if current and ((version and version < (current["version"] or 0)) or
+                        current["checked_at"] > started):
+            db.execute("UPDATE sp_feedback_v2 SET invalid_through=max(invalid_through,?) WHERE project_id=?",
+                       (status["invalid_through"], pid))
+            return "本地版本较新，已忽略旧结果"
         db.execute(
             """INSERT INTO sp_feedback_v2(project_id,remote,invalid_through,latest,checked_at)
             VALUES(?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET
             invalid_through=max(invalid_through,excluded.invalid_through),
             latest=excluded.latest,checked_at=excluded.checked_at""",
-            (pid, spworks.PROJECT, status["invalid_through"], dumps(status), now()),
+            (pid, spworks.PROJECT, status["invalid_through"], dumps(status), started),
         )
         rec = cached(db, pid)
         if version is None:
@@ -178,6 +237,7 @@ def sync(wb, pid, progress):
         body, _ = fetch(token, f"/versions/{version}")
     except Withdrawn:
         with transaction(wb.db_path) as db:
+            check_binding(db)
             db.execute(
                 "UPDATE sp_feedback_v2 SET invalid_through=max(invalid_through,?) WHERE project_id=?",
                 (version, pid),
@@ -186,9 +246,10 @@ def sync(wb, pid, progress):
     validate(body, version)
     progress("保存选题建议")
     with transaction(wb.db_path) as db:
+        check_binding(db)
         saved = db.execute(
             """UPDATE sp_feedback_v2 SET version=?,body=?,freshness=?,synced_at=?
-            WHERE project_id=? AND remote=? AND invalid_through<? AND coalesce(version,0)<?
+            WHERE project_id=? AND remote=? AND invalid_through<? AND coalesce(version,0)<=?
             AND checked_at=?""",
             (
                 version,
@@ -204,6 +265,7 @@ def sync(wb, pid, progress):
         )
         if not saved.rowcount:
             raise Rejected("检查期间版本发生变化，请重新检查")
+        remember(db, pid, body)
     return "已更新"
 
 
@@ -242,6 +304,9 @@ class Tasks:
             if not enabled or not spworks.bound(db, pid):
                 return dict(enabled=enabled, bound=False)
             rec = cached(db, pid)
+            info = json.loads(rec["body"]) if usable(rec) else {}
+            linked = {r[0] for r in db.execute("SELECT uid FROM sp_work WHERE project_id=?", (pid,))}
+            works = info.get("works", [])
         with self.lock:
             job = self.jobs.get(pid, {})
         latest = json.loads(rec["latest"]) if rec else {}
@@ -255,7 +320,8 @@ class Tasks:
             bound=True,
             authorized=bool(wb.credentials.get(token_name(pid))),
             remind=remind and wb.get_setting("sp-v2-later:" + pid) != today(),
-            checkedAt=checked,
+            workCount=len(works), pendingCount=sum(w["work_uid"] not in linked for w in works),
+            ruleVersion=info.get("rule_version"), checkedAt=checked,
             latest=latest,
             version=version,
             withdrawn=withdrawn,

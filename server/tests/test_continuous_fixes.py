@@ -321,3 +321,118 @@ def test_K_T4_packaged_prompt_and_image_edits_preserve_old_outputs(tmp_path):
     assert wb.adoption_gate(final)['review'] is None
     assert Path(packaged['path']).read_bytes()==old_zip and Path(case['delivery']['html']).read_bytes()==old_html
     assert wb.delivery_view(result['cursor']['deliveryId'])['revision']==wb.delivery_view(case['delivery']['deliveryId'])['revision']+1
+
+
+def grouped_delivery(c):
+    wb,env,eid=c.wb,c.env,c.eid
+    art=env.art(eid,"prompts")
+    wb.adopt(art["id"],c.base,None,"prompt-adopt",and_continue=True)
+    env.save_adopt(eid,"publish",dict(title="First Night Shift",body="Afu checks the till.",
+        tags=["shiba"],suno_title="Night Shift",suno_style="lofi",suno_exclude="vocals",
+        cues=[dict(at="00:10.000",action="压低")]))
+    assert not wb.delivery_problems(eid,"full")[0]
+    return wb.deliver(eid,"full","old-package")
+
+
+@pytest.mark.parametrize("numbers,split",[((5,),False),((6,),False),((2,),False),
+                                         ((5,6),False),((5,6),True)])
+def test_director_fix_maps_sources_through_final_merge(tmp_path,monkeypatch,numbers,split):
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    from workbench.executors.fake import sections
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    old=grouped_delivery(c)
+    before=Path(old["html"]).read_bytes()
+    sid=c.ids[0] if numbers==(2,) else c.sid
+    keys=[c.ids[n-1] for n in numbers]
+    text="只改"+"和".join("原拍摄段 "+k for k in keys)+"的敲键动作"
+    task=dict(type="prompt",segments=keys,needKeys=[],scenes=[],instruction=text,reason="局部改动作")
+    packets=[]
+    def fix(req):
+        packets.append(req)
+        return ExecOutcome(True,text=json.dumps(dict(edits=edits)))
+    edits=[dict(before=f"The dog taps key {k}.",after=f"He touches key {k}.") for k in
+           [{2:3,5:9,6:15}[n] for n in numbers]]
+    tasks=[dict(task,segments=[key]) for key in keys] if split else [task]
+    c.env.codex.script=[reply(dict(kind="change",earliestStage="prompts",instruction=text,
+                                   segments=keys,reason="局部动作")),reply(tasks),fix,
+                        reply(dict(needsRevision=False,reason="文案不变",quote="First Night Shift"))]
+    result=c.wb.fix_after_delivery(c.eid,text,"director-action")
+    assert result["state"]=="done",result["reason"]
+    assert len(packets)==1
+    assert list(json.loads(sections(packets[0].prompt)["prompt_scaffold"]))==[sid]
+    new=c.env.art(c.eid,"prompts")["adopted_version_id"]
+    content=c.wb._continuous_version(new)
+    for k,v in c.initial["content"]["segments"].items():
+        expected=v["txt"]
+        if k==sid:
+            for patch in edits:
+                assert patch["before"] in expected
+                expected=expected.replace(patch["before"],patch["after"])
+        assert content["segments"][k]["txt"]==expected
+        assert content["segments"][k]["refs"]==v["refs"]
+    assert Path(old["html"]).read_bytes()==before
+    did=result["cursor"]["deliveryId"]
+    assert did!=old["deliveryId"] and c.wb.verify_delivery(did)["ok"]
+    assert c.wb.delivery_view(did)["versions"]["prompts"]==new
+
+
+@pytest.mark.parametrize("mode",["reference","notes","paused"])
+def test_director_fix_keeps_target_after_collection_and_pause(tmp_path,monkeypatch,mode):
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    from workbench.executors.fake import sections
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    wb=c.wb
+    old=grouped_delivery(c)
+    before=Path(old["html"]).read_bytes()
+    text,keys={
+        "reference":("参考第一段，只改第二段",[c.ids[0],c.sid]),
+        "notes":("只改原拍摄段 06 的备注",[c.ids[5]]),
+        "paused":("只改原拍摄段 06 的敲键动作",[c.ids[5]]),
+    }[mode]
+    task=dict(type="prompt",segments=keys,needKeys=[],scenes=[],instruction=text,reason="只改指定位置")
+    packets=[]
+    old_doc=c.initial["content"]
+    patch=dict(before="The dog taps key 15.",after="He presses key 15.")
+    def write(req):
+        packets.append(req)
+        if mode=="notes":
+            return ExecOutcome(True,text="确认草帽放在桌上。")
+        if mode=="paused":
+            return ExecOutcome(True,text=json.dumps(dict(edits=[patch])))
+        response=c.writer(req)
+        return ExecOutcome(True,text=response.text.replace(patch["before"],patch["after"]))
+    c.env.codex.script=[reply(dict(kind="change",earliestStage="prompts",instruction=text,
+                                   segments=keys,reason="明确要求修改")),reply([task]),write,
+                        reply(dict(needsRevision=False,reason="文案不变",quote="First Night Shift"))]
+    if mode=="paused":
+        original=wb._continuous_create
+        def stop_after_receipt(cid,stage,*args,**kwargs):
+            job=original(cid,stage,*args,**kwargs)
+            if stage=="prompts" and kwargs.get("prompt_segments"):
+                wb.pause_continuous(cid)
+            return job
+        monkeypatch.setattr(wb,"_continuous_create",stop_after_receipt)
+    result=wb.fix_after_delivery(c.eid,text,"director-"+mode)
+    if mode=="paused":
+        assert result["state"]=="paused" and len(packets)==1
+        assert not wb.restart_continuous_runs() and len(packets)==1
+        monkeypatch.setattr(wb,"_continuous_create",original)
+        result=wb.resume_continuous(result["id"],command_id="finish-existing")
+    assert result["state"]=="done",result["reason"]
+    assert len(packets)==1
+    assert list(json.loads(sections(packets[0].prompt)["prompt_scaffold"]))==[c.sid]
+    new=c.env.art(c.eid,"prompts")["adopted_version_id"]
+    doc=wb._continuous_version(new)
+    if mode=="notes":
+        assert not packets[0].images and "交 edits 数组" not in packets[0].prompt
+        assert doc==dict(old_doc,notes="确认草帽放在桌上。")
+    else:
+        assert doc["segments"][c.sid]["txt"]==old_doc["segments"][c.sid]["txt"].replace(
+            patch["before"],patch["after"])
+        assert doc["segments"][c.ids[0]]==old_doc["segments"][c.ids[0]]
+    did=result["cursor"]["deliveryId"]
+    assert did!=old["deliveryId"] and wb.verify_delivery(did)["ok"]
+    assert wb.delivery_view(did)["versions"]["prompts"]==new!=c.base
+    assert Path(old["html"]).read_bytes()==before and len(packets)==1

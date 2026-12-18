@@ -1,0 +1,978 @@
+{
+  "1": {
+    "inputs": {
+      "resolution": "480p",
+      "duration": "30",
+      "prompt": "@视频1 是白模预演。沿用人物的动作节奏、运动轨迹、空间位置和镜头运动。将白模人物替换为 @图1 中的男子，保持面容、发型和服装一致。场景采用 @图2 的雪山之巅，手中的长剑采用 @图3 的造型与材质。\n\n男子在漫天风雪中舞剑。风吹动衣袍与发丝，脚步带起细雪。保持人物与长剑的外观连贯，画面中不出现白模或辅助线。\n\n电影写实质感，16:9 全画幅，无黑边、无字幕。保留风雪声、衣袍声和动作音效，无对白、无旁白。",
+      "referenceTaskType": "reference",
+      "aspectRatio": "16:9",
+      "audio": true,
+      "returnLastFrame": false,
+      "outputFormat": "mp4",
+      "watermark": false,
+      "skip_error": false,
+      "seed": 391220257,
+      "image1": [
+        "2",
+        0
+      ],
+      "image2": [
+        "3",
+        0
+      ],
+      "image3": [
+        "4",
+        0
+      ],
+      "image4": [
+        "7",
+        0
+      ],
+      "image5": [
+        "8",
+        0
+      ],
+      "image6": [
+        "9",
+        0
+      ],
+      "image7": [
+        "10",
+        0
+      ],
+      "image8": [
+        "11",
+        0
+      ],
+      "image9": [
+        "12",
+        0
+      ],
+      "image10": [
+        "13",
+        0
+      ],
+      "image11": [
+        "14",
+        0
+      ],
+      "image12": [
+        "16",
+        0
+      ],
+      "image13": [
+        "17",
+        0
+      ],
+      "image14": [
+        "18",
+        0
+      ],
+      "image15": [
+        "19",
+        0
+      ],
+      "image16": [
+        "20",
+        0
+      ],
+      "image17": [
+        "21",
+        0
+      ],
+      "image18": [
+        "22",
+        0
+      ],
+      "image19": [
+        "23",
+        0
+      ],
+      "image20": [
+        "24",
+        0
+      ],
+      "image21": [
+        "25",
+        0
+      ],
+      "image22": [
+        "26",
+        0
+      ],
+      "image23": [
+        "27",
+        0
+      ],
+      "image24": [
+        "28",
+        0
+      ],
+      "image25": [
+        "29",
+        0
+      ],
+      "image26": [
+        "30",
+        0
+      ],
+      "image27": [
+        "31",
+        0
+      ],
+      "image28": [
+        "32",
+        0
+      ],
+      "image29": [
+        "33",
+        0
+      ],
+      "image30": [
+        "34",
+        0
+      ],
+      "image31": [
+        "35",
+        0
+      ],
+      "image32": [
+        "36",
+        0
+      ],
+      "image33": [
+        "37",
+        0
+      ],
+      "image34": [
+        "38",
+        0
+      ],
+      "image35": [
+        "39",
+        0
+      ],
+      "image36": [
+        "40",
+        0
+      ],
+      "image37": [
+        "41",
+        0
+      ],
+      "image38": [
+        "42",
+        0
+      ],
+      "image39": [
+        "43",
+        0
+      ],
+      "image40": [
+        "44",
+        0
+      ],
+      "image41": [
+        "45",
+        0
+      ],
+      "image42": [
+        "46",
+        0
+      ],
+      "image43": [
+        "47",
+        0
+      ],
+      "image44": [
+        "15",
+        0
+      ],
+      "image45": [
+        "48",
+        0
+      ],
+      "image46": [
+        "49",
+        0
+      ],
+      "image47": [
+        "50",
+        0
+      ],
+      "image48": [
+        "51",
+        0
+      ],
+      "image49": [
+        "78",
+        0
+      ],
+      "image50": [
+        "79",
+        0
+      ],
+      "video1": [
+        "5",
+        0
+      ],
+      "video2": [
+        "52",
+        0
+      ],
+      "video3": [
+        "53",
+        0
+      ],
+      "video4": [
+        "55",
+        0
+      ],
+      "video5": [
+        "56",
+        0
+      ],
+      "video6": [
+        "57",
+        0
+      ],
+      "video7": [
+        "58",
+        0
+      ],
+      "video8": [
+        "59",
+        0
+      ],
+      "video9": [
+        "60",
+        0
+      ],
+      "video10": [
+        "61",
+        0
+      ],
+      "audio1": [
+        "62",
+        0
+      ],
+      "audio2": [
+        "63",
+        0
+      ],
+      "audio3": [
+        "64",
+        0
+      ],
+      "audio4": [
+        "65",
+        0
+      ],
+      "audio5": [
+        "66",
+        0
+      ],
+      "audio6": [
+        "67",
+        0
+      ],
+      "audio7": [
+        "68",
+        0
+      ],
+      "audio8": [
+        "69",
+        0
+      ],
+      "audio9": [
+        "70",
+        0
+      ],
+      "audio10": [
+        "71",
+        0
+      ]
+    },
+    "class_type": "RH_AlibabaHappywanStandardReferenceToVideo",
+    "_meta": {
+      "title": "RH HappyWan Standard Reference to Video"
+    }
+  },
+  "2": {
+    "inputs": {
+      "image": "675db5bb8a9a5dffe7accc0a3a9450f8fdbeaf40cf92086d37dbf398ac51f85e.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图1   ·   人物"
+    }
+  },
+  "3": {
+    "inputs": {
+      "image": "558a2187344441489a86920e07dbe9aac9c25ea144ecc4411d9db8f5aef88b6f.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图2   ·   场景"
+    }
+  },
+  "4": {
+    "inputs": {
+      "image": "24369dc61e308992f4233f292bc4bcbdc8704b647da5cd93466f6e0441790cb3.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图3   ·   道具"
+    }
+  },
+  "5": {
+    "inputs": {
+      "file": "0a9627a811ba9dbec1a37160381293c563a618f7b64df04706406237cc39523e.mp4",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频1   ·   白模预演"
+    }
+  },
+  "6": {
+    "inputs": {
+      "filename_prefix": "video/ComfyUI",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "fw_video_preview": "",
+      "video": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "保存视频   ·   MP4"
+    }
+  },
+  "7": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图4   ·   参考图片"
+    }
+  },
+  "8": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图5   ·   参考图片"
+    }
+  },
+  "9": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图6   ·   参考图片"
+    }
+  },
+  "10": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图7   ·   参考图片"
+    }
+  },
+  "11": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图8   ·   参考图片"
+    }
+  },
+  "12": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图9   ·   参考图片"
+    }
+  },
+  "13": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图10"
+    }
+  },
+  "14": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图11"
+    }
+  },
+  "15": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图44"
+    }
+  },
+  "16": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图12"
+    }
+  },
+  "17": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图13"
+    }
+  },
+  "18": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图14"
+    }
+  },
+  "19": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图15"
+    }
+  },
+  "20": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图16"
+    }
+  },
+  "21": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图17"
+    }
+  },
+  "22": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图18"
+    }
+  },
+  "23": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图19"
+    }
+  },
+  "24": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图20"
+    }
+  },
+  "25": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图21"
+    }
+  },
+  "26": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图22"
+    }
+  },
+  "27": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图23"
+    }
+  },
+  "28": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图24"
+    }
+  },
+  "29": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图25"
+    }
+  },
+  "30": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图26"
+    }
+  },
+  "31": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图27"
+    }
+  },
+  "32": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图28"
+    }
+  },
+  "33": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图29"
+    }
+  },
+  "34": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图30"
+    }
+  },
+  "35": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图31"
+    }
+  },
+  "36": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图32"
+    }
+  },
+  "37": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图33"
+    }
+  },
+  "38": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图34"
+    }
+  },
+  "39": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图35"
+    }
+  },
+  "40": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图36"
+    }
+  },
+  "41": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图37"
+    }
+  },
+  "42": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图38"
+    }
+  },
+  "43": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图39"
+    }
+  },
+  "44": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图40"
+    }
+  },
+  "45": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图41"
+    }
+  },
+  "46": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图42"
+    }
+  },
+  "47": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图43"
+    }
+  },
+  "48": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图45"
+    }
+  },
+  "49": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图46"
+    }
+  },
+  "50": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图47"
+    }
+  },
+  "51": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图48"
+    }
+  },
+  "52": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频2   ·   参考视频"
+    }
+  },
+  "53": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频3   ·   参考视频"
+    }
+  },
+  "55": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频4"
+    }
+  },
+  "56": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频5"
+    }
+  },
+  "57": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频6"
+    }
+  },
+  "58": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频7"
+    }
+  },
+  "59": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频8"
+    }
+  },
+  "60": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频9"
+    }
+  },
+  "61": {
+    "inputs": {
+      "file": "None",
+      "keep_audio": true,
+      "trim_time": "0",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "@视频10"
+    }
+  },
+  "62": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频1   ·   参考音频"
+    }
+  },
+  "63": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频2   ·   参考音频"
+    }
+  },
+  "64": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频3   ·   参考音频"
+    }
+  },
+  "65": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频4"
+    }
+  },
+  "66": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频5"
+    }
+  },
+  "67": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频6"
+    }
+  },
+  "68": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频7"
+    }
+  },
+  "69": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频8"
+    }
+  },
+  "70": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频9"
+    }
+  },
+  "71": {
+    "inputs": {
+      "audio": "None"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "@音频10"
+    }
+  },
+  "78": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图49"
+    }
+  },
+  "79": {
+    "inputs": {
+      "image": "None"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "@图50"
+    }
+  }
+}

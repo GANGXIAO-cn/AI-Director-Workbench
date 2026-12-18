@@ -1,4 +1,4 @@
-import { FeedbackPanel } from "./SocialPublisher";
+import { FeedbackPanel, PublishedReminder } from "./SocialPublisher";
 import {RoleModelSelect} from "./RoleModelSelect";
 import { EpisodeBrowser } from "./EpisodeBrowser";
 import { showNewEpisode, useEpisodePages } from "./episodePages";
@@ -138,7 +138,7 @@ function EpisodeCard({ e, projectId, archived, onKick, reload }: { e: any; archi
       <div className={"thumb"+(cover?"":" thumb-text")} style={{ backgroundImage: cover ? `url(${cover})` : undefined }}>{cover ? "" : <><b>{e.display_code}</b><span>{e.oneline || (e.kickoff_id ? "故事构思中" : "尚未开工")}</span></>}</div>
       <div className="epcard-body">
         <div className="epcard-head">
-          <div className="row">{archived && <Tag>已归档</Tag>}<Tag tone={e.tone}>{e.label}</Tag></div>
+          <div className="row">{archived && <Tag>已归档</Tag>}<Tag tone={e.tone}>{e.label}</Tag>{e.receivedFeedback && <PublishedReminder/>}</div>
           <div className="epcard-title" title={`${e.display_code} · ${e.title || "未命名"}`}>{e.display_code} · {e.title || "未命名"}</div>
           <div className="muted small epcard-meta">{e.segments ? `${e.segments} 段 · ${fmtMs(e.totalMs)}${!e.filmCompleted && e.currentStageLabel ? ` · ${e.currentStageLabel}` : ""}` : e.kickoff_id ? (e.currentStageLabel || "01 故事方向") : "尚未开工"}{!archived && <> · <span style={{ cursor: "pointer", textDecoration: "underline dotted" }} onClick={() => setEditing(!editing)}>遗留：{e.leftover_facts?.length ? e.leftover_facts.join("；") : "补录"}</span></>}</div>
           {editing && <div className="row" style={{ marginTop: 6 }}><textarea style={{ minHeight: 40, flex: 1 }} value={facts} onChange={(x) => setFacts(x.target.value)} placeholder="每行一条遗留事实" />
@@ -161,7 +161,7 @@ function EpisodeCard({ e, projectId, archived, onKick, reload }: { e: any; archi
 }
 
 
-import {SkipVideo, VideoProfiles} from "./VideoProfiles";
+import {SkipVideo, VideoProfiles, useDefaultTemplateChange} from "./VideoProfiles";
 type VideoChoice = {videoChannel?:string;videoProfileId?:string;skipVideoGeneration?:boolean};
 export type KickoffPreset = {name:string;rev:number;values:Record<string,any>};
 type KickoffSettings = {
@@ -205,6 +205,7 @@ export function Kickoff({ projectId, prefill, onClose, onReturn, pictures=[] }: 
   const [ratioOverride,setRatioOverride]=useState(prefill.ratio || "");
   const [presetName,setPresetName]=useState(prefill.presetName ?? "default");
   const preview = useQuery<any>("kickoff_preview", { episode_id: prefill.episodeId ?? null, project_id:projectId, display_code:prefill.displayCode, relation: relation === "continue" && pre ? "continue" : "independent", predecessor_ids: relation === "continue" && pre ? [pre] : [] });
+  useDefaultTemplateChange(projectId,preview.reload);
   const topics = useQuery<{items:any[]}>("topics", { project_id: projectId, picker:true });
   const catalog = useQuery<any>("model_catalog");
   const act = useAction();

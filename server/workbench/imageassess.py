@@ -11,6 +11,22 @@ from .worksheet import CATEGORIES
 ASSESS_EDGE=1280
 
 
+def submitted_orders(wb, db, eid, version_ids):
+    """Only a successful order for this exact image can supply its prompt."""
+    orders = {}
+    for vid in version_ids:
+        req = db.execute(
+            "SELECT r.ordinal,r.replaces_id,b.spec FROM image_request r JOIN image_batch b ON b.id=r.batch_id "
+            "WHERE r.asset_version_id=? AND b.episode_id=? AND r.state='succeeded'", (vid,eid)).fetchone()
+        if req is None:
+            continue
+        spec = json.loads(req["spec"])
+        index = wb._original_ordinal(req)-1
+        item = spec["items"][index]
+        orders[vid] = dict(prompt=item["prompt"], references=item.get("inputs", []))
+    return orders
+
+
 def image_prompt_body(reply):
     try:
         answer = json.loads(reply)
@@ -239,6 +255,19 @@ class ImageAssessmentMixin:
                     for vid in board['sourceIds']:
                         asset=self.asset_version(vid,db)
                         entries.append(assessment_entry(self.store,asset,'当前镜头的既定参考-'+vid,'reference_image'))
+                elif not observation_use and not (context or {}).get('visualReminder'):
+                    orders = submitted_orders(self, db, episode_id, version_ids)
+                    if orders:
+                        entries.append(dict(role='request',name='本轮实投出图记录',
+                            text='按图版对照实际出图词和有序参考图，素材卡只说明用途。未列出的图没有本集实投记录。'
+                                 '仅评价候选成图，参考图不参与评选。仍按本次审核范围判断。\n'+dumps(orders)))
+                        attached = set(version_ids)
+                        for order in orders.values():
+                            for ref in order["references"]:
+                                if ref not in attached:
+                                    entries.append(assessment_entry(self.store,self.asset_version(ref,db),
+                                                                    '实投参考-'+ref,'reference_image'))
+                                    attached.add(ref)
                 from .materialcontext import material_context
                 entries.append(dict(role='material_sources',name='图片来源与已确认用途.json',text=dumps(
                     material_context(db,episode_id,[dict(assetVersionId=v,shots=[],role='本批声明用途') for v in version_ids]))))

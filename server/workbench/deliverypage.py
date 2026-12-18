@@ -3,7 +3,7 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
-from . import publishing
+from . import publishing, videochannels
 from .deliverypage_check import TEMPLATES, TEMPLATE, check, reference_shot_label
 
 DOCUMENTS = (
@@ -250,10 +250,14 @@ def render(root, data, files):
     parts.append('<a data-image-selection-link="true" href="#image-selection">未采用图片／补选</a></nav>')
     parts.append('<nav class="segments-nav" aria-label="分段导航">')
     for s in segments:
-        parts.append(f'<a data-segment-link="{h(s["id"])}" href="#{link("segment-"+s["id"])}">{h(s["id"])}</a>')
+        parts.append(f'<a data-segment-link="{h(s["id"])}" href="#{link("segment-"+s["id"])}">{h(s.get("displayId",s["id"]))}</a>')
     if meta["publish"]:
         parts.append('<a data-publish-link href="#publish-pack">发布包</a>')
-    parts.append('</nav><p class="status">按段内顺序将素材和完整提示词送入 H3。实际生成后再核对动作、时长和声音。</p>')
+    channel = data.get("videoChannel", "h3")
+    service = videochannels.service_name(channel, data.get("videoModel"))
+    status = ("本集不生成视频。" if channel == "none" else
+              f"按段内顺序将素材和完整提示词送入 {service}。实际生成后再核对动作、时长和声音。")
+    parts.append(f'</nav><p class="status">{h(status)}</p>')
     if data['workbench'].get('changes'):
         parts.append('<aside class="delivery-changes"><h2>本次修改</h2><ul>')
         for change in data['workbench']['changes']:
@@ -262,7 +266,7 @@ def render(root, data, files):
         parts.append('</ul></aside>')
     for s in segments:
         sid = h(s["id"])
-        parts.append(f'<section id="segment-{sid}" data-segment="{sid}"><h2>{sid}</h2><p class="meta">{h(s["strategy"])} · {h(s["start"])} · {h(s["duration_s"])} 秒</p>')
+        parts.append(f'<section id="segment-{sid}" data-segment="{sid}"><h2>{h(s.get("displayId",s["id"]))}</h2><p class="meta">{h(s["strategy"])} · {h(s["start"])} · {h(s["duration_s"])} 秒</p>')
         grid = data["workbench"].get("frameGeometry", {}).get("grids", {}).get(s["id"])
         if grid:
             parts.append(f'<p class="meta" data-grid-size>九宫格原图 {h(grid["width"])} × {h(grid["height"])} 像素</p>')

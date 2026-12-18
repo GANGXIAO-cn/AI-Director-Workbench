@@ -570,6 +570,12 @@ CREATE TABLE IF NOT EXISTS sp_feedback_v2(
  project_id TEXT PRIMARY KEY REFERENCES sp_binding(project_id), remote TEXT NOT NULL,
  invalid_through INTEGER NOT NULL DEFAULT 0, latest TEXT NOT NULL, checked_at TEXT NOT NULL,
  version INTEGER, body TEXT, freshness TEXT, synced_at TEXT);
+CREATE TABLE IF NOT EXISTS sp_received(
+ project_id TEXT NOT NULL REFERENCES sp_binding(project_id), remote TEXT NOT NULL, work TEXT NOT NULL,
+ PRIMARY KEY(project_id,remote,work));
+CREATE TABLE IF NOT EXISTS sp_round(
+ project_id TEXT NOT NULL, id TEXT PRIMARY KEY, turn TEXT NOT NULL UNIQUE REFERENCES free_turn(id),
+ pending TEXT, search TEXT);
 CREATE TABLE IF NOT EXISTS sp_research(
  project_id TEXT NOT NULL, turn TEXT PRIMARY KEY REFERENCES free_turn(id), evidence TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sp_research_progress(
@@ -615,6 +621,10 @@ def initialize(path: Path):
         _migrate_stage_constraints(db, path)
         _migrate_continuous_states(db)
         db.executescript(SCHEMA)
+        from .spfeedback import backfill
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            backfill(db)
         # Before the two modes had separate writers, remake sessions inherited the ordinary writer.
         db.execute("""INSERT OR IGNORE INTO app_setting(key,value)
                       VALUES ('remake-default-writer', COALESCE(

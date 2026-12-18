@@ -66,6 +66,8 @@ class ContinuousJudgments:
                 return None, ['业务 JSON 无效：'+str(exc)]
 
         from .continuous import PROGRESS, production_position
+        from . import assetnoteexpert
+        assignment = stage == 'asset_design' and kind == assetnoteexpert.MAP_KIND
         pos=production_position(value['cursor'])
         if value.get('mode')!='fix' and kind in ('选图决定','旧修图操作补齐','素材商品关联') and pos==PROGRESS.index('plan'):
             stage='plan'
@@ -99,6 +101,29 @@ class ContinuousJudgments:
         key = kind + ':' + object_id
         receipts = value['cursor'].get('judgmentReceipts', {})
         receipt = receipts.get(key, {})
+        if receipt and kind in ('选图决定', '素材提醒实图核验', '局部采用后的核对', '旧修图操作补齐'):
+            # Adding optional coordinates alone must not restart a paid review on resume.
+            from .images import REGION_GUIDE, GRID_REGION_GUIDE
+            for guide in (REGION_GUIDE, GRID_REGION_GUIDE):
+                if instruction.endswith(guide):
+                    old = instruction.removesuffix(guide)
+                    previous = fingerprint(dict(inputs, instruction=old))
+                    if receipt.get('basisHash') == previous:
+                        instruction, basis = old, previous
+                    break
+        if stage == 'asset_design' and isinstance(materials, dict) and materials.get('productionNotes'):
+            if assetnoteexpert.SYSTEM_SCOPE in instruction:
+                # Only the ownership of scene numbering changed. A changed note,
+                # card, expert rule or other instruction still invalidates the receipt.
+                legacy_note_scope = False
+                if receipt and receipt.get('basisHash') != basis:
+                    previous = instruction.replace(assetnoteexpert.SYSTEM_SCOPE, assetnoteexpert.OLD_SCOPE)
+                    old_basis = fingerprint(dict(inputs, instruction=previous))
+                    if receipt.get('basisHash') == old_basis:
+                        basis = old_basis
+                        legacy_note_scope = True
+                normalize = lambda answer: assetnoteexpert.bind_scenes(
+                    answer, materials['productionNotes'], legacy=legacy_note_scope)
         if receipt and stage in ('stress', 'script') and receipt.get('basisHash') != basis:
             # An optional attachment alone must not redispatch a pre-upgrade decision on resume.
             from . import spcreative
@@ -199,15 +224,22 @@ class ContinuousJudgments:
                     if stage=='stress':options.update(creation_role='expert',executor=dict(create=expert))
                 if attempt:
                     options['correction_of'] = attempts[0]['runId']
+                if assignment:
+                    options['assignment_receipt'] = (cid, key, receipt)
                 job = self.create_task(eid, stage, instruction_now, discussion_only=True,
                     workspace_revision=art['revision'], **options,
                     command_id=f'{cid}:judgment:{key}:{basis}:{receipt.get("round",0)}:{attempt}')
                 attempts.append(dict(runId=job['runId']))
-                save_receipt(job['runId'])
+                if not assignment:
+                    save_receipt(job['runId'])
             rid = attempts[attempt]['runId']
             self._continuous_cursor(cid, stage=stage, phase='judgment', judgmentKind=kind)
             if scene_stop is not None:
                 actual = _execute_scene_judgment(self, cid, rid, scene_stop)
+            elif assignment:
+                # The assignment belongs to this selection. Do not drain other work
+                # or take the last run in the episode as this judgment's answer.
+                actual = self._continuous_execute(cid, rid, only_requested=True)
             else:
                 self._continuous_execute(cid, rid)
                 # Automatic provider switches may have replaced the original run.

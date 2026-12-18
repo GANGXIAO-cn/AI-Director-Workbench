@@ -392,7 +392,7 @@ class WorksheetMixin:
         return result
 
     def prepare_asset_batch(self, episode_id, needs, provider, size, command_id, model=None, quality=None,
-                            budget_cents=None, *, prompt_proofs=None):
+                            budget_cents=None, *, prompt_proofs=None, markup_regions=None):
         with transaction(self.db_path) as db:
             def prepare():
                 self._require_stress_clearance(db,episode_id)
@@ -441,7 +441,13 @@ class WorksheetMixin:
                 if provider is None:
                     selected = self.episode_image_channel(episode_id)
                     options = self._image_options(episode_id, dict(selected, size=size, quality=quality))
-                result = self._create_image_batch(db, episode_id, operation="generate", items=items,
+                operation = "generate"
+                if markup_regions is not None:
+                    if len(items) != 1 or not rows[items[0]["target"]["needKey"]]["base_version_id"]:
+                        raise Rejected("局部标注须对应一张已选底图")
+                    items[0]["markupRegions"] = markup_regions
+                    operation = "edit"
+                result = self._create_image_batch(db, episode_id, operation=operation, items=items,
                                                   budget_cents=budget_cents, command_id=None, follow_episode_channel=provider is None,
                                                   prompt_proofs=prompt_proofs, **options)
                 for request in db.execute("SELECT id,ordinal FROM image_request WHERE batch_id=?", (result["batchId"],)):
@@ -451,6 +457,8 @@ class WorksheetMixin:
             payload = [episode_id, needs, provider, size, model, quality, budget_cents]
             if prompt_proofs is not None:
                 payload.append(prompt_proofs)
+            if markup_regions is not None:
+                payload.append(dict(markupRegions=markup_regions))
             return self._command(db, command_id, "prepare_asset_batch", payload, prepare)
 
     def adopt_asset_needs(self, episode_id, selections, command_id, bulk=False, continuous_id=None):

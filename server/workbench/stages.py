@@ -116,6 +116,12 @@ def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: s
         return problems + [dict(segment=seg_id, problem="TXT 须为文本")]
     if not txt.strip():
         problems.append(dict(segment=seg_id, problem="TXT 为空"))
+    if entry.get("assembly"):
+        from .roleassembly import check
+        try:
+            check(entry)
+        except (ValueError, KeyError, TypeError) as exc:
+            problems.append(dict(segment=seg_id, problem=f"角色定稿与实际绑定不符：{exc}"))
     if [r.get("label") for r in refs] != expected_labels(refs):
         problems.append(dict(segment=seg_id, problem="参考标签与上传顺序不符"))
     labels = {r.get("label") for r in refs}

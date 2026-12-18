@@ -2,15 +2,19 @@
 import json
 
 from . import productionnotes as pn
-from .db import connect, transaction
+from .db import connect, transaction, dumps
 from .errors import Conflict, Rejected
 from .executors.base import supports_images
 from .storage import canonical, sha256_bytes
 
+MAP_KIND = '07素材待验安排'
+# Retained only to recognize receipts from the previous instruction.
+OLD_SCOPE = '分场有别时附 sceneIds。'
+SYSTEM_SCOPE = '适用场次由工作台沿用原提醒，不填写场号。只判断内容，理由可提及其他场次的衔接。'
 MANUAL_INSTRUCTION = (
     ' 07素材待验安排：只判断本次给出的制作提醒在实际清单上如何落实。'
     '采用时在 reply 同一对象中附 noteAssignments 数组，同一提醒可有多项，不同职责分别保留。'
-    '每项写 id、owner、status、whereIds、reason，分场有别时附 sceneIds。'
+    f'每项写 id、owner、status、whereIds、reason，{SYSTEM_SCOPE}'
     '须看图时 owner=asset_design、status=pending，whereIds 列真实待验卡号，reason 写具体可见关系；'
     '单靠清单已经明确且无需看图时为 asset_design、applied，列实际卡号及依据。'
     '分镜动作或提示词表达另列 owner=plan 或 prompts、status=assigned，whereIds 留空数组，写明实际要求。'
@@ -64,6 +68,31 @@ def _binding(eid, note, doc, notes):
     if invalid:
         basis.append(sorted({_stamp({k:v for k,v in r.items() if k not in ('id','reportVersionId','sourceNoteId')}) for r in invalid}))
     return '07-map:' + eid + ':' + _stamp(basis)
+
+
+def bind_scenes(answer, notes, *, legacy=False):
+    """Bind handoffs to their source without changing prose or the original reply."""
+    if not isinstance(answer, dict) or not isinstance(answer.get('noteAssignments'), list):
+        return answer
+    scopes = {n['id']: n.get('sceneIds') or [] for n in notes}
+    rows = []
+    for row in answer['noteAssignments']:
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row['id'] not in scopes:
+            rows.append(row)  # Leave unknown notes for the ordinary validation error.
+            continue
+        item = dict(row)
+        supplied = item.pop('sceneIds', None)
+        scenes = scopes[item['id']]
+        if legacy and isinstance(supplied, list) and supplied:
+            # Earlier instructions explicitly requested narrower per-item scopes.
+            # Keep the applicable part without promoting a cited scene to a target.
+            scenes = [s for s in scenes if s in supplied] or scenes
+        # Image checks already carry the complete source note. Do not change their
+        # evidence signatures by duplicating its scope on an unscoped image row.
+        if scenes and (item.get('owner') in ('plan', 'prompts') or (legacy and supplied)):
+            item['sceneIds'] = list(scenes)
+        rows.append(item)
+    return dict(answer, noteAssignments=rows)
 
 
 def _valid(row, note, cards):
@@ -210,7 +239,8 @@ def _manual_judgment(wb, eid, kind, key, instruction, material, validate):
                                 ORDER BY rowid DESC LIMIT 1""", (job['runId'],)).fetchone()[0]
         wb.execute_run(rid)  # only claims a queued request
         with connect(wb.db_path) as db:
-            run = db.execute("SELECT status,reason,format_attempts FROM run WHERE id=?", (rid,)).fetchone()
+            run = db.execute("""SELECT r.status,r.reason,r.format_attempts,t.goal
+                                FROM run r JOIN task t ON t.id=r.task_id WHERE r.id=?""", (rid,)).fetchone()
             reply = db.execute("SELECT text FROM message WHERE run_id=? AND role='assistant' ORDER BY seq DESC LIMIT 1",
                                (rid,)).fetchone()
         if run['status'] != 'succeeded':
@@ -220,6 +250,8 @@ def _manual_judgment(wb, eid, kind, key, instruction, material, validate):
         try:
             from .intake import unique_pairs
             answer = json.loads(reply[0],object_pairs_hook=unique_pairs)
+            if kind == MAP_KIND:
+                answer = bind_scenes(answer, material['productionNotes'], legacy=OLD_SCOPE in run['goal'])
             problems = validate(answer)
         except (KeyError, TypeError, ValueError):
             problems = ['请返回符合要求的 JSON 对象']
@@ -244,6 +276,32 @@ def assert_prepared(db, art, version_id):
     doc = pn.effective_design(db, eid, version_id, json.loads(source[0]))
     if _missing(doc, pn.context(db, eid)):
         raise Conflict('制作提醒已更新，请沿用已保存的清单和核验回执继续')
+
+
+def claim_assignment(wb, db, eid, rid, cid, key, receipt):
+    """Persist the run and its owner together, before the startup worker can see it."""
+    from .continuous import Halt, UserChange
+    owner = db.execute("SELECT state,cursor FROM continuous_run WHERE id=? AND episode_id=?", (cid, eid)).fetchone()
+    if not owner or owner['state'] != 'running':
+        raise Halt()
+    cursor = json.loads(owner['cursor'])
+    if cursor.get('pendingUserChange'):
+        raise UserChange()
+    receipts = cursor.setdefault('judgmentReceipts', {})
+    # A changed checklist or rule invalidates an unsent assignment for the old
+    # inputs. Do not drain it after the current assignment or reinterpret its reply.
+    stale = {a.get('actualRunId') or a['runId'] for name, saved in receipts.items()
+             if name.startswith(MAP_KIND + ':') and (name != key or saved.get('basisHash') != receipt['basisHash'])
+             for a in saved.get('attempts', [])}
+    for old in stale.intersection(cursor['queue']):
+        if db.execute("SELECT 1 FROM run WHERE id=? AND status='queued'", (old,)).fetchone():
+            wb._finish(old, 'stopped', reason='原待验依据已更新，按当前清单核对', db=db)
+    receipts[key] = dict(receipt, attempts=[*receipt['attempts'], dict(runId=rid)])
+    if rid not in cursor['ownedRuns']:
+        cursor['ownedRuns'].append(rid)
+    cursor['queue'] = [rid, *(item for item in cursor['queue'] if item != rid and item not in stale)]
+    cursor.update(runId=rid, phase='judgment', judgmentKind=MAP_KIND)
+    db.execute('UPDATE continuous_run SET cursor=?,updated_at=? WHERE id=?', (dumps(cursor), wb.clock(), cid))
 
 
 def prepare_adoption(wb, artifact_id, version_id, expected_adopted_version_id, command_id, continuous_id=None):
@@ -284,8 +342,37 @@ def prepare_current(wb, eid, continuous_id=None):
     _prepare(wb, eid, vid[0], basis['stages']['asset_design'], basis, continuous_id)
 
 
+def _pending_from_order(wb, eid, vid, doc, notes):
+    """Only an explicit future image check survives a failed rewrite of its own base."""
+    from . import effectiveversions, localrevision
+    with connect(wb.db_path) as db:
+        saved = effectiveversions.receipt(db, vid) or {}
+        order = saved.get('failedOrder', {}).get('scope', {})
+        if (not saved.get('failedRun') or order.get('versionId') != vid or not order.get('registrationBasis')
+                or order['registrationBasis'] != localrevision.registration_basis(db, eid, 'asset_design')):
+            return []
+    edits = [*order.get('reminderEdits', []), order.get('localEdit'), order.get('reminderEdit')]
+    cards = pn.identifiers('asset_design', doc)
+    rows = []
+    for note in notes:
+        scoped = [e.get('expectedResponse') for e in edits if e and e.get('field') == localrevision.NOTES
+                  and e.get('id') == note['id']]
+        # An "applied" response may depend on a change that never made it into
+        # the selected checklist. Ask about that reminder instead of asserting it.
+        if scoped and all(_valid(r, note, cards) and r['status'] == 'pending' for r in scoped):
+            rows.extend(scoped)
+    return rows
+
+
 def _prepare(wb, eid, version_id, doc, basis, continuous_id):
     notes = _missing(doc, basis)
+    if notes and continuous_id:
+        pending = _pending_from_order(wb, eid, version_id, doc, notes)
+        if pending:
+            wb._continuous_checkpoint(continuous_id)
+            keep_assignments(wb, eid, version_id, pending, continuous_id, expected_report=basis['reportVersionId'])
+            known = {r['id'] for r in pending}
+            notes = [n for n in notes if n['id'] not in known]
     if not notes:
         return
     material = dict(productionNotes=notes, assets=doc['assets'])
@@ -303,7 +390,7 @@ def _prepare(wb, eid, version_id, doc, basis, continuous_id):
             return issues
         present = {r['id'] for r in answer['noteAssignments']}
         return [n['id'] + ' 缺少判断' for n in notes if n['id'] not in present]
-    kind = '07素材待验安排'
+    kind = MAP_KIND
     rid = None
     if continuous_id:
         answer, _ = wb._continuous_bounded_json(continuous_id, kind, key, INSTRUCTION, material,

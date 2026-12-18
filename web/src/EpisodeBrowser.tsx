@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Archive, ArchiveRestore, ChevronLeft, ChevronRight, ListChecks, Search, Undo2, X } from "lucide-react";
+import { PublishedReminder } from "./SocialPublisher";
 import { cmd, remakeApi } from "./api";
 import type { PageQuery, useEpisodePages } from "./episodePages";
 import { ErrorLine, Modal, SegBar, Tag, fmtMs, useAction } from "./ui";
@@ -193,7 +194,7 @@ function RemakeCard({item:rm, archived}:{item:any; archived:boolean}) {
       <div className="epcard-head">
         <div className="row">
           {archived && <Tag>已归档</Tag>}
-          <Tag tone={rm.finished?"green":"amber"}>{rm.finished ? "已成片" : `第 ${rm.step} / 5 步`}</Tag>
+          <Tag tone={rm.finished?"green":"amber"}>{rm.finished ? "已成片" : `第 ${rm.step} / 5 步`}</Tag>{rm.receivedFeedback && <PublishedReminder/>}
         </div>
         <div className="epcard-title" title={title}>{title}</div>
         <div className="muted small epcard-meta">{rm.segmentCount} 段 · {fmtMs(Math.round((rm.duration || 0) * 1000))} · {rm.stepLabel}</div>

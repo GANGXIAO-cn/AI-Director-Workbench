@@ -206,6 +206,10 @@ def test_only_finished_unretrievable_direct_receipts_allow_replacement(tmp_path)
     p=provider(tmp_path,disconnected)
     assert not p.cannot_retrieve('request-1')
     assert p.submit(request()).state=='unknown'
+    assert not p.cannot_retrieve('request-1')
+    (tmp_path / 'empty').mkdir()
+    p = provider(tmp_path / 'empty', lambda _: httpx.Response(200, json={"created": 123, "data": []}))
+    assert p.submit(request()).state=='unknown'
     assert p.cannot_retrieve('request-1')
     path=p.root/'request-1'/'receipt.json'
     original=json.loads(path.read_text())
@@ -215,6 +219,36 @@ def test_only_finished_unretrievable_direct_receipts_allow_replacement(tmp_path)
     path.write_text(json.dumps(original))
     (p.root/'request-1'/'result.png').write_bytes(png_bytes(64,64))
     assert not p.cannot_retrieve('request-1')
+
+
+@pytest.mark.parametrize("status,body", [
+    (408, {}), (409, {}), (503, {}), (202, {"created": 123, "data": []}),
+    (200, {"created": 123, "data": [], "status": "running"}), (200, {"data": []}),
+])
+def test_uncertain_remote_execution_does_not_permit_retry(tmp_path, status, body):
+    p = provider(tmp_path, lambda _: httpx.Response(status, json=body))
+    assert p.submit(request()).state == "unknown"
+    assert not p.cannot_retrieve("request-1")
+
+
+def test_inflight_and_last_check_at_slot_never_send_twice(tmp_path):
+    calls = []
+    def handle(req):
+        calls.append(req)
+        assert p.in_flight("request-1")
+        assert not p.mark_stalled("request-1", "timer")
+        assert not p.cannot_retrieve("request-1")
+        return image_response()
+    p = provider(tmp_path, handle)
+    assert p.submit(request()).state == "succeeded"
+    assert not p.in_flight("request-1")
+    def check():
+        assert p.active == 1
+        return p.cannot_retrieve("request-1")
+    retry = dict(request(), local_request_id="request-2", before_send=check)
+    assert p.submit(retry).state == "deferred"
+    assert len(calls) == 1 and not (p.root/"request-2").exists()
+    assert not p.in_flight("request-2") and p.active == 0
 
 
 def test_system_image_model_tracks_enabled_models_and_actual_order(tmp_path):

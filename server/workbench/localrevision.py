@@ -1115,6 +1115,8 @@ def recheck_impact(wb, cid, impact_id):
             accept(revised)
     else:
 
+        from .images import REGION_GUIDE, repair_regions
+
         def validate(answer):
             if (
                 isinstance(answer, dict)
@@ -1122,6 +1124,11 @@ def recheck_impact(wb, cid, impact_id):
                 and isinstance(answer.get('reason'), str)
                 and answer['reason'].strip()
             ):
+                if kind == 'asset' and answer['needsRevision'] and 'regions' in answer:
+                    try:
+                        repair_regions(answer['regions'])
+                    except ValueError as exc:
+                        return [str(exc)]
                 return []
             return ['说明是否需要修改和具体依据']
 
@@ -1136,7 +1143,8 @@ def recheck_impact(wb, cid, impact_id):
                 '局部采用后的核对',
                 impact_id,
                 '核对当前上游变化是否影响这份已采用图片或本段稿。只核实所给卡片、对应动作与实际引用。'
-                '回复 {"needsRevision":true或false,"reason":"指出图或本段的具体依据和必要改法"}。',
+                '回复 {"needsRevision":true或false,"reason":"指出图或本段的具体依据和必要改法"}。'
+                + (REGION_GUIDE if kind == 'asset' else ''),
                 dict(
                     packet,
                     changedCards=changes,
@@ -1151,13 +1159,16 @@ def recheck_impact(wb, cid, impact_id):
             if kind == 'asset':
                 need = wb._need(eid, key)
                 if not prepared:
+                    base = need['adopted_version_id']
+                    marked = (answer.get('regions') and base in need['candidates']
+                              and key in packet.get('references', {}).get(base, {}).get('cards', []))
                     prompt = wb._reviewed_image_prompt(
                         cid,
                         eid,
                         key,
                         need['image_prompt'] or need['description'],
                         dict(instruction=answer['reason'], changedCards=changes),
-                        '局部修改',
+                        '局部修图' if marked else '局部修改',
                     )
                     prepared = dict(
                         token=token,
@@ -1166,6 +1177,7 @@ def recheck_impact(wb, cid, impact_id):
                         revision=need['revision'],
                         candidates=need['candidates'],
                         judgment=answer,
+                        markupRegions=answer['regions'] if marked else None,
                     )
                     wb._image_state(cid, key, localImageRepair=prepared)
                 if wb._image_state(cid, key).get('epoch') != token:

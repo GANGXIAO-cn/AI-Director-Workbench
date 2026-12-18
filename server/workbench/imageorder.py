@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import json
 import re
 
-from . import enhancements
+from . import enhancements, fixedimage
 from .db import connect, transaction
 from .errors import Conflict, Rejected
 from .palette_inputs import SCOPE, stage_card
@@ -51,17 +51,19 @@ _BLANKET = re.compile(
     r"|no (?:visible |readable )?(?:text|lettering))(?=[ \t]*(?:[。；;，,！!.\n]|$))", re.I)
 
 
-def assemble(raw, suffix, *, lettering="", limits=""):
-    text = raw + ("\n底图使用条件：" + limits if limits else "") + suffix
+def assemble(raw, suffix, *, lettering="", limits="", context=None):
+    standard = fixedimage.from_context(context or {})
+    body = raw if standard and standard.get("paired") else fixedimage.render(raw, standard)
+    text = body + ("\n底图使用条件：" + limits if limits else "") + suffix
     if lettering.startswith("指定字样"):
         text = _BLANKET.sub(r"\g<1>仅保留本图指定字样，其余位置无字", text)
     if lettering and text != lettering and not text.endswith("\n" + lettering):
         text += "\n" + lettering
-    return text
+    return fixedimage.render(text,standard) if standard and standard.get("paired") else text
 
 
-def render(wb, eid, raw, *, lettering="", limits=""):
-    return assemble(raw, guidance(wb, eid)[1], lettering=lettering, limits=limits)
+def render(wb, eid, raw, *, lettering="", limits="", context=None):
+    return assemble(raw, guidance(wb, eid)[1], lettering=lettering, limits=limits, context=context)
 
 
 def _check(wb, db, eid, key, raw, full, proof, batch_id=None):
@@ -72,7 +74,7 @@ def _check(wb, db, eid, key, raw, full, proof, batch_id=None):
         raise StaleProof(key, batch_id)
 
 
-def prepare(wb, db, eid, spec, proofs):
+def prepare(wb, db, eid, spec, proofs, *, manual_letters=None):
     metadata, suffix = guidance(wb, eid)
     spec.update(metadata)
     for index, item in enumerate(spec["items"]):
@@ -83,7 +85,11 @@ def prepare(wb, db, eid, spec, proofs):
             key = next(iter(proofs))  # Repairs use a direct asset target, not a worksheet landing.
         proof = (proofs or {}).get(key)
         limits = spec.get("librarySources", {}).get(item.get("libraryEntryId"), {}).get("limits")
-        full = assemble(item["prompt"], suffix, lettering=(proof or {}).get("lettering", ""), limits=limits)
+        lettering = (proof or {}).get("lettering", "")
+        if proofs is None and manual_letters:
+            lettering = manual_letters.get(key or item.get("target", {}).get("assetId"), "")
+        full = assemble(item["prompt"], suffix, lettering=lettering, limits=limits,
+                        context=(proof or {}).get("context"))
         prepared = dict(item, prompt=full)
         if proofs is not None:
             _check(wb, db, eid, key, item["prompt"], full, proof)
@@ -131,7 +137,7 @@ def can_send(wb, db, batch, item, automatic):
         if not entry:
             raise StaleProof(key, bid)
         limits = entry["limits"]
-    full = render(wb, eid, proof["raw"], lettering=proof["lettering"], limits=limits)
+    full = render(wb, eid, proof["raw"], lettering=proof["lettering"], limits=limits, context=proof.get("context"))
     if full != item["prompt"]:
         raise StaleProof(key, bid)
     _check(wb, db, eid, key, proof["raw"], full, proof, bid)

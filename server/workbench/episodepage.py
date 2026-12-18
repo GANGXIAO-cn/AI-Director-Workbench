@@ -119,6 +119,8 @@ def episode_page(wb, db, project_id, page, page_size, search, status, sort):
         selected.sort(key=lambda ep: code_key(ep["display_code"]), reverse=sort == "code_desc")
     total = len(selected)
     page = min(page, max(1, (total + page_size - 1) // page_size))
+    from .spfeedback import received_sources
+    received = received_sources(db, project_id)
     out = []
     for item in selected[(page - 1) * page_size:page * page_size]:
         eid = item["id"]
@@ -126,7 +128,7 @@ def episode_page(wb, db, project_id, page, page_size, search, status, sort):
         ep["kickoff_id"] = item["kickoff_id"]
         prog = progress_for(eid)
         card = wb._project_episode_card(db, ep, prog)
-        card.update(archived=bool(item["archived"]), running=running(wb, db, eid, prog))
+        card.update(receivedFeedback="episode:"+eid in received, archived=bool(item["archived"]), running=running(wb, db, eid, prog))
         out.append(card)
     return dict(project=project, episodes=out, counts=counts, activeEpisode=active, page=page, total=total,
                 settings=dict(total=len(settings), required=required, variable=len(settings)-required))

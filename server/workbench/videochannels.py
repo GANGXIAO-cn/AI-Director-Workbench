@@ -27,6 +27,24 @@ FAL = dict(id="fal", name="fal.ai · HappyWan", model="alibaba/happy-wan/referen
 MODEL_LIMITS = frozenset(("maxSeconds", "maxImages", "maxVideos", "maxAudios", "maxTotal"))
 
 
+def service_name(channel, model):
+    """Use the frozen destination, independent of the template and current settings."""
+    if channel == H3["id"]:
+        return "H3"
+    if channel == FAL["id"] or model == FAL["model"]:
+        return "HappyWan"
+    return model or "视频服务"
+
+
+def receipt_service(receipt):
+    binding = receipt.get("binding") or {}
+    if binding.get("protocol") == "fal-queue" or binding.get("channel"):
+        return service_name(binding.get("channel"), binding.get("model"))
+    if binding.get("workflow") or "nodeInfoList" in receipt:
+        return "H3"
+    return "视频服务"
+
+
 def connection_settings(config):
     return {k: v for k,v in config.items() if k not in MODEL_LIMITS}
 

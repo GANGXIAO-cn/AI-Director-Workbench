@@ -85,6 +85,58 @@ def test_e49_recheck_only_failed_segment(tmp_path,monkeypatch):
     assert len(env.codex.calls)==before
 
 
+def test_resume_assembled_draft_with_supporting_cast_without_dispatch(tmp_path, monkeypatch):
+    from workbench import roleassembly
+    from workbench.materialcontext import binding_context
+    env, case, cid, _ = finishing_fixture(tmp_path, through_plan=True)
+    wb, eid = env.wb, case["eid"]
+    inputs = wb._extra_creation_inputs
+
+    def legacy_inputs(db, task):
+        records = inputs(db, task)
+        by_role = {e["role"]:e for e in records}
+        plan = json.loads(by_role["plan_layout"]["text"])
+        specs = json.loads(by_role["prompt_scaffold"]["text"])
+        spec = specs["G02"]
+        windows = [w for w in plan["shots"] if w["segment"] == "G02"]
+        for w in windows:
+            w["visibleRoles"] = ["porter", "hotel_guest"]
+        ref, = spec["refs"]
+        ref.update(usage=["identity"], subjectIds=["porter"], shots=[w["id"] for w in windows],
+                   sha256=db.execute("SELECT sha256 FROM asset_version WHERE id=?", (ref["assetVersionId"],)).fetchone()[0])
+        spec["materialUses"] = [binding_context(ref)]
+        spec["assembly"] = roleassembly.scaffold([], spec["refs"], windows)
+        for w in spec["assembly"]["windows"]:
+            w.pop("visibleRoles")
+        by_role["plan_layout"]["text"] = json.dumps(plan)
+        by_role["prompt_scaffold"]["text"] = json.dumps(specs)
+        return records
+
+    monkeypatch.setattr(wb, "_extra_creation_inputs", legacy_inputs)
+    rid = wb.create_task(eid, "prompts", "逐段起草", prompt_images=False,
+                         executor={"create":{"provider":"codex"}})["runId"]
+    def write(req):
+        sid, = json.loads(sections(req.prompt)["prompt_scaffold"])
+        if sid == "G02":
+            return draft(req, segments="{}")
+        return draft(req, segments=json.dumps({sid:dict(txt=segment_text(req,"The dog stops."),sound={})}))
+    env.codex.script = [write] * 3
+    env.drain(rid)
+    path = wb.store.run_dir(rid)/"segment-repair.json"
+    receipt = json.loads(path.read_bytes())
+    assert receipt["segment"] == "G02"
+    raw = dict(draft=dict(summary="At the hotel.",uses=["Hotel porter."],
+               events=[dict(action=[dict(role="porter"), " waves to the ", dict(role="hotel_guest"), "."])],
+               soundscape="A distant bell."))
+    receipt["previousResponse"] = "```json\n"+json.dumps(raw)+"\n```"
+    path.write_bytes(canonical(receipt))
+    before = len(env.codex.calls)
+    result = resume_queue(env, eid, rid, "prompts", monkeypatch, cid)
+    assert "The dog stops." in result["segments"]["G01"]["txt"]
+    assert "<Subject 1> waves to the hotel guest." in result["segments"]["G02"]["txt"]
+    assert len(env.codex.calls) == before and path.read_bytes() == canonical(receipt)
+
+
 def test_board_recheck_keeps_completed_batch(tmp_path,monkeypatch):
     from test_batch1_precision_efficiency import _two_shots
     specs=[dict(id=sid,order=i,sceneId='S01',duration_ms=5000,action='进门') for i,sid in enumerate(('SEG01','SEG02'),1)]
@@ -221,3 +273,282 @@ def test_discussion_ingest_recovers_without_release_or_redispatch(tmp_path,monke
     with env.db() as db:
         assert db.execute('SELECT status FROM run WHERE id=?',(rid,)).fetchone()[0]=='succeeded'
         assert not db.execute("SELECT 1 FROM ai_decision WHERE json_extract(detail,'$.failedRun')=?",(rid,)).fetchone()
+
+
+@pytest.mark.parametrize("kind",["shot","notes","whole","dialogue","located","historical"])
+def test_resume_scoped_dialogue_notes_and_edits_once(tmp_path, monkeypatch,kind):
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    from copy import deepcopy
+    c=grouped_prompt_case(tmp_path,monkeypatch,paired=kind!="historical")
+    wb,env,sid=c.wb,c.env,c.sid
+    opts=dict(prompt_segments=[sid],prompt_images=False,base_version_id=c.base,executor={"create":{"provider":"codex"}})
+    before=c.initial["content"]["segments"][sid]
+    if kind=="notes":
+        opts["prompt_notes_only"]=True
+        request="只改第二段的备注"
+        good=dict(notes="保留草帽。")
+    elif kind=="historical":
+        request="修改第二段的画面"
+        good=before["txt"].replace("The subject moves into frame.","He lifts the hat.",1)
+    elif kind in ("shot","dialogue","located"):
+        request="只改原拍摄段 seg-05 第2镜"
+        if kind!="shot":
+            opts.pop("prompt_segments")
+            opts.update(auto_dialogue=True,workspace_revision=env.art(c.eid,"prompts")["revision"])
+        if kind=="located":
+            request="麻烦把 S10 的动作放慢"
+        good=dict(edits=[dict(before="He yanks the hat.",after="He lifts the hat.")])
+    else:
+        request="修改第二段的画面"
+        good=dict(draft=deepcopy(before["draft"]))
+        good["draft"]["events"][1]["action"]="He lifts the hat."
+        good["draft"]["soundscape"]="Only rain."
+    env.codex.script=[lambda req: ExecOutcome(True,text="{}")]*2
+    if kind=="located":
+        env.codex.script.insert(0,lambda req:dict(draft(req,segments=json.dumps([sid])),reply="",directorRequest=request,removedIds=[]))
+    rid=wb.create_task(c.eid,"prompts",request,**opts)["runId"]
+    env.drain(rid)
+    path=wb.store.run_dir(rid)/"segment-repair.json"
+    old=json.loads(path.read_bytes())
+    receipt=canonical(dict(old,previousResponse=good))
+    path.write_bytes(receipt)
+    n=len(env.codex.calls)
+    recovered=wb.retry_run(rid,command_id="retry-old")
+    assert recovered["runId"]==rid
+    env.drain(rid)
+    with env.db() as db:
+        run=db.execute("SELECT * FROM run WHERE id=?",(rid,)).fetchone()
+        assert run["status"]=="succeeded",run["diagnostic"]
+        assert db.execute("SELECT COUNT(*) FROM run WHERE task_id=?",(run["task_id"],)).fetchone()[0]==1
+        (v,)=db.execute("SELECT content FROM version WHERE source_run_id=?",(rid,)).fetchall()
+    fields=json.loads(v[0])
+    if kind=="notes":
+        assert fields==dict(c.initial["content"],notes=good["notes"])
+    elif kind=="historical":
+        assert fields["segments"][sid]["txt"]==good!=before["txt"]
+    else:
+        assert fields["segments"][sid]["txt"]==before["txt"].replace("He yanks the hat.","He lifts the hat.")
+    assert wb.retry_run(rid,command_id="retry-old")==recovered
+    assert len(env.codex.calls)==n and path.read_bytes()==receipt
+
+
+def test_scoped_retry_keeps_base_and_source_window(tmp_path,monkeypatch):
+    from test_video_groups import grouped_prompt_case,edit_response
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    calls=[]
+    wrong=edit_response(calls,"The dog taps key 9.","He touches key 9.")
+    right=edit_response(calls,"He yanks the hat.","He lifts the hat.")
+    c.env.codex.script=[wrong,wrong]
+    job=c.wb.create_task(c.eid,"prompts","参考原拍摄段 seg-06，只改原拍摄段 seg-05 第2镜",
+                         base_version_id=c.base,prompt_images=False,executor={"create":{"provider":"codex"}})
+    rid=job["runId"]
+    c.env.drain(rid)
+    assert len(calls)==2 and c.env.art(c.eid,"prompts")["versions"][-1]["id"]==c.base
+    c.env.codex.script=[wrong]
+    retry=c.wb.retry_run(rid,command_id="resume-wrong")
+    c.env.drain(retry["runId"])
+    assert c.wb.retry_run(rid,command_id="resume-wrong")==retry and len(calls)==3
+    assert c.env.art(c.eid,"prompts")["versions"][-1]["id"]==c.base
+    c.env.codex.script=[right]
+    new=c.wb.retry_run(retry["runId"],command_id="resume-right")
+    c.env.drain(new["runId"])
+    assert len(calls)==4
+    v=c.env.art(c.eid,"prompts")["versions"][-1]
+    assert v["base_id"]==c.base and v["source_run_id"]==new["runId"]
+    assert all("交 edits 数组" in r.prompt for r in calls)
+    assert v["content"]["segments"][c.sid]["txt"]==c.initial["content"]["segments"][c.sid]["txt"].replace(
+        "He yanks the hat.","He lifts the hat.")
+
+
+def test_replay_does_not_swap_uses_twice(tmp_path,monkeypatch):
+    from test_roleassembly import manually_ordered_case
+    from workbench.executors.base import ExecOutcome
+    from copy import deepcopy
+    c=manually_ordered_case(tmp_path,monkeypatch)
+    entry=c.wb._continuous_version(c.ordered)["segments"][c.sid]
+    c.env.codex.script=[lambda req:ExecOutcome(True,text="{}")]*2
+    rid=c.wb.create_task(c.eid,"prompts","改第二段",base_version_id=c.ordered,prompt_images=True,
+                         executor={"create":{"provider":"codex"}})["runId"]
+    c.env.drain(rid)
+    path=c.wb.store.run_dir(rid)/"segment-repair.json"
+    raw=deepcopy(entry["draft"])
+    raw["events"][1]["action"]="He raises his hat."
+    raw["uses"][-2:]=["The library layout.","A blue cup handle."]
+    path.write_bytes(canonical(dict(json.loads(path.read_bytes()),previousResponse=dict(draft=raw))))
+    n=len(c.env.codex.calls)
+    assert c.wb.retry_run(rid,command_id="reuse-draft")["runId"]==rid
+    c.env.drain(rid)
+    final=c.env.art(c.eid,"prompts")["versions"][-1]
+    assert final["source_run_id"]==rid and len(c.env.codex.calls)==n
+    new=final["content"]["segments"][c.sid]
+    assert new["txt"]==entry["txt"].replace("He yanks the hat.","He raises his hat.")
+    assert new["refs"]==entry["refs"] and new["draft"]["uses"]==entry["draft"]["uses"]
+    assert json.loads(path.read_bytes())["previousResponse"]==dict(draft=raw)
+
+
+def test_unknown_receipt_never_redispatches(tmp_path,monkeypatch):
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    from workbench.errors import Conflict
+    from workbench import savedreply
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    receipt=canonical(dict(state="submitted",provider="api:compatible",clientRequestId="pending",status=200))
+    def unknown(req):
+        (req.workdir/"api-dispatch-1.json").write_bytes(receipt)
+        return ExecOutcome(False,error_class="submission_unknown",diagnostic="已受理")
+    n=len(c.env.codex.calls)
+    c.env.codex.script=[unknown]
+    rid=c.wb.create_task(c.eid,"prompts","改第二段第2镜",base_version_id=c.base,prompt_images=False,
+                         executor={"create":{"provider":"codex"}})["runId"]
+    c.env.drain(rid)
+    for i in range(2):
+        with transaction(c.wb.db_path) as db:
+            assert not savedreply.queue(c.wb,db,rid,segmented=True)
+        with pytest.raises(Conflict):
+            c.wb.retry_run(rid,command_id="unknown-"+str(i))
+    marker,=c.wb.store.run_dir(rid).rglob("api-dispatch-*.json")
+    assert marker.read_bytes()==receipt and len(c.env.codex.calls)==n+1
+    assert c.env.art(c.eid,"prompts")["versions"]==[c.initial]
+
+
+@pytest.mark.parametrize("kind",["events","edits","notes","text"])
+def test_complete_wrapped_reply_is_collected_locally_once(tmp_path,monkeypatch,kind):
+    from copy import deepcopy
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    c=grouped_prompt_case(tmp_path,monkeypatch,paired=kind!="text")
+    before=c.initial["content"]["segments"][c.sid]
+    change="He lifts the hat."
+    request="修改第二段的画面"
+    expected=before["txt"].replace("He yanks the hat.",change)
+    if kind=="events":
+        body=dict(draft=deepcopy(before["draft"]))
+        body["draft"]["events"][1]["action"]=change
+    elif kind=="edits":
+        request="只改第二段第2镜"
+        body=dict(edits=[dict(before="He yanks the hat.",after=change)])
+    elif kind=="notes":
+        request="只改第二段的备注"
+        body=dict(notes="保留草帽。")
+    else:
+        expected=before["txt"].replace("The subject moves into frame.",change,1)
+        body=dict(txt=expected)
+    raw=canonical(dict(result=dict(fields=body)))
+    received=[]
+    def complete(req):
+        path=req.workdir.parent / f"raw-response-{req.attempt}.txt"
+        path.write_bytes(raw)
+        received.append(path)
+        return ExecOutcome(False,error_class="schema",diagnostic="outer envelope")
+    n=len(c.env.codex.calls)
+    saved=c.submit(request,base=c.base,responses=[complete,complete],images=kind!="notes",
+                   prompt_notes_only=kind=="notes",prompt_segments=[c.sid])
+    assert len(received)==1 and received[0].read_bytes()==raw
+    assert len(c.env.codex.calls)==n+1 and len(c.env.art(c.eid,"prompts")["versions"])==2
+    if kind=="notes":
+        assert saved["content"]==dict(c.initial["content"],**body)
+    else:
+        assert saved["content"]["segments"][c.sid]["txt"]==expected!=before["txt"]
+        assert saved["content"]["segments"][c.ids[0]]==c.initial["content"]["segments"][c.ids[0]]
+
+
+def test_manual_action_wins_over_late_reply_and_survives_retry(tmp_path,monkeypatch):
+    from copy import deepcopy
+    from test_video_groups import grouped_prompt_case,edit_response
+    from workbench import savedreply
+    from workbench.executors.base import ExecOutcome
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    wb,env=c.wb,c.env
+    opts=dict(prompt_images=False,executor={"create":{"provider":"codex"}})
+    env.codex.script=[lambda req:ExecOutcome(True,text="{}")]*2
+    late=wb.create_task(c.eid,"prompts","只改第二段第2镜",base_version_id=c.base,**opts)["runId"]
+    env.drain(late)
+    path=wb.store.run_dir(late)/"segment-repair.json"
+    original=json.loads(path.read_bytes())
+    receipt=canonical(dict(original,previousResponse=dict(edits=[
+        dict(before="He yanks the hat.",after="He tosses the hat.")])))
+    path.write_bytes(receipt)
+    aid=env.art(c.eid,"prompts")["id"]
+    body=deepcopy(c.initial["content"])
+    old=body["segments"][c.sid]["txt"]
+    manual=old.replace("He yanks the hat.","He gently lifts the hat.")
+    body["segments"][c.sid]["txt"]=manual
+    chosen=wb.save_manual(aid,c.base,body,"director-manual")["versionId"]
+    wb.adopt(aid,chosen,None,"director-choice",and_continue=True)
+    count=len(env.codex.calls)
+    with env.db() as db:
+        assert not savedreply.queue(wb,db,late,segmented=True)
+    assert not wb.restart_continuous_runs()
+    assert len(env.codex.calls)==count and path.read_bytes()==receipt
+    assert env.art(c.eid,"prompts")["adopted_version_id"]==chosen
+    assert wb._continuous_version(c.base)["segments"][c.sid]["txt"]==old
+    calls=[]
+    def notes(req):
+        calls.append(req)
+        return ExecOutcome(True,text="只保留导演确认的动作。")
+    noted=c.submit("只改第二段的备注",base=chosen,responses=[notes])
+    assert noted["content"]==dict(body,notes="只保留导演确认的动作。")
+    env.codex.script=[lambda req:calls.append(req) or ExecOutcome(False,error_class="timeout")]
+    job=wb.create_task(c.eid,"prompts","只改第二段第1镜",base_version_id=noted["id"],**opts)
+    env.drain(job["runId"])
+    env.codex.script=[edit_response(calls,"The dog taps key 9.","He checks the keys.")]
+    resumed=wb.retry_run(job["runId"],command_id="resume-adjacent")
+    env.drain(resumed["runId"])
+    final=env.art(c.eid,"prompts")
+    v=next(v for v in final["versions"] if v["source_run_id"]==resumed["runId"])
+    assert final["adopted_version_id"]==chosen and len(calls)==3
+    assert v["content"]["segments"][c.sid]["txt"]==manual.replace("The dog taps key 9.","He checks the keys.")
+    assert v["content"]["segments"][c.ids[0]]==body["segments"][c.ids[0]]
+    for req in calls:
+        assert "He yanks the hat." not in req.prompt and "He tosses the hat." not in req.prompt
+        assert req.prompt.count("He gently lifts the hat.")==1
+
+
+@pytest.mark.parametrize("fault",["missing-event","wrong-image","other-window","ambiguous"])
+def test_receipt_with_content_error_needs_only_the_failed_unit(tmp_path,monkeypatch,fault):
+    from copy import deepcopy
+    from test_video_groups import grouped_prompt_case
+    from workbench.executors.base import ExecOutcome
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    prior=c.initial["content"]["segments"][c.sid]
+    after="He holds his hat."
+    request="只改第二段第2镜"
+    fix=dict(edits=[dict(before="He yanks the hat.",after=after)])
+    if fault in ("missing-event","wrong-image"):
+        request="修改第二段的画面"
+        fix=dict(draft=deepcopy(prior["draft"]))
+        fix["draft"]["events"][1]["action"]=after
+        bad=deepcopy(fix)
+        if fault=="missing-event":
+            bad["draft"]["events"].pop()
+        else:
+            bad["refs"]=[dict(prior["refs"][0],assetVersionId="unrelated-image")]
+    elif fault=="other-window":
+        bad=dict(edits=[dict(before="The dog taps key 9.",after=after)])
+    else:
+        bad='{"edits":[],"edits":'+json.dumps(fix["edits"])+'}'
+    c.env.codex.script=[lambda req:ExecOutcome(True,text="{}")]*2
+    job=c.wb.create_task(c.eid,"prompts",request,base_version_id=c.base,prompt_images=True,
+                         prompt_segments=[c.sid],executor={"create":{"provider":"codex"}})
+    rid=job["runId"]
+    c.env.drain(rid)
+    path=c.wb.store.run_dir(rid)/"segment-repair.json"
+    receipt=canonical(dict(json.loads(path.read_bytes()),previousResponse=bad,formatOnly=True))
+    path.write_bytes(receipt)
+    hits=[]
+    def correct(req):
+        hits.append(req)
+        return ExecOutcome(True,text=json.dumps(fix))
+    c.env.codex.script=[correct,correct]
+    n=len(c.env.codex.calls)
+    resumed=c.wb.retry_run(rid,command_id="request-authorized-repair")
+    assert resumed["runId"]!=rid
+    c.env.drain(resumed["runId"])
+    assert len(hits)==1 and len(c.env.codex.calls)==n+1 and hits[0].images
+    assert path.read_bytes()==receipt
+    art=c.env.art(c.eid,"prompts")
+    assert len(art["versions"])==2
+    new=art["versions"][-1]["content"]["segments"]
+    assert new[c.sid]["txt"]==prior["txt"].replace("He yanks the hat.",after)
+    assert new[c.sid]["refs"]==prior["refs"] and new[c.ids[0]]==c.initial["content"]["segments"][c.ids[0]]

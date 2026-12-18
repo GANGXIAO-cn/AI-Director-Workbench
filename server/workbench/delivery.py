@@ -816,6 +816,8 @@ class DeliveryMixin:
         ep, plan, pr, segs, spec = ctx["ep"], ctx["plan"], ctx["prompts"], ctx["segs"], ctx["spec"]
         publish = self.compose_publish(ep["id"],ctx["adopted"]["publish"],package_basis=ctx["cueBasis"]) if scope == "full" and ctx["adopted"]["publish"] else None
         english = publish["englishTitle"] if publish else (ep["title"] or ep["display_code"]) + (" trial" if scope == "trial" else "")
+        from . import generationids
+        labels = generationids.index(plan)
         assets, seg_entries, used = [], [], set()
         def pack_asset(version, directory):
             safe = re.sub(r"[^\w\-\u4e00-\u9fff]", "_", version["name"])[:60]
@@ -869,6 +871,8 @@ class DeliveryMixin:
             if entry.get("prompt_format") in ("h3_official","happywan"):
                 seg_entries[-1]["prompt_format"] = entry["prompt_format"]
             if plan.get("generationMap"):
+                if seg["id"] in labels:
+                    seg_entries[-1].update(displayId=labels[seg["id"]],name=labels[seg["id"]])
                 seg_entries[-1]["sources"]=plan["generationMap"][seg["id"]]
             if inherited:
                 seg_entries[-1]["workbenchPresetParams"] = list(inherited)
@@ -1069,6 +1073,9 @@ class DeliveryMixin:
             try:
                 episode = json.loads((root / "episode.json").read_bytes())
                 d["canvasMode"] = h3export.canvas_mode(episode)
+                from . import generationids
+                d["displayIds"] = {s["id"]:s["displayId"] for s in generationids.delivery_rows(self.store.root, delivery_id)
+                                   if s.get("displayId")}
             except (OSError, ValueError, AttributeError, TypeError):
                 # Keep damaged deliveries visible to the existing offline verifier.
                 pass
@@ -1228,7 +1235,7 @@ class DeliveryMixin:
                         raise ValueError("HappyWan 不支持设置 H3 档位或种子")
                     if "resolution" in values and values["resolution"] not in ("480p", "720p", "1080p"):
                         raise ValueError("HappyWan 分辨率请选择 480p、720p 或 1080p")
-            inputs = h3export.unique_inputs(project, segments, overrides, segment_overrides)
+            inputs = h3export.unique_inputs(project, segments, overrides, segment_overrides, d.get("displayIds"))
             inputs["canvas_mode"] = mode
             filename, package, files = mod.package_contents(inputs, segments, None)
             if d["scope"] == "trial":
@@ -1239,6 +1246,8 @@ class DeliveryMixin:
                 if mode == "happywan" and packed.get("mode") != mode:
                     raise ValueError("当前自定义打包器不支持 HappyWan，请使用工作台内置打包器")
                 packed["mode"] = mode
+                if packed["id"] in d.get("displayIds", {}):
+                    packed["displayId"] = d["displayIds"][packed["id"]]
                 if mode == "happywan":
                     from .videoformats import native_label
                     for ref in packed["refs"]:
@@ -1279,7 +1288,7 @@ class DeliveryMixin:
                        "单段设置" if key in source.get("generation_settings", {}) else "打包器默认"
                        for key in seg["params"]}
             origins.update(ratio="本集画幅", duration="单段时长")
-            preview.append(dict(id=seg["id"], mode=seg["mode"], strategy=source.get("strategy") or source.get("reference_strategy"), params=seg["params"], origins=origins, refs=refs))
+            preview.append(dict(id=seg["id"], **({"displayId":seg["displayId"]} if seg.get("displayId") else {}), mode=seg["mode"], strategy=source.get("strategy") or source.get("reference_strategy"), params=seg["params"], origins=origins, refs=refs))
         return dict(deliveryId=delivery_id, manifestHash=package["manifestSha256"], toolHash=tool_sha, segments=preview,
                     previewHash=sha256_bytes(canonical([delivery_id, tool_sha, package])))
 

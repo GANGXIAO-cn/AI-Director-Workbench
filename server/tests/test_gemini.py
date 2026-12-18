@@ -173,7 +173,10 @@ def test_card_recovery_does_not_regenerate_successes(setup,tmp_path,monkeypatch)
     monkeypatch.setattr(store,"caption_asset",lambda *_: None)
     calls=[]
     results={}
+    confirmed_empty=set()
     class Adapter:
+        def cannot_retrieve(self,rid):
+            return rid in confirmed_empty
         def submit(self,req):
             rid=req["local_request_id"]
             calls.append((req["prompt"],rid))
@@ -194,6 +197,11 @@ def test_card_recovery_does_not_regenerate_successes(setup,tmp_path,monkeypatch)
                 remake_images.dispatch(store,initial,item,"gemini-image-api",dict(prompt="b"))
     remake_images.recover(store)
     assert len(calls)==2
+    with transaction(wb.db_path) as db:
+        db.execute("UPDATE remake_image_job SET due=0 WHERE state='active'")
+    remake_images.recover(store)
+    assert [c[0] for c in calls]==["a","b"]
+    confirmed_empty.add(calls[-1][1])
     with transaction(wb.db_path) as db:
         db.execute("UPDATE remake_image_job SET due=0 WHERE state='active'")
     remake_images.recover(store)

@@ -209,7 +209,8 @@ def review(
     segments = script_segments(script, board)
     from .videochannels import max_images
     episode_path = root / "episode.json"
-    limit = max_images(json.loads(episode_path.read_bytes())) if episode_path.is_file() else 9
+    episode = json.loads(episode_path.read_bytes()) if episode_path.is_file() else {}
+    limit = max_images(episode) if episode else 9
     seg_meta = next((s for s in board.get("segments", []) if s.get("id") == segment), {})
     brief = dict(
         **({"maxImages":limit} if limit!=9 else {}),
@@ -281,16 +282,23 @@ def review(
         (out / "expert/work").glob("frames-*.jpg"),
         key=lambda p: int(p.stem.split("-")[-1]),
     ) if supports_images(expert_executor, expert_slot.get("model")) else []
-    expert_images = [*source_images, *work_frames] if work_frames else []
+    from . import reviewinputs
+    submitted = reviewinputs.prompt_from_receipt(state)
+    windows = [s for s in board["shots"] if s.get("segment") == segment]
+    refs, reference_images = reviewinputs.references(
+        root, manifest, episode, state, submitted, continuity, source_images, bool(work_frames))
+    expert_images = [*reference_images, *source_images, *work_frames] if work_frames else []
     decision_payload = dict(
         segment=segment,
         version=state["sha256"],
         duration=duration or None,
         reworkRound=rework_round,
         remainingReworks=max(0, 2 - rework_round) if rework_round is not None else None,
-        script=brief["script"],
         **({"sources":brief["sources"]} if brief.get("sources") else {}),
-        shots=brief["shots"],
+        shots=reviewinputs.window_index(submitted, windows),
+        submittedPrompt=submitted or None,
+        submittedReferences=refs,
+        previousTakes=reviewinputs.history(out, rework_round, submitted) if submitted else [],
         review=json.loads(canonical(opinion)),
     )
     if edition:
@@ -312,10 +320,24 @@ def review(
         else ""
     )
     duration_note = f"原片总时长 {duration} 秒。" if duration > 0 else ""
+    comparison = (
+        "以本轮真正提交的 submittedPrompt 和 submittedReferences 为准，逐一对照本段实拍结果。"
+        "按 shots 的 window 填返工镜号，promptShot 是对应的提示词镜号。"
+        "前序材料只用于理解因果、承接和已锁定要求，不重新评判上游，不把提示词当成画面证据。"
+        "结合 previousTakes 中上次失败的改法和这次实拍结果，判断哪些问题仍存在。"
+        "如需返工，在 promptQuote 逐字摘录出问题的实投原句（漏写时引相关窗口原句），"
+        "在 reason 指出对应画面时间、可见偏差和影响，likelyCause 写可能原因，不确定时明说。"
+        "区分原句漏写、歧义、参考冲突和已写清却未拍出。在 localChange 写具体替换动作，"
+        "strategy 解释为什么比原写法更容易拍清。已失败的写法不能只加长、加强语气或重复。"
+        "采用时 promptQuote、likelyCause、strategy 均填空字符串。"
+        if submitted else
+        "本轮实投提示词未留存，不能把其他稿件当实投原句或推断写法，仅依据现有画面证据判断。"
+    )
     decision_prompt = (
         "你是本集视频审片的最终拍板专家。" + FRAME_ONLY_VERDICT + SEGMENT_REVIEW +
-        "请综合剧本、本段目的（purpose）、可省略过程（omit）和独立评审观察，"
-        + ("并直接对照附带的采样帧画面，" if expert_images else "")
+        comparison + "附件编号从 1 开始，参考素材没有附件仅能核对登记信息。"
+        + (f"前 {len(reference_images)} 张为实投参考图，接着 {len(source_images)} 张为来源段采样，最后 {len(work_frames)} 张才是本段画面。"
+           if expert_images else "未附画面，仅依据独审的可见观察，不声称亲眼看到。")
         + "独立权衡并决定采用、采用并附剪点，还是局部返工。"
         "独立评审仅提供风险参考，你有权直接否定独立评审的「局部返工」或「关键承接失败」结论，拒绝返工并改判采用。"
         + round_note + duration_note +
@@ -346,6 +368,9 @@ def review(
         required=["action", "reason"],
         additionalProperties=False,
     )
+    diagnosis_fields = ("promptQuote", "likelyCause", "strategy")
+    if submitted:
+        video_decision_schema["properties"].update({k:{"type":"string"} for k in diagnosis_fields})
     if future or opinion.get("carryForward"):
         decision_prompt += (
             "\n独审 carryForward 只是后段补图建议，逐条由你裁决，可保留、收窄或拒绝。"
@@ -386,21 +411,34 @@ def review(
         return any(t in claim for t in ("漏词", "缺失原声", "原声缺失", "补回原声", "嘴型判断", "口型判断",
                                          "漏说台词", "漏掉台词", "对白缺失", "缺少对白", "漏掉对白"))
 
-    if unsupported_rework(verdict["result"]):
+    def correction_reason(decision):
+        if unsupported_rework(decision):
+            return "原声未核实，缺少可执行的画面返工依据。不能沿用独审中依据声音作出的改法"
+        if submitted and decision["action"] == "局部返工":
+            if not all(decision.get(k, "").strip() for k in (*diagnosis_fields, "localChange")):
+                return "缺少实投原句、可能原因、具体改法或改法依据，请对照本轮实投词补齐"
+            if decision["promptQuote"].strip() not in submitted:
+                return "引用与本轮实投原句不符，须逐字摘录对应原文"
+        return ""
+
+    problem = correction_reason(verdict["result"])
+    if problem:
         # Correct only the invalid expert decision. Keep the initial receipt and
         # reuse the correction on resume even when neither can authorize a reshoot.
-        correction = decision_prompt + "\n仅补正本次裁决。原声未核实，不能执行此前的返工决定。" \
-            "请基于可见事实重新裁决，不能沿用独审中依据声音作出的改法。前次答复：" + json.dumps(verdict["result"], ensure_ascii=False, sort_keys=True)
+        correction = decision_prompt + "\n仅补正本次裁决。" + problem + "。请基于可见事实重新裁决。前次答复：" + json.dumps(verdict["result"], ensure_ascii=False, sort_keys=True)
         verdict = media_verdict(data, delivery, "expert", "video_decision", out / "expert" / "evidence-correction",
                                 correction, video_decision_schema, images=expert_images)
-        if unsupported_rework(verdict["result"]):
-            raise ValueError("原声未核实，缺少可执行的画面返工依据，已保留原片和审片结果，未派重拍")
+        problem = correction_reason(verdict["result"])
+        if problem:
+            raise ValueError(problem + "，已保留原片和审片结果，未派重拍")
     v = verdict["result"]
     chosen = dict(opinion, decision=v["action"], reason=v["reason"])
     # Preserve the independent opinion in its own receipt; only the expert list executes.
     chosen["confirmedCarryForward"] = v.get("confirmedCarryForward", []) if v["action"] != "局部返工" else []
     chosen["carryForward"] = chosen["confirmedCarryForward"]
     if chosen["decision"] == "局部返工":
+        if submitted:
+            chosen["diagnosis"] = {k:v[k] for k in diagnosis_fields}
         shots_n = len(brief["shots"])
         raw_shots = v.get("affectedShots")
         if raw_shots:

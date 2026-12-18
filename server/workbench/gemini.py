@@ -121,6 +121,8 @@ def _generate(db_path, config, key, model, prompt, images, videos, generation, m
                 total = checked(client.post(url + ":countTokens", headers=headers, json={"contents": contents}))["totalTokens"]
                 generation["maxOutputTokens"] = policy["maxOutput"]
             payload = {"contents": contents, "generationConfig": generation}
+            if receipt.get("purpose") == "topic_search":
+                payload["tools"] = [{"google_search":{}}]
             receipt["reservedMicros"] = billing.reserve(db_path, provider, model, ident, total, image, policy["maxOutput"], marker,
                 tier=generation.get("imageConfig", {}).get("imageSize", "1K"), expected_policy=policy)
             reserved = True
@@ -152,6 +154,8 @@ def _generate(db_path, config, key, model, prompt, images, videos, generation, m
             candidate = candidates[0]
             if candidate.get("finishReason", "STOP") != "STOP":
                 raise GeminiError("truncated_response", "Gemini 未返回完整结果：" + str(candidate.get("finishReason")))
+            if receipt.get("purpose") == "topic_search":
+                return candidate
             return [p for p in candidate["content"]["parts"] if not p.get("thought")]
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         if reserved:

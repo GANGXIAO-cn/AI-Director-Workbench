@@ -876,6 +876,35 @@ def test_resume_writer_before_submission_without_restarting_other_jobs(setup, mo
     assert not (q.directory("d","A",1) / "trial.json").exists()
 
 
+@pytest.mark.parametrize("channel,model,label", [
+    ("fal", "alibaba/happy-wan/reference-to-video", "HappyWan"),
+    ("h3", "h3", "H3"),
+    ("api-abc", "studio/other-video", "studio/other-video"),
+])
+def test_video_receipt_uses_submitted_channel_on_replay(setup, channel, model, label):
+    from workbench import filmconversation
+
+    q = setup
+    q.enqueue_batch("d", [body("A")])
+    with q.db() as db:
+        db.execute("INSERT OR REPLACE INTO video_route VALUES (?,?,?,9)", ("d", channel, model))
+        db.execute("UPDATE job SET state='生成中',round=1 WHERE delivery='d'")
+    for number in (0, 1):
+        folder = q.directory("d", "A", number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder/"cloud-task.json").write_text(json.dumps(dict(
+            task=str(number), startedAt=10+number, phase="正在生成", observedOnly=False)))
+    status = q.view("d")
+    feed = filmconversation.messages(q, "d", "package", status)
+    assert [m["text"] for m in feed] == [label+" 已接单"] * 2
+    assert status["jobs"][0]["action"].startswith(label+" 已接单，")
+    assert filmconversation.messages(q, "d", "package", q.view("d")) == feed
+    (folder/"cloud-task.json").write_text(json.dumps(dict(task="1", startedAt=11, observedOnly=True)))
+    replay = filmconversation.messages(q, "d", "package", q.view("d"))
+    assert replay[-1]["text"] == "已开始跟踪视频任务"
+    assert not (folder/"trial.json").exists()
+
+
 def test_conversation_replays_saved_steps_and_separates_review_from_decision(setup):
     from workbench import filmconversation, production_steps
 

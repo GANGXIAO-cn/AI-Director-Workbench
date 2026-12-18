@@ -65,6 +65,14 @@ function layout(plan: any) {
 
 type FilmSelection = {episode:string; requested:string|null; delivery:string|null};
 
+// Partial card saves share the previous edition number. Keep them in the raw
+// episode history for recovery, but never offer them as complete documents.
+function documentArtifact(view: any, stage: string) {
+  const art = artifactFor(view, stage);
+  if (!art || stage !== "asset_design") return art;
+  return { ...art, versions: art.versions.filter((v: any) => !v.gate?.assetBatchPending) };
+}
+
 export default function Workspace({ id, stage }: { id: string; stage: string }) {
   const { hash, active, go } = useProjectRoute();
   const { focusChat, setFocusChat } = useDisplay();
@@ -86,13 +94,13 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
     return ()=>window.removeEventListener("keydown",exit);
   },[active,chatOnly,setFocusChat,previewId]);
   const routeParams=new URLSearchParams(hash.split("?")[1]);
-  const focus = routeParams.get("v");
+  const requestedVersion = routeParams.get("v");
   const pendingStoryRun = new URLSearchParams(hash.split("?")[1]).get("run");
   const view = useQuery<any>("episode_view", { episode_id: id, chat_limit:30 },[stage,pendingStoryRun]);
   const assets = useQuery<any[]>("episode_assets", { episode_id: id },[stage]);
   const batches = useQuery<any[]>("episode_batches", { episode_id: id },[stage]);
   const [location,setLocation]=useState<StoryLocation|null>(null);
-  useEffect(()=>setLocation(null),[id,stage,focus]);
+  useEffect(()=>setLocation(null),[id,stage,requestedVersion]);
   const [sel, setSel] = useState<Selection>(null);
   const [cols, setCols] = useState<Widths>(savedWidths);
   useEffect(()=>{try {localStorage.setItem("ws-cols", JSON.stringify(cols));} catch { /* storage disabled */ }}, [cols]);
@@ -123,9 +131,9 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
   const needsLabel = ["space","cast","assets"].includes(stage) ? "本集出图增强方法" : stage==="review" ? "分镜审核依据" : "本步需求与参考";
   const documentPanel=useRef<HTMLDivElement>(null);
   const versionStage = stage==="review" ? "plan" : stage;
-  const missingVersion = !!(view.data && focus && [...FILM_STAGES.map(([key])=>key),"publish"].includes(versionStage)
-    && !view.data.artifacts.find((a:any)=>a.stage===versionStage)?.versions.some((version:any)=>version.id===focus));
-  useEffect(()=>{ if (missingVersion) void view.reload(); },[missingVersion,focus,versionStage,id]);
+  const missingVersion = !!(view.data && requestedVersion && [...FILM_STAGES.map(([key])=>key),"publish"].includes(versionStage)
+    && !view.data.artifacts.find((a:any)=>a.stage===versionStage)?.versions.some((version:any)=>version.id===requestedVersion));
+  useEffect(()=>{ if (missingVersion) void view.reload(); },[missingVersion,requestedVersion,versionStage,id]);
   const busy = view.data?.artifacts.some((a: any) => a.tasks.some((t: any) => t.runs.some((r: any) => ["queued", "running"].includes(r.status))));
   const reload = async () => { await Promise.all([view.reload(), assets.reload(), batches.reload(), decisions.reload()]); };
   const imagesRunning=batches.data?.some(b=>["authorized","running"].includes(b.state));
@@ -137,7 +145,10 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
     return <div className="page">当前阶段的版本列表中没有此稿。
       <button className="btn" onClick={view.reload}>刷新版本列表</button><button className="btn" onClick={()=>setFocus(null)}>返回当前稿</button></div>;
   }
-  const stageArtifact = artifactFor(v,stage);
+  const stageArtifact = documentArtifact(v,stage);
+  // An old link to a progress save opens the adopted or latest complete checklist.
+  const focus = stage === "asset_design" && requestedVersion &&
+    !stageArtifact?.versions.some((version:any)=>version.id === requestedVersion) ? null : requestedVersion;
   const inputVersion = focus ?? stageArtifact?.adopted_version_id ?? stageArtifact?.versions.at(-1)?.id;
   const ctx: Ctx = { location, locked:stageArtifact?.editState==="protected", view: v, eid: id, reload, sel, setSel, assets: assets.data ?? [], batches: batches.data ?? [], focus, setFocus,
     write:(name,args)=>cmd(name,{...args,editor_guard:[stageArtifact.id,stageArtifact.revision]}),
@@ -303,7 +314,7 @@ function StageView({ stage, ctx }: { stage: string; ctx: Ctx }) {
 // ---------------------------------------------------------------- common pieces
 const PREV: Record<string, string> = Object.fromEntries(Object.entries(NEXT_FILM_STAGE).map(([a,b])=>[b,a]));
 function useVersion(ctx: Ctx, stage: string) {
-  const art = artifactFor(ctx.view, stage);
+  const art = documentArtifact(ctx.view, stage);
   const upstreamAdopted = !!PREV[stage] && (!!ctx.view.artifacts.find((a: any) => a.stage === PREV[stage])?.adopted_version_id || !!ctx.view.skippedStages[PREV[stage]]);
   useEffect(() => { if (!art && upstreamAdopted) cmd("open_stage", { episode_id: ctx.eid, stage }).then(ctx.reload).catch(() => null); }, [art?.id, upstreamAdopted]);
   const versions = art?.versions ?? [];
@@ -1501,6 +1512,60 @@ function GridComparison({ id }: { id: string }) {
   return <p className="small">像素有变化的格：{cmp.data.changed.join("、") || "无"} · 像素完全一致的格：{cmp.data.unchanged.join("、") || "无"}</p>;
 }
 
+type RepairMark = {cell?:number; box:number[]};
+
+function RepairMarks({src,cells,marks,change}:{
+  src:string; cells?:number[]; marks:RepairMark[]; change:(next:RepairMark[])=>void;
+}) {
+  const start=useRef<{x:number;y:number;cell?:number;pointer:number}|null>(null);
+  const [preview,setPreview]=useState<RepairMark|null>(null);
+  const [hint,setHint]=useState("");
+  const point=(event:React.PointerEvent<HTMLDivElement>, cell?:number)=>{
+    const rect=event.currentTarget.getBoundingClientRect();
+    const n=cells ? 3 : 1;
+    const x=Math.max(0,Math.min(n-0.0001,n*(event.clientX-rect.left)/rect.width));
+    const y=Math.max(0,Math.min(n-0.0001,n*(event.clientY-rect.top)/rect.height));
+    const index=cell!==undefined ? cell-1 : Math.floor(y)*n+Math.floor(x);
+    const coord=(value:number)=>Math.max(0,Math.min(1000,Math.round(value*1000)));
+    return {x:coord(x-index%n),y:coord(y-Math.floor(index/n)),cell:cells ? index+1 : undefined};
+  };
+  const drag=(event:React.PointerEvent<HTMLDivElement>, end=false)=>{
+    const a=start.current;
+    if(!a || a.pointer!==event.pointerId)return;
+    const b=point(event,a.cell);
+    const mark={cell:a.cell,box:[Math.min(a.x,b.x),Math.min(a.y,b.y),Math.max(a.x,b.x),Math.max(a.y,b.y)]};
+    if(!end){setPreview(mark);return;}
+    start.current=null;
+    setPreview(null);
+    if(Math.abs(a.x-b.x)>3 && Math.abs(a.y-b.y)>3)change([...marks,mark]);
+  };
+  const frames:RepairMark[]=(cells??[]).filter(c=>!marks.some(m=>m.cell===c)).map(cell=>({cell,box:[0,0,1000,1000]}));
+  return <div className="formrow"><span>返修位置</span><div>
+    <p className="muted small">{cells ? "在已选格内拖框细修，未框选的格子按所选整格标注。" : "在底图上拖框标出问题，可标多处。留空则仅按文字改图。"}</p>
+    <div style={{position:"relative",width:"fit-content",maxWidth:"100%",cursor:"crosshair",touchAction:"none",userSelect:"none"}}
+      onPointerDown={e=>{
+        if(!e.isPrimary || e.button!==0)return;
+        const p=point(e);
+        if(cells && !cells.includes(p.cell!)){setHint("请先在上方选中要修的格子");return;}
+        setHint("");e.currentTarget.setPointerCapture(e.pointerId);
+        start.current={...p,pointer:e.pointerId};
+      }}
+      onPointerMove={e=>drag(e)} onPointerUp={e=>drag(e,true)}
+      onLostPointerCapture={()=>{start.current=null;setPreview(null);}}>
+      <img src={src} alt="返修底图" draggable={false} style={{display:"block",maxWidth:"100%",maxHeight:360,pointerEvents:"none"}}/>
+      {[...frames,...marks,...(preview?[preview]:[])].map(({cell,box:[x,y,r,b]},i)=>{
+        const n=cell ? 3 : 1, index=(cell??1)-1;
+        return <span key={i} style={{position:"absolute",pointerEvents:"none",boxSizing:"border-box",border:"2px solid #ff3434",
+          left:(index%n+x/1000)*100/n+"%",top:(Math.floor(index/n)+y/1000)*100/n+"%",
+          width:(r-x)/10/n+"%",height:(b-y)/10/n+"%"}}/>;
+      })}
+    </div>
+    {hint && <p className="small">{hint}</p>}
+    {!!marks.length && <div className="row"><button type="button" className="btn" onClick={()=>change(marks.slice(0,-1))}>撤销上个框</button>
+      <button type="button" className="btn" onClick={()=>change([])}>清空标注</button></div>}
+  </div></div>;
+}
+
 function NewBatch({ ctx, init, providers, close, defaultProvider, defaultModel }: { defaultProvider:string; defaultModel?:string; ctx: Ctx; init: any; providers: any; close: () => void }) {
   const names = Object.keys(providers).filter(name=>providers[name].capabilities.operations.includes(init.operation));
   const [provider, setProvider] = useState(names.includes(defaultProvider)?defaultProvider:names[0] ?? "");
@@ -1512,6 +1577,9 @@ function NewBatch({ ctx, init, providers, close, defaultProvider, defaultModel }
   const [quality, setQuality] = useState("low");
   const [model, setModel] = useState("");
   const [cells, setCells] = useState<number[]>(init.base ? [5] : []);
+  const [marks,setMarks]=useState<RepairMark[]>([]);
+  const markSource=providers[provider]?.capabilities.markupModels?.includes(model) ? blob(init.base?.sha256) : undefined;
+  const canMark=Boolean(markSource);
   const [ref, setRef] = useState("");
   const [segs, setSegs] = useState("");
   const locks = useQuery<SpaceLock[]>("space_locks", {episode_id:ctx.eid});
@@ -1524,18 +1592,25 @@ function NewBatch({ ctx, init, providers, close, defaultProvider, defaultModel }
   const completedImages=ctx.batches.filter(b=>b.provider===provider).flatMap(b=>b.requests).filter(r=>r?.state==="succeeded" && r.asset_version_id).length;
   useEffect(() => {
     if (!caps) return;
-    setSize(value=>caps.sizes.includes(value) ? value : caps.sizes[0]);
+    const original=init.base && init.base.width+"x"+init.base.height;
+    setSize(value=>caps.sizes.includes(value) ? value : caps.sizes.includes(original) ? original : caps.sizes[0]);
     setQuality(value=>caps.quality.includes(value) ? value : caps.quality[0]);
     setModel(value=>caps.models?.includes(value) ? value : (defaultProvider===provider && defaultModel && caps.models?.includes(defaultModel) ? defaultModel : caps.defaultModel) || "");
-  }, [provider,caps,defaultModel,defaultProvider]);
+  }, [provider,caps,defaultModel,defaultProvider,init.base?.width,init.base?.height]);
   const create = () => act.run(async () => {
     const args = {episode_id:ctx.eid,provider,size,quality,...(model?{model}:{})};
     const extraInputs = Array.from(new Set([ref,...ordered].filter(id=>id && id!==init.base?.id)));
     let r;
     if (init.base?.grid) {
-      r=await cmd("redraw_cells",{...args,base_version_id:init.base.id,cells,reference_version_ids:extraInputs,segments:scoped,prompt});
+      const regions=cells.flatMap(cell=>{
+        const subset=marks.filter(m=>m.cell===cell);
+        return subset.length ? subset : [{cell,box:[0,0,1000,1000]}];
+      });
+      r=await cmd("redraw_cells",{...args,base_version_id:init.base.id,cells,reference_version_ids:extraInputs,segments:scoped,prompt,
+        ...(canMark && marks.length ? {markup_regions:regions} : {})});
     } else if (init.base) {
       r=await cmd("create_batch",{...args,operation:"edit",items:[{prompt,segments:scoped,inputs:[init.base.id,...extraInputs],
+        ...(canMark && marks.length ? {markupRegions:marks} : {}),
         libraryEntryId:init.libraryEntry,target:{name:init.base.name,category:init.base.category,assetId:init.base.asset_id,roles:init.base.roles}}]});
     } else {
       r=await cmd("create_batch",{...args,operation:"generate",items:Array.from({length:count},(_,i)=>({
@@ -1556,7 +1631,11 @@ function NewBatch({ ctx, init, providers, close, defaultProvider, defaultModel }
       <div className="formrow"><span className="muted">要求</span><textarea aria-label="绘图要求" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></div>
       {init.base ? <>
         {init.base.grid ? <><GridMethods eid={ctx.eid}/>
-        <div className="formrow"><span className="muted">只改格</span><div className="row">{Array.from({ length: 9 }, (_, i) => i + 1).map((c) => <button key={c} className={`pill ${cells.includes(c) ? "on" : ""}`} onClick={() => setCells(cells.includes(c) ? cells.filter((x) => x !== c) : [...cells, c])}>{c}</button>)}</div></div></> : <div className="row"><img width="80" src={blob(init.base.sha256)} alt="本批底图"/><span>第一张输入 · {init.base.name} v{init.base.version_no}</span></div>}
+        <div className="formrow"><span className="muted">只改格</span><div className="row">{Array.from({ length: 9 }, (_, i) => i + 1).map((c) => <button key={c} className={`pill ${cells.includes(c) ? "on" : ""}`} onClick={() => {
+          setCells(cells.includes(c) ? cells.filter((x) => x !== c) : [...cells, c]);
+          setMarks(marks.filter(m=>m.cell!==c));
+        }}>{c}</button>)}</div></div></> : <div className="row">{!canMark && <img width="80" src={blob(init.base.sha256)} alt="本批底图"/>}<span>第一张输入 · {init.base.name} v{init.base.version_no}</span></div>}
+        {markSource && <RepairMarks src={markSource} cells={init.base.grid ? cells : undefined} marks={marks} change={setMarks}/>}
         <div className="formrow"><span className="muted">参考（仅绘图）</span><select value={ref} onChange={(e) => setRef(e.target.value)}><option value="">无</option>{ctx.assets.filter((a) => a.kind === "image" && a.id !== init.base.id).map((a) => <option key={a.id} value={a.id}>{a.name} v{a.version_no}</option>)}</select></div>
       </> : <>
         <label className="formrow"><span>素材名称</span><input value={assetName} onChange={e=>setAssetName(e.target.value)} /></label>
@@ -1684,7 +1763,9 @@ function PromptImagePicker({assets, english, disabled, add}: {
 function PromptsView({ ctx }: { ctx: Ctx }) {
   const { art, current } = useVersion(ctx, "prompts");
   const plan = artifactFor(ctx.view, "plan");
-  const planContent = ctx.view.generationPlan ?? plan?.versions.find((v:any)=>v.id===plan.adopted_version_id)?.content;
+  const planContent = current?.generationPlan ?? ctx.view.generationPlan ?? plan?.versions.find((v:any)=>v.id===plan.adopted_version_id)?.content;
+  const displayIds:Record<string,string> = current && !current.generationPlan ? {} : planContent?.displayIds ?? {};
+  const display = (id:string) => displayIds[id] ?? id;
   const lay = layout(planContent);
   const supplements=useQuery<any[]>("production_supplements",{episode_id:ctx.eid});
   const sourcePackets=useQuery<any>("prompt_scene_sources",{episode_id:ctx.eid},[plan?.adopted_version_id,artifactFor(ctx.view,"script")?.adopted_version_id]);
@@ -1713,6 +1794,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
   const [includeImages, setIncludeImages] = useState(true);
   const latest = promptDraftRun(art);
   const progress = latest?.segmentProgress;
+  const currentLabel = progress && (progress.displayId ?? display(progress.current));
   const writing = !!progress && ["running","queued"].includes(latest.status);
   const savedCount = Object.keys(progress?.saved ?? {}).length;
   const entry = current?.content.segments?.[seg];
@@ -1791,8 +1873,8 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         const params=new URLSearchParams(hash.split("?")[1]);
         params.set("segment",s.id);
         go(hash.split("?")[0]+"?"+params.toString());
-      }}>{s.id} · {s.duration / 1000}s{progress?.saved[s.id] ? " · 已完成" : writing && progress.current===s.id ? " · 正在写" : ""}</button>)}</div>
-      {progress && !current && <p role="status">已完成 {savedCount}/{progress.total} 段 · {writing ? (savedCount===progress.total ? "正在汇总" : "正在写 "+progress.current) : latest.status==="stopped" && !latest.canResubmitUnknown ? "已停止" : "停在 "+progress.current}</p>}
+      }}>{display(s.id)} · {s.duration / 1000}s{progress?.saved[s.id] ? " · 已完成" : writing && progress.current===s.id ? " · 正在写" : ""}</button>)}</div>
+      {progress && !current && <p role="status">已完成 {savedCount}/{progress.total} 段 · {writing ? (savedCount===progress.total ? "正在汇总" : "正在写 "+currentLabel) : latest.status==="stopped" && !latest.canResubmitUnknown ? "已停止" : "停在 "+currentLabel}</p>}
         {planContent?.generationMap?.[seg]&&<p className="small muted">来源拍摄段　{planContent.generationMap[seg].map((s:any)=>s.segment+"（"+s.startMs/1000+"–"+s.endMs/1000+" 秒）").join(" · ")}</p>}
         {planContent?.videoProfile?.format!=="happywan"&&(trial?.segments?.[seg] || trialRequested) && <section aria-label="官方 H3 技能对照稿">
           <h2>MiniMax 官方 H3 提示词 · {seg}</h2>
@@ -1809,12 +1891,15 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
           {supplements.data?.filter(s=>["proposed","confirmed"].includes(s.state)&&s.scenes.includes(group.sceneId)).map(s=><p key={s.id}>制作补充 {s.code} · {s.statement}</p>)}
           {group.original && <a className="small" href={`#/e/${ctx.eid}/script?v=${packet.scriptVersion}&scene=${encodeURIComponent(group.sceneId)}`}>核对当前采用剧本 {rno(packet.scriptRevision)} · {group.sceneId} 原文</a>}
         </div>)}
-        <span className="small"><b>{seg} 镜头方案</b>　{segmentShots.map((shot:any)=>shot.txtAnchor || shot.origin?.line || shot.action).filter(Boolean).join(" → ") || segInfo.combinationReason || "当前方案未登记镜头动作。"}</span>
+        <span className="small"><b>{display(seg)} 镜头方案</b>　{segmentShots.map((shot:any)=>shot.txtAnchor || shot.origin?.line || shot.action).filter(Boolean).join(" → ") || segInfo.combinationReason || "当前方案未登记镜头动作。"}</span>
       </details>}
       {entry && <div className="prompt-pair">
       <section aria-label="本段提示词">
-        <h2>{entry.prompt_format === "h3_official" ? "MiniMax 官方 H3 提示词 · " + seg : entry.prompt_format==="happywan"?"HappyWan 英文提示词 · "+seg:seg + " 提示词正文"}</h2>
-        <textarea readOnly={ctx.locked} ref={editor} data-version={current.id} aria-label={seg+" 提示词正文"} className="prompt-main-text" value={txt} onChange={(e) => {setTxt(e.target.value);setSound(null);setPreview(null);}} />
+        <h2>{entry.prompt_format === "h3_official" ? "MiniMax 官方 H3 提示词 · " + seg : entry.prompt_format==="happywan"?"HappyWan 英文提示词 · "+display(seg):display(seg) + " 提示词正文"}</h2>
+        {entry.lockedHeader && <details open><summary>固定角色与引用 · 只读</summary>
+          <pre style={{whiteSpace:"pre-wrap"}}>{entry.lockedHeader}</pre>
+          <button className="btn" onClick={()=>navigator.clipboard.writeText(txt)}>复制完整提示词</button></details>}
+        <textarea readOnly={ctx.locked} ref={editor} data-version={current.id} aria-label={display(seg)+" 提示词正文"} className="prompt-main-text" value={entry.lockedHeader?txt.slice(entry.lockedHeader.length):txt} onChange={(e) => {setTxt((entry.lockedHeader??"")+e.target.value);setSound(null);setPreview(null);}} />
         {["h3_official","happywan"].includes(entry.prompt_format) && <details><summary>中文逐窗分镜对照</summary>
           {segmentShots.map((shot:any) => <p key={shot.id}><b>{shot.id} · {shot.duration_ms/1000}秒</b>　{shot.camera}　{shot.action}　{shot.sound}</p>)}
         </details>}
@@ -1843,7 +1928,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         </div>
         </section>
       </div>}
-      {current && <VersionSignals key={current.id} version={current.id} number={current.display_no} locate={(sid,phrase)=>{chooseSegment(sid);setJump({version:current.id,sid,phrase});}}/>}
+      {current && <VersionSignals displayIds={displayIds} key={current.id} version={current.id} number={current.display_no} locate={(sid,phrase)=>{chooseSegment(sid);setJump({version:current.id,sid,phrase});}}/>}
       {entry ? <>
         <RhythmReview key={current.id} version={current.id}/>
         {palette.error&&<p className="error">{palette.error}</p>}
@@ -1876,7 +1961,7 @@ function PromptsView({ ctx }: { ctx: Ctx }) {
         {sound && <div className="card amber" style={{ marginTop: 10 }}><b>全静音会与以下内容冲突</b>{sound.conflicts.map((c: any) => <div key={c.item} className="small">{c.item}：{Array.isArray(c.detail) ? c.detail.join("、") : c.detail}</div>)}
           {typeof sound.retainedNotes==="string" && <label>静音后保留的画面文字及固定说明<textarea value={sound.retainedNotes} onChange={e=>setSound({...sound,retainedNotes:e.target.value})}/></label>}
           <div className="row" style={{ marginTop: 6 }}><button className="btn danger" disabled={act.busy || ctx.locked} onClick={() => applySound({silent:true,retained_notes:sound.retainedNotes??undefined},true)}>仍然全静音</button><button className="btn" onClick={() => setSound(null)}>保留</button></div></div>}
-      </> : progress?.saved[seg] ? <section><h2>{seg} 提示词</h2><textarea className="prompt-main-text" readOnly value={progress.saved[seg]} /></section>
+      </> : progress?.saved[seg] ? <section><h2>{display(seg)} 提示词</h2><textarea className="prompt-main-text" readOnly value={progress.saved[seg]} /></section>
       : writing ? <p className="muted">{progress.current===seg ? "本段正在起草，完成后将在这里显示。" : "本段等待起草。"}</p>
       : latest?.canResubmitUnknown ? <p className="muted">可从右侧补发未完成的段。</p>
       : <div style={{ marginTop: 14 }}><p className="muted">该段还没有提示词。创作执行器为 {PROVIDER_LABEL[create.provider] ?? create.provider} · {create.model ?? "默认型号"}。</p>
@@ -2220,7 +2305,7 @@ function DeliveryView({ ctx }: { ctx: Ctx }) {
           {missingFrames.length > 0 && <button className="btn" onClick={() => setShowMissingFrames(true)}>未绑定起落幅 {missingFrames.length}</button>}
           {automatic ? <Tag>整集</Tag> : <Pills value={scope} onChange={setScope} options={[["full", "整集"], ["trial", "限定试验范围"]]} />}
         </div></div>
-      {scope === "trial" && <div className="row">{lay.segments.map((s: any) => <button key={s.id} className={`pill ${segs.includes(s.id) ? "on" : ""}`} onClick={() => setSegs(segs.includes(s.id) ? segs.filter((x) => x !== s.id) : [...segs, s.id])}>{s.id}</button>)}<span className="muted small">{choosingSegments ? "请选择要核验的拍摄段。" : "试验范围从零计时，不更新整集完成状态"}</span></div>}
+      {scope === "trial" && <div className="row">{lay.segments.map((s: any) => <button key={s.id} className={`pill ${segs.includes(s.id) ? "on" : ""}`} onClick={() => setSegs(segs.includes(s.id) ? segs.filter((x) => x !== s.id) : [...segs, s.id])}>{adoptedPlan?.displayIds?.[s.id]??s.id}</button>)}<span className="muted small">{choosingSegments ? "请选择要核验的拍摄段。" : "试验范围从零计时，不更新整集完成状态"}</span></div>}
       {problems.error ? <ErrorLine error={{message:problems.error}}/> : !choosingSegments && !problems.data ? <p>正在核验本次材料…</p> : problems.data && <div className="card"><b>本次核验 · {purpose}</b>{problems.data.groups.map((g:any)=><p className="small" key={g.title}>{g.title} · {g.state}</p>)}{problems.data.evidence?.segments && <p>本次核对 {problems.data.evidence.segments.join("、")} · {problems.data.evidence.shots} 镜 · 共 {problems.data.evidence.durationMs/1000} 秒</p>}
         {problems.data.roleReceipts?.filter((r:any)=>["plan","prompts"].includes(r.stage)).map((r:any)=><a key={r.stage} className="btn ghost" href={`#/e/${ctx.eid}/${r.stage}?v=${r.version}`}>{r.stage==="plan"?"分镜":"提示词"} · 第 {r.number} 版</a>)}
         {problems.data.evidence?.promptSegments && <p className="small">已核对 {problems.data.evidence.promptSegments.length} 段提示词，成功读取 {problems.data.evidence.readableImages} 张不同版本的参考图。{problems.data.evidence.requiredImages.map((r:any)=>r.name+" · "+(r.used.join("、") || "尚未落实到输入段")).join("；")}</p>}
@@ -2357,9 +2442,9 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
     </label>
     <p className="small muted">{happy?"每段 2–45 秒，最多 50 张图、10 个视频和 10 个音频。未指定分辨率时用 480p。":"每段 5–15 秒，最多 9 张图、1 个视频和 3 个音频，合计最多 12 项。"}切换模型会重置本次出包参数，不改变本集制作设置。</p>
     <p>{d.scope==="full"?"整集交付":"试验交付"} · 本次选择 {segs.length} / {d.segments.length} 段</p>
-        <div className="row" style={{ marginTop: 12 }}>{d.segments.map((s: string) => <button key={s} className={`pill ${segs.includes(s) ? "on" : ""}`} onClick={() => {if (target===s)setTarget("");setSegs(segs.includes(s) ? segs.filter((x) => x !== s) : [...segs, s]);setOut(null);}}>{s}</button>)}</div>
+        <div className="row" style={{ marginTop: 12 }}>{d.segments.map((s: string) => <button key={s} className={`pill ${segs.includes(s) ? "on" : ""}`} onClick={() => {if (target===s)setTarget("");setSegs(segs.includes(s) ? segs.filter((x) => x !== s) : [...segs, s]);setOut(null);}}>{d.displayIds?.[s]??s}</button>)}</div>
         <label className="row small">参数应用范围<select aria-label="参数应用范围" value={target} onChange={e=>setTarget(e.target.value)}>
-          <option value="">本次选中的全部段</option>{segs.map(s=><option key={s} value={s}>仅 {s}</option>)}</select></label>
+          <option value="">本次选中的全部段</option>{segs.map(s=><option key={s} value={s}>仅 {d.displayIds?.[s]??s}</option>)}</select></label>
         <div className="grid3" style={{ marginTop: 12 }} onChange={()=>setOut(null)}>
           <label className="col small">分辨率<select aria-label="出包分辨率" value={params.resolution} onChange={(e) => setParams({ ...params, resolution: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{(happy?["480p","720p","1080p"]:["default", "480p", "768p", "1080p"]).map((x) => <option key={x}>{x}</option>)}</select></label>
           <label className="col small">候选<select aria-label="出包候选数" value={params.candidates} onChange={(e) => setParams({ ...params, candidates: e.target.value })}><option value="">{target?"沿用本次整包设置":"沿用各段设置"}</option>{[1, 2, 4].map((x) => <option key={x}>{x}</option>)}</select></label>
@@ -2390,7 +2475,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
         <p>{d.state==="needs_recheck"?"待复核":d.scope==="full"?(d.versions?.publish ? "整集图文已交付" : "材料交接已就绪 · 待完成发布文案"):"试验图文已交付"} · {d.segments.length} 段</p>
         {textOnly && <p>本集不生成视频。<a href={"#/e/"+ctx.eid+"/delivery"}>查看图文交付</a> · <a href={"#/e/"+ctx.eid+"/finecut"}>上传精剪结果</a></p>}
         {!textOnly && d.state==="deliverable" && <VideoProduction key={did} automatic={ctx.view.cooperationMode==="expert" || ctx.view.expertAdvancing} onProgress={ctx.reload} delivery={did} episode={ctx.eid} full={d.scope==="full" && Boolean(d.versions?.publish)}/>}
-        <details key={did} open={!!requestedDelivery}><summary>导出画布项目包 · {modelName}</summary>
+        <details key={`export-${did}`} open={!!requestedDelivery}><summary>导出画布项目包 · {modelName}</summary>
         {!!d.packages?.length && <section aria-label="已生成的画布项目包"><h3>已生成的画布项目包</h3>{d.packages.map((p:any)=><p key={p.id}>{p.cleanedAt ? <span className="muted">{p.filename} · 旧包已清理</span> : <a download href={"/api/package-download/"+encodeURIComponent(p.id)}>下载 {p.filename}</a>}</p>)}</section>}
         {controls}
         <div className="row package-links">{["00_图文对照.html","01_发布包.md","03_精剪交接.md","episode.json"].filter(file=>d.files[file]).map(file=>
@@ -2398,12 +2483,12 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
         {result && <section className="card" aria-label="出包预览">
           <h3>出包预览 · {modelName} · {result.segments.length} 段</h3>
           <div className="package-table"><table><thead><tr>{["段","时长","策略","分辨率","声音","候选",...(happy?[]:["档位","种子"]),"参考"].map(h=><th key={h}>{h}</th>)}</tr></thead>
-            <tbody>{result.segments.map((s:any)=><tr key={s.id}><th>{s.id}</th><td>{s.params.duration} 秒</td>
+            <tbody>{result.segments.map((s:any)=><tr key={s.id}><th>{s.displayId??s.id}</th><td>{s.params.duration} 秒</td>
               <td>{s.strategy==="grid"?"九宫格":"自由参考"}</td>
               {["resolution","audio","candidates",...(happy?[]:["instanceType","seed"])].map(key=><td key={key}>
                 {key==="audio"?(s.params.audio?"开":"关"):s.params[key]??"随机"}<small>{s.origins[key]}</small></td>)}
               <td>{s.refs.map((r:any)=>r.label).join("、")}</td></tr>)}</tbody></table></div>
-          <div className="package-files">{result.segments.map((s:any)=><details key={s.id} open><summary>{s.id} · {s.refs.length} 项参考 · {s.params.ratio}</summary>
+          <div className="package-files">{result.segments.map((s:any)=><details key={s.id} open><summary>{s.displayId??s.id} · {s.refs.length} 项参考 · {s.params.ratio}</summary>
             <ol>{s.refs.map((r:any)=><li key={r.label}><a href={deliveryFile(did,r.path.split("/").map(encodeURIComponent).join("/"))} target="_blank" rel="noreferrer">
               {r.label} · {r.name}</a> · {r.version}{r.role?" · "+r.role:""} <code>{r.sha256.slice(0,12)}</code></li>)}</ol>
           </details>)}</div>
@@ -2418,7 +2503,7 @@ function PackageView({ ctx, finecut=false,onSelectFilm }: { ctx: Ctx; finecut?:b
         {out?.inputKey===inputKey && <div className="card" style={{ marginTop: 12, background: "#13261f" }}><b className="ok">已导出</b> <span className="mono small">{out.path}</span>
           <div className="small" style={{ marginTop: 6 }}>project.json schemaVersion {out.project.schemaVersion} · {out.project.scope} · {out.project.segments.length} 段 · {out.project.assets.length} 项素材</div>
           <div className="small">角色素材：{out.project.assets.some((a: any) => a.fixedRole) ? "含固定角色 fixedRole" : "均为普通资产（未伪装成 fixedRole）"}</div>
-          {out.project.segments.map((s: any) => <div key={s.id} className="muted tiny">{s.id} · {Object.entries(s.params).map(([k, v]) => `${k}=${v}`).join(" ")}</div>)}</div>}
+          {out.project.segments.map((s: any) => <div key={s.id} className="muted tiny">{s.displayId??s.id} · {Object.entries(s.params).map(([k, v]) => `${k}=${v}`).join(" ")}</div>)}</div>}
         </details>
       </>}
       <ErrorLine error={act.error} />

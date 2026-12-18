@@ -68,6 +68,13 @@ def dispatch(store, state, target, channel, request=None):
         if not outcome or outcome.state == "unknown":
             if attempts and time.time() < due:
                 raise Rejected("原请求结果待核对，后台将复查")
+            if attempts:
+                confirmed = getattr(provider, "cannot_retrieve", None)
+                if not confirmed or not all(confirmed(rid) for rid in attempts):
+                    message = "原请求尚未确认结束且无图，仅复查原请求，不补发"
+                    with transaction(db_path) as db:
+                        db.execute("UPDATE remake_image_job SET due=?,error=? WHERE id=?", (time.time()+30,message,job))
+                    raise Rejected(message)
             if len(attempts) >= 3:
                 finish("unresolved", "两次补发后结果仍未知")
                 raise Rejected("原批次两次补发后仍未收到图片")
@@ -76,7 +83,16 @@ def dispatch(store, state, target, channel, request=None):
             with transaction(db_path) as db:
                 db.execute("UPDATE remake_image_job SET attempts=?,due=? WHERE id=?",
                            (dumps(attempts),time.time()+spec["timeout"]+30,job))
-            outcome = provider.submit(dict(spec, local_request_id=attempts[-1]))
+            payload = dict(spec, local_request_id=attempts[-1])
+            if len(attempts) > 1 and hasattr(provider, "in_flight"):
+                payload["before_send"] = lambda: (not current()[0].get("paused")
+                                                   and all(confirmed(rid) for rid in attempts[:-1]))
+            outcome = provider.submit(payload)
+            if outcome.state == "deferred":
+                with transaction(db_path) as db:
+                    db.execute("UPDATE remake_image_job SET attempts=?,due=?,error=? WHERE id=?",
+                               (dumps(attempts[:-1]), time.time()+30, outcome.error, job))
+                raise Rejected(outcome.error)
             if outcome.state == "unknown":
                 with transaction(db_path) as db:
                     db.execute("UPDATE remake_image_job SET due=?,error=? WHERE id=?", (time.time()+30,outcome.error,job))

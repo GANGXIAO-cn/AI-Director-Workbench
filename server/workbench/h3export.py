@@ -69,7 +69,7 @@ def media_duration(file, kind, name=None, stream=None):
     return duration
 
 
-def unique_inputs(project, selected, overrides=None, segment_overrides=None):
+def unique_inputs(project, selected, overrides=None, segment_overrides=None, display_ids=None):
     """H3 stores one copy per digest; preserve each segment's submitted order and label."""
     data = project["data"]
     wanted = set(selected)
@@ -90,6 +90,8 @@ def unique_inputs(project, selected, overrides=None, segment_overrides=None):
             settings = {**(seg.get("generation_settings") or {}), **(overrides or {}),
                         **(segment_overrides or {}).get(seg["id"], {})}
             seg = dict(seg, references=refs, generation_settings=settings)
+            if seg["id"] in (display_ids or {}):
+                seg["displayId"] = display_ids[seg["id"]]
         segments.append(seg)
     return dict(project, data=dict(data, segments=segments))
 

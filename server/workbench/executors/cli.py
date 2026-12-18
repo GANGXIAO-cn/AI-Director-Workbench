@@ -237,7 +237,7 @@ class CodexExecutor(CliExecutor):
         if req.effort:
             opts += ["-c", "model_reasoning_effort=" + json.dumps(req.effort)]
         isolation = ["--ephemeral", "--disable", "memories", "--enable", "skip_host_skill_discovery", "-c", "project_doc_max_bytes=0"]
-        research = req.purpose == "product_lookup"
+        research = req.purpose in ("product_lookup","topic_search")
         args = [str(binary), "exec", *opts, "--json", "--sandbox", "read-only", *isolation,
                 "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
                 "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
@@ -287,6 +287,9 @@ class CodexExecutor(CliExecutor):
                 web_items.append(item)
             if event.get("type") == "item.completed" and item.get("type") == "agent_message":
                 messages.append(item.get("text", ""))
+        limit = req.connection.get("search_result_limit") if req.purpose == "topic_search" else None
+        if limit and messages and len(messages[-1]) > limit and not rc and not failed and events[-1] == "turn.completed":
+            return ExecOutcome(False, error_class="search_oversize", session_id=session, events=web_items, usage=usage)
         if messages:
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(messages[-1], encoding="utf-8")
         base = dict(usage=usage, session_id=session, events=events, executable=str(binary),
@@ -296,6 +299,8 @@ class CodexExecutor(CliExecutor):
             text = "\n".join(failed) + "\n" + err
             return ExecOutcome(ok=False, error_class=classify(text), diagnostic=redact(text),
                                quota_resets_at=resets_at(text), **base)
+        if req.purpose == "topic_search":
+            return text_result(messages[-1], **dict(base,events=web_items))
         if req.reply_format in TEXT_FORMATS:
             return text_result(messages[-1], **base)
         try:
@@ -448,7 +453,10 @@ class AntigravityExecutor(CliExecutor):
         if req.schema is not None:
             args += ["--json-schema", json.dumps(req.schema, ensure_ascii=False)]
         stdin = ""
-        independent = req.independent_review or req.purpose in ("review", "cold_read", "comparison", "image_assess")
+        public_search = req.purpose == "topic_search"
+        if public_search and (req.images or req.schema is not None or req.audio_url):
+            return ExecOutcome(False, error_class="unavailable", diagnostic="热点搜索仅接收公开查询文本")
+        independent = public_search or req.independent_review or req.purpose in ("review", "cold_read", "comparison", "image_assess")
         # Pass large UTF-8 payloads through the ACP pipe instead of a command-line argument.
         argument_bytes = sum(len(arg.encode("utf-8")) + 1 for arg in [*args, req.prompt])
         use_acp = bool(req.images) or independent or argument_bytes >= 64 * 1024 or bool(req.schema and "anyOf" in req.schema)
@@ -457,10 +465,22 @@ class AntigravityExecutor(CliExecutor):
             if req.schema:
                 prompt += "\nReturn one JSON object matching this schema:\n" + json.dumps(req.schema, ensure_ascii=False)
             args = [sys.executable, str(Path(__file__).with_name("agy_media.py")), str(binary)]
-            stdin = json.dumps(dict(prompt=prompt, model=req.model, effort=req.effort, independent=independent, images=[str(Path(p).absolute()) for p in req.images]))
+            payload = dict(prompt=prompt, model=req.model, effort=req.effort, independent=independent,
+                           images=[str(Path(p).absolute()) for p in req.images])
+            if public_search:
+                payload["publicSearch"] = True
+                if limit := req.connection.get("search_result_limit"):
+                    payload["searchResultLimit"] = limit
+            stdin = json.dumps(payload)
         else:
             args += ["-p", req.prompt]
-        rc, out, err = invoke(args, req.workdir, stdin, req.timeout, req.run_id, extra_env=launch_env(self.name,req.connection))
+        env = launch_env(self.name,req.connection)
+        if public_search:
+            # Keep ACP's cwd outside the project, even when invoked from a project run directory.
+            with tempfile.TemporaryDirectory(prefix="adw-public-") as cwd:
+                rc, out, err = invoke(args, Path(cwd).resolve(), stdin, req.timeout, req.run_id, extra_env=env)
+        else:
+            rc, out, err = invoke(args, req.workdir, stdin, req.timeout, req.run_id, extra_env=env)
         base = dict(executable=str(binary), isolation=dict(session=req.session_mode, sandbox="on"))
         clipped = re.search(r"<truncated\s+[\d,]+\s+bytes>", out + "\n" + err, re.IGNORECASE)
         if clipped and clipped[0] not in req.prompt:
@@ -473,6 +493,10 @@ class AntigravityExecutor(CliExecutor):
             return ExecOutcome(ok=False, error_class=classify(text), diagnostic=redact(text),
                                quota_resets_at=resets_at(text), **base)
         base["usage"] = receipt.get("usage")
+        if public_search:
+            base["events"] = receipt.get("searchEvents", [])
+            if receipt.get("error_class") == "search_oversize":
+                return ExecOutcome(False, error_class="search_oversize", session_id=receipt.get("session_id"), **base)
         if isinstance(receipt.get("response"), str):
             (req.workdir.parent / f"raw-response-{req.attempt}.txt").write_text(receipt["response"], encoding="utf-8")
             if not isinstance(receipt.get("structured_output"), dict) and antigravity_quota_notice(receipt["response"]):

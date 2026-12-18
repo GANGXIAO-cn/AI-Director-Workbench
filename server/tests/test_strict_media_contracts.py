@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from jsonschema import validate
 
-from test_h3rework import EDIT, NEW, OLD, ORIGINAL, frozen_board, prior_submission
+from test_h3rework import NEW, OLD, ORIGINAL, frozen_board, prior_submission
 from workbench import bundledfinecut, filmedit, h3rework, videoreview, videosegment
 from workbench.bundledfinecut import FeedbackMismatch
 from workbench.executors.base import ExecOutcome
@@ -50,17 +50,18 @@ def test_rework_reuses_saved_draft_and_narrows_to_named_shot(tmp_path, monkeypat
     frozen_board(tmp_path, monkeypatch, [dict(id=str(i), segment="A", order=i) for i in (1, 2)])
     args = (tmp_path, "d", "A", out, "[Shot 1] [Shot 2] 调整开门和停车动作", [])
     replies.extend([
-        ("revise", dict(edits=[dict(shot=1, before="The door opens.", after="The red door opens."), EDIT])),
+        ("revise", dict(edits=[dict(before="The door opens.", after="The red door opens."), dict(before=OLD,after=NEW)])),
         ("prompt_confirmation", ExecOutcome(False, error_class="network", diagnostic="offline")),
     ])
     with pytest.raises(videoreview.MediaCallError, match="offline"):
         h3rework.confirmed_rework(*args)
     draft, = (tmp_path / "prompt-revisions").glob("*/edits.json")
     saved = draft.read_bytes()
+    assert [item["shot"] for item in json.loads(saved)["edits"]] == [1, 2]
     replies.extend([
         ("prompt_confirmation", dict(action="退回补修", reason="仅改停车动作", repairShots=[2],
                                      shotEdits=[dict(shot=2, change="车在桌边停稳")])),
-        ("revise", dict(edits=[dict(shot=2, before=NEW, after="The scooter stops beside the table.")])),
+        ("revise", dict(edits=[dict(before=NEW, after="The scooter stops beside the table.")])),
         ("prompt_confirmation", dict(action="确认提交", reason="已落实", repairShots=[], shotEdits=[])),
     ])
     with pytest.raises(h3rework.WriterRevisionError):
@@ -201,7 +202,7 @@ def test_strict_cli_serializes_rework_confirmation_without_live_call(tmp_path, m
         schema = json.loads(serialized)
         assert not list(missing_fields(schema))
         sent.append(schema)
-        result = (dict(edits=[EDIT]) if len(sent) == 1 else
+        result = (dict(edits=[dict(before=OLD,after=NEW)]) if len(sent) == 1 else
                   dict(action="确认提交", reason="已核对", repairShots=[], shotEdits=[]))
         validate(result, schema)
         if name == "codex":

@@ -60,6 +60,38 @@ def cast_table(text):
     return ''.join(result)
 
 
+def bind_script_sources(fields, base):
+    """Use the full scene set, even when only one scene is being revised."""
+    scenes = {r['id']: r for group in (base, fields) for r in rows(group.get('scenes'))
+              if isinstance(r.get('id'), str) and r['id']}
+    actions = {sid: ''.join(r['action'].split()) for sid, r in scenes.items()
+               if isinstance(r.get('action'), str)}
+    prior = {r['id']: r['sceneId'] for r in rows(base.get('shootingSegments'))
+             if isinstance(r.get('id'), str) and isinstance(r.get('sceneId'), str) and r['sceneId'] in scenes}
+    for field, source in (('breakdown', 'sourceQuote'), ('shootingSegments', 'action')):
+        for item in rows(fields.get(field)):
+            if field == 'shootingSegments' and isinstance(item.get('id'), str) and item['id'] in prior:
+                item['sceneId'] = prior[item['id']]
+                continue
+            text = item.get(source)
+            quote = ''.join(text.split()) if isinstance(text, str) else ''
+            matches = [sid for sid, action in actions.items() if quote and quote in action]
+            if len(matches) == 1:
+                item['sceneId'] = matches[0]
+            elif field == 'shootingSegments' and len(scenes) == 1:
+                item['sceneId'] = next(iter(scenes))
+
+
+def bind_single_scene(fields, script):
+    """A new report on a single-scene script needs no scene-selection task."""
+    scenes = rows(script.get('scenes'))
+    if len(scenes) != 1 or not scenes[0].get('id'):
+        return
+    for item in rows(fields.get('productionNotes')) + rows(fields.get('issues')):
+        if item.get('sceneIds') != []:
+            item['sceneIds'] = [scenes[0]['id']]
+
+
 def normalize_draft(stage, fields, base, manifest):
     """Work on freshly decoded changes only, before the normal gates and merge."""
     if stage == 'asset_design':
@@ -108,11 +140,10 @@ def normalize_draft(stage, fields, base, manifest):
         elif len(items)==1 and not items[0].get('id') and local.get('field')==field and local.get('id'):
             items[0]['id'] = local['id']
         if field=='shootingSegments' and not base:
-            scenes = rows(fields.get('scenes'))
             for position,item in enumerate(items,1):
                 item['order'] = position
-                if len(scenes)==1 and not item.get('sceneId'):
-                    item['sceneId'] = scenes[0].get('id')
+    if stage == 'script':
+        bind_script_sources(fields, base)
     if stage=='stress':
         issues = rows(fields.get('issues'))
         if len(issues)==1 and issues[0].get('id') and not base:
@@ -202,7 +233,7 @@ def segment_entry(value, sid):
     if not isinstance(value,dict) or any(
             str(value[k]).strip() not in ('',sid) for k in ('id','segment','segmentId') if k in value):
         raise ValueError('提示词不属于当前唯一目标段 '+sid)
-    if not any(k in value for k in ('txt','authoredBlocks','blocks','sound','refs','prompt_format')):
+    if not any(k in value for k in ('txt','draft','authoredBlocks','blocks','sound','refs','prompt_format')):
         raise ValueError('缺少本段提示词内容 '+sid)
     return {sid:{k:v for k,v in value.items() if k not in ('id','segment','segmentId')}}
 

@@ -16,6 +16,8 @@ class Page(HTMLParser):
         self.current, self.asset = None, None
         self.pre, self.script, self.title, self.anchor = False, False, False, False
         self.heading = ''
+        self.segment_titles, self.nav_titles = [], []
+        self.reading_segment = self.reading_nav = False
         self.reading_shots = False
         self.reading_grid_size = False
         self.template, self.styles, self.style = None, [], False
@@ -29,6 +31,9 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "h2" and self.current is not None:
+            self.reading_segment = True
+            self.segment_titles.append("")
         if 'data-character-contract' in attrs: self.cast_versions.append(attrs['data-character-contract'])
         if 'data-cast-role' in attrs: self.cast_roles.append(attrs['data-cast-role'])
         if 'data-cast-asset' in attrs: self.cast_assets.append((attrs['data-cast-asset'], attrs.get('href')))
@@ -86,6 +91,8 @@ class Page(HTMLParser):
                 if 'data-document' in attrs:
                     self.documents.append((attrs['data-document'], attrs.get('href')))
                 if 'data-segment-link' in attrs:
+                    self.reading_nav = True
+                    self.nav_titles.append("")
                     self.navigation.append((attrs['data-segment-link'], attrs.get('href')))
             if self.current is not None:
                 if self.asset is not None:
@@ -103,6 +110,8 @@ class Page(HTMLParser):
             self.scripts.append('')
 
     def handle_endtag(self, tag):
+        if tag == "h2": self.reading_segment = False
+        if tag == "a": self.reading_nav = False
         if tag == 'article': self.in_publish = False
         if tag == 'pre': self.publish_pre = False
         if tag == 'p':
@@ -117,6 +126,8 @@ class Page(HTMLParser):
         if tag == 'style': self.style = False
 
     def handle_data(self, data):
+        if self.reading_segment: self.segment_titles[-1] += data
+        if self.reading_nav: self.nav_titles[-1] += data
         if self.reading_grid_size and self.current is not None:
             self.current["grid_sizes"][-1] += data
         if self.reading_shots and self.asset is not None:
@@ -134,6 +145,10 @@ class Page(HTMLParser):
 
 def check_segments(parsed, data, read_text, matches):
     """Check the visible segment cards against their independently supplied originals."""
+    if any(s.get("displayId") for s in data["segments"]):
+        expected = [s.get("displayId",s["id"]) for s in data["segments"]]
+        if parsed.segment_titles != expected or parsed.nav_titles != expected:
+            raise ValueError("生成段目录或标题与本版显示编号不符")
     if len(parsed.sections) != len(data["segments"]):
         raise ValueError("页面段数不符")
     assets = {a["id"]:a for a in data["assets"]}

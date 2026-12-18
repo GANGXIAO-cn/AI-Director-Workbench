@@ -33,7 +33,11 @@ class BaselineRevisionMixin:
             sources = self._prompt_version_sources(db,restored_from,eid)
         elif run_id:
             path = row(db,"SELECT manifest_relpath FROM run WHERE id=?",run_id)["manifest_relpath"]
+            from .videogroups import snapshot
             manifest,_ = self.store.load_manifest(path)
+            actual = snapshot(self,db,run_id)
+            if actual.get("inputs"):
+                manifest=actual
             sources = {i["role"]:i["sha256"] for i in manifest["inputs"] if i["role"] in ("promptStandard","characterStandard","soundStandard")}
         else:
             sources = {r["kind"]:sha256_bytes(self._effective_bytes(db,eid,r)) for r in db.execute(
@@ -80,12 +84,12 @@ class BaselineRevisionMixin:
             data = self.store.read_blob(source["sha256"])
             for key, old, new in changes:
                 if segment_use(key, old["text"], new["text"], segment, entry, present, names):
-                    data = replace_block(source["kind"], data, key, new["text"], new.get("version"))
+                    data = replace_block(source["kind"], data, key, new["text"], new.get("version"), new.get("english"))
             result.append(dict(role=source["kind"], name=source["relpath"], text=data.decode("utf-8")))
         return result
 
     def revise_baseline(self, project_id, kind, block_key, text, expected_sha, expected_revision,
-                        preview_hash=None, command_id=None):
+                        preview_hash=None, command_id=None, english=None):
         with transaction(self.db_path) as db:
             def run():
                 found, revision = self._current_baseline(db, project_id, kind)
@@ -93,22 +97,22 @@ class BaselineRevisionMixin:
                     raise Conflict("制作基准已变动，请重新读取原文并比较")
                 path, data = found
                 old = block_by_key(kind, data, block_key)
-                if not isinstance(text, str) or not text.strip() or text == old["text"]:
+                if not isinstance(text, str) or not text.strip() or (text == old["text"] and old.get("english") == english):
                     raise Rejected("请填写与现行版本不同的修订正文")
                 match = re.fullmatch(r"v(\d+)", str(old.get("version", "")))
                 version = f"v{int(match[1])+1}" if match else f"R{revision+1}"
-                changed = replace_block(kind, data, block_key, text, version)
+                changed = replace_block(kind, data, block_key, text, version, english)
                 impacted = []
                 for episode in db.execute("""SELECT e.id,e.display_code,s.kind,s.sha256 FROM episode_source s
                       JOIN episode e ON e.id=s.episode_id WHERE e.project_id=? AND s.kind=? AND e.state='in_production'
                       ORDER BY e.display_code""", (project_id,kind)):
                     local = self._effective_bytes(db, episode["id"], episode)
                     local_block = next((b for b in source_blocks(kind, local) if b["key"] == block_key), None)
-                    if local_block and local_block["text"] != text:
+                    if local_block and (local_block["text"] != text or local_block.get("english") != english):
                         impacted.append(dict(episodeId=episode["id"], code=episode["display_code"],
                             segments=self._baseline_impact(db, episode["id"], block_key, local_block["text"], text)))
                 digest = sha256_bytes(changed)
-                preview = dict(projectId=project_id, kind=kind, key=block_key, path=path, before=old["text"], after=text,
+                preview = dict(projectId=project_id, kind=kind, key=block_key, path=path, before=old["text"], after=text, beforeEn=old.get("english"), afterEn=english,
                                revision=revision+1, baseSha256=expected_sha, sha256=digest, episodes=impacted)
                 stamp = sha256_bytes(canonical(preview))
                 if preview_hash is None:
@@ -120,7 +124,7 @@ class BaselineRevisionMixin:
                            (rid, project_id, kind, revision+1, block_key, path, self.store.put_blob(data),
                             self.store.put_blob(changed), self.clock()))
                 return dict(revisionId=rid, revision=revision+1, sha256=digest)
-            args = [project_id,kind,block_key,text,expected_sha,expected_revision,preview_hash]
+            args = [project_id,kind,block_key,text,expected_sha,expected_revision,preview_hash,english]
             return self._command(db,command_id if preview_hash else None,"revise_baseline",args,run)
 
     def follow_baseline(self, project_id, episode_id, revision_id, preview_hash=None, command_id=None):
@@ -139,13 +143,15 @@ class BaselineRevisionMixin:
                 data = self._effective_bytes(db,episode_id,source)
                 before = block_by_key(kind,data,key)
                 _, after = self._revision_blocks(rec)
-                if before["text"] == after["text"] and before.get("version") == after.get("version"):
+                if before["text"] == after["text"] and before.get("english") == after.get("english") and before.get("version") == after.get("version"):
                     raise Rejected("本集已使用此固定块")
                 if db.execute("SELECT 1 FROM episode_baseline_change WHERE episode_id=? AND revision_id=?", (episode_id, revision_id)).fetchone():
                     raise Conflict("本集已采用此修订")
-                changed = replace_block(kind,data,key,after["text"],after.get("version"))
+                if after.get("english") and before.get("imageSha") != after.get("imageSha"):
+                    raise Rejected("本集身份原图与项目修订不一致，请先核对角色版本")
+                changed = replace_block(kind,data,key,after["text"],after.get("version"),after.get("english"))
                 impact = self._baseline_impact(db,episode_id,key,before["text"],after["text"])
-                preview = dict(revisionId=revision_id, episodeId=episode_id, before=before["text"], after=after["text"],
+                preview = dict(revisionId=revision_id, episodeId=episode_id, before=before["text"], after=after["text"], beforeEn=before.get("english"), afterEn=after.get("english"),
                                baseSha256=sha256_bytes(data), sha256=sha256_bytes(changed), segments=impact)
                 stamp = sha256_bytes(canonical(preview))
                 if preview_hash is None:

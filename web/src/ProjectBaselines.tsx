@@ -3,8 +3,8 @@ import { ModelPick } from "./Project";
 import { blob, cmd } from "./api";
 import { ErrorLine, Tag, useAction, usePoll, useQuery } from "./ui";
 
-type Reference = {code:string;episodeId:string;segment:string;versionId:string;sha256:string;matchesCurrent:boolean};
-type Block = { references:Reference[]; key: string; label: string; text: string; version?: string; description?: string };
+type Reference = {code:string;episodeId:string;segment:string;displayId?:string;versionId:string;sha256:string;matchesCurrent:boolean};
+type Block = { references:Reference[]; key: string; label: string; text: string; english?: string; imageSha?:string; imageVersion?:string; version?: string; description?: string };
 type Revision = { id: string; revision: number; key: string; label: string; before: string; after: string };
 type Copy = {episodeId: string; code: string; sha256: string; effectiveSha256: string; path: string; state: string};
 type Source = {
@@ -32,13 +32,15 @@ function Segments({rows}:{rows:Segment[]}) {
     : <p className="small muted">当前采用稿与制作方案中没有定位到适用段。</p>;
 }
 
-function Diff({before,after}:{before:string;after:string}) {
-  return <div className="baseline-diff">{[["修订前",before],["修订后",after]].map(([label,text])=>
-    <div key={label}><b>{label}</b><p>{text}</p></div>)}</div>;
+function Diff({before,after,beforeEn,afterEn}:{before:string;after:string;beforeEn?:string;afterEn?:string}) {
+  return <div className="baseline-diff">{[["修订前",before,beforeEn],["修订后",after,afterEn]].map(([label,text,en])=>
+    <div key={label}><b>{label}</b><p>{text}</p>{en && <p lang="en">{en}</p>}</div>)}</div>;
 }
 
 function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:Block;done:()=>void;cancel:()=>void}) {
   const draftKey=["baseline-draft",pid,source.kind,block.key,source.revision,source.sha256].join(":");
+  const paired=source.kind==="characterStandard";
+  const [english,setEnglish]=useState(()=>sessionStorage.getItem(draftKey+"-en") ?? block.english ?? "");
   const [text,setText]=useState(()=>sessionStorage.getItem(draftKey) ?? block.text);
   const [preview,setPreview]=useState<Preview|null>(null);
   const [ai,setAI]=useState(false);
@@ -52,13 +54,14 @@ function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:B
   const reply=chat.data?.turns.find(t=>t.id===turn?.turnId);
   usePoll(!!turn && !chat.error && (!reply || ["queued","running"].includes(reply.status)),chat.reload,750);
   const action=useAction();
-  const args={project_id:pid,kind:source.kind,block_key:block.key,text,expected_sha:source.sha256,expected_revision:source.revision};
+  const args={project_id:pid,kind:source.kind,block_key:block.key,text,...(paired?{english}:{}),expected_sha:source.sha256,expected_revision:source.revision};
   const executor=provider || providers.data?.providers[0] || "";
   function change(value:string) {sessionStorage.setItem(draftKey,value);setText(value);setPreview(null);}
   return <section className="card cyan baseline-edit"><div className={ai?"baseline-compose with-assistant":"baseline-compose"}><div><h3>修订{block.label}</h3>
-    <textarea aria-label="修订正文" rows={6} value={text} onChange={e=>change(e.target.value)}/>
+    {paired && <b>中文定稿</b>}<textarea aria-label="修订正文" rows={6} value={text} onChange={e=>change(e.target.value)}/>
+    {paired && <label>英文定稿<textarea lang="en" rows={6} value={english} onChange={e=>{setEnglish(e.target.value);sessionStorage.setItem(draftKey+"-en",e.target.value);setPreview(null);}}/></label>}
     <div className="row"><button className="btn" onClick={()=>setAI(!ai)}>让 AI 起草修订</button>
-      <button className="btn" disabled={action.busy || text===block.text || !text.trim()} onClick={()=>action.run(async()=>setPreview(await cmd("revise_baseline",args)))}>比较修订</button>
+      <button className="btn" disabled={action.busy || (text===block.text && (!paired || english===block.english)) || !text.trim() || (paired && !english.trim())} onClick={()=>action.run(async()=>setPreview(await cmd("revise_baseline",args)))}>比较修订</button>
       <button className="btn" onClick={cancel}>关闭编辑</button></div></div>
     {ai && <aside><h3>导演助手</h3><label>起草要求<input value={goal} onChange={e=>setGoal(e.target.value)}/></label>
       <ModelPick label="起草" provider={executor} sel={selection} catalog={catalog.data} setSel={setSelection} setProvider={(p:string)=>{setProvider(p);setSelection({model:null,effort:null});}}/>
@@ -71,7 +74,7 @@ function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:B
     </aside>}</div>
     {preview && <section><Diff {...preview}/><h4>在制集引用</h4>
       {preview.episodes?.length ? preview.episodes.map(e=><div key={e.episodeId}><b>{e.code}</b><Segments rows={e.segments}/></div>) : <p>暂无需要跟进的在制集。</p>}
-      <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{await cmd("revise_baseline",{...args,preview_hash:preview.previewHash});sessionStorage.removeItem(draftKey);done();})}>采用为项目修订 R{source.revision+1}</button>
+      <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{await cmd("revise_baseline",{...args,preview_hash:preview.previewHash});sessionStorage.removeItem(draftKey);sessionStorage.removeItem(draftKey+"-en");done();})}>采用为项目修订 R{source.revision+1}</button>
     </section>}
     <ErrorLine error={action.error}/>
   </section>;
@@ -103,8 +106,10 @@ function SourceCard({pid,source,reload}:{pid:string;source:Source;reload:()=>voi
       <span>{block.version || (source.revision?"R"+source.revision:"原件")}</span><span>{scope(block)}</span>
       <span>{block.references.length?block.references.length+" 段":"暂无"}</span></span></summary>
       <p style={{whiteSpace:"pre-wrap"}}>{block.text}</p>
+      {block.english && <p lang="en" style={{whiteSpace:"pre-wrap"}}>{block.english}</p>}
+      {block.imageSha && <small>身份原图 · {block.imageVersion} · {block.imageSha.slice(0,12)}</small>}
       {block.references.length>0 && <div className="row"><span>已采用 TXT 逐字引用</span>{block.references.map(r=><a
-        href={`#/e/${r.episodeId}/prompts?v=${r.versionId}&segment=${encodeURIComponent(r.segment)}`} key={r.episodeId+r.segment}>{r.code} · {r.segment}{r.matchesCurrent?"":" · 旧版原文"}</a>)}</div>}
+        href={`#/e/${r.episodeId}/prompts?v=${r.versionId}&segment=${encodeURIComponent(r.segment)}`} key={r.episodeId+r.segment}>{r.code} · {r.displayId??r.segment}{r.matchesCurrent?"":" · 旧版原文"}</a>)}</div>}
       {block.description && <details><summary>完整外观说明</summary><p>{block.description}</p></details>}
       <div className="spread"><small className="muted">{block.key}</small><button className="btn" onClick={()=>setEditing(block.key)}>修订{block.label}</button></div>
       {editing===block.key && <Editor key={block.key+source.sha256} {...{pid,source,block}} cancel={()=>setEditing("")} done={()=>{setEditing("");reload();}}/>}

@@ -59,6 +59,9 @@ def router(wb, external=False):
         require(pid)
         if external:
             raise Rejected("请在主工作台核对历史作品")
+        if "remakeCsv" in payload:
+            from .spremakes import associate
+            return associate(wb,pid,payload["remakeCsv"],payload.get("applyFingerprint"))
         data = payload.get("mapping")
         if not isinstance(data, dict):
             raise Rejected("请选择作品号映射 JSON")

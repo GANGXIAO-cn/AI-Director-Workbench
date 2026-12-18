@@ -540,7 +540,7 @@ def _scoped_entries(
         allowedRoleIds=_extract_role_ids(entries),
         allowedPropIds=_extract_prop_ids(result),
         silentRoles=silent_roles,
-        numberingRule="段号与段序由系统锁定；全局镜号 id、全局镜序 order 与引用回填由系统代码统一生成，模型只需按播放先后输出本批段内窗口。",
+        numberingRule="段号与段序由系统锁定。工作台按本段自动填写来源场号、全局镜号 id、全局镜序 order 与引用，模型只需按播放先后输出本批段内窗口和对应原句。",
     )
     if previous_handoff:
         batch_spec["previousHandoff"] = previous_handoff
@@ -565,6 +565,20 @@ def _resolve_local_shot_ref(raw_ref, alias_map: dict, label: str) -> str:
     if text.isdigit() and int(text) in alias_map:
         return alias_map[int(text)]
     raise ValueError(f"{label} 引用了本段不存在的镜头：{raw_ref}")
+
+
+def _bind_segment_scene(spec, segment, shots):
+    """Update only the new batch or its saved copy. Never rewrite an untouched base."""
+    scene = spec.get("sceneId")
+    if not isinstance(scene, str) or not scene.strip():
+        return
+    if "sceneId" in segment:
+        segment["sceneId"] = scene
+    for shot in shots:
+        origin = shot.get("origin")
+        if not isinstance(origin, dict):
+            origin = dict(line=(spec.get("action") or "")[:60])
+        shot["origin"] = dict(origin, scene=scene)
 
 
 def normalize_and_validate_batch(
@@ -716,15 +730,6 @@ def normalize_and_validate_batch(
             if not isinstance(shot.get("camera"), str) or not shot["camera"].strip():
                 raise ValueError(f"{sys_id} 缺少 camera 构图或机位说明")
 
-            origin = shot.get("origin")
-            if isinstance(origin, dict):
-                origin = dict(origin)
-                if (not isinstance(origin.get("scene"), str) or not origin["scene"].strip()) and spec.get("sceneId"):
-                    origin["scene"] = spec["sceneId"]
-                shot["origin"] = origin
-            elif spec.get("sceneId"):
-                shot["origin"] = dict(scene=spec["sceneId"], line=(spec.get("action") or "")[:60])
-
             roles = shot.get("visibleRoles")
             if not isinstance(roles, list):
                 raise ValueError(f"{sys_id} 缺少 visibleRoles 数组（空镜填 []）")
@@ -734,6 +739,7 @@ def normalize_and_validate_batch(
 
             clean_shots.append(shot)
 
+        _bind_segment_scene(spec, seg_out, clean_shots)
         # Second pass: resolve intra-segment throughShot references & validate silentRoles.
         for shot in clean_shots:
             cues = shot.get("dialogueCues")
@@ -951,6 +957,7 @@ def assemble_full_plan(all_segments: list[dict], saved_by_seg: dict[str, dict], 
         if saved:
             seg_obj = dict(saved["segment"], id=sid, order=seg_order)
             seg_shots = [dict(s) for s in saved["shots"]]
+            _bind_segment_scene(spec, seg_obj, seg_shots)
             meta = saved.get("meta") or {}
             if meta.get("notes") and meta["notes"] not in notes_list:
                 notes_list.append(meta["notes"])

@@ -206,11 +206,10 @@ def test_mapping_conflicts_and_no_duplicate(tmp_path):
 
 def fixture(version=1):
     data = json.loads(
-        (Path(__file__).resolve().parents[2] / "contracts/examples/feedback-v2.json").read_text()
+        (Path(__file__).resolve().parents[2] / "contracts/examples/weights-1.json").read_text()
     )
     data["version"] = version
-    for ref in data["references"]:
-        ref["reason"] = "故事证据" + str(version)
+    data["rule_version"] = "paired-release-" + str(version)
     return data
 
 
@@ -258,14 +257,14 @@ def test_research_freezes_including_absence(tmp_path, monkeypatch):
         wb.retry_free_chat(pid, first["turnId"], first["attemptId"], "retry0")
     )
     turn = create(1)
-    assert "故事证据1" in fail(turn)
+    assert "paired-release-1" in fail(turn)
     body.update(fixture(2))
     spfeedback.sync(wb, pid, lambda m: None)
     retry = wb.retry_free_chat(pid, turn["turnId"], turn["attemptId"], "retry1")
     prompt = fail(retry)
-    assert "故事证据1" in prompt and "故事证据2" not in prompt
+    assert "paired-release-1" in prompt and "paired-release-2" not in prompt
     for n in range(2, 12):
-        assert "故事证据2" in fail(create(n))
+        assert "paired-release-2" in fail(create(n))
     assert len(calls) == 4
     assert wb.topic_researches(pid)["runs"][0]["feedback"]["version"] == 2
 
@@ -557,7 +556,7 @@ def test_research_reference_does_not_enter_production_or_change_accepted_story(t
     env.codex.script = [lambda req: dict(candidates=[idea])]
     turn = wb.start_topic_research(pid, "车站里的故事", "codex", "new", candidate_count=1)
     wb.execute_free_chat(turn["turnId"], turn["attemptId"])
-    assert "故事证据1" in env.codex.calls[0].prompt
+    assert "paired-release-1" in env.codex.calls[0].prompt
     tid = wb.accept_research_topic(pid, turn["turnId"], 0, "研01", "choose")["topicId"]
     eid = wb.create_episode(pid, "E01")["episodeId"]
     wb.start_episode(eid, "topic", wb.executor_defaults(), topic_id=tid)
@@ -573,7 +572,7 @@ def test_research_reference_does_not_enter_production_or_change_accepted_story(t
             )
 
     before = evidence()
-    assert "故事证据" not in before[0] and "operating_feedback" not in before[0]
+    assert "paired-release-" not in before[0] and "operating_feedback" not in before[0]
     assert "共同完成表演" in before[0]
     body.update(fixture(2))
     spfeedback.sync(wb, pid, lambda _: None)
@@ -604,7 +603,7 @@ def test_partial_retry_after_new_feedback_only_requests_missing_card(tmp_path, m
     assert result["status"] == "succeeded", result
     assert [req.schema["properties"]["candidates"]["minItems"] for req in env.codex.calls] == [2, 1, 1]
     assert [c["title"] for c in result["candidates"]] == ["追回行李", "猫咪搭车"]
-    assert result["feedback"] == original["feedback"] and "故事证据2" not in env.codex.calls[-1].prompt
+    assert result["feedback"] == original["feedback"] and "paired-release-2" not in env.codex.calls[-1].prompt
     assert len(calls) == 4 and not wb.topics(pid)
 
 
@@ -621,7 +620,7 @@ def test_single_project_download_at_any_size(tmp_path, monkeypatch, size):
     def get(url, headers, timeout, follow_redirects):
         calls.append(url)
         assert not follow_redirects
-        assert headers == {"Authorization": "Bearer isolated"}
+        assert headers == {"Authorization": "Bearer isolated", **({} if url.endswith("/status") else {"Accept": spfeedback.ACCEPT})}
         return spfeedback.httpx.Response(200, json=state if url.endswith("/status") else payload)
 
     monkeypatch.setattr(wb.credentials, "get", lambda name: "isolated")
@@ -642,7 +641,7 @@ def test_single_project_download_at_any_size(tmp_path, monkeypatch, size):
     with env.db() as db:
         ev = spanalysis.evidence(db, pid)
         assert ev["directions"] == payload["directions"]
-        assert ev["references"] == payload["references"]
+        assert "references" not in ev and "references" not in payload
         assert ev["freshness"] == state["freshness"]
         assert ev["works"] == [w for w in payload["works"] if w["outcomes"]]
         for table in ("sp_work", "sp_edition", "topic", "episode"):
@@ -757,7 +756,7 @@ def test_examples_lookup_is_local_scoped_and_does_not_score(tmp_path, monkeypatc
     other = wb.create_project("puggy", "另一个项目")["projectId"]
     topic = wb.add_topic(pid, "N36", "旧作")["topicId"]
     calls, body = supply(monkeypatch, env, pid)
-    body["directions"][0].update(weight=-0.73, counts=[37, 6])
+    body["directions"][0].update(weight=-0.73)
     sid = "rmk_example"
     state = Path(wb.store.root) / "remake_sessions" / sid / "state.json"
     state.parent.mkdir(parents=True, exist_ok=True)
@@ -806,11 +805,11 @@ def test_outcomes_without_directions_link_to_story_and_explain_creative_choice(t
     with transaction(wb.db_path) as db:
         db.execute("insert into topic_summary values(?,?,?)", (pid, "研040", "两猫争着给纪念牌盖爪印。"))
         spworks.identity(db, pid, "history:" + topic, topic, saved="W001")
-    body.update(directions=[], references=[], works=[
+    body.update(directions=[], works=[
         dict(work_uid="W001", outcomes=[
-            dict(scope="instagram", window="D1", summary="播放 27,894 次，暂无同组对照"),
-            dict(scope="youtube", window="D7", summary="第七日观察")]),
-        dict(work_uid="remote", outcomes=[dict(scope="youtube", window="D1", summary="暂无同组对照")]),
+            dict(scope="instagram", window="D1", weight=50, state="uncompared"),
+            dict(scope="youtube", window="D7", weight=78, state="scored")]),
+        dict(work_uid="remote", outcomes=[dict(scope="youtube", window="D1", weight=50, state="uncompared")]),
         dict(work_uid="empty", outcomes=[]),
     ])
     spfeedback.sync(wb, pid, lambda _: None)
@@ -826,7 +825,7 @@ def test_outcomes_without_directions_link_to_story_and_explain_creative_choice(t
     frozen = before["feedback"]
     assert frozen["works"] == [dict(body["works"][0], code="研040", summary="两猫争着给纪念牌盖爪印。"),
                                body["works"][1]]
-    assert not frozen["directions"] and not frozen["references"]
+    assert not frozen["directions"] and "references" not in frozen
     body.update(fixture(2))
     spfeedback.sync(wb, pid, lambda _: None)
     retry = wb.retry_free_chat(pid, turn["turnId"], turn["attemptId"], "retry")
@@ -836,16 +835,17 @@ def test_outcomes_without_directions_link_to_story_and_explain_creative_choice(t
     run = wb.topic_researches(pid)["runs"][0]
     assert run["status"] == "succeeded" and run["feedback"] == frozen
     assert [c["feedbackUse"] for c in run["candidates"]] == [
-        dict(reason=reason, sources=[dict(group="works", index=0)]),
+        dict(reason=reason, sources=[dict(group="works", index=0, outcome=0, work_uid="W001",version=1,
+                                             **frozen["works"][0]["outcomes"][0])]),
         dict(reason="这次探索新方向。", sources=[])]
     assert len(calls) == 4 and len(env.ag.calls) == 3 and not env.codex.calls
     for request in env.ag.calls:
         assert "feedback_use" in request.schema["properties"]["candidates"]["items"]["required"]
-        assert "旧故事正文" not in request.prompt and "故事证据2" not in request.prompt
+        assert "旧故事正文" not in request.prompt and "paired-release-2" not in request.prompt
         entry = request.prompt.split("===== operating_feedback · ", 1)[1].split("\n\n=====", 1)[0]
         material = json.loads(entry[entry.index("{"):])
-        assert material["works"][0] == dict(frozen["works"][0], cite_id="F1")
-        assert material["works"][1] == dict(frozen["works"][1], cite_id="F2")
+        assert material["works"][0]["outcomes"] == [dict(o,cite_id=f"F{i}") for i,o in enumerate(frozen["works"][0]["outcomes"],1)]
+        assert material["works"][1]["outcomes"] == [dict(frozen["works"][1]["outcomes"][0],cite_id="F3")]
     tid = wb.accept_research_topic(pid, retry["turnId"], 0, "新01", "take")["topicId"]
     with env.db() as db:
         digest = db.execute("select * from topic_source where topic_id=?", (tid,)).fetchone()[2]
@@ -859,9 +859,9 @@ def test_cumulative_window_preserves_publisher_scores_and_direction(tmp_path, mo
     calls, body = supply(monkeypatch, env, pid)
     body["rule_version"] = "paired-v2+work-percentiles-v1"
     body["works"][0]["outcomes"].extend([
-        dict(scope="facebook", window="latest", summary="平台权重 70.00/100（仅播放）"),
-        dict(scope="instagram", window="latest", summary="平台权重 60.00/100（仅播放）"),
-        dict(scope="all", window="latest", summary="综合权重 65.00/100（2 个平台平均）"),
+        dict(scope="facebook", window="latest", weight=70, state="scored"),
+        dict(scope="instagram", window="latest", weight=60, state="scored"),
+        dict(scope="all", window="latest", weight=65, state="scored"),
     ])
     body["directions"][0]["window"] = "latest"
     spfeedback.sync(env.wb, pid, lambda _: None)
@@ -887,10 +887,10 @@ def test_work_percentiles_are_separate_from_signed_directions_on_retry(tmp_path,
     body["rule_version"] = "paired-v2+work-percentiles-v1"
     body["directions"][0].update(weight=-1)
     outcomes = [
-        dict(scope="instagram", window="D1", summary="平台权重 93.75/100（播放和观看深度）"),
-        dict(scope="youtube", window="D1", summary="平台权重 68.75/100（仅播放）"),
-        dict(scope="all", window="D1", summary="综合权重 81.25/100（2 个平台平均）"),
-        dict(scope="youtube", window="D7", summary="暂无同组对照，平台权重 50.00/100（仅播放），综合权重 50.00/100（仅此平台）"),
+        dict(scope="instagram", window="D1", weight=93.75, state="scored"),
+        dict(scope="youtube", window="D1", weight=68.75, state="scored"),
+        dict(scope="all", window="D1", weight=81.25, state="scored"),
+        dict(scope="youtube", window="D7", weight=50, state="uncompared"),
     ]
     body["works"][0]["outcomes"] = outcomes
     spfeedback.sync(wb, pid, lambda _: None)
@@ -904,15 +904,15 @@ def test_work_percentiles_are_separate_from_signed_directions_on_retry(tmp_path,
     retry = wb.retry_free_chat(pid, turn["turnId"], turn["attemptId"], "resume-scores")
     wb.execute_free_chat(retry["turnId"], retry["attemptId"])
     for req in env.codex.calls:
-        for clause in ("仅方向建议 D", "单片表现分", "仅播放", "首日与第七日分开参考", "不能把单片高分",
+        for clause in ("仅方向建议 D", "单片表现分", "不推断播放", "首日与第七日分开参考", "不能把单片高分",
                        "无同组对照", "不能当作跨平台证据", "不计算、合并或改写权重"):
             assert clause in req.prompt
         for outcome in outcomes:
-            assert req.prompt.count(outcome["summary"]) == 1
+            assert req.prompt.count('"weight":'+str(outcome["weight"])+',') == 1
     fresh = wb.start_topic_research(pid, "研究一个故事", "codex", "unscored", candidate_count=1)
     wb.execute_free_chat(fresh["turnId"], fresh["attemptId"])
     assert len(env.codex.calls) == 3 and len(calls) == 4
-    assert "单片表现分" not in env.codex.calls[-1].prompt and "/100" not in env.codex.calls[-1].prompt
+    assert "93.75" not in env.codex.calls[-1].prompt and "paired-release-2" in env.codex.calls[-1].prompt
 
 
 def test_feedback_explanation_cannot_claim_others_or_invent_a_source():
@@ -921,13 +921,14 @@ def test_feedback_explanation_cannot_claim_others_or_invent_a_source():
 
     refs = {"R1": ("导演", "一个故事")}
     sources = topicresearch.feedback_sources(fixture())
-    for ids, reason in [(["F900"], "不在这轮"), (["R1"], "这是导演要求"), (["D1"], " ")]:
+    for ids, reason in [(["F900"], "不在这轮"), (["R1"], "这是导演要求"), (["X1"], "禁止外部参考"), (["D1"], " ")]:
         idea = dict(card(), feedback_use=dict(sources=ids, reason=reason))
         with pytest.raises(Rejected):
             topicresearch.research_reply(dict(candidates=[idea]), refs, 1, sources)
-    idea = dict(card(), feedback_use=dict(sources=["D1", "X1"], reason="只借鉴场景与动机。"))
+    idea = dict(card(), feedback_use=dict(sources=["D1", "F1"], reason="只借鉴场景与动机。"))
     saved = json.loads(topicresearch.research_reply(dict(candidates=[idea]), refs, 1, sources))[0]
-    assert saved["feedbackUse"]["sources"] == [dict(group="directions", index=0), dict(group="references", index=0)]
+    assert saved["feedbackUse"]["sources"] == [dict(group="directions", index=0, version=1,**fixture()["directions"][0]),
+        dict(group="works", index=0, outcome=0,version=1,work_uid="W001",**fixture()["works"][0]["outcomes"][0])]
     assert saved["source"] == "导演"
 
 
@@ -975,7 +976,7 @@ def test_old_evidence_never_replays_operational_fields():
     )
     before = copy.deepcopy(old)
     text = feedback_entry(old)["text"]
-    assert "N36" in text and "保留的参考" in text and "private-id" not in text and before == old
+    assert "N36" not in text and "保留的参考" not in text and "private-id" not in text and before == old
 
 
 @pytest.mark.parametrize("mode", ["references", "one_platform", "youtube", "empty"])
@@ -984,15 +985,16 @@ def test_research_with_partial_or_empty_results_is_offline(tmp_path, monkeypatch
 
     env, pid = bound_env(tmp_path)
     calls, body = supply(monkeypatch, env, pid)
-    if mode != "references":
-        body["references"] = []
+    if mode == "references":
+        with pytest.raises(Rejected):
+            spfeedback.validate(dict(body,references=[dict(reason="禁止传入")]),1)
     if mode == "one_platform":
         body["directions"] = body["directions"][:1]
     else:
         body.update(works=[], directions=[])
     if mode == "youtube":
         body["works"] = [
-            dict(work_uid="foreign", outcomes=[dict(scope="youtube", window="D7", summary="仅供观察")])
+            dict(work_uid="foreign", outcomes=[dict(scope="youtube", window="D7", weight=None, state="unavailable")])
         ]
     spfeedback.sync(env.wb, pid, lambda msg: None)
     run = env.wb.start_topic_research(pid, "车站里的故事", "codex", "research", candidate_count=1)
@@ -1002,9 +1004,9 @@ def test_research_with_partial_or_empty_results_is_offline(tmp_path, monkeypatch
     assert result["status"] == "succeeded"
     assert result["feedback"]["directions"] == body["directions"]
     assert result["feedback"]["works"] == body["works"]
-    assert result["feedback"]["references"] == body["references"]
-    assert ("故事证据1" in env.codex.calls[0].prompt) == (mode == "references")
-    assert ("仅供观察" in env.codex.calls[0].prompt) == (mode == "youtube")
+    assert "references" not in result["feedback"]
+    assert "禁止传入" not in env.codex.calls[0].prompt
+    assert ("unavailable" in env.codex.calls[0].prompt) == (mode == "youtube")
     assert calls == ["/status", "/versions/1"] and len(env.codex.calls) == 1
 
 
@@ -1048,14 +1050,15 @@ def test_project_conclusions_without_combined_weight_reach_research_together(tmp
     calls, body = supply(monkeypatch, env, pid)
     body["works"] = [
         dict(work_uid="shared", outcomes=[
-            dict(scope="instagram", window="D1", summary="起因清楚的首日观察"),
-            dict(scope="youtube", window="D7", summary="反转故事的第七日观察"),
+            dict(scope="instagram", window="D1", weight=39.23, state="scored"),
+            dict(scope="youtube", window="D7", weight=88.12, state="scored"),
         ]),
-        dict(work_uid="another", outcomes=[dict(scope="youtube", window="D1", summary="新场景观察")]),
+        dict(work_uid="another", outcomes=[dict(scope="youtube", window="D1", weight=75.43, state="scored")]),
         dict(work_uid="empty", outcomes=[]),
     ]
     body["directions"] = []
-    body["references"] = [dict(ref_uid="R9", scope="instagram", reason="场景创意参考", avoid="避免重复")]
+    with pytest.raises(Rejected):
+        spfeedback.validate(dict(body,references=[dict(ref_uid="R9",scope="instagram",reason="场景创意参考",avoid="避免重复")]),1)
     spfeedback.sync(wb, pid, lambda _: None)
     run = wb.start_topic_research(pid, "车站", "codex", "all-sites", candidate_count=1)
     env.codex.script = [quota_exhausted]
@@ -1063,9 +1066,10 @@ def test_project_conclusions_without_combined_weight_reach_research_together(tmp
     frozen = wb.topic_researches(pid)["runs"][0]["feedback"]
     assert frozen["platform"] == "project"
     assert frozen["works"] == body["works"][:2] and not frozen["directions"]
-    assert frozen["references"] == body["references"]
+    assert "references" not in frozen
     prompt = env.codex.calls[-1].prompt
-    for phrase in ("起因清楚的首日观察", "反转故事的第七日观察", "新场景观察", "场景创意参考"):
+    assert "场景创意参考" not in prompt
+    for phrase in ("39.23","88.12","75.43"):
         assert prompt.count(phrase) == 1
     assert calls == ["/status", "/versions/1"] and len(env.codex.calls) == 1
 
@@ -1088,6 +1092,6 @@ def test_existing_single_platform_round_retries_with_its_original_evidence(tmp_p
     env.codex.script = [quota_exhausted]
     wb.execute_free_chat(retry["turnId"], retry["attemptId"])
     prompt = env.codex.calls[-1].prompt
-    assert "旧轮锁定参考" in prompt and "故事证据2" not in prompt
-    assert wb.topic_researches(pid)["runs"][0]["feedback"] == legacy
+    assert "旧轮锁定参考" not in prompt and "paired-release-2" not in prompt
+    assert wb.topic_researches(pid)["runs"][0]["feedback"] == spanalysis.creative_only(legacy)
     assert calls == ["/status", "/versions/1", "/status", "/versions/2"]

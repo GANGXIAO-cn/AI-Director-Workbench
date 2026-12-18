@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
-from . import imagechoices, imageorder, timeline
+from . import fixedimage, imagechoices, imageorder, timeline
 from io import BytesIO
 from itertools import zip_longest
 import os
@@ -40,6 +40,39 @@ def grid_cell_box(cell, size):
     width, height = size
     y, x = divmod(cell - 1, 3)
     return (x * width // 3, y * height // 3, (x + 1) * width // 3, (y + 1) * height // 3)
+
+
+REGION_GUIDE = ('局部返修时在决定内给出 regions 数组，每个问题一项 {"box":[左,上,右,下]}。'
+                '看待修原图定位，左上角为原点，横纵分别按全图 0–1000 取整数，紧框缺陷并留少许修补空间。'
+                '不要标参考图。整体调整或无法可靠定位时省略 regions，不能猜位置。')
+GRID_REGION_GUIDE = ('九宫格 repair 时按实际缺陷补充 regions 数组，每个位置一项 {"cell":格号,"box":[左,上,右,下]}。'
+                     '格号按从左到右、从上到下 1–9，须在本次 cells 范围内。以该格左上为原点，横纵分别按格内 0–1000 取整数。'
+                     '同镜占多格时只点出有问题的格。整格调整可省略 box。说明要消除的缺陷、应恢复的细节和必须保留的部分。')
+MARKUP_GUIDE = '若附透明标注，红框仅指示修改位置，成图不得保留标记。保持框外区域不变。'
+
+
+def repair_regions(regions, allowed_cells=None):
+    """Coordinates are relative to the original image, or to one named grid cell."""
+    if not isinstance(regions, list) or not regions:
+        raise ValueError("返修标注须为非空列表")
+    result = []
+    for region in regions:
+        if not isinstance(region, dict):
+            raise ValueError("每个返修位置须单独给出标注框")
+        item = {}
+        if allowed_cells is not None:
+            cell = region.get("cell")
+            if type(cell) is not int or cell not in allowed_cells or not 1 <= cell <= 9:
+                raise ValueError("标注须位于本次核对的格子内")
+            item["cell"] = cell
+        elif "cell" in region:
+            raise ValueError("单图标注请使用整张底图的坐标")
+        box = region.get("box", [0, 0, 1000, 1000] if allowed_cells is not None else None)
+        if (not isinstance(box, list) or len(box) != 4 or any(type(n) is not int for n in box)
+                or not (0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000)):
+            raise ValueError("标注框须用 0–1000 的整数坐标，依次给出左、上、右、下边界")
+        result.append(dict(item, box=box))
+    return result
 
 
 def merge_grid_cells(base, returned, cells):
@@ -77,15 +110,15 @@ INVALID_GRID = "九宫格原件验收失败："
 TRANSPORT_FAILURE = "出图连接中断或超时，本次未收到图片（服务端执行情况未知）"
 INTERRUPTED_IMAGE = '服务重启或连接中断，未取得图片，可重出'
 IMAGE_TIMEOUT_MULTIPLIER = 3
-IMAGE_TIMEOUT_MIN = 120
-IMAGE_TIMEOUT_MAX = 600
+IMAGE_TIMEOUT_MIN = 300
+IMAGE_TIMEOUT_MAX = 900
 IMAGE_TIMEOUT_DEFAULT = 300
 IMAGE_TIMEOUT_MIN_SAMPLES = 5
 IMAGE_TIMEOUT_WINDOW = 100
 
 
 def image_wait_timeout(db, provider=None, operation=None):
-    """Dynamic image wait limit: 3x median historical success duration, clamped to [120s, 600s]."""
+    """Three times the historical median, bounded to 5–15 minutes."""
     queries = []
     if provider and operation:
         queries.append((
@@ -128,7 +161,7 @@ def image_wait_timeout(db, provider=None, operation=None):
 
 @dataclass
 class ImageOutcome:
-    state: str                 # succeeded | unknown | failed
+    state: str                 # succeeded | unknown | failed | deferred (never sent)
     data: bytes | None = None
     provider_request_id: str | None = None
     error: str = ""
@@ -421,9 +454,20 @@ class ImagesMixin:
                 if revision != expected_revision:
                     raise Conflict("本格已由其他窗口修改，请刷新后核对", current=revision)
                 if any(value is not None for value in (plan_version_id, shot_id, offset_ms)):
-                    plan = db.execute("SELECT v.id,v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id "
-                                      "WHERE a.episode_id=? AND a.stage='plan'", (episode_id,)).fetchone()
-                    if not plan or plan["id"] != plan_version_id:
+                    from .workflow import binding_candidate
+                    working = binding_candidate.get()
+                    # 08 binds the board before adoption. Only that review's candidate
+                    # may use its original baseline (including an empty first baseline).
+                    expected = plan_version_id
+                    if working and working["episode"] == episode_id and not expert_run:
+                        if working["version"] != plan_version_id:
+                            raise Conflict("待审分镜已变化，请重新核对九宫格")
+                        expected = working["base"]
+                    plan = db.execute("SELECT v.content,a.adopted_version_id FROM artifact a "
+                                      "JOIN version v ON v.artifact_id=a.id "
+                                      "WHERE a.episode_id=? AND a.stage='plan' AND v.id=?",
+                                      (episode_id, plan_version_id)).fetchone()
+                    if not plan or plan["adopted_version_id"] != expected:
                         raise Conflict("本集采用的制作方案已变，请刷新后重新选择镜头")
                     timing = timeline.layout(json.loads(plan["content"]))["shots"].get(shot_id) if isinstance(shot_id,str) else None
                     if not timing or type(offset_ms) is not int or not 0 <= offset_ms <= timing["end_ms"] - timing["start_ms"]:
@@ -563,6 +607,8 @@ class ImagesMixin:
         from .modeltypes import profile
         channel = self.image_providers_map[name]
         caps = dict(channel.capabilities)
+        if name == "openai-image-api":
+            caps["markupModels"] = list(caps.get("models", []))
         owner = getattr(self, "parent", self)
         if name in ("codex-native", "antigravity-native", "gemini-image-api", "openai-image-api", "openai-image-mcp"):
             models = []
@@ -652,6 +698,8 @@ class ImagesMixin:
             raise Rejected(f"{provider} 不支持质量 {quality}")
         if not items or any(not it.get("prompt", "").strip() for it in items):
             raise Rejected("批次至少需要一张图，每张须有绘图要求")
+        manual_letters = {}
+        items = [fixedimage.bind(self, db, episode_id, it, prompt_proofs, manual_letters=manual_letters) for it in items]
         if hasattr(prov, "validate_inputs"):
             for item in items:
                 prov.validate_inputs(model, item.get("inputs", []))
@@ -683,6 +731,19 @@ class ImagesMixin:
                     raise Rejected("格号须为 1–9")
                 if (ordered[0]["width"], ordered[0]["height"]) != (width, height):
                     raise Rejected("局部重画的订单尺寸须与底图一致")
+            if "markupRegions" in item:
+                cells = item.get("cells") if item.get("target", {}).get("grid") else None
+                if not ordered or (operation != "edit" and not cells):
+                    raise Rejected("返修标注需要第一张输入作为底图")
+                try:
+                    regions = repair_regions(item["markupRegions"], cells)
+                except ValueError as exc:
+                    raise Rejected(str(exc)) from exc
+                if cells and {r["cell"] for r in regions} != set(cells):
+                    raise Rejected("标注与实际修图格号不一致")
+                item = dict(item, markupRegions=regions)
+                if not cells and prompt_proofs is None and MARKUP_GUIDE not in item["prompt"]:
+                    item = dict(item, prompt="只修第一张底图，其他输入仅作参考。"+MARKUP_GUIDE+"\n"+item["prompt"])
             if provider == "gemini-image-api":
                 categories = [version["category"] for version in ordered]
                 prov.validate_inputs(model, ordered, categories)
@@ -724,7 +785,7 @@ class ImagesMixin:
             spec["librarySources"] = library_sources
         if any(scene_inputs):
             spec["sceneLocks"] = scene_inputs
-        imageorder.prepare(self, db, episode_id, spec, prompt_proofs)
+        imageorder.prepare(self, db, episode_id, spec, prompt_proofs, manual_letters=manual_letters)
         input_hash = sha256_bytes(canonical(dict(spec, operation=operation, size=size)))
         spec["currency"] = prov.currency
         if getattr(prov, "billing_mode", None) == "subscription_usage":
@@ -871,21 +932,81 @@ class ImagesMixin:
             options.update(connectionBinding=config["binding"], referenceCategories=categories)
         return options
 
+    def _image_retry_confirmed(self, batch, previous):
+        """Recheck the original route, even if the episode now uses another channel."""
+        route = json.loads(previous["route"] or "{}")
+        provider = self.image_providers_map.get(route.get("provider", batch["provider"]))
+        rid = previous["local_request_id"]
+        if previous["asset_version_id"] or previous["sha256"] or previous["ended_at"] is None:
+            return False
+        if getattr(provider, "in_flight", lambda _: False)(rid):
+            return False
+        if previous["state"] in ("failed", "confirmed_not_executed"):
+            return True
+        check = getattr(provider, "cannot_retrieve", None)
+        return bool(previous["state"] == "unknown" and check and check(rid))
+
+    def _retry_after_image_slot(self, batch, previous, automatic):
+        """A waiting retry must still be safe when the direct channel frees a slot."""
+        try:
+            if automatic:
+                cid = json.loads(batch["authorization"])["command"].partition(":")[0]
+                with connect(self.db_path) as db:
+                    run = row(db, "SELECT state,pause_requested FROM continuous_run WHERE id=?", cid)
+                    if run["pause_requested"] or run["state"] not in ("running", "waiting_external"):
+                        return False
+            sent = json.loads(previous["route"] or "{}").get("provider", batch["provider"])
+            provider = self.image_providers_map.get(sent)
+            result = provider.inspect(previous["local_request_id"]) if provider else None
+            return not (result and result.state == "succeeded") and self._image_retry_confirmed(batch, previous)
+        except Exception:
+            return False
+
     def _execute_image_batch_loop(self, original_batch, automatic):
         b = original_batch
         batch_id = b["id"]
         spec = json.loads(b["spec"])
+        deferred = set()
         while True:
+            # Inspect outside the write lock. Another worker may land the original or
+            # claim the retry meanwhile, so claim only the exact row checked here.
+            with connect(self.db_path) as db:
+                candidate = next((r for r in db.execute(
+                    "SELECT id,replaces_id FROM image_request WHERE batch_id=? AND state='pending' ORDER BY ordinal",
+                    (batch_id,)) if r["id"] not in deferred), None)
+                if not candidate:
+                    break
+                if candidate["replaces_id"]:
+                    previous = row(db, "SELECT * FROM image_request WHERE id=?", candidate["replaces_id"])
+            if candidate["replaces_id"]:
+                sent = dict(original_batch, **json.loads(previous["route"] or "{}"))
+                provider = self.image_providers_map.get(sent["provider"])
+                try:
+                    result = provider.inspect(previous["local_request_id"]) if provider else None
+                except Exception:
+                    deferred.add(candidate["id"])
+                    continue
+                if result and result.state == "succeeded":
+                    item = spec["items"][self._original_ordinal(previous) - 1]
+                    if result.data:
+                        self._land(batch_id, previous["id"], result, sent, item)
+                    deferred.add(candidate["id"])
+                    continue
             with imageorder.dispatch_transaction(self, batch_id) as db:
                 if row(db, "SELECT state FROM image_batch WHERE id=?", batch_id)["state"] == "cancelled":
                     break
                 from .expertrules import active_hold
                 if automatic and active_hold(db, b['episode_id']):
                     break
-                req = db.execute("SELECT * FROM image_request WHERE batch_id=? AND state='pending' ORDER BY ordinal LIMIT 1",
-                                 (batch_id,)).fetchone()
+                req = db.execute("SELECT * FROM image_request WHERE id=? AND state='pending'",
+                                 (candidate["id"],)).fetchone()
                 if not req:
-                    break
+                    continue
+                if req["replaces_id"]:
+                    previous = row(db, "SELECT * FROM image_request WHERE id=?", req["replaces_id"])
+                    if not self._image_retry_confirmed(original_batch, previous):
+                        deferred.add(req["id"])
+                        continue
                 ordinal = self._original_ordinal(req)
                 item = spec["items"][ordinal - 1]
                 if not imageorder.can_send(self, db, original_batch, item, automatic):
@@ -913,15 +1034,33 @@ class ImagesMixin:
                 continue
             with connect(self.db_path) as db:
                 timeout = image_wait_timeout(db, b["provider"], b["operation"])
+            edit_options = {}
+            if req["replaces_id"] and hasattr(prov, "in_flight"):
+                edit_options["before_send"] = lambda: self._retry_after_image_slot(original_batch, previous, automatic)
+            if b["provider"] == "openai-image-api" and inputs:
+                if item.get("markupRegions"):
+                    edit_options["markupRegions"] = item["markupRegions"]
+                elif item.get("target", {}).get("grid") and item.get("cells"):
+                    # Older batches and manual redraws may only have cell numbers.
+                    edit_options["markupRegions"] = [
+                        {"cell": cell, "box": [0, 0, 1000, 1000]} for cell in sorted(set(item["cells"]))]
             try:
                 out = prov.submit(dict(local_request_id=req["local_request_id"], operation=b["operation"],
                                        prompt=item["prompt"], inputs=inputs, size=b["size"], model=b["model"],
-                                       quality=route["quality"], timeout=timeout,
+                                       quality=route["quality"], timeout=timeout, **edit_options,
                                        **({"connectionBinding": route["connectionBinding"],
                                            "referenceCategories": route["referenceCategories"]}
                                           if route.get("connectionBinding") else {})))
             except Exception as exc:   # transport error after sending: outcome unknown, never re-sent
                 out = ImageOutcome("unknown", error=repr(exc)[:300])
+            if out.state == "deferred":
+                with transaction(self.db_path) as db:
+                    db.execute("UPDATE image_request SET state='pending',submitted_at=NULL,ended_at=NULL,route=NULL,error=NULL "
+                               "WHERE id=? AND state IN ('submitted','unknown')", (req["id"],))
+                    self._batch_state(db, batch_id)
+                deferred.add(req["id"])
+                self.settle_unknown_requests([batch_id])
+                continue
             self._land(batch_id, req["id"], out, b, item)
             if automatic and out.state == "succeeded":
                 with connect(self.db_path) as db:
@@ -947,7 +1086,7 @@ class ImagesMixin:
             from .specs import grid_dimensions
             with connect(self.db_path) as db:
                 req = row(db, "SELECT state,local_request_id FROM image_request WHERE id=? AND batch_id=?", request_id,batch_id)
-                if req["state"] not in ("submitted","unknown"):
+                if req["state"] not in ("submitted","unknown","confirmed_not_executed","failed"):
                     return False
                 aspect = self._kickoff(db,b["episode_id"])["spec"].get("aspectRatio")
             want = tuple(map(int,b["size"].split("x")))
@@ -974,11 +1113,13 @@ class ImagesMixin:
                     out = ImageOutcome("failed",provider_request_id=out.provider_request_id,error=INVALID_GRID+str(exc))
                     break
         with transaction(self.db_path) as db:
-            # A late original result must not overwrite a replacement's candidate.
-            if db.execute('SELECT 1 FROM image_request WHERE replaces_id=?',(request_id,)).fetchone():
+            # Only an unsent replacement may yield to a late original.
+            replacement = db.execute("SELECT id,state FROM image_request WHERE replaces_id=?", (request_id,)).fetchone()
+            if replacement and (replacement["state"] != "pending" or out.state != "succeeded"):
                 return False
             current = row(db, "SELECT state FROM image_request WHERE id=? AND batch_id=?", request_id, batch_id)
-            if current["state"] not in ("submitted", "unknown"):
+            if current["state"] not in ("submitted", "unknown") and not (
+                    replacement and current["state"] in ("confirmed_not_executed", "failed")):
                 return False
             if out.state == "succeeded":
                 target = item.get("target", {})
@@ -1025,7 +1166,10 @@ class ImagesMixin:
                     elif active and target.get('needKey'):
                         key=target['needKey']
                         expertrules.image_result(db,b['episode_id'],'assets',key,res['versionId'],'07 素材图 '+target.get('name',key),active[0])
-                    db.execute("UPDATE image_request SET state='succeeded', provider_request_id=?, asset_version_id=?, sha256=?, "
+                    if replacement:
+                        db.execute("UPDATE image_request SET state='cancelled',error=?,ended_at=? WHERE id=?",
+                                   ("原图已返回，未补发", self.clock(), replacement["id"]))
+                    db.execute("UPDATE image_request SET state='succeeded', error=NULL, provider_request_id=?, asset_version_id=?, sha256=?, "
                                "ended_at=? WHERE id=?", (out.provider_request_id, res["versionId"], res["sha256"],
                                                          self.clock(), request_id))
             else:
@@ -1036,8 +1180,11 @@ class ImagesMixin:
             return True
 
     def _batch_state(self, db, batch_id):
-        states = [r[0] for r in db.execute("SELECT state FROM image_request WHERE batch_id=? AND id NOT IN "
-                                           "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)", (batch_id,))]
+        states = [r[0] for r in db.execute(
+            "SELECT CASE WHEN r.state='cancelled' AND p.state='succeeded' THEN p.state ELSE r.state END "
+            "FROM image_request r LEFT JOIN image_request p ON p.id=r.replaces_id "
+            "WHERE r.batch_id=? AND r.id NOT IN (SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)",
+            (batch_id,))]
         if states and all(s == "cancelled" for s in states):
             state = "cancelled"
         elif all(s == "succeeded" for s in states):
@@ -1068,6 +1215,9 @@ class ImagesMixin:
             if not self._land(b["id"], request_id, ImageOutcome("succeeded", data, req["provider_request_id"]), b, item):
                 raise Conflict("该请求已核对，请刷新回执")
         elif finding == "not_executed":
+            provider = self.image_providers_map.get(b["provider"])
+            if getattr(provider, "in_flight", lambda _: False)(req["local_request_id"]):
+                raise Conflict("原出图请求仍在执行，不能确认未执行")
             with transaction(self.db_path) as db:
                 changed = db.execute("UPDATE image_request SET state='confirmed_not_executed', ended_at=? "
                                      "WHERE id=? AND state IN ('unknown','submitted')", (self.clock(), request_id))
@@ -1102,7 +1252,7 @@ class ImagesMixin:
     def settle_unknown_requests(self, batch_ids=None):
         with connect(self.db_path) as db:
             requests=[dict(r) for r in db.execute("SELECT * FROM image_request WHERE state='unknown' AND id NOT IN "
-                                                "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL)")
+                                                "(SELECT replaces_id FROM image_request WHERE replaces_id IS NOT NULL AND state!='pending')")
                       if batch_ids is None or r['batch_id'] in batch_ids]
         for req in requests:
             # A portable copy has no authority over work still running in the source workbench.
@@ -1115,11 +1265,6 @@ class ImagesMixin:
             try:out=prov.inspect(req['local_request_id'])
             except Exception:out=None
             if not out or out.state not in ('succeeded','failed'):
-                # Startup has confirmed that the previous local worker stopped.
-                # The direct provider can record that fact without deciding the remote outcome.
-                mark_stalled = getattr(prov, 'mark_stalled', None)
-                if req['error'] == 'interrupted' and mark_stalled:
-                    mark_stalled(req['local_request_id'], req['error'])
                 continue
             ordinal=self._original_ordinal(req)
             item=json.loads(batch['spec'])['items'][ordinal-1]
@@ -1143,8 +1288,11 @@ class ImagesMixin:
             b["currency"] = b["spec"].get("currency")
             provider = self.image_providers_map.get(b["provider"])
             b["billingCurrent"] = bool(provider)
-            b["requests"] = [dict(r) for r in db.execute("SELECT r.*, EXISTS (SELECT 1 FROM image_request next WHERE next.replaces_id=r.id) AS replaced "
-                                                         "FROM image_request r WHERE r.batch_id=? ORDER BY r.ordinal",(batch_id,))]
+            b["requests"] = [dict(r) for r in db.execute(
+                "SELECT r.*, CASE WHEN r.state='succeeded' THEN 0 WHEN r.state='cancelled' AND p.state='succeeded' THEN 1 "
+                "ELSE EXISTS (SELECT 1 FROM image_request next WHERE next.replaces_id=r.id) END AS replaced "
+                "FROM image_request r LEFT JOIN image_request p ON p.id=r.replaces_id "
+                "WHERE r.batch_id=? ORDER BY r.ordinal",(batch_id,))]
             ordinals = {}
             for request in b["requests"]:
                 route = json.loads(request.pop("route") or "{}")
@@ -1339,7 +1487,7 @@ class ImagesMixin:
                                  payload, apply)
 
     def redraw_cells(self, episode_id, base_version_id, cells, reference_version_ids, prompt, provider, size,
-                     budget_cents=None, command_id=None, quality=None, segments=None, model=None):
+                     budget_cents=None, command_id=None, quality=None, segments=None, model=None, markup_regions=None):
         """修一格: edit A's cells using B as a drawing reference. The result is a new candidate of asset A."""
         base = self.asset_version(base_version_id)
         if not base["grid"]:
@@ -1347,10 +1495,12 @@ class ImagesMixin:
         if not cells or any(not 1 <= c <= 9 for c in cells):
             raise Rejected("格号须为 1–9")
         cell_text = "、".join(str(c) for c in sorted(set(cells)))
-        instruction = f"以第一张九宫格为底图，按从左到右、从上到下编号，只修改第 {cell_text} 格；保留其他格。\n{prompt}"
+        instruction = f"以第一张九宫格为底图，按从左到右、从上到下编号，只修改第 {cell_text} 格；保留其他格。{MARKUP_GUIDE}\n{prompt}"
         item = dict(prompt=instruction, inputs=[base_version_id, *reference_version_ids], cells=sorted(cells),
                     target=dict(assetId=base["asset_id"], name=base["name"], category=base["category"], grid=True,
                                 cellsMeta=base["cells"], roles=base["roles"]))
+        if markup_regions is not None:
+            item["markupRegions"] = markup_regions
         if segments:
             item["segments"] = segments
         return self.create_batch(episode_id, provider, "edit", [item], size, model=model, quality=quality, budget_cents=budget_cents, command_id=command_id)

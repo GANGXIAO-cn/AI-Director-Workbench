@@ -80,6 +80,11 @@ const base = "http://127.0.0.1:" + port;
     await page.reload();
     await button("同步运营反馈").click();
     await page.getByText("已更新", { exact: true }).waitFor();
+    const reminder=page.locator(".epcard-body").getByText("已发布",{exact:true}).first();
+    await reminder.waitFor();
+    assert.equal(await reminder.evaluate(el=>el.classList.contains("blue")),true);
+    await reminder.hover();
+    assert.match(await reminder.evaluate(el=>getComputedStyle(el,"::after").content),/重复发布前请留意/);
     await page.getByText("可用建议第 1 版", {exact:false}).waitFor();
     await button("同步运营反馈").click();
     await page.getByText("已检查，无新版", { exact: true }).waitFor();
@@ -91,7 +96,12 @@ const base = "http://127.0.0.1:" + port;
     await button("生成选题").waitFor();
     assert.equal(await page.getByLabel("目标平台").count(), 0);
     const request = page.waitForRequest((r) => r.url().endsWith("/cmd/start_topic_research"));
+    const toggle=page.getByLabel("联网参考美国热点",{exact:true});
+    assert.equal(await toggle.isChecked(),true);
+    await toggle.uncheck();
     await button("生成选题").click();
+    assert.equal((await request).postDataJSON().online,false);
+    assert.equal((await request).postDataJSON().direction,"");
     assert.equal("platform" in (await request).postDataJSON(), false);
     await page.getByText("本轮参考依据", { exact: false }).click();
     const evidence = page.locator("details.sp-panel");
@@ -105,26 +115,144 @@ const base = "http://127.0.0.1:" + port;
       await siteRows.filter({hasText:"首日"}).waitFor();
       assert.equal(await siteRows.count(), site === "Facebook" ? 2 : 1);
     }
-    assert.equal(await evidence.locator("p").filter({hasText:"故事证据1"}).count(), 2);
+    assert.equal(await evidence.locator("p").filter({hasText:"故事证据1"}).count(), 0);
     await page.locator("details.sp-panel").getByText("平台限流", { exact: false }).waitFor();
     await page.getByText("倾向局面失控（0.25）",{exact:false}).first().waitFor();
     if (screenshots) await page.locator("details.sp-panel").screenshot({path:screenshots+"/选题依据.png"});
     await page.getByText("作品结论（8 部）", {exact:true}).click();
     await page.getByText("作品 W001", {exact:true}).click();
-    await page.getByText("Facebook · 首日 · 首日对照示例", {exact:true}).first().waitFor();
-    await evidence.getByText("YouTube · 第七日 · 七日对照示例", {exact:true}).waitFor();
+    await page.getByText("Facebook · 首日 · 权重 70/100", {exact:true}).first().waitFor();
+    await evidence.getByText("YouTube · 第七日 · 权重 50/100（无同组对照）", {exact:true}).waitFor();
     await page.getByRole("article").filter({ hasText: "错拿的钥匙 1" }).waitFor();
     const firstIdea = page.getByRole("article").filter({ hasText: "错拿的钥匙 1" });
     await firstIdea.getByText("运营反馈 · 本题借鉴了什么").waitFor();
     await firstIdea.getByText("借鉴旧作的错位目标，改成两人交换线索。").waitFor();
+    assert.equal(await firstIdea.locator(".research-evidence").evaluate(el=>el.open),false);
+    await firstIdea.getByText("1 部作品 · 1 条方向 · 2 条记录 · 第 1 版",{exact:false}).waitFor();
     await firstIdea.getByText("查看原始依据", {exact:false}).click();
-    await firstIdea.getByText("YouTube · 第七日 · 七日对照示例").waitFor();
-    for (const section of [evidence, firstIdea]) {
-      await section.getByText("Instagram · 首日 · 平台权重 93.75/100（仅播放）", {exact:true}).first().waitFor();
-      await section.getByText("多平台综合 · 首日 · 综合权重 81.25/100（2 个平台平均）", {exact:true}).first().waitFor();
+    await firstIdea.getByText("YouTube · 第七日 · 权重 50/100（无同组对照）").waitFor();
+    for (const text of ["Instagram · 首日 · 权重 93.75/100","多平台综合 · 首日 · 权重 81.25/100"]) {
+      await evidence.getByText(text,{exact:true}).waitFor();
+      assert.equal(await firstIdea.getByText(text,{exact:true}).count(),0);
     }
     await firstIdea.getByText("方向权重 · Facebook · 第七日 · 局面失控 / 主动改造 · 倾向主动改造（-0.5）").waitFor();
     await page.getByRole("article").filter({hasText:"错拿的钥匙 2"}).getByText("运营反馈 · 本题未采用").waitFor();
+    const collapsed=page.locator(".research-reason").first();
+    assert.equal(await collapsed.evaluate(n=>n.open),false);
+    const summary=collapsed.locator("summary");
+    assert.equal(await summary.evaluate(n=>getComputedStyle(n).whiteSpace),"nowrap");
+    await summary.click();
+    assert.ok(await collapsed.evaluate(n=>n.open && n.textContent.includes("本题探索新场景。".repeat(16))));
+    await summary.click();
+    const missing = page.getByRole("article").filter({hasText:"错拿的钥匙 3"});
+    await missing.getByText("权重说明缺失",{exact:true}).waitFor();
+    let saves=0, regenerations=0, dialogs=0;
+    page.on("request",r=>{
+      if(r.url().endsWith("/cmd/accept_research_topic")) saves++;
+      if(r.url().endsWith("/cmd/start_topic_research")) regenerations++;
+    });
+    page.on("dialog",async d=>{dialogs++;await d.dismiss()});
+    await missing.getByRole("button",{name:"保存到选题池",exact:true}).click();
+    await missing.getByText("已保存到选题池",{exact:false}).waitFor();
+    await page.reload();
+    await page.locator(".topic-history select").selectOption({index:1});
+    await missing.getByText("权重说明缺失",{exact:true}).waitFor();
+    await missing.getByText("已保存到选题池",{exact:false}).waitFor();
+    assert.deepEqual([saves,regenerations,dialogs],[1,0,0]);
+    console.log("PASS 自主选题、理由展开、缺说明直接入池和刷新");
+    const savedCode=await missing.locator(".research-save .ok").innerText();
+    const code=savedCode.split(" · ").pop();
+    await page.getByPlaceholder("搜索编号、标题或故事内容").fill(code);
+    const savedCard=page.locator(".topics-grid > .card").filter({has:page.locator(".topic-code",{hasText:code})});
+    await savedCard.getByRole("button",{name:"用这个题开一集"}).click();
+    await button("选题 · "+code).click();
+    await button("让 AI 想选题").click();
+    await page.locator(".pop").getByLabel("历史研究").selectOption({index:1});
+    const pick=page.locator(".pop .research-result").filter({hasText:"错拿的钥匙 2"});
+    await pick.getByLabel("选题编号").fill("验收选用");
+    await pick.getByRole("button",{name:"保存并选用",exact:true}).click();
+    await page.locator(".picked-topic").filter({hasText:"验收选用"}).waitFor();
+    assert.deepEqual([saves,regenerations,dialogs],[2,0,0]);
+    console.log("PASS 同轮另一个候选一次保存并选用");
+    await page.goto(base + "/#/p/" + pid + "/topics");
+    await button("生成选题").waitFor();
+    // Render saved research states with browser-only fixtures. Never contact a search provider.
+    await page.route("**/api/q/topic_researches?*",async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      data.selection={provider:"antigravity",model:"gemini-4-neon-high",effort:null};
+      const run=data.runs[0];
+      const work=run.candidates[0].feedbackUse.sources.find(r=>r.group==="works");
+      const many=[5,6,2].flatMap((count,i)=>Array.from({length:count},(_,j)=>({
+        ...work,work_uid:run.feedback.works[i].work_uid,scope:["facebook","youtube","instagram"][j%3],
+        window:j<3?"D1":"latest",weight:i*10+j,state:"scored"
+      })));
+      const long="保留拆招，改用门框。".repeat(30);
+      const direction=run.candidates[0].feedbackUse.sources.find(r=>r.group==="directions");
+      const directionRefs=run.feedback.directions.slice(0,4).map(d=>({...direction,...d}));
+      const allRefs=[many.slice(0,4).concat(directionRefs),many,many.slice(0,5).concat(many.slice(5,8))];
+      data.runs.push({...run,id:"grouped",text:"同一作品多平台",search:{state:"empty",
+        durationSeconds:103,events:["q1","q2","q3","q4"],queries:["public home activities"],
+        counts:{returned:6,verified:0,merged:0,rejected:6,trimmed:0,ignoredLinks:0,multiSource:6,reasons:{missingDate:6}}},
+        candidates:run.candidates.map((c,i)=>({...c,notes:{...c.notes,feedback:"used"},
+          feedbackUse:{reason:i===1?long:"看破以后用另一招反制。",sources:allRefs[i]}}))});
+      data.runs.push({...run,id:"supplement",text:"分次带入热点",search:{state:"expired",
+        items:[{id:"H1",url:"https://example.org/day",source:"示例",title:"市集"}],
+        counts:{returned:2,verified:1,merged:1,rejected:0,trimmed:0,ignoredLinks:0,multiSource:0,reasons:{}}},
+        candidates:run.candidates.slice(0,2).map((c,i)=>({...c,eligibleHotspots:i?[]:["H1"],
+          receivedHotspots:i?[]:["H1"],hotspotUse:i?undefined:{sources:["H1"],reason:"限时收摊"}}))});
+      data.runs.unshift({...run,id:"fake-google",text:"独立展示",search:{state:"google",google:{
+        text:"独立搜索结果",links:[{title:"来源示例",url:"https://example.org/mock"}],
+        suggestions:'<a target="_blank" href="https://example.org/search">搜索建议示例</a>'}}},
+        {...run,id:"fake-legacy",text:"历史",feedback:{schema_version:"legacy",version:9,platform:"project"},
+         candidates:[{...run.candidates[0],feedbackUse:undefined,legacyCitations:[{work:"W001"},{external:3}]}]});
+      await route.fulfill({response,json:data});
+    });
+    await page.reload();
+    const history=page.locator(".topic-history select");
+    await history.selectOption("grouped");
+    await page.getByText("缺报道日期 6 条",{exact:false}).waitFor();
+    await page.getByText("查询详情 · 103 秒").click();
+    await page.getByText("多来源 6 条",{exact:false}).waitFor();
+    const groups=page.locator(".research-evidence");
+    await groups.nth(2).waitFor();
+    assert.equal(await groups.count(),3);
+    const grouped=groups.nth(1);
+    for (const width of [540,1300]) {
+      await page.setViewportSize({width,height:900});
+      for (const i of [0,2]) {
+        const other=groups.nth(i);
+        await other.getByText("8 条记录",{exact:false}).click();
+        assert.equal(await other.locator(".sp-group p").count(),8);
+        assert.equal(await other.locator(".sp-group strong").count(),i===0?1:2);
+        await other.locator("summary").click();
+      }
+      await grouped.getByText("3 部作品 · 13 条记录",{exact:false}).click();
+      assert.equal(await grouped.locator(".sp-group").count(),3);
+      assert.equal(await grouped.locator(".sp-group p").count(),13);
+      assert.ok(await grouped.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+      await grouped.locator("summary").click();
+      await page.locator(".research-long summary").click();
+      assert.equal(await page.locator(".research-long p").innerText(),"保留拆招，改用门框。".repeat(30));
+      await page.locator(".research-long summary").click();
+    }
+    await history.selectOption("supplement");
+    await page.getByText("核验通过 1 件 · 带入构思 1 件 · 1 张卡借鉴",{exact:false}).waitFor();
+    await page.getByText("第 2 张 · 收到 0 件，1 件已过期",{exact:true}).waitFor();
+    console.log("PASS 540/1300 分组依据、筛选原因、补卡热点变化");
+    await history.selectOption("fake-google");
+    assert.equal(await toggle.isEnabled(),true);
+    assert.equal(await toggle.isChecked(),true);
+    await toggle.uncheck();
+    assert.equal(await toggle.isChecked(),false);
+    await page.getByText("独立搜索结果",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("link",{name:"来源示例"}).getAttribute("href"),"https://example.org/mock");
+    await page.frameLocator('iframe[title="Google 搜索建议"]').getByText("搜索建议示例").waitFor();
+    await history.selectOption("fake-legacy");
+    await page.getByText("历史运营说明已隐藏").waitFor();
+    await page.getByText("曾参考作品 W001",{exact:false}).waitFor();
+    await page.getByText("参考 X3 已不再提供。").waitFor();
+    assert.equal(await page.getByText("独立搜索结果").count(),0);
     await page.goto(base + "/#/remake/" + sid);
     await button("导出发布包").click();
     await page.getByLabel("Facebook 视频类型").selectOption("video");

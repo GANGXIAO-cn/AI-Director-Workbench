@@ -51,14 +51,14 @@ DECISION_CONTRACT = "在本阶段的实际内容中落实适用的导演原话�
 
 SCRIPT_LOCKED_CONTRACT = ("导演已锁定剧本原文。只切分和拆解。scenes 每场仅写 id、heading、action、dialogue、sound；heading、action 按原文顺序逐字照抄，"
                           "保留标点、对白原位，不重叠。dialogue 逐句摘自本场 action，sound 仅引用本场写明的声音。"
-                          "另写 breakdown 数组，每项 sceneId、roles、props、durationEstimateSec、sourceQuote，sourceQuote 逐字摘自本场 action。原文未写的制作细节只报 supplements。")
+                          "另写 breakdown 数组，每项 roles、props、durationEstimateSec、sourceQuote，sourceQuote 逐字摘自本场 action。工作台按引文定位，只有同一句在多场出现时才用 sceneId 区分来源。原文未写的制作细节只报 supplements。")
 SCRIPT_CONTRACT = ("把采用故事写成可见表演。scenes 是 JSON 数组，每场 id、heading、action、dialogue、sound；"
                    "按需填 performance、choice、response、change、payoff、budgetNote。按稳定场号写出可见的选择与结果。")
 STAGE_CONTRACT = {
     **workflow.CONTRACTS,
     "script": SCRIPT_CONTRACT,
     "plan": "依据采用剧本按动作和观众需要看到的信息设计镜头。shots 是 JSON 数组，分批起草的镜号和顺序由系统编排，修订时沿用原镜号。每镜写 segment、"
-            "duration_ms（整数毫秒）、action、camera、continuity、origin（scene 填真实场号，line 填原句）。"
+            "duration_ms（整数毫秒）、action、camera、continuity、origin（line 填原句，场号由工作台沿用剧本拍摄段，仅无段落归属时用 scene 区分来源）。"
             "按需填 attention（注意对象）、gaze（视线）、reaction（可见反应）、sound（声源）、cut（剪点）和 device（设备视点）。需要借镜时只引用提供的 bookmarkId，refs 逐项写 mode A/B/C/D 和 conditions。"
             "每个时间窗给出 attention（观看任务）、camera（构图、机位或运镜）、txtAnchor（动作中适合在 TXT 原样保留且在本段唯一的定位短句）。"
             "同一机位继续拍下一动作时 continuation 填 same。长镜有持续观看理由时写 holdReason。常规起草直接填写镜头字段；rhythmTable 供导入已有镜头充分性联合表，未导入时省略该字段。"

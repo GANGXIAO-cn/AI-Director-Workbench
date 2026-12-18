@@ -11,7 +11,8 @@ SCOPE = "仅定位复核线索；次数、长度不判定语义质量，必要�
 def fixed_blocks(standards):
     cast = standards.get("characterStandard", {})
     rules = standards.get("promptStandard", {})
-    blocks = [row.get("video_zh") for group in ("roles", "pair_rules") for row in cast.get(group, {}).values()]
+    blocks = [row.get(key) for group in ("roles", "pair_rules") for row in cast.get(group, {}).values()
+              for key in ("video_zh","video_en")]
     blocks.extend(row.get("zh") for row in rules.get("blocks", {}).values())
     return [block for block in blocks if block]
 

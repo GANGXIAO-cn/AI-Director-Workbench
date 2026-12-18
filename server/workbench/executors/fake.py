@@ -263,7 +263,7 @@ def directed(req: ExecRequest, name: str, stage_reply=True):
         material = _json.loads(sec['judgment_materials'])
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(
             dict(stage=material['responsibleStage'],instruction=material['finding']['problem'])))
-    if '仅含 prompt 字符串' in sec.get('judgment_instruction',''):
+    if '仅含 prompt 字符串' in instruction or '只返回含 prompt 字符串的 JSON 对象' in instruction:
         material=_json.loads(sec['judgment_materials'])
         return dict(draft(req),kind='discussion',changes=[],directorRequest='',reply=_json.dumps(dict(prompt=material['source']+'，主体清楚完整。')))
     if '按每个 versionId' in sec.get('judgment_instruction',''):

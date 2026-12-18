@@ -252,6 +252,7 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     requests = changes if pending_changes is None else pending_changes
     corrections = [change["text"] for change in requests if any(op["action"] == "replan" for op in change["edits"])]
     target_ids={op['segment'] for change in requests for op in change['edits'] if op['action']=='replan' and op.get('segment')}
+    windows = [w for change in requests for op in change['edits'] for w in op.get('sourceWindows',[])]
     from .filmedit import replan_targets
     for change in requests:
         if (baseline or (work/'expert-plan.json').is_file()) and any(op['action']=='replan' and not op['segment'] for op in change['edits']):
@@ -298,6 +299,8 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     local_edit = bool(retry_finding and retry_finding.get("targetCuts") and not is_revision and not hold_revision)
     schema = REPLAN if is_revision else PLAN
     if baseline and target_ids:
+        if windows:
+            context['仅可修改以下原拍摄段的片内毫秒区间'] = windows
         context['本轮允许修改的段']=sorted(target_ids)
         context['clips']=[c for c in inputs['clips'] if c['segment'] in target_ids]
         context['segments']=[v for sid,v in zip(source_ids,segments) if sid in target_ids]
@@ -409,6 +412,9 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                             raise ValueError('请提交所有点名段的剪点')
                         keep=[r for r in baseline.get(field,[]) if r['segment'] not in target_ids]
                         plan[field]=sorted(keep+patches,key=lambda r:source_ids.index(r['segment']))
+                if windows:
+                    from .generationids import check_cuts
+                    check_cuts(baseline, plan, windows)
                 # Visual review cannot establish where the recorded line ends.
                 # Build protected spans from the assembled sources, including an omitted dialogue segment.
                 if any(c["segment"] not in clips for c in plan["cuts"]):
@@ -512,6 +518,29 @@ class FeedbackMismatch(ValueError):
         self.independent_review = independent_review
 
 
+def reviewed_execution(work, plan, timeline, indices):
+    """Use the final render instructions, including director overrides after planning."""
+    from .videoreview import executed_edit
+    request = work/"request.json"
+    inputs = json.loads(request.read_bytes()) if request.is_file() else {"clips":[]}
+    edit_path = work/"edit.json"
+    edit = json.loads(edit_path.read_bytes()) if edit_path.is_file() else {}
+    cuts = edit.get("clips") or plan["cuts"]
+    if [c.get("segment") for c in cuts] != [c["segment"] for c in plan["cuts"]]:
+        cuts = plan["cuts"]
+        edit = {}
+    result = executed_edit(inputs, cuts, timeline, indices)
+    if result["gain"] is None:
+        result["gain"] = edit.get("gain")
+    for key in ("cutaways","reframes"):
+        rows = [r for r in edit.get(key, []) if any(
+            r["segment"] == c["segment"] and r["start"] < c["end"] and r["end"] > c["start"]
+            for c in result["clips"])]
+        if rows:
+            result[key] = rows
+    return result
+
+
 def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
     from .filmedit import script_material
     executor, slot, connection, root = episode_expert(data, delivery, "review", "finecut")
@@ -526,9 +555,12 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
             path = review/f"{i+1}-{label}.jpg"
             feedback_sheet(movie, window, path)
             images.append(path)
-    timeline = json.loads((work/"timeline.json").read_bytes())["clips"]
-    targets = {c["segment"] for c,t in zip(plan["cuts"],timeline) for check in plan["visualChecks"]
-               if t["out0"] <= check["after"]["end"]+.5 and t["out1"] >= check["after"]["start"]-.5}
+    timeline = json.loads((work/"timeline.json").read_bytes())
+    indices = [i for i,t in enumerate(timeline["clips"]) if any(
+        t["out0"] <= check["after"]["end"]+.5 and t["out1"] >= check["after"]["start"]-.5
+        for check in plan["visualChecks"])]
+    targets = {plan["cuts"][i]["segment"] for i in indices}
+    execution = reviewed_execution(work, plan, timeline, indices)
     script_context = [s for s in script.get("shootingSegments", []) if s["id"] in targets] or script.get("scenes", [])
     schema = obj(passed={"type":"boolean"}, finding=STRING)
     prompt = ("独立验收成片。以下是导演原话及从 MP4 解码的前后连续画面。以导演原话为准，逐条判断每项要求。核对送审区间与原话是否一致，擅自扩大、漏改、改错位置均不通过。按图片顺序和标注秒数逐项检查原话所指的问题，"
@@ -553,7 +585,7 @@ def verify_feedback(data, delivery, work, before, candidate, feedback, plan):
         "请对照导演反馈" + ("与附带的修改前后采样画面" if expert_images else "") + "独立评定："
         "若导演核心修改目标已实质达成、独审只是过度挑刺，你有权拒绝返修、选 adopt 继续进入成片复核并说明驳回理由；"
         "确未满足导演核心要求时选 revise，只写明你独立认定的剪点改法，并在 revisions 数组逐项填成片时间（start/end 秒）或明确段号（segment）及改法（change），不把未采纳的独审意见拼入理由。"
-        + json.dumps(dict(feedback=feedback, independentReview=verdict), ensure_ascii=False),
+        + json.dumps(dict(feedback=feedback, execution=execution, independentReview=verdict), ensure_ascii=False),
         finecut_decision_schema(["revise", "adopt"], sorted(targets) or None),
         expert_images,
     )["result"]
@@ -587,18 +619,16 @@ def bind_reviewed_cuts(data, delivery, work, retry, segment_ids):
 
 
 def review_retained_picture(data, delivery, work, movie, retry, explanation):
-    from .filmedit import script_material
     from .videoreview import finecut_decision_schema, media_verdict, STORY_REVIEW
     from .storage import file_sha256
 
     folder = work / "保留画面裁决"
     folder.mkdir(exist_ok=True)
-    executor, slot, _, root = episode_expert(data, delivery, "expert", "finecut")
-    script, _ = script_material(root)
+    executor, slot, _, _ = episode_expert(data, delivery, "expert", "finecut")
     targets = retry["targetSegments"]
     evidence = dict(video=file_sha256(movie), revisions=retry.get("revisions"), reason=retry["验收意见"],
                     independentReview=retry.get("independentReview"), editor=explanation,
-                    script=[r for r in script.get("shootingSegments", []) if r["id"] in targets],
+                    execution=reviewed_execution(work, retry["reviewedPlan"], dict(clips=retry["reviewedTimeline"]), retry["targetCuts"]),
                     cuts=[retry["reviewedPlan"]["cuts"][i] for i in retry["targetCuts"]])
     images = []
     if supports_images(executor, slot.get("model")):
@@ -608,7 +638,7 @@ def review_retained_picture(data, delivery, work, movie, retry, explanation):
             feedback_sheet(movie, dict(start=row["out0"], end=row["out1"]), path)
             images.append(path)
     result = media_verdict(data, delivery, "expert", "finecut_decision", folder,
-        "你是精剪拍板专家。" + STORY_REVIEW + "本次剪辑师交回的剪点、取景和换画面均未改变。请核对原意见、采用剧本和保留理由。"
+        "你是精剪拍板专家。" + STORY_REVIEW + "本次剪辑师交回的剪点、取景和换画面均未改变。请核对实际剪点、成片时间、原意见和保留理由。音频未试听。"
         "可以保留就选 adopt 并解释；仍须修改时选 revise，给出可执行的不同改法，"
         "在 revisions 逐项填写原成片时间或段号和改法，限本次镜头及实际接点。"
         + json.dumps(evidence, ensure_ascii=False), finecut_decision_schema(["adopt", "revise"], targets), images)["result"]
@@ -820,8 +850,11 @@ def render(data, delivery, inputs, changes, output):
                 affected = set(retry['targetSegments'])
             local={}
             review_cuts = plan["cuts"]
+            timeline_path = work/"timeline.json"
+            executed = json.loads(timeline_path.read_bytes()) if timeline_path.is_file() else {}
+            indices = list(range(len(review_cuts)))
             if affected and (baseline or has_published):
-                timeline=json.loads((work/'timeline.json').read_bytes())['clips']
+                timeline=executed['clips']
                 indices = [i for i, cut in enumerate(plan["cuts"]) if cut["segment"] in affected]
                 if retry and plan.get("reviewCuts"):
                     indices = plan["reviewCuts"]
@@ -830,6 +863,8 @@ def render(data, delivery, inputs, changes, output):
                 local["reviewWindows"] = [dict(start=timeline[i]["out0"], end=timeline[i]["out1"]) for i in indices]
                 affected = {c["segment"] for c in review_cuts}
                 script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in affected]}
+            if len(executed.get("clips", [])) == len(plan["cuts"]):
+                local["execution"] = reviewed_execution(work, plan, executed, indices)
             finding = verify_movie(
                 data,
                 delivery,

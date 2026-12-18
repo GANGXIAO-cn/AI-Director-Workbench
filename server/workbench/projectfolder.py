@@ -48,6 +48,19 @@ PARENTS = {
 
 
 def copy_records(source, dest, pid):
+    from . import spanalysis, spfeedback
+    available = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    legacy = {}
+    if "topic_research" in available:
+        legacy = dict.fromkeys(r[0] for r in source.execute("""SELECT t.id FROM free_turn t
+                  JOIN topic_research r ON t.thread_id=r.thread_id WHERE r.project_id=?""",(pid,)))
+    if "sp_research" in available:
+        for turn, raw in source.execute("SELECT turn,evidence FROM sp_research WHERE project_id=?", (pid,)):
+            data = json.loads(raw)
+            if data.get("schema_version") == spfeedback.FORMAT:
+                legacy.pop(turn,None)
+            else:
+                legacy[turn] = dict(works=[dict(work_uid=w.get("work_uid")) for w in data.get("works",[])])
     tables = [r[0] for r in dest.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
     def ownership(table):
         if table in ("topic_intent","topic_publication","topic_runtime"):
@@ -75,7 +88,11 @@ def copy_records(source, dest, pid):
             continue
         rows = source.execute(f'SELECT * FROM "{table}" WHERE {ownership(table)} ORDER BY rowid',(pid,))
         marks = ",".join("?" for _ in rows.description)
+        if table in ("free_turn","sp_research_progress","sp_research","sp_feedback_v2"):
+            rows = spanalysis.copy_rows(table,rows,legacy)
         dest.executemany(f'INSERT INTO "{table}" VALUES({marks})', rows)
+    if {"sp_research","sp_feedback_v2"} <= available:
+        spfeedback.backfill(dest, source=source)
     episodes = {r[0] for r in dest.execute("SELECT id FROM episode")}
     keys = {f"publish:{pid}", f"palette-selection:{pid}", f"video-profiles:{pid}"} | {f"contact:{eid}" for eid in episodes}
     keys.update("decision-dismissed:"+r[0] for r in dest.execute("SELECT id FROM artifact"))
@@ -108,6 +125,7 @@ def copy_records(source, dest, pid):
 
 
 def copy_materials(source, dest, db):
+    from . import spanalysis, spfeedback
     files = {}
     palette_ids = set()
     def copy(relative, digest):
@@ -195,7 +213,23 @@ def copy_materials(source, dest, db):
         for digest in digests(meta):
             blob(digest)
     for turn in db.execute("SELECT id,manifest_relpath,input_hash FROM free_turn"):
-        manifest = registered_json(turn["manifest_relpath"],turn["input_hash"])
+        name = turn["manifest_relpath"]
+        manifest, fingerprint = source.load_manifest(name)
+        if fingerprint != turn["input_hash"]:
+            raise Rejected("对话清单指纹不符")
+        if (dest is not None and manifest.get("purpose") == "topic_research"
+                and (manifest.get("operatingFeedback") or {}).get("schema_version") != spfeedback.FORMAT
+                and ("operatingFeedback" in manifest or any(i["role"]=="operating_feedback" for i in manifest["inputs"]))):
+            from .storage import write_atomic
+            if "operatingFeedback" in manifest:
+                manifest["operatingFeedback"] = spanalysis.creative_only(manifest["operatingFeedback"])
+            manifest["inputs"] = [i for i in manifest["inputs"] if i["role"] != "operating_feedback"]
+            raw = canonical(manifest)
+            write_atomic(dest / name, raw)
+            files[name] = sha256_bytes(raw)
+            db.execute("UPDATE free_turn SET input_hash=? WHERE id=?", (files[name], turn["id"]))
+        else:
+            copy(name,file_sha256(source.root/name))
         if manifest["runId"] != turn["id"]:
             raise Rejected("自由对话清单与消息编号不符")
         for item in manifest["inputs"]:

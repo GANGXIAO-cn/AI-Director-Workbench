@@ -127,6 +127,28 @@ def replan_targets(data,delivery,folder,text,segments,*,spans=None):
     return list(dict.fromkeys(result))
 
 
+def bind_director_targets(edits, named, rows):
+    """Resolve explicit names once, before any editing action is queued."""
+    lookup = {s["displayId"]:s["id"] for s in rows}
+    allowed = {n["segment"] for n in named}
+    result = []
+    for op in edits:
+        sid = op["segment"]
+        if op["action"] == "bgm_db":
+            raise ValueError("点名局部段时不能同时调整整集配乐")
+        if op["action"] == "replan" and not sid:
+            result.extend(dict(op,segment=s) for s in dict.fromkeys(r["segment"] for r in named))
+            continue
+        choices = {sid,lookup.get(sid)} & allowed
+        if len(choices)!=1:
+            raise ValueError("本次剪辑操作与点名的生成段不一致")
+        if any("source" in r for r in named) and op["action"] != "replan":
+            result.append(dict(action="replan",value=0,segment=choices.pop()))
+        else:
+            result.append(dict(op,segment=choices.pop()))
+    return result
+
+
 def operations(raw, segments):
     from jsonschema import validate
     validate(raw, SCHEMA["properties"]["edits"])
@@ -592,6 +614,10 @@ def _advance_delivery(wb, queue, delivery, source):
                             context.update(inheritedFrom=last,reviewWindows=[spans[s] for s in spans if s in affected],
                                            directorChanges=pending_changes,clips=[c for c in inputs['clips'] if c['segment'] in affected],
                                            script={'shootingSegments':[r for r in script.get('shootingSegments',[]) if r['id'] in affected]})
+                        from .videoreview import executed_edit
+                        scope = {c["segment"] for c in context["clips"]}
+                        execution = executed_edit(inputs, clips, dict(clips=rendered, bgm_gain_db=gain),
+                                                  [i for i,c in enumerate(clips) if c["segment"] in scope])
                         finding = verify_movie(
                             queue.data,
                             delivery,
@@ -599,7 +625,7 @@ def _advance_delivery(wb, queue, delivery, source):
                             folder/"成片复核",
                             dict(
                                 context,
-                                editingPlan=answer, cutRevision=revision, minFinalSeconds=minimum, requireAudio=True,
+                                editingPlan=answer, execution=execution, cutRevision=revision, minFinalSeconds=minimum, requireAudio=True,
                                 protectedDialogue=sorted(dialogue),
                             ),
                         )

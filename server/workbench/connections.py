@@ -91,7 +91,7 @@ class ConnectionsMixin:
             if (saved.get('executable') == str(binary)
                     and saved.get('connectionRevision') == self.executor_connection(provider)['revision']):
                 if 0 <= self.clock() - saved.get('checkedAt', 0) < 300:
-                    return saved['identity']
+                    return dict(saved['identity'], checkedAt=saved['checkedAt'])
                 if saved.get('identity', {}).get('authenticated'):
                     return dict(authenticated=None, accountLabel=None,
                                 lastVerifiedAccount=saved['identity']['accountLabel'], checkedAt=saved['checkedAt'])
@@ -100,6 +100,16 @@ class ConnectionsMixin:
     def verify_executor_identity(self, provider, command_id=None):
         if provider != 'antigravity':
             return self.executor_identity(provider)
+        # A manual check overlapping the timer can share its just-completed result.
+        started = self.clock()
+        with self._antigravity_verify_lock:
+            current = self.executor_identity(provider)
+            if current.get('checkedAt', 0) > started and current.get('authenticated') is True:
+                return current
+            return self._verify_antigravity()
+
+    def _verify_antigravity(self):
+        provider = 'antigravity'
         from .executors.agy_identity import verify
         from .executors.cli import CliExecutor
         executor = self.executors.get(provider)

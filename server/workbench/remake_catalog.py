@@ -125,6 +125,13 @@ def _other_work(folder):
 def cards(store, project_id, *, include_archived=False):
     archived = _archived(store)
     image_jobs = _image_jobs(store)
+    received = set()
+    if project_id and getattr(store.wb, "db_path", None):
+        from .spfeedback import received_sources
+        with connect(store.wb.db_path) as db:
+            # Standalone remake job stores need not contain publisher feedback.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sp_received'").fetchone():
+                received = received_sources(db, project_id)
     rows = []
     for folder, st in _states(store, project_id):
         hidden = st["id"] in archived
@@ -132,7 +139,7 @@ def cards(store, project_id, *, include_archived=False):
             continue
         label, updated = _activity(store, folder, st, image_jobs)
         step = st.get("step", 1)
-        card = dict(id=st["id"], mode="remake", code=_code(st), title=st.get("title", "未命名拉片"),
+        card = dict(id=st["id"], mode="remake", receivedFeedback="remake:"+st["id"] in received, code=_code(st), title=st.get("title", "未命名拉片"),
                     projectId=st.get("projectId"), projectName=st.get("projectName", "PUGGY ROOM"),
                     step=step, stepLabel=STEP_LABELS.get(step, f"第 {step} 步"),
                     segmentCount=len(st.get("segments", [])), duration=st.get("video", {}).get("duration", 0),

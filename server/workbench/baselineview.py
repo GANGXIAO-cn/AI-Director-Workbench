@@ -36,7 +36,9 @@ def source_blocks(kind, data):
                 label = f"{label} 同框"
             blocks.append(dict(key=f"{section}.{key}", label=label, text=value[field],
                                version=value.get("version" if prompt else "video_zh_version"),
-                               description=value.get("zh") if not prompt else None))
+                               description=value.get("zh") if not prompt else None,
+                               english=value.get("video_en"), imageSha=value.get("sha256"),
+                               imageVersion=value.get("role_version")))
     return blocks
 
 
@@ -47,7 +49,7 @@ def block_by_key(kind, data, key):
     raise Rejected("当前来源没有此固定块")
 
 
-def replace_block(kind, data, key, text, version):
+def replace_block(kind, data, key, text, version, english=None):
     if kind == "soundStandard":
         if key != "sound":
             raise Rejected("声音设定缺少指定固定块")
@@ -59,6 +61,11 @@ def replace_block(kind, data, key, text, version):
         raise Rejected("本集来源没有此固定块")
     field, ver = ("zh", "version") if section == "blocks" else ("video_zh", "video_zh_version")
     record[field], record[ver] = text, version
+    if section in ("roles", "pair_rules") and (english is not None or "video_en" in record):
+        if not isinstance(english, str) or not english.strip():
+            raise Rejected("请同时填写本版角色标准的中英文原文")
+        record.update(video_en=english, video_en_version=version, zh=text, en=english)
+        document["appearanceSchema"] = 2
     return (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 

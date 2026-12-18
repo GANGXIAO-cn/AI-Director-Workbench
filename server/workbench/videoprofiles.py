@@ -50,6 +50,10 @@ def validate(raw):
                 or any(not isinstance(v,str) for v in sections.values())):
             raise Rejected("请核对提示词模板的四个写作栏目")
         out["sections"] = {key:value.strip() for key,value in sections.items()}
+    protected = ("省略身份原图","省略必需原图","改写固定原文","镜头内重写外观","固定使用图片1")
+    requirements = [out["instructions"],out["supplement"],*out.get("sections",{}).values()]
+    if any(line.strip().startswith(protected) for text in requirements for line in text.splitlines()):
+        raise Rejected("模板不能代替本集绑定、改写固定外观或省略身份原图")
     if not out["name"] or not out["instructions"]:
         raise Rejected("请填写方案名称与写作模板")
     for k,choices in [("format",("h3","happywan")),("grouping",("original","natural")),("language",("en",)),

@@ -73,13 +73,15 @@ def check(sp):
                 return live, None
             assert path == "/versions/1"
             body = fixture()
+            with env.db() as db:
+                body["works"][-1]["work_uid"]=db.execute("SELECT uid FROM sp_work WHERE source=?",("episode:"+eid,)).fetchone()[0]
             body["rule_version"] = "paired-v2+work-percentiles-v1"
             body["works"][0]["outcomes"].extend([
-                dict(scope="instagram", window="D1", summary="平台权重 93.75/100（仅播放）"),
-                dict(scope="all", window="D1", summary="综合权重 81.25/100（2 个平台平均）"),
+                dict(scope="instagram", window="D1", weight=93.75,state="scored"),
+                dict(scope="all", window="D1", weight=81.25,state="scored"),
             ])
             body["directions"].append(dict(body["directions"][0], window="D7", weight=-0.5))
-            body["works"][0]["outcomes"].append(dict(scope="youtube", window="D7", summary="七日对照示例"))
+            body["works"][0]["outcomes"].append(dict(scope="youtube", window="D7", weight=50,state="uncompared"))
             return body, "testing"
 
         spfeedback.fetch = mock
@@ -87,9 +89,13 @@ def check(sp):
         def research(request):
             result = directed(request, "codex")
             if request.kind == "topic_research":
+                assert "自主选题" in request.prompt
                 for i, card in enumerate(result["candidates"]):
-                    card["feedback_use"] = dict(sources=["F1", "D4"] if not i else [],
-                                                reason="借鉴旧作的错位目标，改成两人交换线索。" if not i else "本题探索新场景。")
+                    if i==2:
+                        card.pop("difference")
+                        continue
+                    card["feedback_use"] = dict(sources=["F4","D4"] if not i else [],
+                                                reason="借鉴旧作的错位目标，改成两人交换线索。" if not i else "本题探索新场景。" * 16)
             return result
 
         for model in (env.codex, env.claude, env.ag):

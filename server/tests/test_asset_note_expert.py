@@ -26,6 +26,87 @@ def _assignment():
     return dict(id='P01', owner='plan', status='assigned', whereIds=[], reason='安排按铃动作')
 
 
+@pytest.mark.parametrize('manual', [False, True])
+def test_07_scope_comes_from_note_not_expert_or_prose(tmp_path, manual):
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    _report(env, eid)
+    art = env.art(eid, 'asset_design')
+    vid = wb.save_manual(art['id'], art['adopted_version_id'], dict(notes='门铃位置'), 'candidate')['versionId']
+    before = len(env.codex.calls)
+    reason = '场01 的动作与场02 呼应，保留原文。'
+    answer = dict(action='adopt', reason='分镜落实', noteAssignments=[
+        dict(_assignment(), reason=reason, sceneIds=['场02']),
+        dict(_assignment(), owner='prompts', reason='保留声音')])
+    env.codex.script = [reply(answer), reply(answer)]
+    if manual:
+        wb.adopt(art['id'], vid, art['adopted_version_id'], 'adopt-07')
+    else:
+        cid = run_record(env, eid, stage='asset_design', progressStage='asset_design')
+        wb._continuous_adopt(cid, 'asset_design', vid)
+    assert len(env.codex.calls) == before + 1 and env.images.sent == 0
+    assert '分场有别时附 sceneIds' not in env.codex.calls[-1].prompt
+    assert env.art(eid, 'asset_design')['adopted_version_id'] == vid
+    with env.db() as db:
+        ctx = pn.model_context(db, eid)
+    for stage, text in [('plan', reason), ('prompts', '保留声音')]:
+        assigned, = pn.scoped_handoff(ctx, {'场01'}, stage)['assignments']
+        assert assigned['reason'] == text and assigned['sceneIds'] == ['场01']
+        assert not pn.scoped_handoff(ctx, {'场02'}, stage)['assignments']
+
+
+def test_07_old_failed_scope_resumes_last_reply_without_another_order(tmp_path):
+    from workbench.continuous import Halt
+    env, eid, _ = fixture(tmp_path)
+    wb = env.wb
+    _report(env, eid)
+    cid = run_record(env, eid, stage='asset_design', progressStage='asset_design')
+    with env.db() as db:
+        basis = pn.context(db, eid)
+    doc = basis['stages']['asset_design']
+    notes = basis['notes']
+    key = expert._stamp(sorted(expert._binding(eid, n, doc, notes) for n in notes))
+    material = dict(productionNotes=notes, assets=doc['assets'])
+    old = expert.INSTRUCTION.replace(expert.SYSTEM_SCOPE, expert.OLD_SCOPE)
+    reason = '场01 接续场02 的动作'
+    first = dict(_assignment(), sceneIds=['场01', '场02'])
+    last = dict(first, reason=reason)
+    env.codex.script = [reply(dict(noteAssignments=[r])) for r in (first, last)]
+    before = len(env.codex.calls)
+    with pytest.raises(Halt):
+        wb._continuous_bounded_json(cid, expert.MAP_KIND, key, old, material,
+                                    lambda a: expert.ruling_errors(a, doc, basis), stage='asset_design')
+    assert len(env.codex.calls) == before + 2
+    wb._continuous_update(cid, state='running')
+    original = env.art(eid, 'asset_design')
+    expert.prepare_current(wb, eid, cid)
+    expert.prepare_current(wb, eid, cid)
+    with env.db() as db:
+        saved, = pn.model_context(db, eid)['assignments']
+    assert saved['sceneIds'] == ['场01'] and saved['reason'] == reason
+    receipt = wb._continuous_record(cid)['cursor']['judgmentReceipts'][expert.MAP_KIND + ':' + key]
+    assert json.loads(receipt['attempts'][-1]['reply'])['noteAssignments'] == [last]
+    assert receipt['runId'] == receipt['attempts'][-1]['actualRunId']
+    assert len(env.codex.calls) == before + 2 and env.images.sent == 0
+    assert env.art(eid, 'asset_design')['versions'] == original['versions']
+    assert env.art(eid, 'asset_design')['adopted_version_id'] == original['adopted_version_id']
+
+
+def test_07_scene_binding_preserves_distinct_legacy_scopes_and_rejects_bad_cards():
+    notes = [dict(id='P01', sceneIds=['S03', 'S04'])]
+    rows = [dict(_assignment(), sceneIds=['S03', 'S04']),
+            dict(_assignment(), sceneIds=['S01', 'S04'], reason='拾卡只发生一次')]
+    answer = dict(noteAssignments=rows)
+    saved = expert.bind_scenes(answer, notes, legacy=True)
+    assert [r['sceneIds'] for r in saved['noteAssignments']] == [['S03', 'S04'], ['S04']]
+    assert expert.bind_scenes(answer, notes)['noteAssignments'][1]['sceneIds'] == ['S03', 'S04']
+    assert rows[1]['sceneIds'] == ['S01', 'S04']
+    for bad in (dict(_pending(), whereIds=['unknown']), dict(_assignment(), id='P99'),
+                dict(_assignment(), reason=''), dict(_assignment(), owner='unknown')):
+        bound = expert.bind_scenes(dict(noteAssignments=[bad]), notes)
+        assert expert.ruling_errors(bound, dict(assets=[dict(id='bell')]), dict(notes=notes))
+
+
 def _choose(env, eid, image, command, cid=None):
     need = env.wb._need(eid, 'bell')
     with env.db() as db:

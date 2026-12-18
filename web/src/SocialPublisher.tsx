@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, RefreshCw, PackageOpen } from "lucide-react";
+import { ChevronDown, Download, RefreshCw, PackageOpen } from "lucide-react";
 import { socialApi } from "./api";
 import { ErrorLine, Modal, useAction, usePoll } from "./ui";
 import "./socialPublisher.css";
@@ -29,7 +29,7 @@ type Work = {
   code?: string;
   title?: string;
   summary?: string;
-  outcomes: { scope: string; window: string; summary: string }[];
+  outcomes: { scope: string; window: string; weight:number|null; state:"scored"|"uncompared"|"unavailable" }[];
 };
 type Direction = {
   scope: string;
@@ -39,19 +39,8 @@ type Direction = {
   band_start_sec: number;
   window: string;
   labels: string[];
-  counts: number[];
   state: "insufficient" | "neutral" | "signal";
   weight: number | null;
-  example_work_uids: string[];
-  counter_work_uid: string | null;
-};
-type Reference = {
-  ref_uid: string;
-  scope?: string;
-  platform?: string;
-  url?: string;
-  reason: string;
-  avoid: string;
 };
 export type Evidence = {
   schema_version?: string;
@@ -62,15 +51,6 @@ export type Evidence = {
   freshness?: Freshness[];
   works?: Work[];
   directions?: Direction[];
-  references?: Reference[];
-  groups?: {
-    platform: string;
-    status: string;
-    examples: string[][];
-    counter?: string;
-    weight?: number | null;
-    samples: number[];
-  }[];
 };
 const windowLabels: Record<string, string> = { D1: "首日", D7: "第七日", latest: "累计" };
 const windowName = (name: string) => windowLabels[name] ?? name;
@@ -94,12 +74,9 @@ function Dates({ items }: { items: Freshness[] }) {
 }
 export type FeedbackUse = {
   reason: string;
-  sources: {group: "works" | "directions" | "references"; index: number}[];
+  sources: ({group:"works"; version:number; work_uid:string} & Work["outcomes"][number]
+      | {group:"directions"; version:number} & Direction)[];
 };
-
-function hasWorkScores(value: Evidence) {
-  return value.rule_version?.split("+").includes("work-percentiles-v1");
-}
 
 function directionLabel(g: Direction) {
   if (g.state === "insufficient" || g.weight == null) return "资料不足";
@@ -107,40 +84,54 @@ function directionLabel(g: Direction) {
   return `倾向${g.labels[g.weight > 0 ? 0 : 1]}（${g.weight}）`;
 }
 
-function WorkOutcomes({ work, value }: { work: Work; value: Evidence }) {
-  return <>
-    {work.summary && <p>{work.summary}</p>}
-    {!work.outcomes.length && <p>本轮仅列为示例或反例，暂无单片结论。</p>}
-    {!!work.outcomes.length && hasWorkScores(value) && <strong>单片表现 · 百分制</strong>}
-    {work.outcomes.map((o, i) => (
-      <p key={i}>{title(o.scope)} · {windowName(o.window)} · {o.summary}</p>
-    ))}
-  </>;
+function Score({ result }: { result: Work["outcomes"][number] }) {
+  return <p>{title(result.scope)} · {windowName(result.window)} · {result.weight == null ? "暂无权重" :
+    `权重 ${result.weight}/100${result.state === "uncompared" ? "（无同组对照）" : ""}`}</p>;
 }
 
-export function CreativeFeedback({ value, use }: { value?: Evidence; use?: FeedbackUse }) {
-  if (value?.schema_version !== "2.0" || value.version == null ||
-      !(value.works?.length || value.directions?.length || value.references?.length)) return null;
+export function CreativeFeedback({ value, use, state }: { value?: Evidence; use?: FeedbackUse; state?:string }) {
+  if (state==="unavailable") return <p className="muted small">本轮无可用权重</p>;
+  if (state==="missing") return <p className="research-note">权重说明缺失</p>;
+  if (value?.schema_version !== "weights-1" || value.version == null ||
+      !(value.works?.length || value.directions?.length)) return null;
   if (!use) return <><h4>运营反馈</h4><p>本轮有反馈，未记录这条创意是否借鉴。</p></>;
+  if (state && !use.sources.length) return use.reason
+    ? <details className="research-reason"><summary><span>运营反馈 · 本题未采用</span> · {use.reason}</summary></details>
+    : <p className="research-note">权重未采用 · 理由缺失</p>;
+  const grouped = new Map<string, Work["outcomes"]>();
+  const directions: Direction[] = [];
+  for (const ref of use.sources) {
+    if (ref.version !== value.version) continue;
+    if (ref.group === "directions") {
+      directions.push(ref);
+    } else {
+      const scores = grouped.get(ref.work_uid) ?? [];
+      scores.push(ref);
+      grouped.set(ref.work_uid, scores);
+    }
+  }
+  const total = directions.length + [...grouped.values()].reduce((n, rows) => n + rows.length, 0);
   return <>
     <h4>运营反馈 · {use.sources.length ? "本题借鉴了什么" : "本题未采用"}</h4>
-    <p>{use.reason}</p>
-    {use.sources.map(({group, index}) => {
-      const key = group + index;
-      if (group === "works") {
-        const work = value.works?.[index];
-        return work && <details key={key}>
-          <summary>{work.code || work.title || `作品 ${index + 1}（未关联故事）`} · 查看原始依据</summary>
-          <WorkOutcomes work={work} value={value}/>
-        </details>;
-      }
-      if (group === "directions") {
-        const direction = value.directions?.[index];
-        return direction && <p key={key}>方向权重 · {title(direction.scope)} · {windowName(direction.window)} · {direction.labels.join(" / ")} · {directionLabel(direction)}</p>;
-      }
-      const ref = value.references?.[index];
-      return ref && <p key={key}>外部参考 · {title(ref.scope || ref.platform || "")} · {ref.reason}</p>;
-    })}
+    {!use.reason ? <p className="research-note">权重借鉴说明缺失</p> :
+      use.reason.length > 100 ? <details className="research-long">
+        <summary><span>{Array.from(use.reason).slice(0, 88).join("")}… <b>展开全文</b></span><b>收起全文</b></summary>
+        <p>{use.reason}</p>
+      </details> : <p>{use.reason}</p>}
+    {total>0 && <details className="research-evidence">
+      <summary>查看原始依据{grouped.size>0 && ` · ${grouped.size} 部作品`}{directions.length>0 && ` · ${directions.length} 条方向`} · {total} 条记录 · 第 {value.version} 版</summary>
+      {[...grouped].map(([uid, scores]) => {
+        const work = value.works?.find(w => w.work_uid === uid);
+        return <div className="sp-group" key={uid}>
+          <strong>{work?.code || work?.title || `作品 ${uid}`} · {scores.length} 条</strong>
+          {scores.map((score,i) => <Score key={i} result={score}/>)}
+        </div>;
+      })}
+      {directions.map((ref,i) => <div className="sp-group" key={i}>
+        <p>方向权重 · {title(ref.scope)} · {windowName(ref.window)} · {ref.labels.join(" / ")} · {directionLabel(ref)}</p>
+        <small>{ref.series} · {ref.purpose} · {ref.form} · {ref.band_start_sec} 秒档 · 第 {value.version} 版</small>
+      </div>)}
+    </details>}
   </>;
 }
 
@@ -161,21 +152,14 @@ export function ResearchEvidence({ value }: { value: Evidence }) {
       </div>
       <Dates items={value.freshness || []} />
       {!!value.works?.length && <p>本轮收到 {value.works.length} 部作品资料，其中 {value.works.filter(w => w.summary).length} 部有故事摘要。每条创意的借鉴情况见下方选题卡。</p>}
-      {hasWorkScores(value) && value.works?.some(w => w.outcomes.length > 0) && (
+      {value.works?.some(w => w.outcomes.length > 0) && (
         <div className="small muted">
-          <strong>单片表现（0–100 分）</strong>　平台分反映同账号、同一观察期内的相对表现。首日、第七日和累计分开看，只有播放数据时无法判断观看深度。
+          <strong>单片表现（0–100 分）</strong>　平台分反映同账号、同一观察期内的相对表现。首日、第七日和累计分开看，不从权重推断受众地域或观看深度。
           综合分只覆盖有数据的平台。缺少同组对照时，50 分也不能说明优劣。
         </div>
       )}
-      {value.schema_version !== "2.0" && <div className="muted">历史研究依据，保留当时的创意参考。</div>}
-      {value.groups?.map((g, i) => (
-        <div className="sp-group" key={i}>
-          {title(g.platform)} · {g.status} · {g.samples.join(" / ")} 部 · {g.examples.flat().join("、")}
-          {g.weight != null && " · 当时权重 " + g.weight}
-          {g.counter && " · 反例 " + g.counter}
-        </div>
-      ))}
-      {!value.groups?.length && !value.directions?.length && (
+      {value.schema_version !== "weights-1" && <div className="muted">历史研究未记录准确的单片权重，原借鉴依据未知。</div>}
+      {!value.directions?.length && (
         <p>{value.works?.length ? "本轮可参考各平台的作品结论，暂无方向权重。" : "本轮暂无方向建议，可自由探索。"}</p>
       )}
       {!!value.directions?.length && <div className="small muted">
@@ -187,10 +171,8 @@ export function ResearchEvidence({ value }: { value: Evidence }) {
             {title(g.scope)} · {g.series} · {g.purpose === "regular" ? "日常作品" : g.purpose} · {g.form} · {g.band_start_sec} 秒档 ·{" "}
             {windowName(g.window)}
           </strong>
-          <p>{g.labels.map((label, j) => label + " " + g.counts[j] + " 部").join(" · ")}</p>
+          <p>{g.labels.join(" / ")}</p>
           {directionLabel(g)}
-          {g.example_work_uids.length > 0 && <p>示例 · {g.example_work_uids.map(name).join("、")}</p>}
-          {g.counter_work_uid && <p>反例 · {name(g.counter_work_uid)}</p>}
         </div>
       ))}
       {!!value.works?.length && (
@@ -199,48 +181,41 @@ export function ResearchEvidence({ value }: { value: Evidence }) {
           {value.works.map((w) => (
             <details key={w.work_uid}>
               <summary>{name(w.work_uid)}</summary>
-              <WorkOutcomes work={w} value={value}/>
+              {w.title && !w.summary && <p className="small muted">仅有标题，无法据此判断情节。</p>}
+              {w.summary && <p>{w.summary}</p>}{w.outcomes.map((o,i)=><Score key={i} result={o}/>)}
             </details>
           ))}
         </details>
       )}
-      {value.references?.map((r) => (
-        <p key={r.ref_uid}>
-          {r.url && /^https?:\/\//.test(r.url) ? (
-            <a href={r.url} target="_blank" rel="noreferrer">
-              外部参考
-            </a>
-          ) : (
-            "外部参考"
-          )}{" "}
-          · {(r.scope || r.platform) && title(r.scope || r.platform || "") + " · "}{r.reason}
-          {r.avoid && " · 避免" + r.avoid}
-        </p>
-      ))}
     </details>
   );
 }
 
+export function PublishedReminder() {
+  const hint = "本作品曾收到运营反馈，重复发布前请留意";
+  return <span tabIndex={0} className="tag blue sp-reminder" aria-label={`已发布。${hint}`} data-hint={hint}>已发布</span>;
+}
+
 function History({ path }: { path: string }) {
-  const [mapping, setMapping] = useState<unknown>();
+  const [mapping, setMapping] = useState<Record<string,unknown>>({});
   const [preview, setPreview] = useState<any>();
   const action = useAction();
   return (
     <details>
       <summary>一次性核对历史作品</summary>
-      <p>选择只含作品和成片版本的精简映射。预览不写入，确认后才追加。</p>
+      <p>普通作品选择精简 JSON，拉片选择导演端专用 CSV。预览不写入，确认后才追加。</p>
       <input
         type="file"
-        accept=".json"
+        accept=".json,.csv"
         disabled={action.busy}
         onChange={(e) => {
           const file = e.target.files?.[0];
           setPreview(null);
           if (file)
             void action.run(async () => {
-              const mapping = JSON.parse(await file.text());
+              const mapping = /\.csv$/i.test(file.name) ? {remakeCsv:await file.text()} : {mapping:JSON.parse(await file.text())};
               setMapping(mapping);
-              setPreview(await socialApi("POST", path + "/history", { mapping }));
+              setPreview(await socialApi("POST", path + "/history", mapping));
             });
         }}
       />
@@ -256,6 +231,7 @@ function History({ path }: { path: string }) {
               )
             );
           })}
+          {preview.details?.map((d:any)=><p key={d.code}>{d.code} · {d.relation} · {d.existing?"已关联":"新增关联"} · 新增版本 {d.added}</p>)}
           {preview.conflicts.map((s: string, i: number) => (
             <p key={i} className="error">
               {s}
@@ -270,14 +246,11 @@ function History({ path }: { path: string }) {
                 className="btn"
                 disabled={action.busy}
                 onClick={() =>
-                  action.run(async () =>
-                    setPreview(
-                      await socialApi("POST", path + "/history", {
-                        mapping,
-                        applyFingerprint: preview.fingerprint,
-                      }),
-                    ),
-                  )
+                  action.run(async () => {
+                    setPreview(await socialApi("POST",path+"/history",{...mapping,applyFingerprint:preview.fingerprint}));
+                    window.dispatchEvent(new CustomEvent("sp-received",{detail:path.slice("projects/".length)}));
+                    window.dispatchEvent(new Event("sp-binding"));
+                  })
                 }
               >
                 确认追加本机历史关联
@@ -295,6 +268,7 @@ export function FeedbackPanel({ pid }: { pid: string }) {
   const path = "projects/" + pid;
   const [data, setData] = useState<any>();
   const [token, setToken] = useState("");
+  const [open, setOpen] = useState(false);
   const action = useAction();
   const reload = useCallback(async () => {
     const v = await socialApi("GET", path);
@@ -315,6 +289,9 @@ export function FeedbackPanel({ pid }: { pid: string }) {
     };
   }, [reload]);
   usePoll(!!data?.job?.busy, reload, 1000);
+  useEffect(()=>{
+    if(data?.syncedAt) window.dispatchEvent(new CustomEvent("sp-received",{detail:pid}));
+  },[pid,data?.syncedAt]);
   if (!data?.enabled) return null;
   const post = (name: string, body?: unknown) =>
     action.run(async () => {
@@ -324,69 +301,114 @@ export function FeedbackPanel({ pid }: { pid: string }) {
       await reload();
     });
   const job = data.job || {};
+  const freshness: Freshness[] = data.freshness || [];
+  const delayedItems = freshness.filter((item) => item.delayed);
+  const statusText = !data.bound
+    ? "可在交片时直接绑定并导出"
+    : !data.authorized
+      ? "尚未配置读取授权"
+      : data.remind
+        ? "今天尚未完成检查"
+        : data.version
+          ? "可在选题研究中查看"
+          : "尚无反馈";
+  const statusTone = !data.bound
+    ? ""
+    : !data.authorized || data.remind
+      ? "amber"
+      : data.version
+        ? "green"
+        : "";
+  const hasNotice =
+    data.bound &&
+    (data.withdrawn ||
+      data.latest?.status === "not_ready" ||
+      (data.latest?.version != null && data.latest.version !== data.version && !data.withdrawn) ||
+      delayedItems.length > 0);
   return (
-    <section className="sp-panel" aria-label="运营反馈">
-      <div className="spread">
-        <div className="row">
-          <strong>运营反馈</strong>
-          <span className="small muted">
-            {!data.bound
-              ? "可在交片时直接绑定并导出"
-              : !data.authorized
-                ? "尚未配置读取授权"
-                : data.remind
-                  ? "今天尚未完成检查"
-                  : data.version
-                    ? "可在选题研究中查看"
-                    : "尚无反馈"}
-          </span>
+    <section className="sp-bar" aria-label="运营反馈">
+      <div className="sp-bar-main">
+        <div className="sp-bar-info">
+          <strong className="sp-bar-title">运营反馈</strong>
+          <span className={`tag ${statusTone}`.trim()}>{statusText}</span>
+          {data.bound && data.version != null && (
+            <span className="sp-bar-meta">可用建议第 {data.version} 版</span>
+          )}
+          {data.bound && data.checkedAt && (
+            <span className="sp-bar-meta muted">最近检查 {date(data.checkedAt)}</span>
+          )}
+          {job.message && (
+            <span role="status" className={job.failed ? "error" : "tag blue"}>
+              {job.message}
+            </span>
+          )}
         </div>
-        <div className="row">
+        <div className="sp-bar-actions">
           {!data.bound ? (
             <button className="btn" disabled={action.busy} onClick={() => post("bind")}>
               绑定 PUGGY ROOM
             </button>
           ) : (
             <>
+              <button
+                type="button"
+                className={`btn ghost sp-bar-toggle${open ? " is-open" : ""}`}
+                aria-expanded={open}
+                onClick={() => setOpen((v) => !v)}
+              >
+                <span>读取授权与历史关联</span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
               {data.remind && data.authorized && !job.busy && (
                 <button className="btn ghost" onClick={() => post("later")}>
                   稍后
                 </button>
               )}
               {data.authorized && (
-                <button className="btn" disabled={action.busy || job.busy} onClick={() => post("sync")}>
-                  <RefreshCw size={14} />
-                  {job.busy ? "同步中" : job.failed ? "重试" : "同步运营反馈"}
+                <button
+                  className={`btn sp-sync-btn${data.remind && !job.busy ? " is-remind" : ""}`}
+                  disabled={action.busy || job.busy}
+                  onClick={() => post("sync")}
+                >
+                  <RefreshCw size={14} className={job.busy ? "sp-spin" : undefined} aria-hidden="true" />
+                  <span>{job.busy ? "同步中" : job.failed ? "重试" : "同步运营反馈"}</span>
                 </button>
               )}
             </>
           )}
         </div>
       </div>
-      {data.bound && (
-        <>
-          <div className="small muted">
-            {data.checkedAt ? "最近检查 " + date(data.checkedAt) + "（北京时间）" : "尚未检查"}
-            {data.version && " · 可用建议第 " + data.version + " 版"}
-          </div>
-          <div className="small muted">一次同步整个项目，选题研究直接使用本地结果。</div>
-          {data.withdrawn && <div role="status">旧建议已失效，新研究暂不使用。</div>}
-          {data.latest?.status === "not_ready" && <div role="status">发布端尚未准备好新版。</div>}
+      {hasNotice && (
+        <div className="sp-bar-notices">
+          {data.withdrawn && <div role="status" className="sp-notice">旧建议已失效，新研究暂不使用。</div>}
+          {data.latest?.status === "not_ready" && (
+            <div role="status" className="sp-notice">发布端尚未准备好新版。</div>
+          )}
           {data.latest?.version != null && data.latest.version !== data.version && !data.withdrawn && (
-            <div role="status">
+            <div role="status" className="sp-notice">
               第 {data.latest.version} 版尚未同步完成，
               {data.version ? "本机仍使用第 " + data.version + " 版" : "暂无可用建议"}。
             </div>
           )}
-          <Dates items={data.freshness || []} />
-          {job.message && (
-            <div role="status" className={job.failed ? "error" : "small"}>
-              {job.message}
-            </div>
-          )}
-          <details>
-            <summary>读取授权与历史关联</summary>
-            <p>
+          {delayedItems.length > 0 && <Dates items={delayedItems} />}
+        </div>
+      )}
+      {data.bound && open && (
+        <div className="sp-bar-drawer">
+          <div className="sp-drawer-meta">
+            <span className="small muted">
+              {data.checkedAt ? "最近检查 " + date(data.checkedAt) + "（北京时间）" : "尚未检查"}
+              {data.version && ` · ${data.workCount} 部作品 · ${data.pendingCount} 部待关联 · 规则 ${data.ruleVersion}`}
+              {" · 一次同步整个项目，选题研究直接使用本地结果。"}
+            </span>
+            {freshness.length > 0 && (
+              <div className="sp-freshness-list">
+                <Dates items={freshness} />
+              </div>
+            )}
+          </div>
+          <div className="sp-drawer-section">
+            <p className="small muted">
               从{" "}
               <a href={site} target="_blank" rel="noreferrer">
                 SocialPublisher 运营反馈
@@ -398,6 +420,7 @@ export function FeedbackPanel({ pid }: { pid: string }) {
                 type="password"
                 autoComplete="off"
                 aria-label="项目只读授权"
+                placeholder="粘贴 V2 只读授权"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
               />
@@ -409,9 +432,11 @@ export function FeedbackPanel({ pid }: { pid: string }) {
                 {data.authorized ? "更新授权" : "保存授权"}
               </button>
             </div>
+          </div>
+          <div className="sp-drawer-history">
             <History path={path} />
-          </details>
-        </>
+          </div>
+        </div>
       )}
       <ErrorLine error={action.error} />
     </section>

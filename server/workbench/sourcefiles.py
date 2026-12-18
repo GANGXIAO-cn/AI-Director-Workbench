@@ -105,7 +105,7 @@ class SourceFilesMixin(BaselineRevisionMixin, ProjectLibraryMixin, RoleAssetMixi
                 for rec in db.execute("SELECT * FROM baseline_revision WHERE project_id=? AND kind=? ORDER BY revision DESC", (project_id,kind)):
                     old,new = self._revision_blocks(rec)
                     history.append(dict(id=rec["id"], revision=rec["revision"], key=rec["block_key"], label=new["label"],
-                                        before=old["text"], after=new["text"], sha256=rec["sha256"], baseSha256=rec["base_sha256"]))
+                                        before=old["text"], after=new["text"], beforeEn=old.get("english"), afterEn=new.get("english"), sha256=rec["sha256"], baseSha256=rec["base_sha256"]))
                 if not prod.get(kind) and not copies and not history:
                     continue
                 doc = dict(kind=kind, stages=stages, path=prod.get(kind), copies=copies, blocks=[], history=history)
@@ -122,13 +122,17 @@ class SourceFilesMixin(BaselineRevisionMixin, ProjectLibraryMixin, RoleAssetMixi
                             vid, segments = adopted[copy["episodeId"]]
                             snapshot = self._prompt_version_sources(db,vid,copy["episodeId"])
                             basis = snapshot.get(kind,copy["effectiveSha256"])
-                            original = {b["key"]: b["text"] for b in source_blocks(kind,self.store.read_blob(basis))}
+                            from . import generationids
+                            labels = generationids.index(generationids.for_version(self,db,vid))
+                            original = {b["key"]: b for b in source_blocks(kind,self.store.read_blob(basis))}
                             for block in blocks:
-                                phrase = original.get(block["key"])
+                                source_block = original.get(block["key"], {})
                                 for sid,entry in segments.items():
-                                    if phrase and phrase in (entry.get("txt") or ""):
+                                    phrase = next((source_block.get(field) for field in ("english", "text")
+                                                   if source_block.get(field) and source_block[field] in (entry.get("txt") or "")), None)
+                                    if phrase:
                                         block["references"].append(dict(code=copy["code"],episodeId=copy["episodeId"],
-                                            segment=sid,versionId=vid,sha256=basis, matchesCurrent=phrase==block["text"]))
+                                            segment=sid,**({"displayId":labels[sid]} if sid in labels else {}),versionId=vid,sha256=basis, matchesCurrent=phrase in (block["text"], block.get("english"))))
                         doc.update(path=path, revision=revision, sha256=sha256_bytes(data), blocks=blocks)
                     else:
                         doc["error"] = "项目尚未配置此来源"

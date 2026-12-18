@@ -217,6 +217,20 @@ def cover_file(raw):
 
 
 def export(wb, mode, key, selected, *, cover=b"", kind="reel", bind_project=""):
+    args = dict(cover=cover, kind=kind, bind_project=bind_project)
+    if mode != "remake":
+        return _export(wb,mode,key,selected,**args)
+    from .finecutmedia import exclusive
+    folder = RemakeStore(wb.store.root,wb)._dir(key)/"finecut"
+    if not folder.is_dir() or folder.resolve() != folder:
+        raise Rejected("拉片成片目录不可用")
+    with exclusive(folder) as acquired:
+        if not acquired:
+            raise Conflict("本集正在精剪或核对历史关联，请稍后重试")
+        return _export(wb,mode,key,selected,**args)
+
+
+def _export(wb,mode,key,selected,*,cover,kind,bind_project):
     covers = cover_file(cover)
     src = source(wb, mode, key, selected, bind_project=bind_project)
     pid, movie = src["project"], src["path"]

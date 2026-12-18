@@ -13,7 +13,13 @@ def edited_entry(entry, draft):
                    for k in ("ambience", "dialogue"))):
         raise Rejected("本段编辑须包含提示词正文、环境声和对白列表")
     sound = dict(entry.get("sound") or {}, ambience=draft["ambience"], dialogue=draft["dialogue"])
-    return dict(entry, txt=draft["txt"], sound=sound)
+    updated = dict(entry, txt=draft["txt"], sound=sound)
+    from .roleassembly import check
+    try:
+        check(updated,entry)
+    except ValueError as exc:
+        raise Rejected(str(exc)) from exc
+    return updated
 
 
 def renumber(refs, text):

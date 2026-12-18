@@ -5,6 +5,7 @@ from . import imageorder, postimage, productionnotes
 from .db import connect, transaction
 from .executors.base import supports_images
 from .imagechoices import raw_requirements
+from .images import REGION_GUIDE, repair_regions
 
 
 def _returned_repair(wb, cid, signature, images, receipt):
@@ -79,6 +80,11 @@ def _review_errors(answer, editable, candidate, decision_only):
     if (not decision_only and action == 'repair' and isinstance(answer.get('cardId'),str)
             and answer['cardId'] in editable and answer.get('finding') == 'visible_defect'
             and text('where') and text('observed') and text('expected')):
+        if 'regions' in answer:
+            try:
+                repair_regions(answer['regions'])
+            except ValueError as exc:
+                return [str(exc)]
         return []
     return ['缺少尺寸或无法从画面确定时选 use_existing，填写 limitation 和 usage。仅可按本次允许的动作作决定。']
 
@@ -207,6 +213,8 @@ def verify(wb, cid, eid, selected=None):
             instruction += ' protectedCards 内是只读图片，只能核对实际画面并记录限制和使用方式，不能修改或替换。'
         if candidate:
             instruction += '若已返回的修订图更合适，可选 use_returned，写 versionId 和 reason，直接沿用。'
+        if not decision_only and keys - protected:
+            instruction += REGION_GUIDE
         verdict,_ = wb._continuous_bounded_json(cid,'素材提醒实图核验',review_key,instruction,material,
             lambda a:_review_errors(a,keys-protected,candidate,decision_only),stage='asset_design')
         wb._continuous_checkpoint(cid)

@@ -292,6 +292,8 @@ def repair(wb,cid,problem):
                 if not timing and answer.get('replacements'):
                     revised_txt = apply_scoped_replacements(entry['txt'], answer['replacements'])
                 revised=dict(entry,txt=revised_txt)
+                from .roleassembly import check
+                check(revised,entry)
                 if timing:
                     if stages.TIME_RE.sub('',entry['txt'])!=stages.TIME_RE.sub('',revised_txt):
                         raise ValueError('时窗补正须保留原段文字与对白')

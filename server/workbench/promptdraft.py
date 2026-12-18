@@ -27,8 +27,12 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
         choices=[c for c in choices if c['mark']!='required']+[
             dict(asset_version_id=r['versionId'],shot_ids=json.dumps(r['shotIds']),mark='required') for r in rules]
         operations,_=referenceops.decisions(db,eid,plan)
+        cells = {(r[0],r[1]):r[2] for r in db.execute(
+            "SELECT asset_version_id,shot_id,cell FROM grid_cell_binding WHERE plan_version_id=? ORDER BY cell", (plan_id,))}
     blocks=json.loads(files.get("promptStandard","{}")).get("blocks",{})
     standards=json.loads(files.get("characterStandard","{}"))
+    from . import roleassembly
+    paired = roleassembly.paired(standards)
     roles=standards.get("roles",{})
     from .videogroups import matrix as group_cast
     original_cast = wb.cast_matrix(eid)
@@ -57,7 +61,7 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
     if shotrefs.plan_enabled(plan):
         for row,shot in zip(shotrefs.board_rows(plan), (w for seg in lay["segments"] for w in seg["shots"]), strict=True):
             for role in re.split(r"[、,，\s]+", row[shotrefs.ROLES]):
-                board_scope.setdefault((row["段ID"],role), []).append(shot)
+                board_scope.setdefault((row["段ID"],role.casefold()), []).append(shot)
     out={}
     for seg in lay["segments"]:
         sid=seg["id"]
@@ -106,28 +110,37 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
                            f"，用 {cue['speech_ms']/1000:g} 秒说完，句后停 {cue['pause_ms']/1000:g} 秒{across}")
             window = readable.compact_window_headers(f"{fmt(t['seg_start_ms'])}-{fmt(t['seg_end_ms'])}")
             lines.append(f"{window}\n{marker}，{action}。")
+        fixed_labels, fixed_scopes = {}, {}
         for role,binding in cast.get(sid,{}).items():
             if binding["status"]!="ok": continue
+            if paired and shotrefs.plan_enabled(plan) and not board_scope.get((sid,role.casefold())):
+                continue
             if not grid and binding.get("assetVersionId"):
                 parts=plan.get("generationMap",{}).get(sid,[])
                 if len(parts)>1:
                     for part in parts:
                         cell=original_cells.get(part["segment"],{}).get(role,{})
                         if cell.get("status")=="ok" and cell.get("assetVersionId"):
-                            scope=[w["shot"] for w in part["shots"] if w["shot"] in board_scope.get((sid,role),seg["shots"])]
+                            scope=[w["shot"] for w in part["shots"] if w["shot"] in board_scope.get((sid,role.casefold()),seg["shots"])]
                             if scope:add(cell["assetVersionId"],role+"身份",scope,"identity",[role])
                 else:
-                    add(binding["assetVersionId"],role+"身份",board_scope.get((sid,role), ()),"identity",[role])
+                    add(binding["assetVersionId"],role+"身份",board_scope.get((sid,role.casefold()), ()),"identity",[role])
             baseline = matrix["roster"].get(role, {})
             description = baseline.get("appearance")
-            std=next((v for k,v in roles.items() if role.casefold() in (k.casefold(),v["name"].casefold())),None)
+            standard_id = original_cast.get("fixedStandards", {}).get(role.casefold(), {}).get("id")
+            std=roles.get(standard_id) or next((v for k,v in roles.items() if role.casefold() in
+                      {s.casefold() for s in (k, v.get("name"), *(v.get("aliases") or [])) if s}),None)
+            if paired and std and not grid and not any(assets[v]["sha256"] == std.get("sha256") for v in refs):
+                identity = next((aid for aid,a in assets.items() if a["sha256"] == std.get("sha256")), None)
+                if identity:
+                    add(identity,role+"固定身份原图",board_scope.get((sid,role.casefold()), ()),"identity",[role])
             if description:
                 if not std or description not in std.get("video_zh", ""):
                     identities.append(role+"："+description)
                 if grid and binding.get("assetVersionId") and assets[binding["assetVersionId"]]["grid"]:
                     add(binding["assetVersionId"],"本段九宫格",seg["shots"])
                 elif not grid and std and baseline.get("assetVersionId"):
-                    add(baseline["assetVersionId"],role+"固定身份原图",board_scope.get((sid,role), ()),"identity",[role])
+                    add(baseline["assetVersionId"],role+"固定身份原图",board_scope.get((sid,role.casefold()), ()),"identity",[role])
             if std and std.get("video_zh"):
                 if grid:
                     identities.append(std["video_zh"])
@@ -136,7 +149,11 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
                     if not vid:
                         raise Rejected(f"{sid} 缺少 {role} 的固定身份原图，请在角色页登记并绑定")
                     bound_text[vid] = std["video_zh"]
-                role_ids.add(next(k for k,v in roles.items() if v is std))
+                key = next(k for k,v in roles.items() if v is std)
+                role_ids.add(key)
+                fixed_scopes[key] = board_scope.get((sid,role.casefold()),seg["shots"] if len(seg["shots"])==1 else [])
+                if not grid:
+                    fixed_labels[key] = refs[vid]["label"]
         for c in choices:
             vid=c["asset_version_id"]; shots=set(json.loads(c["shot_ids"]))
             requirement = effective.get(vid,{}) if c["mark"]=="required" else {}
@@ -176,7 +193,7 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             return blocks.get(key,{}).get("zh","")
         def join(*values):
             return "\n".join(v for v in values if v)
-        if {"milo","leo"} <= role_ids:
+        if {"milo","leo"} <= role_ids and (not paired or set(fixed_scopes["milo"]) & set(fixed_scopes["leo"])):
             pair = standards.get("pair_rules",{}).get("milo+leo",{}).get("video_zh")
             if pair:
                 identities.append(pair)
@@ -191,7 +208,24 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
         inherited_uses=[binding_context(ref) for ref in refs.values()]
         sound=dict(bgm=False,silent=False,ambience=[],dialogue=[cue['text'] for shot in seg['shots'] for cue in spoken.get(shot,[])])
         if bindings_only:
+            from .fixedvideo import rules
+            if grid:
+                fixed_labels = {k: next(iter(refs.values()))["label"] for k in sorted(role_ids)}
+            try:
+                fixed_roles = rules(standards, fixed_labels, grid=grid, scopes=fixed_scopes)
+            except ValueError as exc:
+                raise Rejected(f"{sid} {exc}") from exc
             out[sid]=dict(refs=list(refs.values()),materialUses=inherited_uses,sound=sound)
+            if paired:
+                for vid,ref in refs.items():
+                    ref["sha256"]=assets[vid]["sha256"]
+                windows = [dict(byid[s]) for s in seg["shots"]]
+                if grid:
+                    for w in windows:
+                        w["gridCell"] = cells.get((next(iter(refs)),w["id"]))
+                out[sid]["assembly"]=roleassembly.scaffold(fixed_roles,list(refs.values()),windows)
+            if fixed_roles:
+                out[sid]["fixedRoles"] = fixed_roles
             continue
         definitions = join(*definitions, fixed("reference_use"))
         visual = join(fixed("visual_style"), fixed("motion"), ep["spec"].get("style"))

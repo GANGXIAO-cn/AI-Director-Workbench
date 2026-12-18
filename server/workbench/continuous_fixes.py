@@ -74,6 +74,20 @@ class ContinuousFixes:
             return []
         instruction='把用户修改要求拆成具体任务。reply 仅 JSON 数组，每项 type=prompt/image/continuity/story/other，segments 段号数组、needKeys 素材条目数组、scenes 场次数组、instruction 保留用户原话、reason。所有引用须存在。上下场空间/站位/道具/光线问题优先 continuity，不因连续性问题改剧本。仅当导演明确要求修改剧本才使用 story；当前成果的动作、时序和衔接在点名成果内处理。other 另含 stages 有效阶段数组、targets 现有段号/场次/条目/字段名数组。不要把未点名阶段列为自动同步任务。\n'+dumps(model_value(dict(userText=text,rangeJudgment=answer,**context)))
         tasks=self._continuous_json(cid,'prompts',instruction,valid,base=context['adopted']['prompts']['versionId'])
+        # The classifier may return one prompt item per shooting segment. A grouped
+        # cut is written once per generation segment, with every source window retained.
+        prompts=[t for t in tasks if t['type']=='prompt']
+        if len(prompts)>1:
+            from . import generationids
+            with connect(self.db_path) as db:
+                cut=generationids.for_version(self,db,context['adopted']['prompts']['versionId'])
+            if generationids.index(cut):
+                combined=dict(prompts[0])
+                for key in ('segments','needKeys','scenes'):
+                    combined[key]=list(dict.fromkeys(v for t in prompts for v in t[key]))
+                for key in ('instruction','reason'):
+                    combined[key]='\n'.join(dict.fromkeys(t[key] for t in prompts))
+                tasks=[t for t in tasks if t['type']!='prompt']+[combined]
         order={'story':0,'image':1,'continuity':2,'prompt':3,'other':4};tasks.sort(key=lambda t:order[t['type']])
         for task in tasks:
             if task['type'] in ('story','other'):
@@ -100,8 +114,16 @@ class ContinuousFixes:
         if completed and completed==base:
             return completed
         instruction=task['instruction']+'\n只改以下范围，未列出的场次、段、素材条目保持原样：'+dumps(task)
-        scoped=sorted((set(task['segments'])|set(task.get('targets',[]))) & old.get('segments',{}).keys()) if stage=='prompts' else []
-        notes_only = stage == 'prompts' and set(task.get('targets', [])) & set(stages.WRITABLE[stage]) == {'notes'}
+        scoped = []
+        notes_only = False
+        if stage == 'prompts':
+            from . import generationids
+            with connect(self.db_path) as db:
+                frozen = generationids.for_version(self,db,base)
+            text = cursor.get('fixText',task['instruction'])
+            scoped,_,_ = generationids.feedback_scope(frozen,task,text,set(old['segments']))
+            notes_only = (set(task.get('targets',[])) & set(stages.WRITABLE[stage]) == {'notes'}
+                          or task['type'] == 'prompt' and generationids.notes_request(text))
         keys = set(task['needKeys']) | set(task.get('targets',[]))
         cards = {a['id'] for a in old.get('assets',[])}
         local = dict(field='assets',id=next(iter(keys)),sceneIds=list(task.get('mappedScenes',task['scenes']))) if stage=='asset_design' and len(keys)==1 and keys <= cards and not task.get('standardSceneVersionId') else None
@@ -152,6 +174,7 @@ class ContinuousFixes:
             for item in content['assets']:
                 if item['id'] in need_ids:item['dependsOn']=list(dict.fromkeys([*item.get('dependsOn',[]),scene_key]))
         if stage=='prompts':
+            segment_ids = set(scoped)
             if 'segments' in fields and not scoped:
                 # A field-only request was located and written one segment at a time.
                 # Carry its actual edits into the final merge and observation scope.
@@ -159,7 +182,7 @@ class ContinuousFixes:
                 segment_ids.update(sid for sid,entry in old['segments'].items() if sid in revised and revised[sid] != entry)
             content['segments']={sid:content.get('segments',{}).get(sid,entry) if sid in segment_ids else entry for sid,entry in old['segments'].items()}
             required=task.get('standardSceneVersionId')
-            if required and any(not any(ref['assetVersionId']==required for ref in content['segments'][sid]['refs']) for sid in task['segments']):
+            if required and any(not any(ref['assetVersionId']==required for ref in content['segments'][sid]['refs']) for sid in segment_ids):
                 self._continuous_problem(cid,'连续性修订未让两段都引用标准场景图')
         if content!=candidate['content']:
             with transaction(self.db_path) as db:new=self._new_version(db,art['id'],candidate['id'],'manual',content,baseline_from=candidate['id'],same_edition=True)

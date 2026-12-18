@@ -1,4 +1,4 @@
-import { VideoProfiles, EpisodeVideo } from "./VideoProfiles";
+import { VideoProfiles, EpisodeVideo, useDefaultTemplateChange } from "./VideoProfiles";
 import { Fragment, useState } from "react";
 import { Clapperboard, Copy, Pencil, SlidersHorizontal, Volume2, Package } from "lucide-react";
 import { cmd } from "./api";
@@ -50,6 +50,7 @@ function EpisodeOverride({ep,refresh}:{ep:Episode;refresh:()=>Promise<void>}) {
 
 export function ProjectPresets({pid,showProjectLink=false}:{pid:string;showProjectLink?:boolean}) {
   const data=useQuery<{presets:Preset[];episodes:Episode[]}>("project_presets",{project_id:pid});
+  useDefaultTemplateChange(pid,data.reload);
   const [name,setName]=useState("default");
   const [draft,setDraft]=useState<Draft|null>(null);
   const [notice,setNotice]=useState("");

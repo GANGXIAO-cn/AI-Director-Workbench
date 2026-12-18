@@ -2,8 +2,12 @@
 import json
 import re
 
-from .h3rework import shot_ranges, shot_window_mapping, literal_text
+from .h3rework import shot_ranges, shot_window_mapping
 from .intake import legacy_value, unique_pairs
+from .officialh3 import QUOTED_LITERAL
+
+# Keep spoken lines and quoted signs in their common reading order.
+_LOCKED = re.compile(r"<d>[\s\S]*?</d>|" + QUOTED_LITERAL.pattern)
 
 TRAILER = """直接交这一段的完整 H3 英文正文。从 subject_definitions: 起笔，在 detailed_description: 下按播放顺序逐镜另起一行，用 [Shot 1]、[Shot 2] 等连续编号。保留连续镜头关系、原语言对白、画面文字和实际图片顺序。评语不进入正文。
 写出 overall_soundscape: 与 non_diegetic_music:。如需附注，正文结束后另起一行写独立标题。
@@ -96,10 +100,11 @@ def sound_for(text, explicit, seed, original=None):
 
 def preserve_audio(entry, original):
     """A visual revision inherits the accepted audio design and render settings."""
-    if 'generation_settings' in original:
-        entry['generation_settings']=original['generation_settings']
-    if 'sound' in original:
-        entry['sound']=original['sound']
+    for field in ('generation_settings','sound','beforeMute'):
+        if field in original:
+            entry[field]=original[field]
+        elif field == 'beforeMute':
+            entry.pop(field, None)
     previous=original.get('txt','')
     if not previous.startswith(('subject_definitions:', 'Reference media:')):
         return
@@ -109,6 +114,12 @@ def preserve_audio(entry, original):
         if not new:
             raise ValueError('本次只改画面，须保留原稿声音栏目')
         entry['txt']=entry['txt'][:new[0].start()]+previous[old[0].start():]
+
+
+def segment_document(value, sid):
+    if isinstance(value, dict) and ('txt' in value or 'draft' in value):
+        return dict(segments={sid:value})
+    return value
 
 
 def document(raw,sid,*,notes_only=False,legacy_notes=False):
@@ -122,9 +133,7 @@ def document(raw,sid,*,notes_only=False,legacy_notes=False):
             raise ValueError('本段原件缺少唯一完整的稿件')
         if notes_only and set(value)=={'before','after'}:
             return dict(notes=text)
-        if 'txt' in value:
-            return dict(segments={sid:value})
-        return value
+        return segment_document(value, sid)
     if notes_only:
         if legacy_notes:
             return dict(notes=json.dumps(patch(text)))
@@ -147,36 +156,167 @@ def patch(text):
 
 
 def named_shots(shots, request, *, single_segment, source=None):
-    # References embedded in system-supplied evidence are not revision instructions.
-    request = re.split(r'\{|\[(?!Shot\s+\d+\])', request, 1, flags=re.I)[0]
-    ids = [s['id'] for s in shots if re.search(r'(?<![\w-])'+re.escape(s['id'])+r'(?![a-zA-Z0-9_-])',request,re.ASCII)]
-    if not ids:
-        # Explicit original segment numbers refer to local 08 windows, even in a long 09 prompt.
-        by_source = {}
-        for shot in shots:
-            if shot.get("sourceSegment"):
-                by_source.setdefault(shot["sourceSegment"], []).append(shot)
-        for sid, origin in by_source.items():
-            pattern = r'(?<![a-zA-Z0-9_-])'+re.escape(sid)+r'\s*(?:的|[，,：:])?\s*第\s*(\d+)\s*(?:个\s*)?镜'
-            for n in re.findall(pattern, request, re.I):
-                if not 1 <= int(n) <= len(origin):
-                    raise ValueError('点名镜号不属于原拍摄段')
-                ids.append(origin[int(n)-1]["id"])
-    if single_segment and not ids:
-        for n in re.findall(r'\[Shot\s+(\d+)\]', request, re.I):
-            mapping = shot_window_mapping(source or '', shots)
-            matches = [index for index, number in mapping.items() if number == int(n)]
-            if len(matches) != 1:
-                raise ValueError('播放镜号不能唯一对应本段分镜，请指定分镜号和原句')
-            ids.append(shots[matches[0]-1]['id'])
-        for n in re.findall(r'第\s*(\d+)\s*(?:个\s*)?镜(?!头以外)',request):
-            if not 1<=int(n)<=len(shots):
-                raise ValueError('点名镜号不属于本段')
-            ids.append(shots[int(n)-1]['id'])
-    return list(dict.fromkeys(ids))
+    from .generationids import clauses
+    result = []
+    for part,skip in clauses(request):
+        if not skip:
+            result.extend(_mentioned(shots,part,single_segment,source))
+    return list(dict.fromkeys(result))
 
 
-def edit_shot(source,shots,ids,edits):
+_NUMBER = r'第\s*(\d+|[一二三四五六七八九十])\s*(?:个\s*)?镜(?!头以外)'
+_PLAYBACK = re.compile(r'\[Shot\s+(\d+)\](?:\s*(\d+(?:\.\d{1,3})?)\s*[–—-]\s*'
+                       r'(\d+(?:\.\d{1,3})?)\s*(?:s\b|秒))?',re.I|re.ASCII)
+
+
+def _shot_ids(shots, part):
+    return [s["id"] for s in shots if re.search(r'(?<![\w-])'+re.escape(s["id"])+r'(?![a-zA-Z0-9_-])',part,re.ASCII)]
+
+
+def _mentioned(shots, part, local, source, *, has_original=False):
+    ids = _shot_ids(shots,part)
+    for marker in _PLAYBACK.finditer(part) if local else ():
+        mapping = shot_window_mapping(source or '',shots)
+        matches = [shots[i-1]["id"] for i,number in mapping.items() if number==int(marker[1])]
+        if marker[2]:
+            from decimal import Decimal
+            start,end = Decimal(marker[2])*1000, Decimal(marker[3])*1000
+            elapsed = 0
+            timed = set()
+            for shot in sorted(shots,key=lambda s:s.get("order",0)):
+                following = elapsed + shot["duration_ms"]
+                if (elapsed,following)==(start,end):
+                    timed.add(shot["id"])
+                elapsed = following
+            matches = [key for key in matches if key in timed]
+        if len(matches)>1 and ids:
+            matches = [key for key in matches if key in ids]
+        if has_original and len(matches)>1:
+            ids.extend(matches)
+            continue
+        if len(matches)!=1:
+            raise ValueError('播放镜号不能唯一对应本段分镜，请指定分镜号和原句')
+        if matches[0] not in ids:
+            ids.append(matches[0])
+    for match in re.finditer(_NUMBER,part):
+        prefix = part[:match.start()]
+        rows = [s for s in shots if s.get("sourceSegment") and re.search(
+            r'(?<![a-zA-Z0-9_-])'+re.escape(s["sourceSegment"])+r'\s*(?:的|[：:])?\s*$',prefix,re.I)]
+        if not rows and not local:
+            continue
+        word = match[1]
+        n = int(word) if word.isdecimal() else "一二三四五六七八九十".index(word)+1
+        if not 1<=n<=len(rows or shots):
+            raise ValueError('点名镜号不属于原拍摄段' if rows else '点名镜号不属于本段')
+        ids.append((rows or shots)[n-1]['id'])
+    return ids
+
+
+_ORIGINAL = re.compile(r"(?:原句|原文)\s*[:：]?\s*(" + QUOTED_LITERAL.pattern + ")")
+
+
+def revision_windows(plan, base, manifest):
+    """Resolve every segment before the first dispatch. A source is a bound, not a list of edits."""
+    from .generationids import clauses, locate, rows
+    scope = set(manifest["promptSegments"])
+    groups = rows(plan) if manifest.get("promptOrigin")!="system" else []
+    text = manifest.get("promptDirective",manifest.get("promptInstruction",""))
+    selected = manifest.get("promptShot")
+    # Preserve an explicitly quoted original across clause splitting. Other quoted
+    # text, including the proposed replacement, must not be parsed as instructions.
+    originals = {}
+    def remember(match):
+        tag = f"原句#{len(originals)}#"
+        originals[tag] = match[1][1:-1]
+        return tag
+    if manifest.get("promptOrigin")!="system":
+        text = _ORIGINAL.sub(remember,text)
+    instructions = list(clauses(text))
+    if manifest.get("promptOrigin")!="system":
+        shot_segments = {s["id"]:s["segment"] for s in plan.get("shots",[])}
+        for part,skip in instructions:
+            if not skip:
+                local = {p["segment"] for p in locate(part,groups)} or scope
+                referenced = _shot_ids(plan.get("shots",[]),part)
+                if any(shot_segments[key] not in local for key in referenced):
+                    raise ValueError("点名镜头不在指定段内，请核对段号和镜号")
+    cuts = {}
+    for sid in scope:
+        shots = [s for s in plan.get("shots",[]) if s["segment"]==sid]
+        original = base.get("segments",{}).get(sid,{})
+        sources = {p["source"] for p in manifest.get("namedSources",[]) if p["segment"]==sid and "source" in p}
+        ignored = {p["source"] for p in manifest.get("excludedSources",[]) if p["segment"]==sid and "source" in p}
+        allowed = {s["id"] for s in shots if (not sources or s.get("sourceSegment") in sources)
+                   and s.get("sourceSegment") not in ignored}
+        required, excluded, limits = set(),set(),{}
+        for part,skip in instructions:
+            points = locate(part,groups)
+            if points and all(p["segment"]!=sid for p in points):
+                continue
+            local = len(scope)==1 or {p["segment"] for p in points}=={sid}
+            origins = {p["source"] for p in points if "source" in p and p["segment"]==sid}
+            if not local and re.search(_NUMBER+r'|\[Shot\s+\d+\]',part,re.I):
+                raise ValueError("点名镜头无法唯一对应分段，保留原稿")
+            windows = shots
+            if origins and re.search(_NUMBER,part):
+                if len(origins)>1:
+                    raise ValueError("请分别说明各原拍摄段要改的镜头")
+                windows = [s for s in shots if s.get("sourceSegment") in origins]
+            if groups:
+                # The prefix here is a display label, already resolved above.
+                windows = [{k:v for k,v in s.items() if k!="sourceSegment"} for s in windows]
+            quoted = [value for tag,value in originals.items() if tag in part]
+            ids = _mentioned(windows,part,local,original.get("txt"),has_original=bool(quoted))
+            if quoted:
+                if not local or original.get("prompt_format") not in ("h3_official","happywan"):
+                    raise ValueError("点名原句无法唯一对应分段，保留原稿")
+                candidates = set(ids or allowed) & allowed
+                if selected:
+                    candidates &= {selected}
+                if origins:
+                    candidates &= {s["id"] for s in shots if s.get("sourceSegment") in origins}
+                source = original["txt"]
+                spans = _edit_spans(source,shots,candidates)
+                ids = []
+                for phrase in quoted:
+                    pos,key = _find_original(source,spans,phrase)
+                    ids.append(key)
+                    if not skip:
+                        limits.setdefault(key,[]).append((pos,pos+len(phrase)))
+            if not ids and origins:
+                ids = [s["id"] for s in shots if s.get("sourceSegment") in origins and
+                       s.get("action") and s["action"] in part]
+                if len(ids)>1 and len(origins)==1:
+                    raise ValueError("同一动作对应多个原镜，请指定镜号或唯一原句")
+            (excluded if skip else required).update(ids)
+        if selected:
+            if required and required!={selected}:
+                raise ValueError("文字点名的镜头与选区不符")
+            required.add(selected)
+        allowed -= excluded
+        if required-allowed or (sources or ignored or excluded) and not allowed:
+            raise ValueError("点名镜头与原拍摄段范围不符")
+        if not required and not (sources or ignored or excluded):
+            cuts[sid] = ([],[],[],{})
+            continue
+        bounds = []
+        targets = set(required)
+        for key in sources:
+            group = {s["id"] for s in shots if s.get("sourceSegment")==key} & allowed
+            if not group:
+                raise ValueError("指定原拍摄段没有可改镜头")
+            bounds.append(group)
+            if not group & required:
+                targets.update(group)
+        if not targets and (ignored or excluded):
+            if not any(not skip and re.search(r'改|调整|重写',clause) for clause,skip in clauses(text)):
+                raise ValueError("只提到了参考或排除范围，请指定要改的镜头")
+            targets = allowed
+        cuts[sid] = ([s["id"] for s in shots if s["id"] in targets], required, bounds, limits)
+    return cuts
+
+
+def _edit_spans(source,shots,ids):
     ranges = shot_ranges(source)
     mapping = shot_window_mapping(source,shots)
     spans = []
@@ -198,6 +338,28 @@ def edit_shot(source,shots,ids,edits):
             start = source.index(anchor,start,end)
             end = start+len(anchor)
         spans.append((start,end,shot['id']))
+    return spans
+
+
+def _find_original(source,spans,before,shot_id=None):
+    match = None
+    for start,end,key in spans:
+        if shot_id is not None and key!=shot_id:
+            continue
+        pos = source.find(before,start,end)
+        if pos>=0:
+            if match or source.find(before,pos+1,end)>=0:
+                raise ValueError('原句无法唯一定位在点名镜头内')
+            match = pos,key
+    if not match or not before.strip():
+        raise ValueError('原句无法唯一定位在点名镜头内')
+    return match
+
+
+def edit_shot(source,shots,ids,edits,*,fixed=(),required=None,bounds=(),limits=None):
+    spans = _edit_spans(source,shots,ids)
+    limits = limits or {}
+    allowed = [(left,right,key) for a,b,key in spans for left,right in limits.get(key,[(a,b)])]
     if not isinstance(edits,list) or not edits:
         raise ValueError('须提供点名镜头的原句与改句')
     changes=[]
@@ -205,20 +367,38 @@ def edit_shot(source,shots,ids,edits):
         before,after = edit['before'],edit['after']
         if not all(isinstance(v,str) and v.strip() for v in (before,after)) or before==after:
             raise ValueError('须提供实际变更')
-        if literal_text(before)!=literal_text(after) or re.search(r'(?m)^\[Shot \d+\]|^overall_soundscape:|^non_diegetic_music:',after):
+        if fixed:
+            from .fixedvideo import revision
+            after = revision(source, after, fixed)
+            if before == after:
+                raise ValueError('须提供实际变更')
+        if re.search(r'(?m)^\[Shot \d+\]|^overall_soundscape:|^non_diegetic_music:|^Sound:|^Music:',after):
             raise ValueError('改句不能变更锁定对白、画面文字或公共栏目')
-        matches=[(source.index(before,a,b),key) for a,b,key in spans
-                 if edit.get('shotId',key)==key and source[a:b].count(before)==1]
-        if len(matches)!=1:
-            raise ValueError('原句无法唯一定位在点名镜头内')
-        pos,key=matches[0]
+        pos,key = _find_original(source,allowed,before,edit.get("shotId"))
         changes.append((pos,pos+len(before),after,key))
-    if set(ids)!={r[-1] for r in changes}:
+    if any(not any(k==key and a<=left<right<=b for left,right,_,k in changes)
+           for key,pairs in limits.items() for a,b in pairs):
+        raise ValueError('仍有点名原句缺少修改')
+    touched = {r[-1] for r in changes}
+    if not set(ids if required is None else required).issubset(touched):
         raise ValueError('仍有点名镜头缺少修改')
-    end=len(source)
-    for left,right,after,_ in sorted(changes,reverse=True):
-        if right>end:
-            raise ValueError('改句范围重叠')
-        source=source[:left]+after+source[right:]
-        end=left
+    if any(not group & touched for group in bounds):
+        raise ValueError('仍有点名原拍摄段缺少修改')
+    # Check all edits together in the original window, including delimiters
+    # outside a fragment supplied by the writer. Other windows stay byte-identical.
+    for start,stop,key in sorted(spans,reverse=True):
+        if key not in touched:
+            continue
+        old = revised = source[start:stop]
+        end = stop
+        for left,right,after,owner in sorted(changes,reverse=True):
+            if owner != key:
+                continue
+            if right>end:
+                raise ValueError('改句范围重叠')
+            revised=revised[:left-start]+after+revised[right-start:]
+            end=left
+        if _LOCKED.findall(old) != _LOCKED.findall(revised):
+            raise ValueError('改句不能变更锁定对白、画面文字或公共栏目')
+        source=source[:start]+revised+source[stop:]
     return source

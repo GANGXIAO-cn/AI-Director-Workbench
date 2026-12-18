@@ -8,6 +8,43 @@ from .storycheck import check_story
 LIMIT = 3
 
 
+def writes_manuscript(manifest):
+    """Discussion and judgment runs can use the same transport as a revision."""
+    return manifest.get('purpose') in ('create', 'revise', 'parallel') and not any(
+        manifest.get(key) for key in ('stageDialogue', 'contextProfile', 'judgmentKind',
+                                      'discussionOnly', 'storyComparisonSource', 'locateManuscript'))
+
+
+def handoff(cursor, rid, stage, selected):
+    """Consume only the superseded writer. Keep its evidence and any other queued work."""
+    cursor['queue'] = [item for item in cursor['queue'] if item != rid]
+    for key in ('runId', 'waitingRun'):
+        if cursor.get(key) == rid:
+            cursor[key] = None
+    if stage == 'asset_design':
+        # The selection is durable, but adoption still owes the expert's missing assignments.
+        cursor['pendingAssetRelease'] = selected
+        if (cursor.get('nextRepair') or {}).get('stage') == stage:
+            cursor['nextRepair'] = None
+
+
+def recover_asset_handoff(wb, db, cid, eid, cursor):
+    """Older cursors may still have the failed writer ahead of a saved assignment job."""
+    if not cursor.get('queue') or cursor.get('pendingAssetRelease'):
+        return
+    head = cursor['queue'][0]
+    saved = db.execute("""SELECT d.ref FROM ai_decision d JOIN run r ON r.id=?
+        WHERE d.continuous_id=? AND d.episode_id=? AND d.stage='asset_design'
+        AND d.kind='decide_skip' AND d.reverted_at IS NULL AND r.status='failed'
+        AND json_extract(d.detail,'$.recordKind')='effective_release'
+        AND json_extract(d.detail,'$.failedRun')=r.id ORDER BY d.rowid DESC LIMIT 1""",
+        (head, cid, eid)).fetchone()
+    if saved:
+        art = db.execute("SELECT * FROM artifact WHERE episode_id=? AND stage='asset_design'", (eid,)).fetchone()
+        if art and prior_fallback(db, *manuscripts(wb, db, art)) == saved[0]:
+            handoff(cursor, head, 'asset_design', saved[0])
+
+
 def manuscripts(wb, db, art):
     """A saved director edit opens a round. Internal merges and unproven manual rows do not."""
     marker = db.execute("""SELECT command_id,json_extract(result,'$.afterVersion') FROM command

@@ -318,13 +318,18 @@ def freeze_inputs(wb, run, task, manifest, entries):
     return fresh
 
 
-def frozen_inputs(wb, run, fallback):
-    path = wb.store.run_dir(run["id"])/"grouping"/"inputs.json"
+def snapshot(wb, db, rid):
+    path = wb.store.run_dir(rid)/"grouping"/"inputs.json"
     if path.is_file():
-        snapshot = json.loads(path.read_bytes())
-        if snapshot.get("inputs"):
-            return wb.store.manifest_texts(snapshot)
-    return fallback
+        return json.loads(path.read_bytes())
+    saved = db.execute("SELECT value FROM app_setting WHERE key=?", ("prompt-resume:"+rid,)).fetchone()
+    return json.loads(saved[0]) if saved else {}
+
+
+def frozen_inputs(wb, run, fallback):
+    with connect(wb.db_path) as db:
+        saved = snapshot(wb,db,run["id"])
+    return wb.store.manifest_texts(saved) if saved.get("inputs") else fallback
 
 
 def split_unfinished(wb, run, task, manifest, entries, plan, ids):

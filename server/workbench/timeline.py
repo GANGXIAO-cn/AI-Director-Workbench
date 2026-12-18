@@ -124,7 +124,7 @@ def shot_reference_drifts(old: dict | None, new: dict | None, *, segment_ids=Non
     return drifts
 
 def shooting_contract():
-    return (f"剧本同时按播放顺序提供顶层 shootingSegments 数组：每项 sceneId、duration_ms、action、dialogue、sound、startState、endState。新段号和段序由系统生成，局部修订沿用指定目标。"
+    return (f"剧本同时按播放顺序提供顶层 shootingSegments 数组：每项 duration_ms、action、dialogue、sound、startState、endState。单场或动作原文唯一时工作台自动定位，其他情况用 sceneId 指明所属场次。新段号和段序由系统生成，局部修订沿用指定目标。"
             f"当前提交入口每拍摄段 {MIN_SEGMENT_MS//1000}–{MAX_SEGMENT_MS//1000} 秒、{SEGMENT_STEP_MS//1000} 秒步长，不要求用满。"
             "完整 scenes 保留；按动作结果与对白语义先拆拍摄段，段落覆盖原剧情，不新增故事。短动作可合段，不加无效等待。"
             "分镜继承该段号和预算，再在段内展开观看窗口；提示词照分镜表达。锁定原文时仅补顶层制作拆分，不改 scenes 或准确对白。")
@@ -152,9 +152,28 @@ def layout(plan: dict) -> dict:
     return dict(segments=out_segments, shots=out_shots, total_ms=clock)
 
 
+def segment_scenes(script):
+    """Resolve original segments, including script views grouped for video generation."""
+    known = {s['id'] for s in script.get('scenes', [])}
+    sources = {}
+    for group in script.get('shootingSegments') or []:
+        if not isinstance(group, dict):
+            continue
+        for seg in group.get('sourceSegments') or [group]:
+            if isinstance(seg, dict) and isinstance(seg.get('id'), str) and isinstance(seg.get('sceneId'), str):
+                sources.setdefault(seg['id'], set()).add(seg['sceneId'])
+    return {sid: next(iter(ids)) for sid, ids in sources.items() if len(ids) == 1 and ids <= known}
+
+
+def shot_scene(shot, sources):
+    origin = shot.get('origin') if isinstance(shot.get('origin'), dict) else {}
+    return sources.get(shot.get('sourceSegment') or shot.get('segment'), origin.get('scene'))
+
+
 def script_budget(script, plan, segments):
-    """Attribute each shot's milliseconds to its declared scene within the selected segments."""
+    """Attribute each shot to its script segment, falling back to legacy shot origins."""
     scenes = {scene["id"]: scene for scene in script.get("scenes", [])}
+    sources = segment_scenes(script)
     source_text = {}
     for scene_id, scene in scenes.items():
         fields = (scene.get(k) for k in ("action", "performance", "choice", "response", "change",
@@ -168,7 +187,9 @@ def script_budget(script, plan, segments):
         for shot_id in segment["shots"]:
             shot = shots[shot_id]
             origin = shot.get("origin") if isinstance(shot.get("origin"), dict) else {}
-            scene_id = origin.get("scene") if isinstance(origin.get("scene"), str) else None
+            scene_id = shot_scene(shot, sources)
+            if not isinstance(scene_id, str):
+                scene_id = None
             scene = scenes.get(scene_id)
             group = by_scene.setdefault(scene_id, dict(scene=scene_id, known=scene is not None,
                                                        duration_ms=0, shots=[], unverifiedQuotes=[]))

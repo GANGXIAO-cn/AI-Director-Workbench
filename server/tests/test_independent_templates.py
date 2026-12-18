@@ -62,6 +62,11 @@ def test_cross_choice_through_delivery(tmp_path, fmt, cid, monkeypatch, online_g
     assert wb.verify_delivery(did)["ok"]
     root = wb.store.root / wb.delivery_view(did)["relpath"]
     episode = json.loads((root/"episode.json").read_bytes())
+    page = (root/"00_图文对照.html").read_text()
+    expected = {"fal":"送入 HappyWan。", "h3":"送入 H3。", "none":"本集不生成视频。"}
+    assert expected[cid] in page
+    if cid != "h3":
+        assert "送入 H3。" not in page
     assert episode["videoProfile"]["format"] == fmt and episode["videoChannel"] == cid
     assert episode["videoProfile"]["nativeMusic"]=="off"
     assert episode["segments"][0]["generation_settings"]["audio"] is True

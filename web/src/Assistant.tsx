@@ -1,6 +1,6 @@
 import {RoleModelSelect} from "./RoleModelSelect";
 import {SharedFilmProgress} from "./VideoProduction";
-import { ContinuousStatus, ContinuousChoice } from "./Continuous";
+import { ContinuousStatus, ContinuousChoice, segmentMessage } from "./Continuous";
 import { StressReviewChat } from "./StressReviewChat";
 import { FirstDraft, promptDraftRun } from "./FirstDraft";
 import { ChatMarkdown } from "./ChatMarkdown";
@@ -31,7 +31,7 @@ const RUN_FAILURE: Record<string,string> = {
 };
 function runFailureText(r:any) {
   const name = PROVIDER_LABEL[r.provider] ?? r.provider;
-  return `${name} ${RUN_FAILURE[r.reason] ?? "运行失败：" + (r.reason || "原因未知") + "。可以重试，或换一个执行器重试。"}`;
+  return `${name} ${RUN_FAILURE[r.reason] ?? "运行失败：" + (segmentMessage(r.reason,r.segmentProgress) || "原因未知") + "。可以重试，或换一个执行器重试。"}`;
 }
 
 export function artifactFor(view: any, stage: string) {
@@ -216,7 +216,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
           <div key={r.id} className="mcard" data-chat-kind="progress">
             <ModelReply provider={r.provider} model={r.reported_model} requestedModel={r.requested_model} effort={r.reported_effort || r.requested_effort}><span className="tiny muted">任务进度</span></ModelReply>
             {/* 实测 118：进度卡固定为三行（说明+状态 / 计时 / 停止与提示），计时位数变化不再引起换行跳动。 */}
-            <div className="small run-progress-line"><span className="run-progress-text">{r.segmentProgress ? `已完成 ${Object.keys(r.segmentProgress.saved).length}/${r.segmentProgress.total} 段 · ${Object.keys(r.segmentProgress.saved).length===r.segmentProgress.total ? "正在汇总" : (r.purpose==="review" ? "正在审 " : "正在写 ")+r.segmentProgress.current}` : <>{PROVIDER_LABEL[r.provider] ?? r.provider} {r.status==="queued"?"等待执行：":"正在"}{r.purpose === "review" ? "独立审查（另开会话）" : r.purpose === "cold_read" ? "冷读" : r.purpose === "comparison" ? "对照审查" : "处理你的消息"}…</>}</span> <Tag tone="blue">{r.status==="queued"?"已排队":"执行中"}</Tag></div>
+            <div className="small run-progress-line"><span className="run-progress-text">{r.segmentProgress ? `已完成 ${Object.keys(r.segmentProgress.saved).length}/${r.segmentProgress.total} 段 · ${Object.keys(r.segmentProgress.saved).length===r.segmentProgress.total ? "正在汇总" : (r.purpose==="review" ? "正在审 " : "正在写 ")+(r.segmentProgress.displayId??r.segmentProgress.current)}` : <>{PROVIDER_LABEL[r.provider] ?? r.provider} {r.status==="queued"?"等待执行：":"正在"}{r.purpose === "review" ? "独立审查（另开会话）" : r.purpose === "cold_read" ? "冷读" : r.purpose === "comparison" ? "对照审查" : "处理你的消息"}…</>}</span> <Tag tone="blue">{r.status==="queued"?"已排队":"执行中"}</Tag></div>
             <div className="small run-progress-timer"><RunTimer run={r}/></div>
             <div className="run-progress-stop"><button className="btn" onClick={() => act.run(async () => { await cmd("stop_run", { run_id: r.id }); reload(); })}>停止</button><span className="muted tiny">停止后保留已保存的部分；未返回的请求按任务状态恢复</span></div>
           </div>))}
@@ -239,7 +239,7 @@ export default function Assistant({ view, stage, sel, setSel, reload, focus, bat
               <button className="btn" onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>按当前角色设置重试</button>
 
             </div>
-            {r.diagnostic && <details><summary className="small muted">查看技术详情</summary><pre className="chat-prose">{r.diagnostic}</pre></details>}</div>))}
+            {r.diagnostic && <details><summary className="small muted">查看技术详情</summary><pre className="chat-prose">{segmentMessage(r.diagnostic,r.segmentProgress)}</pre></details>}</div>))}
         {art?.stage === "story" && draftV && !draftV.gate.review && !live.length && (
           <div className="mcard story-next" data-chat-kind="choice" key={draftV.id}>
             <div className="small muted">故事稿 {rno(draftV.display_no)} 已完成</div>

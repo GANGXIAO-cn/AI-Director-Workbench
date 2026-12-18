@@ -1,0 +1,141 @@
+{
+  "schema_version": "weights-1",
+  "project_id": "puggy-room",
+  "version": 1,
+  "generated_at": "2026-12-13T02:20:00+08:00",
+  "rule_version": "paired-v2",
+  "works": [
+    {
+      "work_uid": "W001",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 70,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W002",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 69,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W003",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 68,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W004",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 67,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W005",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 66,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W006",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 65,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W007",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 64,
+          "state": "scored"
+        }
+      ]
+    },
+    {
+      "work_uid": "W008",
+      "outcomes": [
+        {
+          "scope": "facebook",
+          "window": "D1",
+          "weight": 63,
+          "state": "scored"
+        }
+      ]
+    }
+  ],
+  "directions": [
+    {
+      "scope": "facebook",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "state": "signal",
+      "weight": 0.25
+    },
+    {
+      "scope": "instagram",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "state": "neutral",
+      "weight": 0
+    },
+    {
+      "scope": "all",
+      "window": "D1",
+      "series": "PUGGY ROOM",
+      "purpose": "regular",
+      "form": "短篇",
+      "band_start_sec": 60,
+      "labels": [
+        "局面失控",
+        "主动改造"
+      ],
+      "state": "neutral",
+      "weight": 0
+    }
+  ]
+}

@@ -1003,3 +1003,28 @@ def test_row9_e27_v1_promptbasis_mixed_missing_export_restore_and_counterexample
         assert promptbasis.basis(rdb, restored_mixed) == stored_mixed
         assert len(promptbasis.match_segments(rdb, eid, restored_mixed, plan_v2)["matched"]) == 7
         assert len(promptbasis.match_segments(rdb, eid, restored_missing, plan_v2)["unknown"]) == 7
+
+
+def test_prompt_format_only_by_submission_type():
+    from workbench import formatrepair
+    def check(value,kind,**limits):
+        return formatrepair.can_repair_format_only(dict(result=value),failure_origin="envelope",
+            stage="prompts",kind="draft",target_segment_id="seg-05",notes_only=kind=="notes",
+            submission=dict(kind=kind,**limits),writable=("notes","segments"))
+    events=dict(summary="A turn.",soundscape="Wind.",music="None",uses=["","A cup."],
+                events=[dict(action="He looks."),dict(action="He turns.")])
+    limits=dict(windows=2,identity=[True,False])
+    assert check(dict(draft=events),"events",**limits)
+    for bad in (dict(events,events=events["events"][:1]),dict(events,uses=["A cup.",""]),
+                dict(events,soundscape=""),dict(events,events=[{},dict(action="Go.")])):
+        assert not check(dict(draft=bad),"events",**limits)
+    edit=dict(before="He waits.",after="He blinks.")
+    assert check(dict(edits=[edit]),"edits")
+    for edits in ([],[dict(before="He waits.")],[dict(edit,after="He waits.")]):
+        assert not check(dict(edits=edits),"edits")
+    assert check(dict(notes="杯子保留。"),"notes") and not check(dict(notes=" "),"notes")
+    assert check(dict(segments={"seg-05":{"txt":"A complete shot."}}),"text")
+    assert not check(dict(segments={"seg-01":{"txt":"Different shot."}}),"text")
+    assert not check(dict(edits=[edit]),"events",**limits)
+    assert not formatrepair.can_repair_format_only(dict(edits=[edit]),failure_origin="content",
+               kind="draft",stage="prompts",target_segment_id="seg-05",submission=dict(kind="edits"))

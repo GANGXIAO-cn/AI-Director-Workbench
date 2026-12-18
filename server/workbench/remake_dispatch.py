@@ -57,7 +57,9 @@ def _dispatch(store,state,role,executor,request):
             attempt += 1
             request = replace(request, attempt=attempt)
             marker = folder / f"api-dispatch-{attempt}.json"
-        if request.reply_format == "text-v2":
+        if request.reply_format == "text-v2" and "只交一个 JSON 对象，不写栏目头" in request.prompt:
+            request = replace(request,schema=None)
+        elif request.reply_format == "text-v2":
             request = replace(request, schema=None, prompt=request.prompt.rsplit("Return JSON with field",1)[0]
                               + "Return the complete six-section English prompt as plain text.")
         info = dict(replyFormat=request.reply_format, role=role, provider=provider, model=request.model, effort=effort, attempt=attempt, runId=request.run_id,
@@ -83,7 +85,11 @@ def _dispatch(store,state,role,executor,request):
         result.diagnostic = f"服务端处理中，已等 {waited} 秒。重试会按原任务编号继续查询。"
     if result.ok and result.text is not None and request.reply_format == "text-v2":
         from .intake import single_text
-        result.structured = {"promptText": single_text(result.text,"promptText")}
+        if "只交一个 JSON 对象，不写栏目头" in request.prompt:
+            from .segmentintake import unbox
+            result.structured = json.loads(unbox(result.text))
+        else:
+            result.structured = {"promptText": single_text(result.text,"promptText")}
     info.update(finished=result.ok, reportedModel=result.reported_model or receipt.get("reportedModel"),
                 usage=receipt.get("usage") or getattr(result, "usage", None), error=result.diagnostic)
     result.usage = info["usage"]

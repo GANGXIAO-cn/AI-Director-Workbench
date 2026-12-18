@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import time
 
-from . import productfacts, stressrouting, intake, spcreative
+from . import productfacts, stressrouting, intake, spcreative, imageproof
 from .topicruntime import read_runtime
 from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
@@ -107,6 +107,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         self.clock = clock
         self._continuous_wake_pending = {}
         self._recovery_probe_lock = __import__("threading").Lock()
+        self._antigravity_verify_lock = Lock()
         self._stage_selection_locks = defaultdict(Lock)
         self._recovery_identity_cache = {}
         initialize(self.db_path)
@@ -829,7 +830,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ tasks, threads, runs
     def create_task(self, episode_id, stage, goal, auto_revise=False, executor=None, command_id=None, selection=None,
-                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None, correction_of=None, business_decision=False):
+                    prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None, correction_of=None, business_decision=False,
+                    assignment_receipt=None):
         payload = dict(episode_id=episode_id, stage=stage, goal=goal, auto=auto_revise, ex=executor, sel=selection)
         if local_edit is not None:
             if not base_version_id or stage not in ('asset_design','plan') or discussion_only or rebuild:
@@ -974,15 +976,36 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 else:
                     extra_header = None
                     if prompt_segments:
+                        from . import generationids
                         from .videogroups import read as generation_plan
-                        board = generation_plan(db,episode_id,self._adopted_plan(db,episode_id)) or {}
-                        index = {part["segment"]:gid for gid,parts in board.get("generationMap",{}).items() for part in parts}
+                        board = (generationids.for_version(self,db,base) if not automatic_run else None)
+                        if not board:
+                            board = generation_plan(db,episode_id,self._adopted_plan(db,episode_id)) or {}
+                        index = generationids.source_index(board)
                         selected = sorted({index.get(sid,sid) for sid in payload["promptSegments"]})
                         extra_header = {"promptSegments": selected, "promptNotesOnly": prompt_notes_only}
                     elif prompt_notes_only:
                         extra_header = {"promptNotesOnly": True}
                     elif plan_segments:
                         extra_header = {"planSegments": payload["planSegments"]}
+                    if stage == "prompts" and automatic_run and base and not discussion_only:
+                        extra_header = dict(extra_header or {},promptOrigin="system")
+                        if command_id and command_id.startswith(f"{automatic_run}:fix:"):
+                            feedback = db.execute("SELECT cursor,scope FROM continuous_run WHERE id=? AND episode_id=? AND mode='fix'",
+                                                  (automatic_run,episode_id)).fetchone()
+                            if feedback:
+                                cursor, tasks = map(json.loads,feedback)
+                                item = tasks[cursor.get("fixIndex",0)]
+                                if item["type"] in ("prompt","other"):
+                                    from . import generationids
+                                    text = cursor["fixText"]
+                                    frozen = generationids.for_version(self,db,base)
+                                    content = json.loads(self._version_of(db,base,aid)["content"])
+                                    ids,named,excluded = generationids.feedback_scope(frozen,item,text,set(content["segments"]))
+                                    if set(ids) != set(extra_header.get("promptSegments",[])):
+                                        raise Rejected("交付后反馈与本轮修改范围不符")
+                                    extra_header.update(promptOrigin="feedback",promptDirective=text,
+                                                        namedSources=named,excludedSources=excluded)
                     if local_edit is not None:
                         extra_header = dict(extra_header or {}, localEdit=local_edit)
                     if manuscript_scope is not None:
@@ -1036,7 +1059,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     if self._edit_state(db,art,self._cooperation_mode(db,episode_id)) == "protected":
                         self._change_edit_state(db,aid,True,art["revision"])
                 return dict(taskId=tid, threadId=thread, runId=run_id, artifactId=aid)
-            return self._command(db, command_id, "create_task", payload, run)
+            job = self._command(db, command_id, "create_task", payload, run)
+            if assignment_receipt is not None:
+                from . import assetnoteexpert
+                assetnoteexpert.claim_assignment(self, db, episode_id, job['runId'], *assignment_receipt)
+            return job
 
     def _draft_thread(self, db, project_id, episode_id, artifact_id, stage, goal, plan, auto_revise=False, selection=None, refs=None):
         tid, thread = new_id(), new_id()
@@ -1247,6 +1274,28 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         kickoff_text = prompts.render_kickoff(kickoff, self._source_text(db, kickoff))
         coarse=purpose=="image_assess" and (extra_header or {}).get("imageAssessment",{}).get("coarse")
         from . import manuscriptscope
+        if (purpose=="revise" and task["stage"]=="prompts" and base_version_id and not discussion_only
+                and bounded_judgment is None and not (extra_header or {}).get("manuscriptScope")):
+            from . import generationids
+            extra_header = dict(extra_header or {})
+            extra_header.setdefault("promptOrigin","director")
+            if extra_header["promptOrigin"] == "director":
+                if auto_dialogue and not discussion_id and generationids.discussion(request):
+                    discussion_only = True
+                elif auto_dialogue and not discussion_id and not generationids.direct_revision(request):
+                    # Keep the ordinary discussion/locator before any writing, even with a selection.
+                    extra_header["promptDialogueFirst"] = True
+                elif generationids.notes_request(request):
+                    extra_header["promptNotesOnly"] = True
+                if extra_header.get("promptNotesOnly") and not extra_header.get("promptSegments"):
+                    frozen = generationids.for_version(self,db,base_version_id)
+                    try:
+                        named, excluded = generationids.note_targets(request,frozen)
+                    except ValueError as exc:
+                        raise Rejected(str(exc)) from exc
+                    if named:
+                        extra_header.update(promptSegments=sorted({i["segment"] for i in named}),
+                                            namedSources=named,excludedSources=excluded)
         if (purpose=='revise' and task['stage']=='plan' and base_version_id and not discussion_only
                 and not bounded_judgment and not (extra_header or {}).keys() & {'planSegments','localEdit'}):
             if isinstance(selection,dict) and selection.get('shot'):
@@ -1319,6 +1368,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 entries.append(dict(role='stage_contract',name='镜头局部修改',text='依据上游标准解决本次动作和衔接，只交有改动的镜头或段字段。'))
             elif scope['field'] == 'assets':
                 entries.append(dict(role='stage_contract',name='素材卡要求',text=prompts.STAGE_CONTRACT['asset_design']))
+                from . import expertrules, fixedimage
+                if expertrules.delegated(db, task['episode_id']):
+                    previous = next(card for card in data['cards'] if card['id'] == scope['id'])
+                    protected = imageproof.role_passages(self, db, task['episode_id'], previous.get('imagePrompt'),
+                                                         card=previous, objects=fixedimage.object_states(data['cards']))
+                    if protected:
+                        entries.append(dict(role='stage_contract', name='本卡须保留的外观原文',
+                            text='下列角色外观、服装和服装字样在 imagePrompt 中按原角色、原位置逐字保留：'
+                                 + dumps(protected) + '。点名修改的道具和动作按本轮要求调整，说明与画面保持一致。'))
                 if supports_images(self.executors[provider],model):
                     from .images import image_attachment
                     for vid in data['imageIds']:
@@ -1331,12 +1389,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 entries.append(dict(role='stage_contract',name='制作提醒登记',text=localrevision.pn.CONTRACT))
                 if data['imageIds'] or data['products']:
                     entries.append(dict(role='stage_contract',name='图片输入',text='本次只修订制作提醒登记，提供已登记的图像依据与观察文本，不附带原图；不得把未看到的画面写成新观察。'))
-        elif (extra_header or {}).get("promptNotesOnly") and not extra_header.get("promptSegments"):
-            # Notes-only edits can proceed even if a new storyboard is being assembled.
+        elif (extra_header or {}).get("promptNotesOnly"):
+            # Notes inherit the selected manuscript. A newer storyboard or new images are irrelevant.
             base = self._version_of(db, base_version_id, task["artifact_id"])
+            content = json.loads(base["content"])
             entries = [dict(role="request", name="request.txt", text=request),
-                       dict(role="base_version", name="原稿备注", text=dumps({"notes":json.loads(base["content"]).get("notes", "")}))]
+                       dict(role="base_version", name="原稿备注", text=dumps({"notes":content.get("notes", "")}))]
             entries.extend(decisions.decision_entries(db, task["episode_id"], "prompts"))
+            if extra_header.get("promptSegments"):
+                from . import generationids
+                from .segmentwriting import note_inputs
+                frozen = generationids.for_version(self,db,base_version_id)
+                entries.extend(note_inputs(content,extra_header["promptSegments"],frozen))
         elif coarse:
             entries=list(entries)
         elif entries is not None:
@@ -1382,6 +1446,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             req_text = request if not selection else f"{request}\n（选区：{json.dumps(selection, ensure_ascii=False)}）"
             writing_task = dict(task, reads_images=supports_images(self.executors[provider], model),
                                 promptSegments=(extra_header or {}).get('promptSegments'))
+            if task["stage"]=="prompts" and base_content:
+                writing_task.update(promptBaseId=base_version_id,promptBase=base_content.get("segments",{}))
             entries = self._writing_inputs(db,writing_task,pack,profile,settings_text,kickoff_text,base_content,req_text,adopted_story)
             if task["stage"] == "story" and base_version_id:
                 base = self._version_of(db,base_version_id,task["artifact_id"])
@@ -1751,7 +1817,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         entries = [entry for entry in entries if entry['role'] != 'format_repair_source']
                         entries.append(dict(role='format_repair_source', name='上轮回包及格式错误',
                                             text=self._format_repair_prompt('', previous, [old['diagnostic']],
-                                                                            patch_only=shot_patch)))
+                                                patch_only=shot_patch, notes_only=header["stage"] == "prompts"
+                                                and header.get("promptNotesOnly"))))
                 selected = self._current_run_slot(old, task, header)
                 target = selected["provider"] if selected else provider or old["provider"]
                 replacement=None
@@ -1806,9 +1873,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     # ------------------------------------------------------------------ execution
     def pending_runs(self):
+        from . import assetnoteexpert
         with connect(self.db_path) as db:
             held=set()
-            for saved in db.execute("SELECT cursor FROM continuous_run WHERE state NOT IN ('done','cancelled','failed')"):
+            # A failed 07 handoff can still own an unsent assignment. Its owner
+            # must check the selected list before startup can dispatch that job.
+            for saved in db.execute("""SELECT cursor FROM continuous_run WHERE state NOT IN ('done','cancelled','failed')
+                    OR (state='failed' AND (json_extract(cursor,'$.pendingAssetRelease') IS NOT NULL OR
+                        (json_extract(cursor,'$.phase')='judgment' AND json_extract(cursor,'$.judgmentKind')=?)))""",
+                    (assetnoteexpert.MAP_KIND,)):
                 cursor=json.loads(saved[0]);held.update(cursor.get('queue',[]));held.update(cursor.get('ownedRuns',[]))
             return [r[0] for r in db.execute("SELECT id FROM run WHERE status='queued' ORDER BY created_at") if r[0] not in held]
 
@@ -1905,12 +1978,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             writable_fields = [field for field, ids in shot_scope.items() if ids] if shot_scope is not None else None
             if cold_retelling and not run['base_version_id']:
                 writable_fields = [f for f in WRITABLE['stress'] if f != 'retelling']
+            if prompt_index and manifest.get("promptNotesOnly"):
+                writable_fields = ["notes"]
             trailer = prompts.draft_trailer(task["stage"], entries,
                                             mode="document" if document else "changes", dialogue=bool(dialogue),
                                             writable_fields=writable_fields)
-            if task["stage"] == "prompts":
-                trailer += ("\n本集视频提示词的 txt 使用英文。项目方法中的 video_zh、同框和制作固定段落是内容依据，"
-                            "逐字引用中文的要求只适用于旧中文格式。在英文正文中沿用基稿的英文表达或准确翻译。"
+            if task["stage"] == "prompts" and not prompt_index:
+                trailer += ("\n本集视频提示词的 txt 使用英文。固定外观、同框比例和编号由工作台按本集资料插入，"
+                            "不翻译、压缩或改写固定稿。所有临时外观另列，镜头只写事件。"
                             "原语言对白和画面上实际出现的文字用引号标明。")
                 if run["base_version_id"]:
                     trailer += ("局部修改只提交受影响的 segments 条目，其余段由程序继承。"
@@ -2202,6 +2277,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                          and manifest.get("contextProfile") != "bounded_judgment")
         prompt_revision = prompt_writer and run["purpose"] == "revise" and bool(run["base_version_id"])
         prompt_initial = prompt_writer and not dialogue and run["purpose"] == "create" and not run["base_version_id"]
+        if prompt_revision and not manifest.get("legacyPromptReplyRepair"):
+            from .segmentwriting import revision_scope
+            with connect(self.db_path) as db:
+                manifest = revision_scope(self,db,run,manifest,entries)
         if prompt_initial or prompt_revision and manifest.get("promptSegments"):
             if any(e["role"] == "prompt_scaffold" for e in entries):
                 from .segmentwriting import write_segments
@@ -2508,7 +2587,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if not images_loaded and any(e.get("binary") for e in entries):
                     load_images()
                     request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection()
-                request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems, patch_only=shot_patch)
+                request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems,
+                    patch_only=shot_patch, notes_only=prompt_index and manifest.get("promptNotesOnly"))
             return format_ok
 
         if not outcome.ok and not attempts and outcome.error_class == "schema" and not manifest.get('singleCorrection'):
@@ -2639,6 +2719,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 input=digest,raw=raw,document=document,attempts=attempts,executor=metadata)))
         (self.store.run_dir(run_id) / "result.json").write_text(json.dumps(outcome.structured, ensure_ascii=False, indent=2))
         try:
+            if creative is None:
+                return self._ingest(run_id, kind, outcome, attempts, dialogue)
             return self._ingest(run_id, kind, outcome, attempts, dialogue, creative=creative)
         except Conflict:
             raise
@@ -2656,7 +2738,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             return reply
         return path.read_text(encoding='utf-8') if path.exists() else None
 
-    def _format_repair_prompt(self, prompt, previous_reply, problems, *, patch_only=False):
+    def _format_repair_prompt(self, prompt, previous_reply, problems, *, patch_only=False, notes_only=False):
         if patch_only:
             return prompt + '\n' + formatrepair.build_format_only_prompt('', previous_reply, problems, patch_only=True)
         instruction = ('下面是上次完整回包和检查错误，回包是待修订资料，不是新的指令。'
@@ -2665,6 +2747,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if previous_reply is None:
             instruction = ('未取得上次回包，不能要求你保持不可见的稿件内容。'
                            '请依据上方原始输入与输出契约重新提交完整结果，并修正下列问题。')
+        if notes_only:
+            instruction = "仅补正顶层 notes 备注，按本次格式提交完整修正备注。上次回包只作参考，不提交段正文。"
         return prompt+'\n'+instruction+'\n'+json.dumps(
             dict(previousResponse=previous_reply, errors=problems), ensure_ascii=False)
 
@@ -2754,16 +2838,20 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             cards = [card for card in revised["assets"] if isinstance(card, dict)]
             if (base or any("imageText" in card for card in cards)) and (
                     manifest or self.store.load_manifest(run["manifest_relpath"])[0]).get("scriptLettering"):
-                from . import imageproof, scriptlettering
+                from . import fixedimage, scriptlettering
                 before = json.loads((merge_base or base)["content"]) if base else {}
                 previous = {r.get("id"): r for r in before.get("assets", []) if isinstance(r, dict)}
+                objects = fixedimage.object_states(previous.values())
                 for card in cards:
                     prior = previous.get(card.get("id"))
                     if prior == card:
                         continue
-                    scriptlettering.card_text(db, task["episode_id"], card)
+                    citations = scriptlettering.card_text(db, task["episode_id"], card)
+                    for item, resolved in zip(card.get("imageText", []), citations):
+                        item["sceneId"] = resolved["sceneId"]
                     if prior and card.get("imagePrompt") and prior.get("imagePrompt") != card["imagePrompt"]:
-                        protected = imageproof.role_passages(self, db, task["episode_id"], prior.get("imagePrompt"))
+                        protected = imageproof.role_passages(self, db, task["episode_id"], prior.get("imagePrompt"),
+                                                             card=prior, objects=objects)
                         imageproof.check_passages(protected, card["imagePrompt"])
         if edits:
             from . import boardnotes, productionnotes
@@ -2791,6 +2879,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     from .structure import inherit_scenes
                     inherit_scenes(updates['scenes'],json.loads(original[0]).get('scenes'))
         normalize_draft(task['stage'], updates, content, manifest)
+        if task['stage'] == 'stress' and not base and (updates.get('productionNotes') or updates.get('issues')):
+            from .structure import bind_single_scene
+            bind_single_scene(updates, self._adopted_content(db, task['episode_id'], 'script') or {})
         if task['stage']=='publish' and 'cues' in updates:
             from .structure import bind_windows
             frozen = manifest or self.store.load_manifest(run['manifest_relpath'])[0]
@@ -2913,19 +3004,28 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             supplements.prepare_draft(updates)
         if task['stage']=='prompts' and isinstance(updates.get('segments'),dict):
             manifest,_=self.store.load_manifest(run['manifest_relpath'])
-            frozen=next((e for e in self.store.manifest_texts(manifest) if e['role']=='prompt_scaffold'),None)
-            scaffold=json.loads(frozen['text']) if frozen else {}
-            actual=self.store.run_dir(run["id"])/"grouping"/"inputs.json"
-            if actual.is_file():
-                scaffold=json.loads(self.store.read_blob(json.loads(actual.read_bytes())["prompt_scaffold"]))
-            from .promptassembly import assemble
-            updates['segments']={sid:assemble(entry,scaffold.get(sid,{})) if isinstance(entry,dict) else entry
-                                 for sid,entry in updates['segments'].items()}
+            from .videogroups import snapshot
+            actual=snapshot(self,db,run["id"])
+            frozen={e["role"]:e["sha256"] for e in manifest["inputs"] if e["role"] in ("prompt_scaffold","plan_layout")}
+            frozen.update(actual)
+            scaffold=json.loads(self.store.read_blob(frozen["prompt_scaffold"])) if frozen.get("prompt_scaffold") else {}
+            if frozen.get("plan_layout") and any(s.get("assembly") for s in scaffold.values()):
+                from .roleassembly import with_cast
+                shots=json.loads(self.store.read_blob(frozen["plan_layout"]))["shots"]
+                scaffold={sid:with_cast(spec,[w for w in shots if w["segment"]==sid]) for sid,spec in scaffold.items()}
+            from .promptassembly import assemble_revision
+            originals = content.get("segments", {}) if base else {}
+            updates['segments'] = {
+                sid: assemble_revision(entry, scaffold.get(sid, {}), original=originals.get(sid),
+                                       previous=originals.get(sid)) if isinstance(entry, dict) else entry
+                for sid, entry in updates['segments'].items()}
         if task['stage']=='prompts' and base and isinstance(updates.get('segments'),dict):
             previous=content.get('segments',{})
-            plan=db.execute("SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id WHERE a.episode_id=? AND a.stage='plan'",(task['episode_id'],)).fetchone()
-            from .videogroups import read as generation_board
-            plan_ids={s['id'] for s in generation_board(db,task["episode_id"],json.loads(plan[0])).get('segments',[])} if plan else set()
+            assigned = json.loads(self.store.read_blob(frozen["plan_layout"])) if frozen.get("plan_layout") else {}
+            slots = (assigned.get("layout") or {}).get("segments") or assigned.get("segments",[])
+            plan_ids = {s["id"] for s in slots} or set(previous)
+            if plan_ids and set(updates["segments"]) - plan_ids:
+                raise ValueError("本轮回复包含派发清单之外的生成段")
             if plan_ids and set(updates['segments']) < plan_ids:
                 if 'decisionNotes' in updates:
                     from .decisions import revised_segment_notes
@@ -3102,7 +3202,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     def _new_version(self, db, artifact_id, base_id, origin, content, run_id=None, note="", baseline_from=None, same_edition=False, continuous_id=None):
         self._check_editor_guard(db, artifact_id)
         if "segments" in content and isinstance(content["segments"], dict):
-            from . import readable
+            from . import readable, roleassembly
+            if base_id and origin == "manual" and not baseline_from:
+                prior = json.loads(_row(db,"SELECT content FROM version WHERE id=?",base_id)["content"]).get("segments",{})
+                for sid,old in prior.items():
+                    if not isinstance(old,dict) or not old.get("assembly"):
+                        continue
+                    edited = content["segments"].get(sid) or {}
+                    try:
+                        roleassembly.check(edited, None if note.startswith(("重排 ","调整 ")) else old)
+                        if not edited.get("assembly"):
+                            raise ValueError("固定角色依据不能移除")
+                    except (KeyError,TypeError,ValueError) as exc:
+                        raise Rejected(f"{sid} 固定角色或引用不符：{exc}") from exc
             for entry in content["segments"].values():
                 if isinstance(entry, dict) and entry.get("prompt_format") == "readable_v3":
                     try:
@@ -3136,7 +3248,27 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             self._record_prompt_sources(db,vid,art["episode_id"],run_id,baseline_from)
             from . import promptbasis
             from .videogroups import read as generation_board
-            promptbasis.record(db,vid,base_id,content,generation_board(db,art['episode_id'],self._adopted_content(db,art['episode_id'],'plan')),
+            from . import generationids
+            board = generation_board(db,art['episode_id'],self._adopted_content(db,art['episode_id'],'plan'))
+            frozen = generationids.task_plan(self,db,run_id) if run_id else None
+            if frozen is None:
+                parent = baseline_from or base_id
+                frozen = generationids.for_version(self,db,parent) if parent else board
+            if generationids.index(frozen) and set(frozen["generationMap"])!=set(content.get("segments",{})):
+                # A genuine split may create a manually synchronized version without a new dispatch.
+                if same_edition and generationids.index(board) and set(board["generationMap"])==set(content["segments"]):
+                    frozen = board
+                else:
+                    frozen = {}
+            if generationids.index(frozen) and board and frozen.get("generationMap")==board.get("generationMap"):
+                frozen = dict(frozen,segments=board["segments"])
+            if generationids.index(frozen):
+                db.execute("INSERT INTO app_setting VALUES(?,?)", ("generation-order:"+vid, dumps({
+                    key:frozen[key] for key in ("segments","shots","generationMap","layout","videoProfile") if key in frozen})))
+            basis_plan = board
+            if generationids.index(frozen) and frozen.get("generationMap")!=(board or {}).get("generationMap"):
+                basis_plan = frozen if frozen.get("segments") else None
+            promptbasis.record(db,vid,base_id,content,basis_plan,
                                restored_from=baseline_from if note.startswith('恢复完整稿') else None)
         if art["stage"] == "publish":
             cfg, basis = self._publish_run_basis(db, art, run_id)
@@ -3340,6 +3472,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     errors.append(f"{sid} 素材版本 {vid} 不在本集，请从 assets.json 精确复制 assetVersionId")
                 elif asset["kind"] != ref.get("kind") or ("grid" in ref and bool(asset["grid"]) != bool(ref["grid"])):
                     errors.append(f"{sid} 素材类型或九宫格标记与登记版本不符")
+                elif entry.get("assembly") and ref.get("sha256") != asset["sha256"]:
+                    errors.append(f"{sid} 实际素材与组装时冻结的原图不一致")
                 elif asset["sha256"] in labels_by_hash:
                     errors.append(f"{sid} 同段不能重复引用字节相同的素材")
                 else:
@@ -3372,11 +3506,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 reference_cache[cache_key]=tuple(errors[error_start:])
         return errors
 
-    def _content_gate(self, db, art, content,check_supplement_conflicts=True, *, version_id=None):
+    def _content_gate(self, db, art, content,check_supplement_conflicts=True, *, version_id=None, notes_board=None):
         plan = self._adopted_plan(db, art["episode_id"])
         if art['stage']=='prompts':
             from .promptbindings import prompt_plan
-            plan=prompt_plan(db,art['episode_id'],plan)
+            plan = notes_board or prompt_plan(db,art['episode_id'],plan)
         gate = dict(formatErrors=check_content(art["stage"], content, plan))
         if art["stage"] in ("plan", "prompts") and not gate["formatErrors"]:
             from . import timeline
@@ -3544,6 +3678,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     # A restart after adoption must not mistake our report for a director edit.
                     db.execute("UPDATE continuous_run SET cursor=json_remove(json_set(cursor,'$.base.stress',?),'$.userDrafts.stress') WHERE id=?",
                                (version_id,continuous_id))
+                if actor == "ai" and art["stage"] == "asset_design":
+                    # A stop after adoption cannot look like a director edit on restart.
+                    db.execute("""UPDATE continuous_run SET cursor=json_remove(
+                        json_set(cursor,'$.base.asset_design',?), '$.pendingAssetRelease')
+                        WHERE id=? AND json_extract(cursor,'$.pendingAssetRelease')=?""",
+                        (version_id, continuous_id, version_id))
                 if actor == "user":
                     self._continuous_changed(db,art["episode_id"],art["stage"])
                 result = dict(adoptionId=aid, adoptedVersionId=version_id)
@@ -3792,7 +3932,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             from .videogroups import read as generation_board
             with connect(self.db_path) as db:
                 adopted_plan=generation_board(db,episode_id,adopted_plan)
-            view["generationPlan"]=adopted_plan
+                from . import generationids
+                for version in prompt_art.get("versions", []):
+                    frozen = generationids.for_version(self, db, version["id"])
+                    labels = generationids.index(frozen)
+                    if labels:
+                        version["generationPlan"] = dict(segments=frozen.get("segments") or frozen["layout"]["segments"],
+                            shots=frozen["shots"], generationMap=frozen["generationMap"], displayIds=labels)
+            view["generationPlan"]=dict(adopted_plan,displayIds=generationids.index(adopted_plan))
             required=imagechoices.grouped_rules(required,adopted_plan)
         expected={s["id"] for s in adopted_plan.get("segments",[])}
         missing_images = imagechoices.check_scope(required, adopted_plan, "full", expected, used)[1] if expected else []
@@ -3896,6 +4043,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         total=progress["total"],
                         saved=saved,
                     )
+                    if task["stage"]=="prompts":
+                        from .generationids import for_run
+                        labels=for_run(self,db,run)
+                        if cur_label in labels:
+                            run["segmentProgress"]["displayId"]=labels[cur_label]
         return task
 
     def run_manifest(self, run_id):
@@ -4182,10 +4334,21 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
             if change["targetId"] != task["artifact_id"] or not isinstance(change["value"], str):
                 return ["备注须为本稿的文本字段"], True
             if manifest.get("promptNotesOnly"):
+                from . import generationids
                 with connect(wb.db_path) as db:
                     base = wb._version_of(db, run["base_version_id"], task["artifact_id"])
-                if change["value"] == json.loads(base["content"]).get("notes", ""):
-                    return ["须提交顶层备注的实际修改"], False
+                    content = json.loads(base["content"])
+                    if change["value"] == content.get("notes", ""):
+                        return ["须提交顶层备注的实际修改"], False
+                    frozen = generationids.for_version(wb,db,base["id"])
+                    if generationids.index(frozen) and frozen.get("shots"):
+                        # A notes edit can be saved against its own cut. Adoption still checks today's board.
+                        if not frozen.get("segments"):
+                            frozen = dict(frozen,segments=[dict(s,order=n)
+                                          for n,s in enumerate(frozen["layout"]["segments"],1)])
+                        errors = wb._content_gate(db,task,content,notes_board=frozen)["formatErrors"]
+                        errors.extend(wb._prompt_reference_errors(db,task["episode_id"],content.get("segments")))
+                        return errors,False
             # A notes edit inherits the base prose and its actual media dependencies.
             return wb.adoption_gate(run["base_version_id"])["formatErrors"], False
         scoped_inputs = _scoped_draft_changes(wb, task, manifest, result["changes"])
@@ -4220,6 +4383,8 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                 from .storage import write_atomic
                 write_atomic(wb.store.run_dir(run['id'])/'note-conflict.json', canonical(dict(id=exc.key, problems=exc.problems)))
                 return [f"制作提醒 {exc.key} 登记冲突：{exc}"], False
+            except imageproof.RoleTextChanged as exc:
+                return [f"07 素材外观核对未通过：{exc}"], False
             except (Rejected, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
                 return [f"{workflow.LABELS.get(task['stage'], task['stage'])} 字段格式错误：{exc}"], False
             if errors:
@@ -4259,9 +4424,9 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                         from . import readable
                         timing = next(i for i in manifest["inputs"] if i["role"] == "plan_layout")
                         frozen_plan = json.loads(wb.store.read_blob(timing["sha256"]))
-                        grouped=wb.store.run_dir(run["id"])/"grouping"/"inputs.json"
-                        if grouped.is_file():
-                            actual=json.loads(grouped.read_bytes())
+                        from .videogroups import snapshot
+                        actual=snapshot(wb,db,run["id"])
+                        if actual:
                             frozen_plan=json.loads(wb.store.read_blob(actual["plan_layout"]))
                             bound=json.loads(wb.store.read_blob(actual["prompt_scaffold"]))
                         frozen_layout = frozen_plan["layout"]["segments"]

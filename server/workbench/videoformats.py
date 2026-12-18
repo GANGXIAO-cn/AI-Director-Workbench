@@ -201,3 +201,80 @@ def check_window_edits(source, candidate, board, allowed):
                if source[slice(*old[3:])] != candidate[slice(*new[3:])]}
     if changed != set(allowed):
         raise ValueError(f"只修改本轮点名窗口 {sorted(allowed)}，请核对遗漏或多改的原句")
+
+
+# The editor stores the complete delivery template, sometimes with user additions
+# inside a section. Remove only the built-in layout clauses, never the whole section.
+_LAYOUT_CLAUSES = (
+    H3_EXAMPLE,
+    "For Ref2VA use six sections in this order: subject_definitions: → summary: → retention_analysis: → detailed_description: → overall_soundscape: → non_diegetic_music:",
+    "For text or keyframe modes follow the base guide's three sections, starting with integrated_multimodal_description.",
+    "Define each <Subject N> and the actual <Picture N>, <Video N> and <Audio N> sources.",
+    "Number each media type separately in upload order.",
+    "Start each shot on a new line.",
+    "[Shot 1] establishes the opening.",
+    "At each cut use [Shot 2] At 00:02.000, ... with the actual local cut time.",
+    "Give each speaker a stable (S1), (S2) ID.",
+    "Use <d>[Language] ...</d> for spoken or sung words.",
+    "Use N/A for silence.",
+    "When background music is off, write N/A.",
+    "Use these headings in order: Reference media: → Story and camera: → Shots: → Sound: → Music:",
+    "Start one line per actual input with Image 1, Video 1 or Audio 1.",
+    "Number each kind independently from 1 in upload order.",
+    "Write one line per frozen window. Start from zero.",
+    "Use [Shot 1] 0–2 s | ... and [Shot 2] 2–4 s | ... at actual cuts.",
+    "For a continuing window in the same shot, start its new line directly with the next interval, e.g. 4–5 s | ... .",
+)
+def _layout_clause(clause):
+    pattern = r"\s+".join(map(re.escape, clause.split()))
+    return pattern.replace("–", "[-–—]").replace(r"headings\s+in\s+order",r"headings\s+in\s+(?:this\s+)?order")
+
+
+_LAYOUT = re.compile("(?P<quoted>" + QUOTED_LITERAL.pattern + ")|" +
+                     "|".join(_layout_clause(clause) for clause in _LAYOUT_CLAUSES))
+_HEADINGS = re.compile(
+    r"(?m)^[ \t]*(?:Reference media|Story and camera|Shots|Sound|subject_definitions|summary|retention_analysis|"
+    r"detailed_description|overall_soundscape|non_diegetic_music):[ \t]*|^[ \t]*Music:[ \t]*None[ \t]*$"
+)
+
+
+def creative_text(text, *, source="method", happy=None):
+    """A short imperative in a director's cue is not a timecode instruction."""
+    text = text.replace("\r\n", "\n")
+    if source == "supplement":
+        return text
+    default = HAPPYWAN_SECTIONS if happy else H3_SECTIONS
+    # Recognize archived full templates or a known section. Unlabelled creative
+    # prose keeps its own headings unless a complete layout can be identified.
+    plain = QUOTED_LITERAL.sub("", text)
+    complete = ("Reference media:" in plain and re.search(
+        r"Reference media:.*?Story and camera:.*?Shots:.*?Sound:.*?Music:",plain,re.S)
+        or "subject_definitions:" in plain and "non_diegetic_music:" in plain)
+    section = source in default and plain.lstrip().startswith(default[source].split(":")[0]+":")
+    if complete or section:
+        text = _HEADINGS.sub("", _LAYOUT.sub(lambda match: match["quoted"] or "",text))
+    else:
+        # A copied example can occur next to an unrelated cue. Only a complete
+        # paired shot/time example or a known format paragraph identifies it.
+        if not (re.search(r"\[Shot 1\].*?\[Shot 2\]",plain,re.S) or H3_EXAMPLE in text):
+            return text.strip()
+        text = _LAYOUT.sub(lambda match: match["quoted"] or "",text)
+    text = text.replace("Keep dialogue and the precise sound triggers in detailed_description.",
+                        "Keep dialogue and precise sound triggers with their actions.")
+    text = text.replace("Replace None with a musical style and arc only when native music is enabled.",
+                        "Describe the musical style and arc only when native music is enabled.")
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def event_contract(profile):
+    """Project the frozen template into direction, independently of the requested reply."""
+    happy = profile.get("format") == "happywan"
+    default = HAPPYWAN_GENERAL if happy else H3_GENERAL
+    defaults = HAPPYWAN_SECTIONS if happy else H3_SECTIONS
+    general = profile.get("instructions", "").strip() or default
+    # Older snapshots can contain a complete custom template in instructions.
+    sections = profile.get("sections") or (defaults if general == default else {})
+    sections = {k: creative_text(v,source=k,happy=happy) for k, v in sections.items()}
+    direction = creative_text(general,source="instructions",happy=happy) or "沿用本集已采用的分镜。"
+    return writing_contract(dict(profile, instructions=direction, sections=sections, h3Example="",
+                                 supplement=creative_text(profile.get("supplement", ""),source="supplement",happy=happy)))

@@ -77,6 +77,7 @@ type RemakeState = {
     duration: number;
     bindings: Array<{ pictureLabel: string; subjectLabel: string; assetId: string; name: string; category: string; imageUrl?: string }>;
     promptText: string;
+    lockedHeader?:string;
     aiWritten?: boolean;
     validation: { ok: boolean; errors: string[]; boundCount: number; maxImages: number };
   }>;
@@ -1408,13 +1409,16 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     <strong>H3 全单图 6 段式纯英文提示词</strong>
                     <span className="muted small">可直接手改，失焦自动保存</span>
                   </div>
+                  {state.prompts[selectedPromptSeg].lockedHeader && <details open><summary>固定角色与引用 · 只读</summary>
+                    <pre style={{whiteSpace:"pre-wrap"}}>{state.prompts[selectedPromptSeg].lockedHeader}</pre>
+                    <button onClick={()=>navigator.clipboard.writeText(state.prompts[selectedPromptSeg].promptText)}>复制完整稿</button></details>}
                   <textarea
-                    value={state.prompts[selectedPromptSeg].promptText}
+                    value={state.prompts[selectedPromptSeg].promptText.slice(state.prompts[selectedPromptSeg].lockedHeader?.length??0)}
                     onChange={e => {
-                      const val = e.target.value;
+                      const val = (state.prompts[selectedPromptSeg].lockedHeader??"")+e.target.value;
                       setState(prev => prev ? { ...prev, prompts: { ...prev.prompts, [selectedPromptSeg]: { ...prev.prompts[selectedPromptSeg], promptText: val } } } : prev);
                     }}
-                    onBlur={e => runAction("保存提示词", () => apiJson(`/api/remake/sessions/${state.id}/prompts/${selectedPromptSeg}`, { method: "PUT", body: JSON.stringify({ promptText: e.target.value }) }))}
+                    onBlur={e => runAction("保存提示词", () => apiJson(`/api/remake/sessions/${state.id}/prompts/${selectedPromptSeg}`, { method: "PUT", body: JSON.stringify({ promptText: (state.prompts[selectedPromptSeg].lockedHeader??"")+e.target.value }) }))}
                     rows={18}
                     className="rm-prompt-editor"
                   />
@@ -1665,7 +1669,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
               ) : (
                 <div style={{ height: 380, borderRadius: 10, background: "#1d2027", display: "flex", alignItems: "center", justifyContent: "center", color: "#9ea4b2" }}>尚未渲染成片</div>
               )}
-              <a className="btn primary" href={`/api/remake/sessions/${state.id}/media/final`} download={`${state.title}_成片.mp4`} style={{ textAlign: "center", padding: "10px 12px" }}>⬇ 下载导出成片 MP4</a>
+              <a className="btn primary" title="需要自动关联运营反馈，请使用发布包" href={`/api/remake/sessions/${state.id}/media/final`} download={`${state.title}_成片.mp4`} style={{ textAlign: "center", padding: "10px 12px" }}>⬇ 下载导出成片 MP4</a>
               {access?.failed&&state.finecut.outputVideo&&<p role="alert">暂时无法读取导出设置，请刷新后重试。</p>}
               {access?.project&&state.finecut.outputVideo&&<ExportPackage key={state.id+state.finecut.renderedAt} project={access.project} mode="remake" source={state.id} selected={String(state.finecut.renderedAt||"")} at={Number(state.finecut.renderedAt)}/>}
             </div>

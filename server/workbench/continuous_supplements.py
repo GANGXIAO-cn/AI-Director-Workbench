@@ -3,7 +3,7 @@ import json
 from .db import connect, transaction, dumps, new_id
 from .storage import canonical, sha256_bytes
 from .errors import row
-from . import supplements
+from . import supplements, timeline
 
 
 class ContinuousSupplements:
@@ -92,6 +92,7 @@ class ContinuousSupplements:
         doc = json.loads(source[0])
         script = self._adopted_content(db,eid,"script") or {}
         scenes = {r["id"] for r in script.get("scenes", [])}
+        sources = timeline.segment_scenes(script)
         targets = {}
         def add(key, scope, text):
             valid = sorted(scenes.intersection(scope))
@@ -101,13 +102,13 @@ class ContinuousSupplements:
             from .videogroups import read
             plan = read(db,eid,self._adopted_content(db,eid,"plan") or {})
             for sid, entry in doc.get("segments", {}).items():
-                linked = [(r.get("origin") or {}).get("scene") for r in plan.get("shots", [])
+                linked = [timeline.shot_scene(r, sources) for r in plan.get("shots", [])
                           if r.get("segment") == sid]
                 add(sid, linked, entry.get("txt"))
         for card in doc.get("assets", []):
             add(card["id"], card.get("sceneIds", []), card.get("description"))
         for shot in doc.get("shots", []):
-            add(shot["id"], [(shot.get("origin") or {}).get("scene")], shot.get("action"))
+            add(shot["id"], [timeline.shot_scene(shot, sources)], shot.get("action"))
         for scene in doc.get("scenes", []):
             add(scene.get("id"), [scene.get("id")], scene.get("action"))
         return targets
@@ -122,6 +123,13 @@ class ContinuousSupplements:
                     AND json_extract(detail,'$.scopeBasis')=?""",(eid,item["id"],basis)).fetchone()
             if prior:
                 return prior[0]
+        def bind_scene(answer):
+            if isinstance(answer, dict) and answer.get('action') == 'confirm':
+                location = answer.get('location')
+                target = targets.get(location) if isinstance(location, str) else None
+                if target and len(target['scenes']) == 1:
+                    return dict(answer, scene=target['scenes'][0])
+            return answer
         def validate(answer):
             if not isinstance(answer,dict) or not isinstance(answer.get("reason"),str) or not answer["reason"].strip():
                 return ["请说明核对依据"]
@@ -135,9 +143,11 @@ class ContinuousSupplements:
                 return ["确认须引用所选位置的真实原句，场号必须属于该位置"]
             return []
         instruction = ("只判断这条补充能否由采用稿唯一确定适用场次，不修改正文。"
-                       "有明确原句才返回 JSON，action=confirm，location 为原文位置，scene 为该处场号，"
+                       "有明确原句才返回 JSON，action=confirm，location 为原文位置，工作台自动继承该位置的唯一场次。"
+                       "仅当位置跨场、证据能区分具体场次时用 scene 标明，"
                        "quote 为逐字引文，reason 解释对应关系。证据不足或多处可能时返回 action=pending 和 reason。")
-        answer,_ = self._continuous_bounded_json(cid,"制作补充范围核对",item["id"],instruction,facts,validate,stage=stage)
+        answer,_ = self._continuous_bounded_json(cid,"制作补充范围核对",item["id"],instruction,facts,validate,
+                                                 stage=stage,normalize=bind_scene)
         with transaction(self.db_path) as db:
             current = next((r for r in supplements.active(db,eid) if r["id"]==item["id"]),None)
             if (not current or current["state"]!="proposed" or supplements.fact(current)!=supplements.fact(item)

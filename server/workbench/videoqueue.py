@@ -269,6 +269,7 @@ class VideoQueue:
         expert_hold = media_hold(self.data, delivery)
         paused = bool(expert_hold or (control and control["paused"]))
         ended = bool(control and control["ended"])
+        service = videochannels.service_name(route["channel"], route["model"]) if route else None
         items = []
         for r in rows:
             item = dict(r)
@@ -293,9 +294,13 @@ class VideoQueue:
                 else:
                     item["action"] = production_steps.read_step(current).get("label", "")
                     if item["state"] == "生成中" and item["cloud"].get("task"):
-                        item["action"] = "工作台正在取回视频" if item["cloud"].get("phase") == "下载" else (
-                            "视频服务已接单，" + (item["cloud"].get("phase") or "等候视频")
-                            if route and route["channel"] != "h3" else "H3 已接单，等候视频")
+                        if item["cloud"].get("phase") == "下载":
+                            item["action"] = "工作台正在取回视频"
+                        elif item["cloud"].get("observedOnly"):
+                            item["action"] = "已开始跟踪视频任务"
+                        else:
+                            phase = item["cloud"].get("phase") or "等候视频"
+                            item["action"] = f"{service or '视频服务'} 已接单，{phase}"
                     elif not item["action"]:
                         item["action"] = "工作台正在准备本轮视频" if item["state"] == "生成中" else "视频已取回，等待审片"
             ledger = folder / "bindings.json"
@@ -356,7 +361,9 @@ class VideoQueue:
                 row = db.execute("SELECT relpath FROM delivery WHERE id=? AND state='deliverable'", (delivery,)).fetchone()
             if row and (self.data / row[0] / "episode.json").is_file():
                 max_slots = videochannels.max_images(json.loads((self.data / row[0] / "episode.json").read_bytes()))
-        return dict(maxImageSlots=max_slots, jobs=items, cut=cut, editions=media_editions(self.data,delivery), expertRuleHold=expert_hold, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
+        from .generationids import delivery_rows
+        display_ids = {s["id"]:s["displayId"] for s in delivery_rows(self.data,delivery) if s.get("displayId")}
+        return dict(displayIds=display_ids, maxImageSlots=max_slots, videoService=service, jobs=items, cut=cut, editions=media_editions(self.data,delivery), expertRuleHold=expert_hold, budget=budget, accounts=accounts, paused=paused, ended=ended, music=music)
 
     def segments(self, delivery):
         safe_id(delivery)

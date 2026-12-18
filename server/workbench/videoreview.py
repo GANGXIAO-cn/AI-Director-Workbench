@@ -535,6 +535,23 @@ def accept_last_cut(data, delivery, movie, work, revision, minimum, reason, revi
                 decision=dict(action="adopt", reason="已达到三份有效剪辑稿，按上限交片。遗留意见：" + reason))
 
 
+def executed_edit(inputs, cuts, timeline, indices):
+    """Pair selected source versions with the rendered intervals, limited to reviewed cuts."""
+    sources = {c["segment"]:c.get("sha256") for c in inputs["clips"]}
+    clips = []
+    for i in indices:
+        cut = cuts[i]
+        row = timeline["clips"][i]
+        clips.append(dict(segment=cut["segment"], sha256=sources.get(cut["segment"]),
+                          **{k:cut[k] for k in ("start","end","speed","source_db") if k in cut},
+                          **{k:row[k] for k in ("out0","out1","src0","src1") if k in row}))
+    music = [dict((k,m[k]) for k in ("out0","out1","bgm0","fade_in","fade_out") if k in m)
+             for m in timeline.get("music") or []
+             if any(m["out0"] < c["out1"] and m["out1"] > c["out0"] for c in clips)]
+    return dict(clips=clips, bgmSha256=inputs.get("bgmSha256"), music=music,
+                gain=timeline.get("bgm_gain_db"), audio="未试听成片音频")
+
+
 def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
     folder.mkdir(exist_ok=True, parents=True)
     digest = file_sha256(movie)
@@ -588,14 +605,20 @@ def verify_movie(data, delivery, movie, folder, context, *, final_round=False):
         c["segment"] for c in (context.get("cuts") or context.get("clips") or [])
         if isinstance(c, dict) and isinstance(c.get("segment"), str)
     ))
+    expert_context = {k:v for k,v in context.items() if k not in ("script","上版剪辑表")}
+    if "execution" in context:
+        expert_context.pop("editingPlan", None)
+        expert_context.pop("clips", None)
+        expert_context.pop("cuts", None)
     decision = media_verdict(data, delivery, "expert", "finecut_decision", folder,
-        "你是本集精剪交片的最终拍板专家。" + STORY_REVIEW + "请结合剧本、独立评审意见"
+        "你是本集精剪交片的最终拍板专家。" + STORY_REVIEW +
+        "以本次实际执行的剪辑表、采用片段、输出时间及配乐记录为准。音频未试听，不能凭剪辑参数推断听感。结合独立评审意见"
         + ("与附带的成片采样画面" if expert_images else "")
         + "，独立评定采用交片（adopt）或返修剪辑（revise）。独立评审仅作参考，不得盲目全盘接受："
         "你有权直接否定独立评审的返修建议。整体能看懂就选 adopt。只有核心情节受损且能用本阶段的具体剪法修好才选 revise，不为无法改善的地方反复改剪。"
         "确需返修选 revise 时，只写明你独立认定的具体剪点修改意见，并在 revisions 数组逐项填成片时间（start/end 秒）或明确段号（segment）及改法（change），不混入未采纳的独审意见。"
         + dialogue_note
-        + json.dumps([material,reviewer["result"]],ensure_ascii=False),
+        + json.dumps([dict(material, context=expert_context),reviewer["result"]],ensure_ascii=False),
         finecut_decision_schema(["adopt","revise"], seg_ids or None), expert_images)
     if decision["result"]["action"] == "revise":
         from .bundledfinecut import FeedbackMismatch

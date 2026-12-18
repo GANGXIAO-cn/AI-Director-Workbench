@@ -1837,3 +1837,16 @@ button.link:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--acc); bor
 .production-tracking ul { list-style: none; padding: 0; margin: 8px 0; }
 .production-tracking li, .production-tracking blockquote { padding: 8px 12px; background: var(--card);
   border-left: 2px solid var(--acc-line); margin-top: 6px; }
+
+.research-columns .research-note { color: var(--acc-ink); font-size: 13px; font-weight: 600; margin-block: 8px; }
+.research-reason { margin-block: 12px; font-size: 13px; line-height: 1.7; color: var(--ink2); }
+.research-reason summary { cursor: pointer; }
+.research-reason:not([open]) summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.research-reason[open] summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.research-long summary, .research-evidence summary { cursor: pointer; overflow-wrap: anywhere; }
+.research-long:not([open]) summary > b, .research-long[open] summary > span { display: none; }
+.research-long summary b { font-size: 13px; color: var(--acc-ink); }
+.research-long p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.research-evidence { font-size: 13px; line-height: 1.65; margin-block: 10px; }
+.research-evidence summary { color: var(--acc-ink); }
+.research-totals { font-weight: 600; margin-block: 6px; }

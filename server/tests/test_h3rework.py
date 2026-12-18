@@ -499,6 +499,18 @@ def test_return_uses_reviewed_candidate_and_only_remaining_h3_shot(tmp_path, mon
     assert calls == (["write", "scope", "write"] if legacy else ["write", "write"])
 
 
+def test_happywan_receipt_errors_do_not_name_h3(tmp_path):
+    prior = tmp_path/"round-0"
+    prior.mkdir()
+    receipt = dict(binding=dict(protocol="fal-queue", channel="fal", model="alibaba/happy-wan/reference-to-video"))
+    (prior/"trial.json").write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="上一版 HappyWan 已接单"):
+        h3rework.confirmed_rework(tmp_path,"offline","SEG01",tmp_path/"round-1","修改",[])
+    with pytest.raises(ValueError, match="HappyWan 提交记录"):
+        h3rework.submitted_prompt(receipt)
+    assert not (tmp_path/"round-1").exists()
+
+
 def test_retake_cannot_use_the_delivery_draft_if_previous_prompt_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(videosegment,"load_segment",lambda *_:(dict(prompt=ORIGINAL,refs=[]),{},{}))
     out = tmp_path/"round-2"

@@ -6,6 +6,14 @@ type Selection = {videoChannel?:string; videoProfileId?:string; skipVideoGenerat
 export type Profile = Record<string,any>;
 export type Templates = {profiles:Profile[];formatLimits:Record<string,Record<string,number>>};
 type Catalog = Templates & {channels:Profile[]; defaultId:string};
+// Project tabs stay mounted when the director opens Settings.
+export function useDefaultTemplateChange(pid:string,reload:()=>Promise<void>) {
+  useEffect(()=>{
+    const refresh=(e:Event)=>{if((e as CustomEvent).detail===pid) void reload();};
+    window.addEventListener("project-default-template-changed",refresh);
+    return ()=>window.removeEventListener("project-default-template-changed",refresh);
+  },[pid,reload]);
+}
 export const numbers = [
   ["maxSeconds","最长秒数"],["minSeconds","最短秒数"],["maxChars","正文最多字符"],
   ["maxImages","图片张数"],["maxVideos","视频段数"],["maxAudios","音频段数"],

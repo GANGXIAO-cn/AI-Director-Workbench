@@ -1,4 +1,5 @@
 import re
+import pytest
 
 from test_continuous_finishing import finishing_fixture
 from test_image_assess import reply
@@ -40,6 +41,64 @@ def test_product_master_binds_without_scene_observation(tmp_path,monkeypatch):
         asset=next(a for a in project['assets'] if a['id']==master)
         assert sha256(archive.read(asset['path'])).hexdigest()==asset['sha256']==wb.asset_version(master)['sha256']
 
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_board_before_first_adoption_and_resume(tmp_path, monkeypatch, interrupted):
+    from helpers import Env
+    from test_continuous_wake import run_record
+    from workbench import workflow
+    from workbench.errors import Conflict, Rejected
+
+    env = Env(tmp_path)
+    wb = env.wb
+    _, eid = env.new_episode()
+    env.adopt_story(eid)
+    env.script(eid)
+    aid = env.art(eid, 'plan')['id']
+    plan = env.plan86({'G01': [8000], 'G02': [4000, 4000]}, {'G02': 'grid'})
+    vid = wb.save_manual(aid, None, plan, 'first-board')['versionId']
+    cid = run_record(env, eid, stage='plan')
+    before = env.images.sent
+    working = dict(episode=eid, version=vid, base=None)
+    token = workflow.binding_candidate.set(working)
+    try:
+        if interrupted:
+            # Previously saved artwork, no grid cells yet. Resume at registration.
+            def interrupt_first_cell(*args):
+                raise InterruptedError("before first cell")
+            with monkeypatch.context() as patch:
+                patch.setattr(wb, "set_grid_cell", interrupt_first_cell)
+                with pytest.raises(InterruptedError, match="before first cell"):
+                    wb._grid_artwork(cid, eid, vid)
+            original = wb._continuous_record(cid)['cursor']['gridArtwork']['G02']['versionId']
+            assert not wb.grid_bindings(eid, original) and env.images.sent == before + 1
+        grids = wb._grid_artwork(cid, eid, vid)
+        assert list(grids) == ['G02']
+        grid = grids['G02']['versionId']
+        if interrupted:
+            assert grid == original
+        cells = wb.grid_bindings(eid, grid)
+        assert len(cells) == 9 and {r['shot_id'] for r in cells} == {'S02', 'S03'}
+        assert all(r['plan_version_id'] == vid and r['revision'] == 1 for r in cells)
+        assert wb._grid_artwork(cid, eid, vid) == grids
+        assert wb.grid_bindings(eid, grid) == cells and env.images.sent == before + 1
+        with pytest.raises(Rejected, match='镜头或镜内时刻'):
+            wb.set_grid_cell(eid, grid, 1, 1, vid, 'S02', 4001, 'bad-offset')
+    finally:
+        workflow.binding_candidate.reset(token)
+    assert env.art(eid, 'plan')['adopted_version_id'] is None
+    with pytest.raises(Conflict):
+        wb.set_grid_cell(eid, grid, 1, 1, vid, 'S02', 0, 'outside-review')
+    other = wb.save_manual(aid, None, plan, 'other-board')['versionId']
+    wb.adopt(aid, other, None, 'adopt-other')
+    token = workflow.binding_candidate.set(working)
+    try:
+        with pytest.raises(Conflict):
+            wb.set_grid_cell(eid, grid, 1, 1, vid, 'S02', 0, 'stale-board')
+    finally:
+        workflow.binding_candidate.reset(token)
+    assert wb.grid_bindings(eid, grid) == cells and env.images.sent == before + 1
 
 
 def test_two_grids_review_their_own_shots_and_resume(tmp_path,monkeypatch):

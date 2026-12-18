@@ -54,6 +54,165 @@
   gap: 8px;
 }
 
+.sp-bar {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 10px 0 0;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+}
+.sp-bar-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-height: 30px;
+}
+.sp-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.sp-bar-title {
+  color: var(--ink);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sp-bar-meta {
+  font-size: 0.88rem;
+  color: var(--ink2);
+  white-space: nowrap;
+}
+.sp-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.sp-bar-actions .btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 0.88rem;
+}
+.sp-bar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.sp-bar-toggle:hover {
+  color: var(--ink2);
+}
+.sp-bar-toggle svg {
+  transition: transform 0.15s ease;
+}
+.sp-bar-toggle.is-open {
+  color: var(--ink);
+  background: var(--btn-bg);
+}
+.sp-bar-toggle.is-open svg {
+  transform: rotate(180deg);
+}
+.sp-sync-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sp-sync-btn.is-remind {
+  background: var(--acc-soft);
+  border-color: var(--acc-line);
+  color: var(--acc-ink);
+}
+.sp-sync-btn.is-remind:hover:enabled {
+  background: #202b4d;
+  border-color: var(--acc);
+  color: var(--white);
+}
+@keyframes sp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.sp-spin {
+  animation: sp-spin 0.9s linear infinite;
+}
+.sp-bar-notices {
+  display: flex;
+  align-items: center;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 0.86rem;
+  color: var(--amber);
+}
+.sp-bar-notices .small.muted {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--amber);
+}
+.sp-bar-drawer {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.sp-drawer-meta {
+  display: grid;
+  gap: 6px;
+}
+.sp-freshness-list > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sp-freshness-list > div > div {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--ink2);
+  font-size: 0.85rem;
+}
+.sp-drawer-section {
+  display: grid;
+  gap: 8px;
+}
+.sp-drawer-section p {
+  margin: 0;
+}
+.sp-drawer-section a {
+  color: var(--acc-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sp-drawer-section input {
+  width: min(320px, 100%);
+  min-height: 30px;
+  padding: 5px 10px;
+}
+.sp-drawer-history details summary {
+  cursor: pointer;
+  color: var(--acc-ink);
+  font-size: 0.88rem;
+}
+.sp-drawer-history details[open] > summary {
+  margin-bottom: 8px;
+}
+.sp-drawer-history p {
+  margin: 6px 0;
+  color: var(--ink2);
+  font-size: 0.88rem;
+}
+
 .sp-delivered {
   margin: 12px 0 20px;
   flex-wrap: wrap;
@@ -62,4 +221,21 @@
 .sp-export-button {
   justify-content: center;
   padding: 10px 16px;
+}
+
+.epcard-head > .row:has(.sp-reminder) { position: relative; }
+.sp-reminder { cursor: help; }
+.sp-reminder:is(:hover, :focus-visible)::after {
+  content: attr(data-hint);
+  position: absolute;
+  inset: calc(100% + 4px) 0 auto;
+  z-index: 3;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card2);
+  color: var(--ink);
+  white-space: normal;
+  line-height: 1.5;
+  pointer-events: none;
 }

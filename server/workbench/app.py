@@ -41,6 +41,7 @@ class Worker:
 
     def __init__(self, wb: Workbench, threads=2, inline=False):
         self.wb, self.inline = wb, inline
+        self._login_check = None
         self.pool = None if inline else ThreadPoolExecutor(max_workers=threads)
         self.continuous_pool = None if inline else ThreadPoolExecutor(max_workers=4,thread_name_prefix="continuous")
 
@@ -63,6 +64,19 @@ class Worker:
     def continue_changed(self):
         for cid in self.wb.changed_continuous_runs():
             self.run_continuous(self.wb._advance_continuous,cid)
+
+    def poll_recovery(self):
+        self.continue_changed()
+        # Native login can take up to 45 seconds. Keep it off HTTP and the monitor thread.
+        if self._login_check is None or self._login_check.done():
+            self._login_check = self.run_continuous(self._refresh_login)
+
+    def _refresh_login(self):
+        try:
+            if self.wb.refresh_waiting_antigravity():
+                self.continue_changed()
+        except Exception:
+            logging.exception("Antigravity login recovery check failed")
 
 
 def default_executors():
@@ -174,7 +188,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
 
         def monitor():
             while not stopped.wait(30):
-                try:worker.continue_changed()
+                try:worker.poll_recovery()
                 except Exception:logging.exception('Continuous recovery check failed')
         def storage_monitor():
             from .storage_maintenance import maintain

@@ -250,3 +250,99 @@ def test_format_error_targets_named_segment(monkeypatch,tmp_path):
     monkeypatch.setattr(wb,"_continuous_prompt_revision",revise)
     assert wb._continuous_prompt_checks(cid,vid)==vid
     assert scopes==[{"G01"}]
+
+
+def test_prompt_candidate_belongs_to_returned_job(tmp_path,monkeypatch):
+    env,case,cid,vid = finishing_fixture(tmp_path)
+    wb = env.wb
+    art = env.art(case["eid"],"prompts")
+    original=wb._continuous_version(vid)
+    def manual(note):
+        return wb.save_manual(art["id"],vid,dict(original,notes=note),note)["versionId"]
+    right=manual("刚刚写回的备注")
+    unrelated=manual("另一条任务稍后写回的备注")
+    job=dict(runId="this-run",taskId="this-task")
+    linked=[]
+    monkeypatch.setattr(wb,"_continuous_create",lambda *args,**kwargs:job)
+    monkeypatch.setattr(wb,"_written_candidate",lambda current:linked.append(current) or right)
+    monkeypatch.setattr(wb,"_continuous_prepare_supplements",lambda cid,stage,v:v)
+    monkeypatch.setattr(wb,"_continuous_shot_observations",lambda cid,v,scope:v)
+    for affected,notes in [(["G01"],False),(["G01"],True),([],True)]:
+        result=wb._continuous_prompt_revision(cid,vid,affected,"只修该处",notes_only=notes)
+        assert result==right and result!=unrelated
+    assert linked==[job]*3
+    assert wb._continuous_version(unrelated)["notes"]=="另一条任务稍后写回的备注"
+
+
+def test_first_prompt_and_explicit_choice_ignore_unrelated_later_draft(tmp_path,monkeypatch):
+    from test_continuous_wake import run_record
+    from test_video_groups import grouped_prompt_case
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    wb=c.wb
+    art=c.env.art(c.eid,"prompts")
+    run=c.initial["source_run_id"]
+    with c.env.db() as db:
+        task,=db.execute("SELECT task_id FROM run WHERE id=?",(run,)).fetchone()
+    unrelated=wb.save_manual(art["id"],c.base,{"notes":"另一条任务的回复"},"other")["versionId"]
+    cid=run_record(c.env,c.eid,stage="prompts",phase="draft")
+    calls=[]
+    def finished(*args,**kwargs):
+        calls.append(args[1])
+        return dict(runId=run,taskId=task)
+    monkeypatch.setattr(wb,"_continuous_create",finished)
+    assert wb._continuous_finish_stages(cid)
+    assert calls==["prompts"]
+    assert c.env.art(c.eid,"prompts")["adopted_version_id"]==c.base
+    wb._continuous_cursor(cid,userDrafts={"prompts":c.base},promptCandidate=unrelated)
+    assert wb._continuous_finish_stages(cid)
+    assert calls==["prompts"]
+    assert c.env.art(c.eid,"prompts")["adopted_version_id"]==c.base
+    assert wb._continuous_version(unrelated)["notes"]=="另一条任务的回复"
+
+
+def test_missing_candidate_and_linked_retry_use_actual_receipt(tmp_path,monkeypatch):
+    import pytest
+    from test_continuous_wake import run_record
+    from test_video_groups import grouped_prompt_case
+    from workbench.errors import Rejected
+    from workbench.executors.base import ExecOutcome
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    wb=c.wb
+    c.env.codex.script=[lambda req:ExecOutcome(False,error_class="timeout")]
+    job=wb.create_task(c.eid,"prompts","只改第二段",base_version_id=c.base,
+                       prompt_segments=[c.sid],prompt_images=False,executor={"create":{"provider":"codex"}})
+    c.env.drain(job["runId"])
+    cid=run_record(c.env,c.eid,stage="prompts",phase="draft")
+    calls=[]
+    monkeypatch.setattr(wb,"_continuous_create",lambda *a,**kw:calls.append(kw["prompt_segments"]) or job)
+    with pytest.raises(Rejected,match="本次写稿任务尚未生成"):
+        wb._continuous_prompt_revision(cid,c.base,{c.sid},"只改第二段")
+    assert calls==[[c.sid]] and len(c.env.art(c.eid,"prompts")["versions"])==1
+    c.env.codex.script=[c.writer]
+    retry=wb.retry_run(job["runId"],command_id="retry-only-this")
+    c.env.drain(retry["runId"])
+    assert retry["runId"]!=job["runId"]
+    art=c.env.art(c.eid,"prompts")
+    correct=next(v["id"] for v in art["versions"] if v["source_run_id"]==retry["runId"])
+    wrong=wb.save_manual(art["id"],c.base,{"notes":"别单交稿"},"other")["versionId"]
+    assert wb._written_candidate(job)==correct!=wrong
+    assert wb._continuous_prompt_revision(cid,c.base,{c.sid},"只改第二段")==correct
+    assert [sid for sid,_ in c.packets]==[c.sid]
+
+
+def test_layout_only_sync_inherits_the_named_manuscript_without_request(tmp_path,monkeypatch):
+    from test_continuous_wake import run_record
+    from test_video_groups import grouped_prompt_case
+    c=grouped_prompt_case(tmp_path,monkeypatch)
+    wb=c.wb
+    doc=c.initial["content"]
+    art=c.env.art(c.eid,"prompts")
+    prior=dict(doc,segments=dict(doc["segments"],retired=doc["segments"][c.sid]),notes="指定稿的备注")
+    chosen=wb.save_manual(art["id"],c.base,prior,"old-layout")["versionId"]
+    wrong=wb.save_manual(art["id"],c.base,dict(notes="无关候选"),"other")["versionId"]
+    cid=run_record(c.env,c.eid,stage="prompts",phase="draft")
+    count=len(c.env.codex.calls)
+    saved=wb._continuous_prompt_revision(cid,chosen,[],"只同步当前已完成的分组",sync_layout=True)
+    assert saved!=wrong and wb._continuous_version(saved)==dict(doc,notes="指定稿的备注")
+    assert wb._continuous_version(chosen)==prior and len(c.env.codex.calls)==count
+    assert wb._continuous_record(cid)["cursor"]["promptCandidate"]==saved

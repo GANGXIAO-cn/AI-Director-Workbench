@@ -114,3 +114,86 @@ def test_visible_failure_with_dialogue_can_still_be_reworked(tmp_path, monkeypat
     assert result["visualReview"]["decision"] == "局部返工"
     assert result["visualReview"]["localChange"] == "[Shot 1] 保持原对白，第1镜关门"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fmt,body",[("happywan", TEXT),("h3_official", ORIGINAL)])
+def test_unmute_after_saved_visual_revision(tmp_path, fmt, body):
+    from workbench import segmentintake
+    env = Env(tmp_path)
+    eid = env.full_episode(segments={"A":[5000],"B":[5000]},through_plan=True)["eid"]
+    aid = env.art(eid,"prompts")["id"]
+    sound = dict(silent=False,bgm=False,dialogue=[],ambience=["The waterfall."])
+    entry = dict(refs=[],prompt_format=fmt,txt=body,sound=sound,generation_settings=dict(audio=True))
+    wb=env.wb
+    original = wb.save_manual(aid,None,dict(segments={"A":entry,"B":entry}),"audio-initial")["versionId"]
+    muted = wb.set_sound(original,"A",{"silent":True},"audio-mute",confirm=True)["versionId"]
+    old = wb._continuous_version(muted)["segments"]["A"]
+    fresh = dict(txt=body.replace("[Shot 1] ","[Shot 1] The camera pans. "),refs=[],prompt_format=fmt)
+    segmentintake.preserve_audio(fresh,old)
+    assert fresh["sound"]["silent"] and not fresh["generation_settings"]["audio"]
+    edited = wb.save_manual(aid,muted,dict(segments={"A":fresh,"B":entry}),"audio-edited")["versionId"]
+    restored=wb.set_sound(edited,"A",{"silent":False},"audio-restore")["versionId"]
+    saved=wb._continuous_version(restored)["segments"]
+    assert saved["A"]["txt"]==body.replace("[Shot 1] ","[Shot 1] The camera pans. ")
+    assert saved["A"]["sound"]==sound and saved["A"]["generation_settings"]["audio"]
+    assert saved["B"]==entry and wb._continuous_version(muted)["segments"]["A"]==old
+
+
+@pytest.mark.parametrize("profile",["h3","happywan"])
+@pytest.mark.parametrize("music",[False,True])
+def test_muted_event_writer_keeps_local_picture_change_and_prior_track(tmp_path,monkeypatch,profile,music):
+    import json
+    from workbench import roleassembly
+    from workbench.executors.fake import sections
+    from workbench.officialh3 import audio_sections
+    env=Env(tmp_path)
+    wb=env.wb
+    case=env.full_episode(segments={"G01":[4000,5000]},through_plan=True,
+        spec_overrides=dict(videoProfileId=profile,videoChannel="none",skipVideoGeneration=True))
+    eid=case["eid"]
+    monkeypatch.setattr(roleassembly,"paired",lambda _:True)
+    calls=[]
+    def send(req):
+        calls.append(req)
+        if len(calls)==1:
+            spec=json.loads(sections(req.prompt)["prompt_scaffold"])["G01"]
+            return ExecOutcome(True,text=json.dumps(dict(draft=dict(summary="A dog at the door.",
+                events=[dict(action="The dog waits."),dict(action="The dog turns.")],
+                uses=["Room layout."]*len(spec["refs"]),soundscape="Footsteps.",music="None"))))
+        return ExecOutcome(True,text=json.dumps(dict(edits=[dict(before="The dog turns.",after="The dog sits.")])))
+    def submit(request,**opts):
+        env.codex.script=[send]*2
+        rid=wb.create_task(eid,"prompts",request,prompt_images=False,executor={"create":{"provider":"codex"}},**opts)["runId"]
+        env.drain(rid)
+        with env.db() as db:
+            status,diagnostic=db.execute("SELECT status,diagnostic FROM run WHERE id=?",(rid,)).fetchone()
+            assert status=="succeeded",diagnostic
+        return env.art(eid,"prompts")["versions"][-1]["id"]
+    def segment(vid):
+        return wb._continuous_version(vid)["segments"]["G01"]
+    initial=submit("起草")
+    old=segment(initial)
+    if music:
+        old["txt"]=old["txt"].replace("Music: None","Music: Soft horns.").replace("non_diegetic_music:\nN/A","non_diegetic_music:\nSoft horns.")
+        old["sound"].update(bgm=True,dialogue=["Wait here."])
+    old["generation_settings"]=dict(audio=True)
+    vid=wb.save_manual(env.art(eid,"prompts")["id"],initial,dict(segments={"G01":old}),"track")["versionId"]
+    muted=wb.set_sound(vid,"G01",dict(silent=True),"mute",confirm=True)["versionId"]
+    previous=segment(muted)
+    changed=submit("只改第2镜",base_version_id=muted,prompt_segments=["G01"])
+    saved=segment(changed)
+    assert saved["txt"]==previous["txt"].replace("The dog turns.","The dog sits.")
+    for key in ("beforeMute","sound","generation_settings"):
+        assert saved[key]==previous[key]
+    assert audio_sections(saved["txt"])==audio_sections(previous["txt"])
+    restored=segment(wb.set_sound(changed,"G01",dict(silent=False),"resume-sound")["versionId"])
+    assert restored["txt"]==old["txt"].replace("The dog turns.","The dog sits.")
+    assert restored["sound"]==old["sound"] and restored["generation_settings"]==old["generation_settings"]
+    assert len(calls)==2 and segment(muted)==previous
+    # The director can deliberately change the music while the picture is muted.
+    changed_track=segment(wb.set_sound(changed,"G01",dict(bgm=True,music_description="Plucked bass."),
+                                       "choose-music")["versionId"])
+    assert "Plucked bass." in changed_track["txt"] and "Soft horns." not in changed_track["txt"]
+    assert changed_track["sound"]["bgm"] and not changed_track["sound"]["silent"]
+    assert changed_track["generation_settings"]["audio"] and "beforeMute" not in changed_track
+    assert "The dog sits." in changed_track["txt"] and len(calls)==2

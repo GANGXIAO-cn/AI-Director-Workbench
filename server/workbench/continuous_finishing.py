@@ -244,28 +244,37 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         eid=self._continuous_record(cid)['episode_id'];old=self._continuous_version(vid)
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
         affected=set(affected)
+        from . import generationids
         from .videogroups import read
-        with connect(self.db_path) as db:plan=read(db,eid,plan)
+        with connect(self.db_path) as db:
+            plan = read(db,eid,plan)
+            frozen = generationids.for_version(self,db,vid)
+        if (not sync_layout and (generationids.index(frozen) or generationids.index(plan))
+                and frozen.get("generationMap")!=plan.get("generationMap")):
+            raise Rejected("本版分组与当前分镜不符，未派发提示词返修")
         current_ids={s['id'] for s in plan['segments']}
-        source_to_group={p["segment"]:gid for gid,parts in plan.get("generationMap",{}).items() for p in parts}
+        source_to_group=generationids.source_index(plan)
         affected={source_to_group.get(sid,sid) for sid in affected}
         resegmented=set(old['segments'])!=current_ids
         affected.intersection_update(current_ids)
         if affected:
-            self._continuous_create(cid,'prompts',instruction+'。只返回当前请求指定段的完整内容。保留未变化窗口文字。',base=vid,prompt_images=True,prompt_segments=sorted(affected),prompt_notes_only=notes_only)
-            new=self._continuous_art(eid,'prompts')['versions'][-1]
+            job=self._continuous_create(cid,'prompts',instruction+'。只返回当前请求指定段的完整内容。保留未变化窗口文字。',base=vid,prompt_images=True,prompt_segments=sorted(affected),prompt_notes_only=notes_only)
+            revised=self._written_candidate(job)
+            new=next(v for v in self._continuous_art(eid,'prompts')['versions'] if v['id']==revised)
         elif notes_only:
-            self._continuous_create(cid,'prompts',instruction,base=vid,prompt_images=False,prompt_notes_only=True)
-            revised=self._continuous_art(eid,'prompts')['versions'][-1]['id']
-            return self._set_prompt_candidate(cid,revised)
+            job=self._continuous_create(cid,'prompts',instruction,base=vid,prompt_images=False,prompt_notes_only=True)
+            return self._set_prompt_candidate(cid,self._written_candidate(job))
         elif sync_layout and resegmented:
             new=next(v for v in self._continuous_art(eid,'prompts')['versions'] if v['id']==vid)
         else:
             return vid
         content=new['content']
+        assigned = plan
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
-        from .videogroups import read
-        with connect(self.db_path) as db:plan=read(db,eid,plan)
+        with connect(self.db_path) as db:
+            plan=read(db,eid,plan)
+        if assigned.get("generationMap")!=plan.get("generationMap"):
+            raise Rejected("返修期间分组已变，未合并或采用其他分组的稿件")
         current_ids={s['id'] for s in plan['segments']}
         # Preserve exact content, references and observation receipts outside the
         # affected scope, even when the model reformats its complete reply.
@@ -299,6 +308,11 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
 
     def _prompt_problem_segments(self,cid,vid,reason):
         import re
+        # A display lookup lists alternatives. None of them is a reported writing fault.
+        reason = "；".join(part for part in reason.split("；") if not re.fullmatch(
+            r"本版没有生成段 seg-\d+，可选 seg-\d+(?:、seg-\d+)*|本版没有原拍摄段 seg-\d+",part.strip()))
+        if not reason:
+            return set()
         # A parser diagnostic can mention the batch that produced the reply. That
         # identifies the original request, not a content defect in those shots.
         parser_error = (r"回复不是可解析的\s*JSON|JSONDecodeError|JSON\s*(?:格式|解析)(?:有误|错误|失败)|回包两次不符合契约|字段格式错误"
@@ -312,8 +326,18 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
         ):
             return set()
         eid=self._continuous_record(cid)['episode_id']
+        from . import generationids
         from .videogroups import read
-        with connect(self.db_path) as db:plan=read(db,eid,self._adopted_content(db,eid,'plan'))
+        with connect(self.db_path) as db:
+            frozen=generationids.for_version(self,db,vid)
+            if generationids.index(frozen):
+                slots=frozen.get("segments") or frozen["layout"]["segments"]
+                plan=dict(frozen,segments=slots)
+            else:
+                plan=read(db,eid,self._adopted_content(db,eid,'plan'))
+                if generationids.index(plan):
+                    # No verified association with this grouped cut. Do not guess a target.
+                    return set()
         ids={s['id'] for s in plan['segments']}
         from .planwriting import mentioned_plan_segments
         affected = set(mentioned_plan_segments(plan, reason))
@@ -427,8 +451,8 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                     break
         vid=self._resume_prompt_candidate(cid,candidate or adopted_prompts)
         if not vid:
-            self._continuous_create(cid,'prompts',prompt_images=True)
-            vid=self._continuous_art(eid,'prompts')['versions'][-1]['id']
+            job=self._continuous_create(cid,'prompts',prompt_images=True)
+            vid=self._written_candidate(job)
         self._set_prompt_candidate(cid,vid)
         plan=self._continuous_version(self._continuous_art(eid,'plan')['adopted_version_id'])
         from .videogroups import read

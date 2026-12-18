@@ -307,6 +307,62 @@ def _check_plan_batch_content(fields: dict, batch_specs: list[dict]) -> bool:
     return True
 
 
+def matching_references(entry, refs):
+    """A submitted image identity cannot contradict the frozen upload it describes."""
+    supplied = entry.get("refs")
+    if refs is None or not supplied:
+        return True
+    return (isinstance(supplied,list) and len(supplied)==len(refs)
+            and all(isinstance(item,dict) and all(
+                key not in item or item[key]==ref.get(key) for key in ("assetVersionId","sha256"))
+                for item,ref in zip(supplied,refs)))
+
+
+def _complete_submission(payload, sid, spec):
+    """Only a complete 09 submission can be reformatted without the original context."""
+    if not isinstance(payload,dict):
+        return False
+    for key in ("result","fields"):
+        if set(payload)=={key} and isinstance(payload[key],dict):
+            payload = payload[key]
+    if payload.get("kind","draft")!="draft":
+        return False
+    if "changes" in payload or "fields" in payload:
+        payload = _extract_draft_fields(payload)
+    kind = spec["kind"]
+    if kind=="notes" and not spec.get("legacy"):
+        return _check_segment_prompt_content(payload,sid,True)
+    if kind in ("notes","edits"):
+        edits = [_maybe_parse_json(payload.get("notes",payload))] if kind=="notes" else payload.get("edits")
+        return (isinstance(edits,list) and bool(edits) and len(edits)>=spec.get("minimum",1)
+                and all(isinstance(e,dict) and all(isinstance(e.get(k),str) and e[k].strip()
+                        for k in ("before","after")) and e["before"]!=e["after"]
+                        and (not e.get("shotId") or e["shotId"] in spec.get("allowed",[])) for e in edits))
+    if "segments" in payload:
+        segments = _maybe_parse_json(payload["segments"])
+        if isinstance(segments,list) and len(segments)==1 and isinstance(segments[0],dict):
+            segments = {sid:segments[0]} if segments[0].get("id")==sid else {}
+        if not isinstance(segments,dict) or set(segments)!={sid} or not isinstance(segments[sid],dict):
+            return False
+        payload = segments[sid]
+    if not matching_references(payload,spec.get("refs")):
+        return False
+    if kind=="text":
+        return isinstance(payload.get("txt"),str) and bool(payload["txt"].strip())
+    if kind!="events":
+        return False
+    from .roleassembly import event_shape_error
+    draft = _maybe_parse_json(payload.get("draft"))
+    if not isinstance(draft,dict) or not all(_has_nonempty_value(draft.get(k)) for k in ("summary","soundscape")):
+        return False
+    events,uses = draft.get("events"),draft.get("uses")
+    fixed = spec["identity"]
+    return (not event_shape_error(events) and len(events)==spec["windows"] and bool(events)
+            and all(_has_nonempty_value(e["action"]) for e in events) and isinstance(uses,list)
+            and len(uses)==len(fixed) and all(isinstance(v,str) and (not v.strip())==identity
+                                           for v,identity in zip(uses,fixed)))
+
+
 def _check_segment_prompt_content(fields: dict, target_segment_id: str, notes_only: bool) -> bool:
     if notes_only:
         notes = fields.get("notes")
@@ -423,10 +479,15 @@ def can_repair_format_only(
     notes_only: bool = False,
     prompt_index: bool = False,
     writable: tuple[str, ...] = (),
+    submission: dict | None = None,
 ) -> bool:
     """Strict gate allowing background-free, image-free format repair only when safe."""
     if failure_origin not in FORMAT_FAILURE_ORIGINS:
         return False
+    if submission and stage=="prompts" and target_segment_id and kind=="draft":
+        from .intake import business_value
+        parsed = business_value(previous_reply) if isinstance(previous_reply,str) else previous_reply
+        return _complete_submission(parsed,target_segment_id,submission)
     allow_list = purpose == "image_assess" or image_assessment is not None
     parsed = extract_complete_json_value(previous_reply, allow_list=allow_list)
     if parsed is None:

@@ -32,13 +32,14 @@ _CHECK = (
 _ASSETS = (
     "07 只按本图用途传递剧情文字。只认对应剧本场次 action 和该场已确认（confirmed）的制作补充。"
     "同场不同物件、正反面或不同状态分开用。需要新出图且有剧情文字时，"
-    "在这张素材卡的 imageText 数组中逐项引用 sceneId、object（物件）、position（位置和可见状态）、"
+    "工作台按本卡适用范围和字样原文确定场次，仅同一字样在多场出现时用 sceneId 区分出处。"
+    "在这张素材卡的 imageText 数组中逐项引用 object（物件）、position（位置和可见状态）、"
     "text（逐字照录完整英文原文，含大小写、标点和换行）。图上字样由工作台组装，"
     "imagePrompt 用中文写画面，返修也只在这里修改画面要求。full 是系统组装的只读预览，不提交。"
     "不另写一套字样或互相冲突的全图禁字指令。"
     "不涉及剧情文字的图不填 imageText，不把对白、角色名或其他图的字样带进来。"
     "缺原文时指出缺口，不得另拟、翻译或用制作补充自创文字。无叙事用途的背景留白。"
-    "主要角色现有描述逐字保留，身份、体型、外观、服装及其字样不删不改，"
+    "固定角色原文由系统放在开头。只在开头另列本图适用的临时变化和服装来源，随后只写动作和构图，不复述外观。非固定角色保留本集外观原文。"
     "固定服装字样依据项目与已采用角色设定，不要求剧本重写，不填入剧情字样。"
     "直接复用固定身份图、库图、上传商品原图仍按原件处理，不补写出图词。"
 )
@@ -59,7 +60,7 @@ def instructions(db, task, purpose, header, *, locked, discussion):
     elif stage == "stress" or purpose == "review":
         text = _CHECK
         if stage == "stress" and repair != "verify":
-            text += "缺少剧情必需的原文列入 issues，标明 stage=script、sceneIds、blocking 和本场处理方案。"
+            text += "缺少剧情必需的原文列入 issues，标明 stage=script、blocking 和本场处理方案，多场剧本才用 sceneIds 区分。"
         if locked:
             text += _LOCKED
     else:
@@ -123,17 +124,21 @@ def card_text(db, eid, card):
         return []
     basis = evidence(db, eid, card)
     actions = {s["id"]: s["action"] for s in basis["scenes"]}
-    fields = ("sceneId", "object", "position", "text")
+    fields = ("object", "position", "text")
+    sources = {sid: [action, *(s["statement"] for s in basis["supplements"] if sid in s["scenes"])]
+               for sid, action in actions.items()}
     result = []
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in fields):
-            raise ValueError("剧情文字引用须写明场号、物件、位置和完整英文原文")
-        scene, text = row["sceneId"], row["text"]
-        if scene not in actions:
-            raise ValueError(f"剧情文字的场号 {scene} 不属于本图适用的已采用剧本场次")
-        sources = [actions[scene], *(s["statement"] for s in basis["supplements"] if scene in s["scenes"])]
+            raise ValueError("剧情文字引用须写明物件、位置和完整英文原文")
+        scene, text = row.get("sceneId"), row["text"]
+        matched = [sid for sid, quotes in sources.items() if any(_verbatim(text, s) for s in quotes)]
         non_latin = any(c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in text)
-        if non_latin or not any(_verbatim(text, s) for s in sources):
-            raise ValueError(f"{scene} 的{row['object']}字样“{text}”与剧本及已确认补充的英文原文不符，请逐字引用，不得另拟")
-        result.append({k: row[k] for k in fields})
+        if non_latin or not matched:
+            raise ValueError(f"{row['object']}字样“{text}”与本图适用场次的剧本及已确认补充的英文原文不符，请逐字引用，不得另拟")
+        if len(matched) == 1:
+            scene = matched[0]
+        elif scene not in matched:
+            raise ValueError(f"{row['object']}字样“{text}”在多场出现，请区分实际出处：{'、'.join(matched)}")
+        result.append(dict(sceneId=scene, **{k: row[k] for k in fields}))
     return result

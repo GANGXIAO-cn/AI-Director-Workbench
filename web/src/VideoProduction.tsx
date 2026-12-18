@@ -49,7 +49,7 @@ type Planning = {
   retries:number; startedAt?:number; timeout?:number; retryAt?:number|null;
   confirmed?:number; total?:number|null; complete?:boolean;
 };
-type Status = {maxImageSlots?:number;planning?:Planning;editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
+type Status = {displayIds?:Record<string,string>;maxImageSlots?:number;planning?:Planning;editions?:Record<string,string>;expertRuleHold?:{id:string;message:string}|null;messages?:FilmMessage[];cut?:Timing & {history?:CutVersion[];action?:string;state?:string;published?:string;error?:string;hasUserChanges?:boolean;feedbackReview?:string;finalReview?:{review?:{reason:string};decision?:{reason:string};audio?:string}};start?:{state:string;error:string};budget?:{used:number;limit:number;reworkUsed?:number;reworkLimit?:number;reserved?:number;counts?:Record<string,number>}|null;music?:Music|null;jobs:Job[];accounts:Profile[];paused:boolean;ended?:boolean};
 
 const emptyStatus:Status={jobs:[],accounts:[],paused:false,ended:false};
 function useFilmStatus(delivery:string|null,conversation?:string) {
@@ -134,16 +134,16 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
     {!ended && status.planning && <PlanningProgress plan={status.planning} paused={status.paused} start={status.start}/>}
     {!ended && !status.planning && !music && status.start && status.start.state!=="待开工" && <p>{status.start.state} {status.start.error}</p>}
     {jobs.length>0 && <p className="small">已出片 {produced} / {jobs.length} 段 · 已采用 {adopted} 段{music && " · 配乐："+(music.action || music.state)}</p>}
-    {!ended && !status.paused && !cutAction && active && <p>{active.segment} · {active.action || active.state}{active.error && active.error!==active.action && " · "+active.error}</p>}
+    {!ended && !status.paused && !cutAction && active && <p>{status.displayIds?.[active.segment]??active.segment} · {active.action || active.state}{active.error && active.error!==active.action && " · "+active.error}</p>}
     {!ended && cut?.error && <p>{cut.error}</p>}
     <div className="row continuous-actions">
       {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
       {!ended && !status.paused && !status.planning?.startedAt && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
       {!ended && !status.paused && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)).map(j=>{
-        let label = `恢复 ${j.segment} 原任务`;
-        if (j.canRetryExpert) label = `重试 ${j.segment} 专家确认`;
-        if (j.state === "已超时") label = `查询 ${j.segment} 原任务`;
-        if (j.state === "已取消") label = `重新提交 ${j.segment} 本轮视频`;
+        let label = `恢复 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
+        if (j.canRetryExpert) label = `重试 ${status.displayIds?.[j.segment]??j.segment} 专家确认`;
+        if (j.state === "已超时") label = `查询 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
+        if (j.state === "已取消") label = `重新提交 ${status.displayIds?.[j.segment]??j.segment} 本轮视频`;
         return <button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{label}</button>;
       })}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
@@ -217,7 +217,7 @@ export function DirectorMovies({episode,publish,choice,reload}:{episode:string;p
             <button className="btn primary" disabled={action.busy} onClick={()=>action.run(async()=>{
               apply(await socialApi<FinishedMovies>("POST",path+"/select",{id:selected.id}));
             })}>采用此版</button>}
-          <a className="btn" download="精剪结果.mp4" href={link(selected)}>下载成片</a>
+          <a className="btn" title="需要自动关联运营反馈，请使用发布包" download="精剪结果.mp4" href={link(selected)}>下载成片</a>
           {selected!==chosen&&<button className="btn" onClick={()=>setPreview("")}>返回当前版</button>}
           {access?.failed&&<span role="alert">暂时无法读取导出设置，请刷新后重试。</span>}
         </div></>:<p className="error">该版文件缺失或已被修改，原记录保留。</p>}</>}
@@ -291,6 +291,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
   notify.current=onProgress;
   const base=encodeURIComponent(delivery);
   const segments=Object.keys(refs);
+  const showSegment=(id:string)=>status.displayIds?.[id]??id;
   const job=(seg:string)=>status.jobs.find(j=>j.segment===seg);
   const deps=(seg:string)=>draft[seg]??job(seg)?.deps??[];
   const save=(seg:string,list:Binding[])=>{
@@ -416,7 +417,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
             <div className="vp-seg-main">
               <label className="vp-seg-id">
                 {!automatic && !full && <input type="checkbox" disabled={!editable} checked={selected.includes(s)} onChange={e=>setSelected(e.target.checked?[...selected,s]:selected.filter(x=>x!==s))}/>}
-                <span className="mono">{s}</span>
+                <span className="mono">{showSegment(s)}</span>
               </label>
               <span className={`tag ${stateTone(j?.state)}`}>{j?.state || "待派发"}</span>
               {status.editions?.["video:"+s] && <span className="small">最近出片 {status.editions["video:"+s]}</span>}
@@ -433,7 +434,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
                 title={j?.canImport===false?"本段还有在途请求，等本轮结束后可导入":"选择 MP4 并采用为本段视频"}>
                 {act.busy?"正在处理…":"导入自备视频并采用"}
                 <input type="file" accept="video/mp4,.mp4" style={{display:"none"}} disabled={act.busy||j?.canImport===false}
-                  aria-label={`${s} 导入自备视频`} onChange={e=>{
+                  aria-label={`${showSegment(s)} 导入自备视频`} onChange={e=>{
                     const file=e.currentTarget.files?.[0];e.currentTarget.value="";
                     if(file)void act.run(()=>uploadClip(s,file));
                   }}/>
@@ -451,13 +452,13 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
           </details>}
           {hasRefs && <div className="vp-seg-refs">
             <span className="vp-refs-label">参考来源</span>
-            {plannedDeps.map(d=><span key={d.slot} className="vp-ref-chip">{d.source} → 图 {d.slot}{d.seconds!==null&&` · ${d.seconds} 秒`}</span>)}
+            {plannedDeps.map(d=><span key={d.slot} className="vp-ref-chip">{showSegment(d.source)} → 图 {d.slot}{d.seconds!==null&&` · ${d.seconds} 秒`}</span>)}
             {j?.skipped?.map(b=><span key={b.slot} className="vp-ref-chip muted">原计划图 {b.slot} · {b.reason}</span>)}
-            {j?.bindings?.map(b=><a key={b.slot} className="vp-ref-chip link" href={`/api/video/${base}/${encodeURIComponent(s)}/reference/${b.slot}`} target="_blank" rel="noreferrer">{b.source} → 图 {b.slot} · 看来源帧（{b.seconds} 秒）</a>)}
+            {j?.bindings?.map(b=><a key={b.slot} className="vp-ref-chip link" href={`/api/video/${base}/${encodeURIComponent(s)}/reference/${b.slot}`} target="_blank" rel="noreferrer">{showSegment(b.source)} → 图 {b.slot} · 看来源帧（{b.seconds} 秒）</a>)}
           </div>}
           {hasBody && <div className="vp-seg-body">
             {j?.error && !j.cloud?.retryMessage && <p className="vp-error-text">{j.error}</p>}
-            {j && <ReworkNotes segment={s} notes={reworkList}/>}
+            {j && <ReworkNotes segment={showSegment(s)} notes={reworkList}/>}
             {j?.review && <details className="vp-review-box">
               <summary>{j.review.join??"查看审片"}</summary>
               <div className="vp-review-content">
@@ -469,9 +470,9 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
         </article>;
       })}
     </div>
-    {edit&&<fieldset className="vp-editor"><legend>{edit} 的状态参考</legend>
+    {edit&&<fieldset className="vp-editor"><legend>{showSegment(edit)} 的状态参考</legend>
       {deps(edit).map((d,i)=>{const patch=(val:Partial<Binding>)=>save(edit,deps(edit).map((x,n)=>n===i?{...d,...val}:x));return <div key={i} className="row">
-        <label>来源段<select value={d.source} onChange={e=>patch({source:e.target.value})}>{early.map(s=><option key={s}>{s}</option>)}</select></label>
+        <label>来源段<select value={d.source} onChange={e=>patch({source:e.target.value})}>{early.map(s=><option key={s} value={s}>{showSegment(s)}</option>)}</select></label>
         <label>目标图位<select value={d.slot} onChange={e=>patch({slot:Number(e.target.value)})}>{available.map(o=><option key={o.slot} value={o.slot} disabled={o.disabled||(o.slot!==d.slot && occupied.has(o.slot))}>{o.label}</option>)}</select></label>
         <label>原片秒数<input type="number" min="0" step="any" placeholder="专家选帧" value={d.seconds??""} onChange={e=>patch({seconds:e.target.value===""?null:Number(e.target.value)})}/></label>
         <label>要沿用的状态<input value={d.note} onChange={e=>patch({note:e.target.value})}/></label>
@@ -486,9 +487,9 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
     </fieldset>}
     {!automatic && !full && <div className="vp-footer"><button className="btn primary" disabled={act.busy||!selected.length} onClick={()=>act.run(()=>enqueue(selected))}>
       所选 {selected.length} 段试跑</button></div>}
-    {preview&&<WorkbenchDialog placement="center" label={`${preview.segment} · ${preview.label}`} close={()=>setPreview(null)}>
+    {preview&&<WorkbenchDialog placement="center" label={`${showSegment(preview.segment)} · ${preview.label}`} close={()=>setPreview(null)}>
       <video className="segment-video-preview" controls autoPlay playsInline
-        aria-label={`${preview.segment} 视频预览`}
+        aria-label={`${showSegment(preview.segment)} 视频预览`}
         src={`/api/video/${base}/${encodeURIComponent(preview.segment)}/video/${preview.version}`}/>
     </WorkbenchDialog>}
     <ErrorLine error={act.error||(loadError||session.error?{message:loadError||session.error}:null)}/>

@@ -686,6 +686,69 @@ class ProductionMixin:
                                   paletteSource=stage_card(card,visual_stage)))
         return extra
 
+    def _revision_bindings(self, db, task, plan, scaffold):
+        """Carry approved 09 bindings only across the same frozen board windows."""
+        from . import promptbasis, roleassembly
+        base_id = task.get("promptBaseId")
+        if not base_id:
+            return scaffold
+        prior = task.get("promptBase")
+        if prior is None:
+            version = self._version_of(db,base_id,task["artifact_id"])
+            prior = json.loads(version["content"]).get("segments",{})
+        candidates = {sid:old for sid,old in prior.items() if sid in scaffold
+                      and old.get("prompt_format") in ("h3_official","happywan")
+                      and old.get("refs") and old["refs"] != scaffold[sid]["refs"]}
+        if not candidates:
+            return scaffold
+        eid = task["episode_id"]
+        matched = promptbasis.match_segments(db, eid, base_id, plan, prior)["matched"]
+        rules = imagechoices.requirements(db, eid, plan)
+        result = dict(scaffold)
+        for sid,old in candidates.items():
+            if sid not in matched:
+                continue
+            refs = old["refs"]
+            initial = scaffold[sid]
+            # A newly required reference must not be undone by a previous choice.
+            hashes = {r.get("sha256") or self.asset_version(r["assetVersionId"],db)["sha256"] for r in refs}
+            _, missing = imagechoices.check_scope(rules,plan,"trial",{sid},{k:{sid} for k in hashes})
+            if missing:
+                continue
+            shots = [s for s in plan["shots"] if s["segment"]==sid]
+            if any(set(r.get("shots",[])) - {s["id"] for s in shots} for r in refs):
+                continue
+            if [r.get("label") for r in refs] != stages.expected_labels(refs):
+                continue
+            if self._prompt_reference_errors(db,eid,{sid:old},require_observations=False):
+                continue
+            by_id = {r["assetVersionId"]:r for r in refs}
+            aligned = dict(initial,refs=refs,materialUses=old.get("materialUses",[]))
+            if initial.get("assembly"):
+                saved = roleassembly.with_cast(old,shots).get("assembly")
+                current = roleassembly.with_cast(initial,shots)["assembly"]
+                if not saved or saved["windows"]!=current["windows"] or set(saved["subjects"])!=set(by_id):
+                    continue
+                # Re-label the freshly frozen definitions. Never take a prior role
+                # description in place of a changed or missing mandatory identity.
+                if any(r["asset"] not in by_id for r in current["roles"]):
+                    continue
+                roles = [dict(r,label=by_id[r["asset"]]["label"]) for r in current["roles"]]
+                if roles != saved["roles"]:
+                    continue
+                roleassembly.check(old)
+                aligned["assembly"]=dict(current,roles=roles,subjects=saved["subjects"])
+                if initial.get("fixedRoles"):
+                    aligned["fixedRoles"]=[dict(r,label=role["label"]) for r,role in zip(initial["fixedRoles"],roles)]
+            elif initial.get("fixedRoles"):
+                prior_labels = {r["label"]:r["assetVersionId"] for r in initial["refs"]}
+                if any(prior_labels.get(r["label"]) not in by_id for r in initial["fixedRoles"]):
+                    continue
+                aligned["fixedRoles"]=[dict(r,label=by_id[prior_labels[r["label"]]]["label"])
+                                       for r in initial["fixedRoles"]]
+            result[sid]=aligned
+        return result
+
     def _extra_creation_inputs(self, db, task):
         extra = self._source_entries(db, task["episode_id"], task["stage"])
         if task["stage"] == "asset_design":
@@ -800,6 +863,7 @@ class ProductionMixin:
                 # Ordinary discussions and revisions can begin before a complete scaffold exists.
                 scaffold = self._adopted_content(db, task["episode_id"], "prompts") or {}
                 scaffold = scaffold.get("segments", {})
+            scaffold = self._revision_bindings(db,task,plan,scaffold)
             from .materialcontext import material_context
             inherited={sid:material_context(db,task['episode_id'],[r for r in entry.get('refs',[]) if r.get('kind')=='image']) for sid,entry in scaffold.items()}
             extra.append(dict(role='material_use_conclusions',name='素材既定用途与观察.json',text=dumps(inherited)))
@@ -807,6 +871,8 @@ class ProductionMixin:
             extra.append(dict(role='stage_contract',name='分镜时间标注整理',text='以本段分镜窗口为准。原文重复标注同一动作的全片或段内秒数时，合并为一次动作描述，不在正文内另起时间线；保留镜头顺序、动作、对白和声音节拍。'))
             if scaffold:
                 frozen = {sid: dict(refs=entry["refs"], materialUses=entry.get("materialUses", []),
+                                    **({"assembly":entry["assembly"]} if entry.get("assembly") else {}),
+                                    **({"fixedRoles":entry["fixedRoles"]} if entry.get("fixedRoles") else {}),
                                     sound=entry.get("sound", {}), prompt_format="happywan" if profile.get("format")=="happywan" else "h3_official")
                           for sid,entry in scaffold.items()}
                 extra.append(dict(role="prompt_scaffold", name="本段实际参考与用途.json", text=dumps(frozen)))
@@ -1108,17 +1174,39 @@ class ProductionMixin:
                 payload["opening"] = True
             return self._command(db, command_id, "cast", payload, run)
 
-    def _fixed_standards(self,db,eid):
+    def asset_version_for_identity(self,db,eid,rid,record):
+        portrait = db.execute("SELECT asset_version_id FROM episode_role_baseline WHERE episode_id=? AND role=?",
+                              (eid,rid)).fetchone()
+        if not portrait:
+            portrait = db.execute("SELECT asset_version_id FROM fixed_role_asset WHERE episode_id=? AND role=? ORDER BY rowid DESC LIMIT 1",
+                                  (eid,rid)).fetchone()
+        if not portrait or self.asset_version(portrait[0],db)["sha256"]!=record.get("imageSha"):
+            raise Rejected(f"{rid} 缺少本集标准身份原图")
+        return portrait[0]
+
+    def _fixed_standards(self,db,eid,*,image_prompt=""):
         from .sourcefiles import production
         source = db.execute("SELECT * FROM episode_source WHERE episode_id=? AND kind='characterStandard'",(eid,)).fetchone()
         if not source:
             return {}
         config = production(db,self._episode_in(db,eid)["project_id"])
         registered = (config.get("roleAssets") or {}).get("roles",[])
-        standards = json.loads(self._effective_bytes(db,eid,source)).get("roles",{})
-        by_role = {alias.casefold():dict(id=key,text=r["video_zh"],detail=r.get("zh",""),ref="characterStandard#/roles/"+key+"/video_zh")
-                   for key,r in standards.items() if key in registered and r.get("video_zh")
+        document = json.loads(self._effective_bytes(db,eid,source))
+        standards = document.get("roles",{})
+        from .roleassembly import paired
+        modern = paired(document)
+        by_role = {alias.casefold():dict(id=key,text=r["video_zh"],detail=r.get("zh",""),
+                   **(dict(en=r.get("video_en"),paired=True,version=r.get("video_zh_version"),imageSha=r.get("sha256"),
+                           pairs=document.get("pair_rules",{})) if modern else {}),ref="characterStandard#/roles/"+key+"/video_zh")
+                   for key,r in standards.items() if (modern or key in registered) and r.get("video_zh")
                    for alias in (key, r.get("name") or key, *(a for a in (r.get("aliases") or []) if isinstance(a, str) and a.strip()))}
+        # Some old 07 orders copied the complete English illustration block.
+        # Supply it only when present, without expanding unrelated reviews.
+        if image_prompt:
+            for info in by_role.values():
+                english = standards[info["id"]].get("en")
+                if isinstance(english, str) and english and english in image_prompt:
+                    info["detailEn"] = english
         characters = self._adopted_content(db,eid,'characters') or {}
         for character in characters.get('characters', []):
             standard = by_role.get((character.get('name') or '').strip().casefold())
@@ -1340,6 +1428,8 @@ class ProductionMixin:
                                 "WHERE v.id=? AND a.stage='prompts'", version_id), "content")
             eid = version["episode_id"]
             plan = self._adopted_plan(db, eid) or {}
+            from .videogroups import read as generation_plan
+            plan = generation_plan(db, eid, plan)
             segment = next((s for s in plan.get("segments", []) if s["id"] == segment_id), None)
             entries = version["content"]["segments"]
             if not segment or segment_id not in entries:
@@ -1356,7 +1446,8 @@ class ProductionMixin:
                 if old["kind"] == "image" and sum(r["kind"] == "image" for r in refs) <= 1:
                     raise Rejected("本段须至少保留一张图片")
                 refs.remove(old)
-                entry["txt"] = promptrefs.without_reference(entry, old, refs)
+                if not entry.get("assembly"):
+                    entry["txt"] = promptrefs.without_reference(entry, old, refs)
             else:
                 asset = self.asset_version(asset_id, db)
                 kind = asset["kind"]
@@ -1390,14 +1481,20 @@ class ProductionMixin:
                     ref = dict(assetVersionId=asset_id, kind=kind, role=purpose.strip(), grid=bool(asset["grid"]))
                     refs.append(ref)
                     ref["label"] = stages.expected_labels(refs)[-1]
-                    entry["txt"] = promptrefs.add_definition(entry, ref["label"], ref["role"])
+                    if not entry.get("assembly"):
+                        entry["txt"] = promptrefs.add_definition(entry, ref["label"], ref["role"])
                 else:
                     old.update(assetVersionId=asset_id, grid=bool(asset["grid"]))
                     old.pop("visualReviewId", None)
+            if entry.get("assembly"):
+                from .roleassembly import rebind
+                if action!="remove":
+                    next(r for r in refs if r["assetVersionId"]==asset_id)["sha256"]=asset["sha256"]
+                entry,_ = rebind(entry, refs, purpose=purpose)
             entries[segment_id] = dict(entry, refs=refs)
         with transaction(self.db_path) as db:
             def save():
-                if self._adopted_plan(db, eid) != plan:
+                if generation_plan(db,eid,self._adopted_plan(db, eid)) != plan:
                     raise Conflict("制作方案已变更，请重新核对本段")
                 vid = self._new_version(db, version["artifact_id"], version_id, "manual", version["content"],
                                         note=f"调整 {segment_id} 参考素材")
@@ -1414,14 +1511,20 @@ class ProductionMixin:
             if sorted(new_order) != sorted(by_id):
                 raise Rejected("新顺序须包含全部且仅包含原有参考")
             refs = [dict(by_id[i]) for i in new_order]
-            txt, mapping = promptrefs.renumber(refs, entry["txt"])
+            if entry.get("assembly"):
+                from .roleassembly import rebind
+                updated,mapping = rebind(entry,refs)
+                txt = updated["txt"]
+            else:
+                txt, mapping = promptrefs.renumber(refs, entry["txt"])
+                updated = dict(entry, refs=refs, txt=txt)
             unclear = [r["label"] for r in refs if not r.get("role")]
             preview = dict(mapping=mapping, txtDiff=line_diff(entry["txt"], txt), unclearRoles=unclear)
             if not confirm:
                 return dict(preview=preview)
             def run():
                 content = json.loads(json.dumps(v["content"]))
-                content["segments"][segment_id] = dict(entry, refs=refs, txt=txt)
+                content["segments"][segment_id] = updated
                 vid = self._new_version(db, v["artifact_id"], version_id, "manual", content, note=f"重排 {segment_id} 参考")
                 return dict(versionId=vid, preview=preview)
             return self._command(db, command_id, "reorder", dict(v=version_id, s=segment_id, o=new_order, **({"draft":draft} if draft is not None else {})), run)

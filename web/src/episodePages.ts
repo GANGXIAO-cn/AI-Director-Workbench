@@ -28,6 +28,13 @@ export function showNewEpisode(id: string, mode: EpisodeMode = "normal") {
 
 function usePage<T extends Page>(id:string, mode:EpisodeMode, query:PageQuery, active:boolean) {
   const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    function refresh(e:Event) {
+      if ((e as CustomEvent).detail === id) setRevision(n=>n+1);
+    }
+    window.addEventListener("sp-received",refresh);
+    return () => window.removeEventListener("sp-received",refresh);
+  },[id]);
   const [result, setResult] = useState<{query?:PageQuery; data?:T; error?:string}>({});
   useEffect(() => {
     if (!active) return;

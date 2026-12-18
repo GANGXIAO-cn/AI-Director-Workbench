@@ -117,7 +117,7 @@ def package_contents(project,selected,overrides=None):
                 raise ValueError(f"{s['id']} 请为 HappyWan 选择 480p、720p 或 1080p")
             if type(params["audio"]) is not bool or type(params["candidates"]) is not int or params["candidates"] not in (1,2,4):
                 raise ValueError("HappyWan 声音或候选数无效")
-            packed_segments.append(dict(id=s["id"], title=s.get("name") or s["id"], mode="happywan",
+            packed_segments.append(dict(id=s["id"], **({"displayId":s["displayId"]} if s.get("displayId") else {}), title=s.get("name") or s["id"], mode="happywan",
                                         prompt=prompt, params=params,
                                         refs=[dict(assetId=r["asset_id"],label=r["label"]) for r in refs]))
             continue
@@ -130,7 +130,7 @@ def package_contents(project,selected,overrides=None):
         if params['resolution'] not in ('default','480p','768p','1080p') or params['instanceType'] not in ('default','plus','ultra') or type(params['audio'])!=bool or type(params['candidates'])!=int or params['candidates'] not in (1,2,4): raise ValueError('生成参数无效')
         if params['seed'] is not None and (type(params['seed'])!=int or not 0<=params['seed']<=9007199254740987): raise ValueError('种子无效')
         if params['ratio'] not in ('1:1','2:3','3:2','3:4','4:3','9:16','16:9','21:9'): raise ValueError('画幅无效')
-        packed_segments.append(dict(id=s['id'],title=s.get('name') or s['id'],prompt=prompt,params=params,refs=[dict(assetId=r['asset_id'],label=r['label']) for r in refs]))
+        packed_segments.append(dict(id=s['id'],**({"displayId":s["displayId"]} if s.get("displayId") else {}),title=s.get('name') or s['id'],prompt=prompt,params=params,refs=[dict(assetId=r['asset_id'],label=r['label']) for r in refs]))
     package=dict(schemaVersion=1,scope='episode' if len(segments)==len(d['segments']) else 'segments',episodeId=d['episode_id'],title=d['english_title'],manifestSha256=digest(project['raw']),assets=packed_assets,segments=packed_segments)
     suffix='整集' if package['scope']=='episode' else '-'.join(s['id'] for s in segments)
     stem=re.sub(r'[^\w\-\u4e00-\u9fff]','_',d['episode_id'])[:100]

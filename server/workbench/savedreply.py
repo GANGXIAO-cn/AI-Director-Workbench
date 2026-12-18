@@ -129,7 +129,13 @@ def unit(db, wb, run, reason, *, repair_prompt_body):
     receipt = json.loads(path.read_bytes())
     label = receipt['segment']
     expected = scene_cache_key(label) if reason=='分段独审校验失败' else label
-    raw = formatrepair.extract_complete_json(receipt.get('previousResponse'))
+    previous = receipt.get('previousResponse')
+    if repair_prompt_body and isinstance(previous,str):
+        # Use the same unique-key decoder as a newly submitted 09 document.
+        from .intake import business_value
+        raw = business_value(previous)
+    else:
+        raw = formatrepair.extract_complete_json(previous)
     if raw is None and repair_prompt_body and expected == progress['current_segment']:
         from .segmentwriting import repair_segment_document
         raw = repair_segment_document(receipt.get('previousResponse'), label)
@@ -137,6 +143,10 @@ def unit(db, wb, run, reason, *, repair_prompt_body):
         if raw is None and isinstance(text,str) and ('subject_definitions:' in text or 'Reference media:' in text):
             from .segmentintake import document
             raw = document(text,label)
+        if raw is None and isinstance(text,str) and text.strip():
+            # The original direct submission may be a note or a before/after pair.
+            # The frozen scope, not its mere presence, determines whether this is valid.
+            raw = text
     if reason=='分段独审校验失败' and not formatrepair.has_complete_content(raw,kind='review'):
         return
     if expected==progress['current_segment'] and raw:
@@ -166,9 +176,12 @@ def candidate(wb, db, run, task, manifest, reason):
                 if not problems:
                     return dict(kind=kind,result=result,dialogue=dialogue)
         return
+    prompt_unit = (task['stage']=='prompts' and reason=='分段提示词校验失败'
+                   and run['purpose']=='revise' and run['base_version_id']
+                   and not (dialogue or {}).get('readOnly') and not manifest.get('contextProfile'))
     if (run['purpose'] not in ('create','revise','parallel','review','cold_read','comparison')
             or manifest.get('storyComparisonSource')
-            or (dialogue and (run['purpose'] not in ('create','revise','parallel') or reason not in LOCAL))
+            or (dialogue and not prompt_unit and (run['purpose'] not in ('create','revise','parallel') or reason not in LOCAL))
             or (not dialogue and any(manifest.get(k) for k in ('contextProfile','judgmentKind','discussionOnly')))
             or manifest.get('runId') != run['id'] or manifest.get('taskId') != task['id']
             or manifest.get('episodeId') != task['episode_id'] or manifest.get('stage') != task['stage']
@@ -178,9 +191,9 @@ def candidate(wb, db, run, task, manifest, reason):
             or not current_inputs(db,task,run,manifest)):
         return
     if reason in UNITS:
-        prompt_body = reason == '分段提示词校验失败' and task['stage'] == 'prompts' and not manifest.get('promptNotesOnly')
+        prompt_body = reason == '分段提示词校验失败' and task['stage'] == 'prompts'
         saved = unit(db,wb,run,reason,repair_prompt_body=prompt_body)
-        if saved and reason == '分段提示词校验失败' and not manifest.get('promptNotesOnly'):
+        if saved and reason == '分段提示词校验失败':
             from .segmentwriting import reusable_reply
             if task['stage'] != 'prompts' or not reusable_reply(wb, db, run, task, manifest, saved):
                 return
@@ -214,8 +227,6 @@ def queue(wb, db, rid, *, segmented=False):
         saved = candidate(wb,db,run,task,manifest,reason)
         if not saved:
             return False
-        if manual_segment and manifest.get('promptNotesOnly'):
-            return False
     except (ValueError,TypeError,KeyError,OSError,AttributeError,Rejected,Conflict):
         return False
     # The run itself is the durable queue item. Bind the exact checked payload to
@@ -242,6 +253,8 @@ def ingest(wb, run, saved):
                           session_id=run['session_id'], reported_model=run['reported_model'],
                           reported_effort=run['reported_effort'], executable=run['executable'])
     write_atomic(wb.store.run_dir(run['id'])/'result.json',canonical(result))
+    if saved.get("creative") is None:
+        return wb._ingest(run['id'],saved['kind'],outcome,run['format_attempts'],saved.get('dialogue'))
     return wb._ingest(run['id'],saved['kind'],outcome,run['format_attempts'],saved.get('dialogue'),
                       creative=saved.get('creative'))
 
