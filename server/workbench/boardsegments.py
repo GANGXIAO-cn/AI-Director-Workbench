@@ -557,6 +557,8 @@ def _build_scene_ruling_packet(material, plan, candidates, scene_id, seg_ids, re
         )
         packet["requested"] = [s for s in (material.get("requested") or []) if s in seg_id_set]
         shot_ids = {s["id"] for s in plan["shots"] if s["segment"] in seg_id_set}
+        if material.get("shotFieldStatus"):
+            packet["shotFieldStatus"] = {k:v for k,v in material["shotFieldStatus"].items() if k in shot_ids}
     else:
         # Resolve against the adopted script just as the independent reviewer
         # does, including when a historical shot has a stale origin.scene.
@@ -894,6 +896,10 @@ def run_scene_ruling(wb, cid, eid, version, kind, instruction, material, candida
         shot_fields = {shot: fields for _, _, answer in revise_items for shot, fields in (answer.get("shotFields") or {}).items()}
         if shot_fields:
             combined["shotFields"] = shot_fields
+        required = {shot: fields for _, _, answer in revise_items
+                    for shot, fields in (answer.get("requiredShotFields") or {}).items()}
+        if required:
+            combined["requiredShotFields"] = required
         segment_fields = {sid: fields for _, _, answer in body_items for sid, fields in (answer.get("segmentFields") or {}).items()}
         if segment_fields:
             combined["segmentFields"] = segment_fields

@@ -414,14 +414,28 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
         saved = json.loads(path.read_bytes())
         if saved.get("basis") == basis:
             return saved
-        if purpose == "video_decision" and FRAME_ONLY_VERDICT in prompt:
-            # A completed verdict predating the audio notice is still tied to its exact
-            # video, prompt, model and images. Check it against today's rework rules below.
-            prior_fields = dict(schema["properties"])
-            prior_fields.pop("reworkBasis", None)
-            prior = [slot, prompt.replace(FRAME_ONLY_VERDICT, "", 1), dict(schema, properties=prior_fields), image_hashes]
+        if purpose == "continuity_resolution" and "windowQuotes" in schema["properties"]:
+            # A decision made before the per-window field must not be commissioned twice.
+            from .reworkwindows import JOIN_GUIDANCE
+            fields = dict(schema["properties"])
+            fields.pop("windowQuotes")
+            required = [k for k in schema["required"] if k != "windowQuotes"]
+            prior = [slot, prompt.replace(JOIN_GUIDANCE, "", 1),
+                     dict(schema, properties=fields, required=required), image_hashes]
             if saved.get("basis") == sha256_bytes(canonical(prior)):
                 return saved
+        if purpose == "video_decision" and FRAME_ONLY_VERDICT in prompt:
+            # Keep exact old evidence. Its quote and audio claims still go through
+            # the current decision checks before any edit can be commissioned.
+            from .reworkwindows import GUIDANCE
+            prior_fields = dict(schema["properties"])
+            prior_prompt = prompt
+            for field, sentence in (("windowQuotes", GUIDANCE), ("reworkBasis", FRAME_ONLY_VERDICT)):
+                prior_fields.pop(field, None)
+                prior_prompt = prior_prompt.replace(sentence, "", 1)
+                prior = [slot, prior_prompt, dict(schema, properties=prior_fields), image_hashes]
+                if saved.get("basis") == sha256_bytes(canonical(prior)):
+                    return saved
     folder.mkdir(parents=True, exist_ok=True)
     if facts:
         write_atomic(folder/(purpose+'-rule-input.json'),canonical(dict(basis=basis,prompt=prompt)))

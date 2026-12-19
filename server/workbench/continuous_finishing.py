@@ -339,12 +339,15 @@ class ContinuousFinishing(ContinuousJudgments, PromptRepairs):
                     # No verified association with this grouped cut. Do not guess a target.
                     return set()
         ids={s['id'] for s in plan['segments']}
-        from .planwriting import mentioned_plan_segments
-        affected = set(mentioned_plan_segments(plan, reason))
+        from .planwriting import revision_locations
+        targets, excluded, _ = revision_locations(plan, reason)
+        affected = set(targets)
         if affected:return affected
+        ids -= excluded
+        if not ids:return set()
         # A location-free diagnostic is a request to locate the fault, never an all-segment edit.
         from .segmentwriting import scope_outline
-        material=dict(problem=reason, segments=scope_outline(plan))
+        material=dict(problem=reason, segments={k:v for k,v in scope_outline(plan).items() if k in ids})
         def validate(answer):
             items=answer.get('segments') if isinstance(answer,dict) else None
             return [] if isinstance(items,list) and all(isinstance(s,str) and s in ids for s in items) else ['请给出现有受影响段号']

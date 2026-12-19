@@ -71,7 +71,8 @@ class ContinuousSupplements:
                         affected=[s['id'] for s in content.get('scenes',[]) if s['id'] in item['scenes']]
                         if affected:
                             scope['scenes']=affected
-                    self._continuous_create(cid,stage,instruction,base=vid,manuscript_scope=scope)
+                    self._continuous_create(cid,stage,instruction,base=vid,manuscript_scope=scope,
+                                            optional_fields=['scenes'] if 'scenes' in scope else ())
                     vid=self._continuous_art(eid,stage)['versions'][-1]['id']
                     rewritten=True
                     break

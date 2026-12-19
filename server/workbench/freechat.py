@@ -592,18 +592,7 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                 if edit_delivery:
                     basis=json.loads(next(e["text"] for e in entries if e["role"]=="film_context"))
                     raw_edits = body.get("edits",[])
-                    from .generationids import locate
-                    named = locate(t["text"],basis.get("生成段对照",[])) if raw_edits or mode == "revise" else []
-                    if named:
-                        if not raw_edits and mode == "revise":
-                            raw_edits = [dict(action="replan",segment="",value=0)]
-                        raw_edits = filmedit.bind_director_targets(raw_edits,named,basis["生成段对照"])
-                    edits=filmedit.operations(raw_edits,[item["段"] for item in basis["分段"]])
-                    if named and any("source" in r for r in named):
-                        for op in edits:
-                            matches = [r for r in named if r["segment"]==op["segment"] and "source" in r]
-                            if matches:
-                                op["sourceWindows"] = matches
+                    edits = filmedit.director_edits(t["text"], raw_edits, basis, mode == "revise")
                     if mode == "revise" and not edits:
                         if not basis.get("支持专家重排"):
                             raise ValueError("没有生成可执行的修改，请指明希望调整的分段或声音")

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import time
 
-from . import productfacts, stressrouting, intake, spcreative, imageproof
+from . import productfacts, stressrouting, intake, spcreative, imageproof, manuscriptparts, manuscriptscope
 from .topicruntime import read_runtime
 from . import kickoffchecks, contracts, prompts, acting, shotrefs, imagechoices, attachments, formatrepair, localrevision
 from .db import dumps, initialize, new_id, transaction, connect
@@ -831,7 +831,7 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
     # ------------------------------------------------------------------ tasks, threads, runs
     def create_task(self, episode_id, stage, goal, auto_revise=False, executor=None, command_id=None, selection=None,
                     prompt_images=None, files=(), trial_turn_id=None, workspace_revision=None, base_version_id=None, discussion_only=False, auto_dialogue=False, discussion_id=None, keep_instruction=False, bounded_judgment=None, rebuild=False, propose_story=False, creation_role=None, prompt_segments=None, prompt_notes_only=False, plan_segments=None, repair_decision=None, continuous_report=None, local_edit=None, manuscript_scope=None, automatic_run=None, correction_of=None, business_decision=False,
-                    assignment_receipt=None):
+                    assignment_receipt=None, optional_fields=()):
         payload = dict(episode_id=episode_id, stage=stage, goal=goal, auto=auto_revise, ex=executor, sel=selection)
         if local_edit is not None:
             if not base_version_id or stage not in ('asset_design','plan') or discussion_only or rebuild:
@@ -851,6 +851,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     stage not in manuscriptscope.STAGES and not (stage in ('plan','prompts') and set(manuscript_scope)=={'supplements'})):
                 raise Rejected('局部修改须指定本阶段的底稿与修改位置')
             payload['manuscriptScope']=manuscript_scope
+            if optional_fields:
+                payload['optionalFields'] = list(optional_fields)
         if repair_decision:
             payload['repairDecision'] = repair_decision
         if plan_segments is not None:
@@ -1010,6 +1012,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         extra_header = dict(extra_header or {}, localEdit=local_edit)
                     if manuscript_scope is not None:
                         extra_header=dict(extra_header or {},manuscriptScope=manuscript_scope)
+                        if optional_fields:
+                            extra_header['optionalFields'] = list(optional_fields)
                     if repair_decision:
                         extra_header = dict(extra_header or {}, repairDecision=repair_decision)
                         if stage == "stress":
@@ -1035,6 +1039,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                 if stage == 'plan' and (shot_fields := detail.get('shotFields')):
                                     extra_header['planSegments'] = (extra_header.get('planSegments') or detail['segments'])
                                     extra_header['planShotFields'] = shot_fields
+                                    if detail.get('requiredShotFields'):
+                                        extra_header['requiredShotFields'] = detail['requiredShotFields']
                                 if stage == 'plan' and (fields := detail.get('segmentFields')):
                                     extra_header['planSegments'] = extra_header.get('planSegments') or detail['segments']
                                     extra_header['planSegmentFields'] = fields
@@ -1301,13 +1307,17 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             if isinstance(selection,dict) and selection.get('shot'):
                 extra_header=dict(extra_header or {},manuscriptScope={'shots':[selection['shot']]})
             else:
-                from .planwriting import mentioned_plan_segments
+                from .planwriting import revision_locations
                 board=json.loads(self._version_of(db,base_version_id,task['artifact_id'])['content'])
-                locations=mentioned_plan_segments(board,request)
-                if locations and not auto_dialogue:
+                locations, excluded, shots = revision_locations(board, request)
+                if shots and not auto_dialogue and {s['segment'] for s in board['shots'] if s['id'] in shots} == set(locations):
+                    extra_header=dict(extra_header or {}, manuscriptScope={'shots':shots})
+                elif locations and not auto_dialogue:
                     extra_header=dict(extra_header or {},planSegments=locations)
                 else:
                     extra_header=dict(extra_header or {},locateManuscript=True)
+                    if excluded:
+                        extra_header['excludedPlanSegments'] = sorted(excluded)
         if (purpose=='revise' and base_version_id and task['stage'] in manuscriptscope.STAGES and not entries
                 and not discussion_only and bounded_judgment is None and not (extra_header or {}).keys() &
                 {'manuscriptScope','localEdit','repairStep','reportFields','storyComparisonSource'}):
@@ -1346,7 +1356,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         elif 'manuscriptScope' in (extra_header or {}):
             from . import manuscriptscope
             base=self._version_of(db,base_version_id,task['artifact_id'])
-            subset=manuscriptscope.selected(stage=task['stage'], doc=json.loads(base['content']), scope=extra_header['manuscriptScope'])
+            original = json.loads(base['content'])
+            from .manuscriptparts import refine
+            try:
+                extra_header = dict(extra_header, manuscriptScope=refine(
+                    task['stage'], original, extra_header['manuscriptScope'], request))
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+            subset=manuscriptscope.selected(stage=task['stage'], doc=original, scope=extra_header['manuscriptScope'])
             from .decisions import decision_entries
             applicable=decision_entries(db,task['episode_id'],task['stage'],set(extra_header['manuscriptScope'].get('scenes') or []) or None)
             extra_header=dict(extra_header,scopeDecisionCodes=[d['code'] for entry in applicable for d in json.loads(entry['text'])])
@@ -1498,6 +1515,11 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             entries = postimage.visual_methods(entries)
         if (extra_header or {}).get('locateManuscript') or (extra_header or {}).get('manuscriptScope'):
             extra_header=dict(extra_header,scopeHead=self._latest_version(db,task['artifact_id']))
+            if task['stage'] == 'publish' and base_version_id:
+                cfg, basis = self._publish_version_basis(db, task['episode_id'], base_version_id)
+                entries = [e for e in entries if e['role'] not in ('publish_settings', 'publish_basis')]
+                entries.extend([dict(role="publish_settings", name="publish-settings.json", text=dumps(cfg)),
+                                dict(role="publish_basis", name="本稿发布与音乐对位依据.json", text=dumps(basis))])
         entries = dedupe_method_entries(entries)
         header = dict(schemaVersion=1, purpose=purpose, projectId=task["project_id"], episodeId=task["episode_id"],
                       taskId=task_id, artifactId=task["artifact_id"], stage=task["stage"], provider=provider, executorConnection=connection,
@@ -1708,6 +1730,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                         header["segmentRepair"]["role"] = "review" if old["purpose"] == "review" else "create"
                 if old["format_attempts"] or header.get("correctionOf"):
                     header["singleCorrection"] = True
+                if header['stage'] in manuscriptscope.ROW_RECOVERY and old['base_version_id']:
+                    accepted = manuscriptscope.retained_rows(self.store.run_dir(run_id), header)
+                    if accepted:
+                        header['acceptedRows'] = accepted
                 format_retry = bool(command_id and ":format-switch:" in command_id)
                 if format_retry or (command_id and ':manual-prompt-repair:' in command_id):
                     header['singleCorrection'] = True
@@ -1732,8 +1758,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 task = _row(db, "SELECT * FROM task WHERE id=?", old["task_id"])
                 if (segmented and task["stage"] == "prompts" and old["purpose"] in ("create", "revise", "parallel")
                         and not resubmission and not header.get("promptNotesOnly")):
-                    from .segmentwriting import refresh_retry_inputs
+                    from .segmentwriting import checkpoint_retained_reply, refresh_retry_inputs
                     entries = refresh_retry_inputs(self, db, task, header, entries)
+                    checkpoint_retained_reply(self, db, old, task, entries)
                 shot_patch = (header.get('localEdit') or {}).get('field') == 'shots'
                 if format_retry and not segmented:
                     directory = self.store.run_dir(run_id)
@@ -1747,8 +1774,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                             source_name = name
                             break
                     header.pop("formatRepairOnly", None)
-                    header.pop("coldRetelling", None)
                     if previous is not None:
+                        if (header['stage'] == 'publish' and old['purpose'] == 'create'
+                                and not old['base_version_id'] and not header.get('stageDialogue')):
+                            from .publishintake import retry_source
+                            try:
+                                previous = retry_source(entries, directory, old, previous)
+                            except (ValueError, OSError) as exc:
+                                raise Conflict('留存发布稿无法核对：' + str(exc)) from exc
                         is_legacy_prompt = (
                             old["purpose"] == "revise" and header["stage"] == "prompts" and not header.get("promptRevisionIndex")
                             and not header.get("promptSegments") and not header.get("contextProfile") and not header.get("stageDialogue")
@@ -1806,14 +1839,6 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                 writable=WRITABLE.get(header["stage"], ()),
                             ):
                                 header["formatRepairOnly"] = True
-                                cold_path = directory / "cold-read.json"
-                                if header["stage"] == "stress" and cold_path.is_file():
-                                    try:
-                                        cold_val = json.loads(cold_path.read_text(encoding="utf-8")).get("retelling")
-                                        if isinstance(cold_val, str) and cold_val.strip():
-                                            header["coldRetelling"] = cold_val
-                                    except ValueError:
-                                        pass
                         entries = [entry for entry in entries if entry['role'] != 'format_repair_source']
                         entries.append(dict(role='format_repair_source', name='上轮回包及格式错误',
                                             text=self._format_repair_prompt('', previous, [old['diagnostic']],
@@ -1848,9 +1873,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     connection = self.run_connection(target,model_for_retry,effort_for_retry)
                 header.update(provider=target,requestedModel=connection["model"],requestedEffort=connection["effort"],
                               executorConnection=connection)
-                cold=self.store.run_dir(run_id)/'cold-read.json'
-                if header['stage']=='stress' and cold.is_file():
-                    header['coldRetelling']=json.loads(cold.read_bytes())['retelling']
+                if (header['stage']=='stress' and not old['base_version_id']
+                        and (cold := stressrouting.frozen_read(self, old, header))):
+                    header['coldRetelling']=cold
                 new_run = self._enqueue_snapshot(db, header, entries, old["counted_round"])
                 scope=self.store.run_dir(run_id)/'scope'/'result.json'
                 if scope.is_file():
@@ -1938,6 +1963,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
 
     def _reply_contract_parts(self, run, task, manifest, entries, slot, prompt_index, review_pass, cold_retelling):
         scope = manifest.get('localEdit') or {}
+        if task["stage"] == "publish" and run["base_version_id"] and run["purpose"] == "revise":
+            # Store the full clock for validation. A local writer gets only the selected manuscript.
+            entries = [e for e in entries if e["role"] != "publish_basis"]
         shot_scope = None
         if scope.get('field') == 'shots':
             original = next(e for e in entries if e['role'] == 'local_material')
@@ -2026,6 +2054,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                             '例如 ["SEG02"]。程序随后按段提供原稿、引用和图片。不要在这一步写段正文。')
         if manifest.get('manuscriptScope') or any(e.get('role')=='local_material' for e in entries):
             trailer += '\n按本次点名的局部材料提交修改。点名条目保留编号，其他条目和字段由工作台继承。'
+            if task['stage'] in ('story', 'characters', 'world', 'treatment', 'script'):
+                trailer += '逐项交回点名内容。仅改梗概中的段落时按原顺序交回指定段落，分段保留；仅改角色指定字段时只交该字段和角色编号。'
+                if manifest.get('optionalFields'):
+                    trailer += '以下字段只在确需联动时修改，可不交：' + '、'.join(manifest['optionalFields'])
+            if task["stage"] == "publish":
+                trailer += ('只交点名的平台和栏目，平台内沿用原字段名。配乐风格和排除要求分别用顶层 suno_style、'
+                            'suno_exclude。只改对位动作时保留原 _row，不另定段号和时窗。')
+        if manifest.get('acceptedRows'):
+            trailer += '\n已完成并保留以下条目，只交仍缺的点名内容：' + dumps(manifest['acceptedRows'])
         if scope:
             if shot_scope is not None:
                 trailer += ('\n本次允许修改的编号（editScope）：' + dumps(shot_scope)
@@ -2041,15 +2078,14 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 trailer += '每个 applied 落点在 evidence 数组给出 whereId 与该处正文逐字 quote。保留同条其他有效落点。'
         publish_config = publish_schema = None
         if task["stage"] == "publish" and run["purpose"] == "create" and not (run["base_version_id"] or dialogue or clarify):
-            from . import publishing
+            from . import publishing, publishintake
             inputs = {e["role"]: e for e in entries if e["role"] in ("publish_settings", "publish_basis")}
             if len(inputs) == 2:
                 cfg = publishing.settings(json.loads(inputs["publish_settings"]["text"]))
                 basis = json.loads(inputs["publish_basis"]["text"])
-                aspect_ratio = str(basis.get("aspectRatio") or "9:16").strip() or "9:16"
-                chapters = publishing.chapters_from_basis(basis)
                 publish_schema = publishing.unified_draft_schema(cfg)
-                publish_config = {**cfg, "_aspectRatio": aspect_ratio, "_chapters": chapters, "_segmentWindows": basis.get("segments", [])}
+                publish_config = publishintake.draft_config(cfg, basis)
+                aspect_ratio = publish_config["_aspectRatio"]
                 # The frozen publishing basis already has the synopsis, actions, sound flags and timeline.
                 # Keep older snapshots usable if their basis does not include the segment breakdown.
                 entries = [e for e in entries
@@ -2071,7 +2107,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     ) + "\n"
                     + music_hint
                     + "music 指后期独立配乐，通常填 enabled；只有导演明确要求后期也不加音乐时填 backup。"
-                    "cues 中每行填写 segment、at、action。按发布依据选段，已选段的缺省时间窗由系统回填，action 写该段配乐动作。"
+                    "cues 每行对应发布依据中的原拍摄段，填写 segment、at、action。缺省时窗由工作台回填，action 写实际配乐动作。"
+                    + ("启用配乐须覆盖发布依据里的全部原拍摄段，合写生成的视频仍逐个原拍摄段填写。"
+                       if cfg.get("copy_format") == "instrumental_v1" else "")
                 )
                 if any(e["role"] == "format_repair_source" for e in entries):
                     trailer += publishing.DRAFT_REPAIR_INSTRUCTION
@@ -2329,14 +2367,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         workdir.mkdir(parents=True, exist_ok=True)
         cold_retelling = None
         if task["stage"] == "stress" and run["purpose"] in ("create", "revise") and not dialogue:
-            if run['base_version_id']:
-                # The first cold read belongs to the first report. Field corrections
-                # and resumed drafts must never commission that reading a second time.
-                cold_retelling=self._continuous_version(run['base_version_id']).get('retelling')
-            elif manifest.get("coldRetelling") or (workdir.parent / "cold-read.json").is_file():
-                cold_retelling = manifest.get("coldRetelling") or json.loads((workdir.parent / "cold-read.json").read_bytes())["retelling"]
+            cold_retelling = stressrouting.frozen_read(self, run, manifest)
+            if cold_retelling and not run['base_version_id']:
                 entries=[*entries,dict(role='cold_read_retelling',name='首次冷读复述',text=cold_retelling)]
-            else:
+            elif not run['base_version_id']:
                 script_entry = next((e for e in entries if e["role"] == "adopted_script"), None)
                 if script_entry:
                     with connect(self.db_path) as db:
@@ -2460,6 +2494,20 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             return request, slot, document, clarify, publish_schema, publish_config, trailer
 
         request, slot, document, clarify, publish_schema, publish_config, _trailer = request_for_selection()
+        frozen_publish = {}
+        if publish_schema:
+            from . import publishintake
+            prior, prior_errors = formatrepair.extract_repair_source(entries)
+            if prior:
+                frozen_publish, _ = publishintake.correction_request(
+                    request, prior, prior_errors, publish_schema, publish_config)
+            if run["format_attempts"]:
+                try:
+                    original = publishintake.response(workdir.parent, run, 1)
+                except (OSError, ValueError) as exc:
+                    return self._finish(run_id, "failed", reason="已收到回包，恢复时无法核验",
+                                        diagnostic=str(exc), attempts=1)
+                frozen_publish, _, _ = publishintake.prepare(original, publish_schema, publish_config)
         shot_patch = (manifest.get('localEdit') or {}).get('field') == 'shots'
         if manifest.get("formatRepairOnly") and not publish_schema:
             prev_text, prev_errors = formatrepair.extract_repair_source(entries)
@@ -2481,10 +2529,15 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                                  events=outcome.events, isolation=outcome.isolation))
         attempts = int(bool(run['format_attempts']))
         previous_reply = self._capture_attempt_reply(run_id, outcome, request.attempt)
+        if publish_schema and previous_reply is not None:
+            previous_reply = publishintake.response(workdir.parent, run, request.attempt)
         validation_history = []
+        accepted_rows = {}
 
         def record_validation(problems, phase='precheck', format_only=False):
             entry = dict(attempt=attempts+1, phase=phase, problems=list(problems), formatOnly=bool(format_only))
+            if accepted_rows:
+                entry['acceptedRows'] = dict(accepted_rows)
             validation_history.append(entry)
             (self.store.run_dir(run_id) / f'validation-attempt-{attempts+1}.json').write_text(
                 json.dumps(entry, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -2512,31 +2565,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 writable=WRITABLE.get(task["stage"], ()),
             )
 
-        frozen_publish = {}
-        if publish_schema and attempts:
-            from . import publishintake
-            first = workdir.parent / "raw-response-1.txt"
-            if first.is_file():
-                try:
-                    frozen_publish,_,_ = publishintake.partition(publishintake.read(first.read_bytes().decode()),publish_schema,publish_config)
-                except ValueError:
-                    pass
-
         def prepare_repair(problems, envelope_only, phase='precheck'):
             nonlocal request, slot, document, clarify, publish_schema, publish_config, frozen_publish
             request, slot, document, clarify, publish_schema, publish_config, trailer = request_for_selection(
                 replace_publish_source=bool(publish_schema))
+            if accepted_rows:
+                request.prompt += ('\n只补交仍缺的点名内容。已完成条目由工作台保留，不重写。'
+                                   + dumps(dict(completed=accepted_rows, missing=problems)))
+                return False
             if publish_schema and previous_reply:
                 from . import publishing, publishintake
-                try:
-                    frozen_publish,remaining,missing = publishintake.partition(publishintake.read(previous_reply),publish_schema,publish_config)
-                except ValueError:
-                    frozen_publish,remaining,missing = {},None,[]
-                if frozen_publish and remaining:
-                    request.schema=remaining
-                    request.prompt=request.prompt.rsplit("===== 本次回复要求 =====",1)[0] + (
-                        "===== 本次回复要求 =====\n只补以下栏目，其他栏目已冻结。\n"+dumps(missing)+
-                        "\n原稿供对照：\n"+previous_reply+"\n校验问题："+dumps(problems))
+                frozen_publish, narrowed = publishintake.correction_request(
+                    request, previous_reply, problems, publish_schema, publish_config)
+                if narrowed:
                     return False
                 request.prompt = self._format_repair_prompt(request.prompt, previous_reply, problems)
                 request.prompt += "\n" + publishing.DRAFT_REPAIR_INSTRUCTION
@@ -2624,15 +2665,9 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 outcome.structured = dict(kind="discussion",changes=[],directorRequest="",reply=intake.observation(outcome.text))
             if publish_schema:
                 try:
-                    from . import publishing, publishintake
-                    authored = publishintake.read(outcome.text if outcome.text is not None else outcome.structured)
-                    fields = publishing.unified_draft_fields(
-                        publishintake.merge(frozen_publish,authored),
-                        publish_schema,
-                        publish_config,
-                        aspect_ratio=(publish_config or {}).get("_aspectRatio", "9:16"),
-                        chapters=(publish_config or {}).get("_chapters"),
-                    )
+                    raw = (publishintake.response(workdir.parent, run, request.attempt)
+                           if previous_reply is not None else outcome.text or outcome.structured)
+                    fields = publishintake.draft_fields(raw, frozen_publish, publish_schema, publish_config)
                     outcome.structured = document_to_internal(run, task, {"fields":fields})
                 except (ValueError, Rejected) as exc:
                     problems = [str(exc)]
@@ -2648,16 +2683,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 outcome.structured = bind_writing_reply(run, task, outcome.structured, selectable_kind=bool(clarify or dialogue))
             elif run["purpose"] in REVIEW_PASSES:
                 outcome.structured = bind_review_reply(run, outcome.structured, review_pass, manifest.get("scope"))
-            if cold_retelling and isinstance(outcome.structured, dict) and outcome.structured.get("kind") == "draft":
-                changes_list = outcome.structured.get("changes")
-                if isinstance(changes_list, list):
-                    found_retelling = False
-                    for item in changes_list:
-                        if isinstance(item, dict) and item.get("field") == "retelling":
-                            item["value"] = cold_retelling
-                            found_retelling = True
-                    if not found_retelling:
-                        changes_list.append(dict(targetId=task["artifact_id"], field="retelling", value=cold_retelling))
+            if cold_retelling:
+                stressrouting.bind_read(outcome.structured, task["artifact_id"], cold_retelling)
             kind = "review" if run["purpose"] in REVIEW_PASSES else "draft"
             if clarify and isinstance(outcome.structured, dict) and outcome.structured.get("kind") == "clarification":
                 kind = "clarification"
@@ -2676,7 +2703,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                     kind, problems, precheck_fmt_only = _check_stage_dialogue_classified(self, run, task, dialogue, outcome.structured)
                     envelope_error = envelope_error or precheck_fmt_only
                 else:
-                    problems, precheck_fmt_only = _precheck_classified(self, run, task, kind, outcome.structured)
+                    problems, precheck_fmt_only = _precheck_classified(
+                        self, run, task, kind, outcome.structured, accepted_rows=accepted_rows)
                     envelope_error = envelope_error or precheck_fmt_only
             if not problems and manifest.get('judgmentKind') == 'image_prompt_revision':
                 from .imageassess import image_prompt_body
@@ -2822,6 +2850,30 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 ancestors.add(r['id'])
         return bool(owned & ancestors)
 
+    def _check_draft_cards(self, db, eid, cards, before, *, collect=False):
+        """Apply the frozen lettering and role checks before retaining even a partial response."""
+        from . import fixedimage, scriptlettering
+        previous = localrevision.index(before.get("assets", []))
+        objects = fixedimage.object_states(previous.values())
+        errors = {}
+        for card in cards:
+            prior = previous.get(card.get("id"))
+            if prior == card:
+                continue
+            try:
+                citations = scriptlettering.card_text(db, eid, card)
+                for item, resolved in zip(card.get("imageText", []), citations):
+                    item["sceneId"] = resolved["sceneId"]
+                if prior and card.get("imagePrompt") and prior.get("imagePrompt") != card["imagePrompt"]:
+                    protected = imageproof.role_passages(self, db, eid, prior.get("imagePrompt"),
+                                                         card=prior, objects=objects)
+                    imageproof.check_passages(protected, card["imagePrompt"])
+            except (ValueError, Rejected) as exc:
+                if not collect:
+                    raise
+                errors[card["id"]] = str(exc)
+        return errors
+
     def _draft_content(self, db, task, run, changes, *, merge_base=None, removed=()):
         base = self._version_of(db, run["base_version_id"], task["artifact_id"]) if run["base_version_id"] else None
         content = json.loads(base["content"]) if base else {}
@@ -2838,21 +2890,8 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             cards = [card for card in revised["assets"] if isinstance(card, dict)]
             if (base or any("imageText" in card for card in cards)) and (
                     manifest or self.store.load_manifest(run["manifest_relpath"])[0]).get("scriptLettering"):
-                from . import fixedimage, scriptlettering
                 before = json.loads((merge_base or base)["content"]) if base else {}
-                previous = {r.get("id"): r for r in before.get("assets", []) if isinstance(r, dict)}
-                objects = fixedimage.object_states(previous.values())
-                for card in cards:
-                    prior = previous.get(card.get("id"))
-                    if prior == card:
-                        continue
-                    citations = scriptlettering.card_text(db, task["episode_id"], card)
-                    for item, resolved in zip(card.get("imageText", []), citations):
-                        item["sceneId"] = resolved["sceneId"]
-                    if prior and card.get("imagePrompt") and prior.get("imagePrompt") != card["imagePrompt"]:
-                        protected = imageproof.role_passages(self, db, task["episode_id"], prior.get("imagePrompt"),
-                                                             card=prior, objects=objects)
-                        imageproof.check_passages(protected, card["imagePrompt"])
+                self._check_draft_cards(db, task["episode_id"], cards, before)
         if edits:
             from . import boardnotes, productionnotes
             original = json.loads((merge_base or base)["content"])
@@ -2869,6 +2908,10 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 if set(fields) != {c["field"] for c in changes}:
                     raise ValueError("须提交专家点名的报告字段：" + "、".join(fields))
         updates = {c["field"]: normalize(task["stage"], c["field"], c["value"]) for c in changes}
+        if base and task['stage'] in manuscriptscope.ROW_RECOVERY:
+            accepted = manuscriptscope.retained_rows(self.store.run_dir(run['id']), manifest)
+            if accepted:
+                manuscriptscope.combine_rows(task['stage'], updates, accepted, manifest.get('manuscriptScope', {}))
         from .structure import normalize_draft, bind_library
         if task['stage']=='script' and not base and any(isinstance(r,dict) and not r.get('id') for r in (updates.get('scenes') or [])):
             frozen = self.store.load_manifest(run['manifest_relpath'])[0]
@@ -2882,13 +2925,18 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         if task['stage'] == 'stress' and not base and (updates.get('productionNotes') or updates.get('issues')):
             from .structure import bind_single_scene
             bind_single_scene(updates, self._adopted_content(db, task['episode_id'], 'script') or {})
-        if task['stage']=='publish' and 'cues' in updates:
+        if task['stage']=='publish' and 'cues' in updates and not (base and content.get('cues')):
             from .structure import bind_windows
             frozen = manifest or self.store.load_manifest(run['manifest_relpath'])[0]
             source = next((e for e in frozen['inputs'] if e['role']=='publish_basis'),None)
             if source:
                 bind_windows(updates['cues'],json.loads(self.store.read_blob(source['sha256'])).get('segments'))
         if task['stage']=='asset_design':
+            if base:
+                prior = localrevision.index(content.get('assets', []))
+                for i, card in enumerate(updates['assets'] if isinstance(updates.get('assets'), list) else []):
+                    if isinstance(card, dict) and card.get('id') in prior and card.keys() - {'id'}:
+                        updates['assets'][i] = dict(prior[card['id']], **card)
             bind_library(db, self, run, manifest, updates.get('assets'))
             self._derive_asset_sources(db, task['episode_id'], updates.get('assets'))
         if task["stage"] == "plan" and base and (manifest.get("planShotFields") or manifest.get("planSegmentFields") or manifest.get("planSegmentDurations")):
@@ -2916,35 +2964,63 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                             segment = dict(segment, duration_ms=segment_durations[sid])
                         revised["segments"].append(segment)
                 if shot_fields:
-                    revised["shots"] = patch_shot_fields(content["shots"],updates.get("shots"),shot_fields)
+                    revised["shots"] = patch_shot_fields(content["shots"],updates.get("shots"),shot_fields,
+                                                         required=manifest.get('requiredShotFields'))
                 if revised == content:
                     raise ValueError("本次分镜返修未产生实际改动，请交回本场专家重新确认修改范围")
                 return revised
+        if base and task["stage"] == "plan" and manifest.get("planSegments") and not (
+                manifest.get("localEdit") or manifest.get("manuscriptScope")):
+            from .planwriting import check_assembled_scope
+            check_assembled_scope(content, updates, manifest)
         if base:
             located=self.store.run_dir(run['id'])/'scope'/'result.json'
             if located.is_file():
                 receipt=json.loads(located.read_bytes())
                 if not receipt['scope']:raise ValueError('本条消息只讨论，不能写稿')
+                if task['stage'] == 'plan':
+                    allowed = manuscriptscope.location_catalog('plan', content, manifest)
+                    if manuscriptscope.validate(receipt['scope'], allowed):
+                        raise ValueError('留存的分镜定位不在本次改稿范围')
                 manifest=dict(manifest,manuscriptScope=receipt['scope'],
                               scopeDecisionCodes=[d['code'] for e in receipt['decisions'] for d in json.loads(e['text'])])
             if 'manuscriptScope' in manifest:
-                from . import manuscriptscope
+                if task['stage'] in ('story', 'characters'):
+                    from .manuscriptparts import refine
+                    order = db.execute("SELECT detail FROM ai_decision WHERE id=? AND ref=?",
+                                       (manifest.get('repairDecision'), run['base_version_id'])).fetchone()
+                    anchors = json.loads(order[0]).get('anchors') if order else ()
+                    manifest = dict(manifest, manuscriptScope=refine(
+                        task['stage'], content, manifest['manuscriptScope'], task['goal'], anchors))
+                if task['stage'] == 'publish' and manifest.get('repairDecision'):
+                    # Older runs selected all platforms together. Use only the original approved locations.
+                    order = db.execute("SELECT detail FROM ai_decision WHERE id=? AND ref=? AND stage='publish'",
+                                       (manifest['repairDecision'], run['base_version_id'])).fetchone()
+                    fixes = json.loads(order[0]).get('fixes') if order else None
+                    if fixes:
+                        from .publishreview import repair_scope
+                        manifest = dict(manifest, manuscriptScope=repair_scope(fixes, content))
                 if merge_base:
                     latest=json.loads(merge_base['content'])
                     scope=manifest['manuscriptScope']
                     if manuscriptscope.selected(task['stage'],content,scope)!=manuscriptscope.selected(task['stage'],latest,scope):
                         raise Conflict('点名内容已由另一项修改更新，请使用当前稿')
                     content=latest
-                return manuscriptscope.merge(task['stage'],content,manifest['manuscriptScope'],updates,manifest.get('scopeDecisionCodes',[]),removed)
+                return manuscriptscope.merge(task['stage'],content,manifest['manuscriptScope'],updates,
+                                             manifest.get('scopeDecisionCodes',[]),removed,
+                                             optional_fields=manifest.get('optionalFields', ()))
         if base and task['stage'] == 'script':
             if scene_ids := manifest.get('repairSceneIds'):
                 amended = {}
+                changed_scenes = set()
+                allowed = {}
                 for field in ('scenes','shootingSegments'):
                     if field not in updates:
                         continue
                     old = content.get(field, [])
                     selected = {item['id'] for item in old
                                 if str(item.get('sceneId') if field=='shootingSegments' else item['id']) in scene_ids}
+                    allowed[field] = list(selected)
                     rows=updates[field]
                     if not isinstance(rows, list) or any(
                         not isinstance(item, dict) or not isinstance(item.get('id'), (str, int)) or item['id'] == ''
@@ -2960,6 +3036,13 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                             raise ValueError("局部修订不能移动其他场次的拍摄段")
                     if replacements:
                         amended[field]=[dict(item,**replacements.get(item['id'],{})) for item in old]
+                        changed_scenes.update(str(item['sceneId'] if field == 'shootingSegments' else item['id'])
+                                              for item, after in zip(old, amended[field]) if item != after)
+                absent = [k for k, locations in manifest.get('repairIssueScenes', {}).items()
+                          if changed_scenes.isdisjoint(locations)]
+                if absent:
+                    raise manuscriptscope.MissingTargets(
+                        '须提交本次审查点名场次的实际修改，未覆盖原问题：'+'、'.join(absent), allowed, updates)
                 if not any(rows != content[field] for field, rows in amended.items()):
                     raise ValueError("须提交本次审查点名场次的实际修改")
                 return dict(content, **amended)
@@ -3015,13 +3098,23 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
                 scaffold={sid:with_cast(spec,[w for w in shots if w["segment"]==sid]) for sid,spec in scaffold.items()}
             from .promptassembly import assemble_revision
             originals = content.get("segments", {}) if base else {}
+            windows = {}
+            if base:
+                from .segmentwriting import submitted_scope
+                assigned = json.loads(self.store.read_blob(frozen["plan_layout"])) if frozen.get("plan_layout") else {}
+                windows, updates['segments'] = submitted_scope(
+                    self, db, run, manifest, assigned, content, updates['segments'])
             updates['segments'] = {
                 sid: assemble_revision(entry, scaffold.get(sid, {}), original=originals.get(sid),
                                        previous=originals.get(sid)) if isinstance(entry, dict) else entry
                 for sid, entry in updates['segments'].items()}
+            for sid, window in windows.items():
+                if window[0]:
+                    from .segmentintake import check_revision
+                    check_revision(originals[sid], updates["segments"][sid],
+                                   [s for s in assigned["shots"] if s["segment"] == sid], window)
         if task['stage']=='prompts' and base and isinstance(updates.get('segments'),dict):
             previous=content.get('segments',{})
-            assigned = json.loads(self.store.read_blob(frozen["plan_layout"])) if frozen.get("plan_layout") else {}
             slots = (assigned.get("layout") or {}).get("segments") or assigned.get("segments",[])
             plan_ids = {s["id"] for s in slots} or set(previous)
             if plan_ids and set(updates["segments"]) - plan_ids:
@@ -3229,6 +3322,16 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
         db.execute("INSERT INTO version VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (vid, artifact_id, no, base_id, origin, run_id, dumps(content), blob, note, self.clock()))
         art = _row(db, "SELECT stage,project_id,episode_id FROM artifact WHERE id=?", artifact_id)
+        if origin == "ai" and base_id and not same_edition and art['stage'] in manuscriptparts.EARLY:
+            from .effectiveversions import unchanged_draft
+            parent = self._version_of(db, base_id, artifact_id)
+            same_edition = unchanged_draft(art['stage'], content, parent['content'])
+            if same_edition and parent['display_no'] != no - 1:
+                # A late sibling of an older draft must not roll back the displayed
+                # edition after a director edit. Creative counts still exclude copies.
+                latest = db.execute("SELECT id FROM version WHERE artifact_id=? AND display_no<? "
+                                    "ORDER BY display_no DESC LIMIT 1", (artifact_id, no)).fetchone()
+                same_edition = self._display_no(db, latest[0]) == self._display_no(db, base_id)
         from . import expertrules
         active = db.execute("SELECT id FROM continuous_run WHERE episode_id=? AND state IN ('running','waiting_external','paused')",(art["episode_id"],)).fetchone()
         expertrules.manuscript(db,vid,active[0] if active else None,inherit=same_edition)
@@ -3276,12 +3379,19 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             db.execute("INSERT INTO version_publish_basis VALUES(?,?)", (vid, dumps(basis)))
         return vid
 
+    def _publish_version_basis(self, db, eid, vid):
+        cfg = db.execute("SELECT settings FROM version_publish_config WHERE version_id=?", (vid,)).fetchone()
+        basis = db.execute("SELECT basis FROM version_publish_basis WHERE version_id=?", (vid,)).fetchone()
+        settings = json.loads(cfg[0]) if cfg else self.publish_settings(
+            _row(db, "SELECT project_id FROM episode WHERE id=?", eid)["project_id"])
+        return settings, json.loads(basis[0]) if basis else self._publish_basis(db, eid)
+
     def _publish_run_basis(self, db, art, run_id):
-        cfg = self.publish_settings(art["project_id"])
-        basis = self._publish_basis(db, art["episode_id"])
+        cfg = basis = base = None
         if run_id:
             path = _row(db,"SELECT manifest_relpath FROM run WHERE id=?",run_id)["manifest_relpath"]
             manifest,_ = self.store.load_manifest(path)
+            base = manifest.get("baseVersionId")
             entry = next((e for e in manifest["inputs"] if e["role"]=="publish_settings"), None)
             if entry:
                 from .publishing import settings
@@ -3289,6 +3399,12 @@ class Core(ContinuousMixin, StressRepairMixin, WorksheetMixin, supplements.Suppl
             sent = next((e for e in manifest["inputs"] if e["role"]=="publish_basis"), None)
             if sent:
                 basis = json.loads(self.store.read_blob(sent["sha256"]))
+        if cfg is None or basis is None:
+            defaults, clock = self._publish_version_basis(db, art["episode_id"], base)
+            if cfg is None:
+                cfg = defaults
+            if basis is None:
+                basis = clock
         return cfg, basis
 
     # ------------------------------------------------------------------ manual drafts and review
@@ -4308,7 +4424,7 @@ def _scoped_draft_changes(wb, task, manifest, changes):
     return scoped_changes(changes, fields)
 
 
-def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[list[str], bool]:
+def _precheck_classified(wb, run, task, kind, result, *, removed=(), accepted_rows=None) -> tuple[list[str], bool]:
     manifest = {}
     if kind == "draft" and run["base_version_id"] and isinstance(result, dict) and isinstance(result.get("changes"), list):
         manifest, _ = wb.store.load_manifest(run["manifest_relpath"])
@@ -4385,6 +4501,25 @@ def _precheck_classified(wb, run, task, kind, result, *, removed=()) -> tuple[li
                 return [f"制作提醒 {exc.key} 登记冲突：{exc}"], False
             except imageproof.RoleTextChanged as exc:
                 return [f"07 素材外观核对未通过：{exc}"], False
+            except manuscriptscope.MissingTargets as exc:
+                problems = [f"{workflow.LABELS[task['stage']]}：{exc}"]
+                if accepted_rows is not None:
+                    original = json.loads(wb._version_of(db, run['base_version_id'], art['id'])['content'])
+                    try:
+                        partial, candidate = exc.completed(task['stage'], original)
+                        if partial.get("assets") and manifest.get("scriptLettering"):
+                            bad = wb._check_draft_cards(db, task["episode_id"], partial["assets"], original, collect=True)
+                            if bad:
+                                problems.extend(f"素材卡 {key}：{error}" for key, error in bad.items())
+                                valid = {card["id"]: card for card in partial["assets"] if card["id"] not in bad}
+                                partial = {"assets": list(valid.values())} if valid else {}
+                                candidate["assets"] = [valid.get(card["id"], card) for card in original["assets"]]
+                        if partial and not wb._content_gate(db, art, candidate)['formatErrors']:
+                            accepted_rows.update(partial)
+                    except (Rejected, ValueError, TypeError, KeyError, IndexError):
+                        # A malformed row must stay editable in the single correction.
+                        pass
+                return problems, False
             except (Rejected, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
                 return [f"{workflow.LABELS.get(task['stage'], task['stage'])} 字段格式错误：{exc}"], False
             if errors:

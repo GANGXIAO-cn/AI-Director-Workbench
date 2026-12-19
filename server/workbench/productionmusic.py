@@ -20,6 +20,12 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS soundtrack(
  task TEXT, attempted INTEGER DEFAULT 0, error TEXT DEFAULT '', audio TEXT, handoff TEXT);"""
 
 
+def music_state(episode):
+    """Read this delivery's frozen score choice, independently of the native sound."""
+    value = (episode.get("workbench", {}).get("finecut") or {}).get("music")
+    return "backup" if value in ("备用", "backup") else "enabled"
+
+
 def brief(episode):
     wb = episode["workbench"]
     pub = wb["adopted"].get("publish")
@@ -35,6 +41,7 @@ def brief(episode):
         style += " " + " ".join(str(c["action"]) for c in cues if c.get("action"))
     return dict(
         publish=pub,
+        musicState=music_state(episode),
         style=style,
         exclude=fields.get("suno-exclude", ""),
         segments=[s["id"] for s in episode["segments"]],
@@ -374,6 +381,7 @@ def prepare_handoff(queue, db, row):
             dict(
                 delivery=row["delivery"],
                 publish=spec["publish"],
+                **({"musicState": spec["musicState"]} if "musicState" in spec else {}),
                 clips=clips,
                 bgm=row["audio"],
                 bgmSha256=digest,

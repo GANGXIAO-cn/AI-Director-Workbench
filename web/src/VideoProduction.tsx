@@ -29,7 +29,7 @@ function TaskElapsed({task,local=false}:{task?:Timing;local?:boolean}) {
 
 type Ref = {name:string;protected:boolean};
 type Binding = {source:string; slot:number; seconds:number|null; note:string};
-type Job = {canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
+type Job = {canResubmitVideo?:boolean;canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
 type Listening = {summary:string;cues:{seconds:number;sound:string;advice:string}[]};
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null;listening?:Listening|null};
@@ -119,6 +119,10 @@ function PlanningProgress({plan,paused,start}:{plan:Planning;paused:boolean;star
   </div>;
 }
 
+function resubmitLabel(id:string, paused:boolean) {
+  return paused ? `安排重新生成 ${id}（恢复派发后执行）` : `重新生成 ${id} 本轮视频`;
+}
+
 function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;busy:boolean}) {
   const {jobs,cut,music}=status;
   const produced=jobs.filter(j=>(status.budget?.counts?.[j.segment]??0)>0).length;
@@ -139,8 +143,10 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
     <div className="row continuous-actions">
       {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
       {!ended && !status.paused && !status.planning?.startedAt && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
-      {!ended && !status.paused && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)).map(j=>{
+      {!ended && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)
+        && (!status.paused || (j.canResubmitVideo && !status.expertRuleHold && !j.canRetryExpert))).map(j=>{
         let label = `恢复 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
+        if (j.canResubmitVideo) label = resubmitLabel(status.displayIds?.[j.segment]??j.segment,status.paused);
         if (j.canRetryExpert) label = `重试 ${status.displayIds?.[j.segment]??j.segment} 专家确认`;
         if (j.state === "已超时") label = `查询 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
         if (j.state === "已取消") label = `重新提交 ${status.displayIds?.[j.segment]??j.segment} 本轮视频`;
@@ -428,6 +434,11 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
             </div>
             <div className="vp-seg-ops">
               <TaskElapsed task={j?.cloud}/>
+              {j?.canResubmitVideo && !status.ended && !status.expertRuleHold && !j.canRetryExpert &&
+                <button className="btn primary" disabled={act.busy}
+                  onClick={()=>act.run(()=>change(encodeURIComponent(s)+"/retry"))}>
+                  {resubmitLabel(showSegment(s),status.paused)}
+                </button>}
               {editable && segments.indexOf(s)>0 && <button className="btn" onClick={()=>setEdit(edit===s?"":s)}>编辑承接</button>}
               {j?.state==="已采用" && <button className="btn primary" onClick={()=>setPreview({segment:s,version:"adopted",label:"采用版"})}>预览采用版</button>}
               <label className="btn" style={{opacity:act.busy||j?.canImport===false?0.5:1,cursor:"pointer"}}

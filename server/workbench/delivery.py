@@ -219,6 +219,8 @@ class DeliveryMixin:
     def _compose_publish_content(self, content, cfg, basis, frozen, *, aspect_ratio=None):
         aspect = str(aspect_ratio or (basis or {}).get("aspectRatio") or "9:16").strip() or "9:16"
         chapters = publishing.chapters_from_basis(basis)
+        # The independent score is a publication choice, never inferred from a clip's audio.
+        music = content.get("music") or "enabled"
         raw_platforms = content.get("platforms")
         has_four_platforms = isinstance(raw_platforms, dict) and bool(raw_platforms)
         if has_four_platforms:
@@ -228,14 +230,13 @@ class DeliveryMixin:
                 chapters=chapters,
                 cfg=cfg,
                 fallback_title=str(content.get("title") or ""),
+                segments=basis.get("segments") if frozen else None,
             )
             yt = unified_platforms["youtube"]
             fb = unified_platforms["facebook"]
             title = yt["title"]
             body_joined = fb["description"] or publishing._clean_description(yt["description"])
             tags = [t.strip() for t in yt["tags"].split(",") if t.strip()]
-            bgm = any(s["nativeBgm"] for s in basis.get("segments", []))
-            music = content.get("music") or ("enabled" if bgm or content.get("suno_style") else "backup")
             strict = cfg.get("copy_format") == "instrumental_v1"
             suno_fields = {}
             for key, _lbl in publishing.MUSIC_FIELDS:
@@ -243,10 +244,7 @@ class DeliveryMixin:
                 if isinstance(val, str) and val.strip():
                     suno_fields[key] = val.strip()
             if strict:
-                if not suno_fields.get("suno_style") or not re.search(r"\b\d{2,3}\s*BPM\b", suno_fields["suno_style"], re.I):
-                    raise Rejected("Style of Music 须写 BPM")
-                if "vocals" not in suno_fields.get("suno_exclude", "").lower():
-                    raise Rejected("Exclude Styles 须排除 vocals")
+                publishing.check_score(suno_fields)
             cues = publishing.cue_rows(content.get("cues") or [], music, basis.get("segments", []), strict, frozen=bool(frozen))
             fields = dict(title=title, body=body_joined, tags=yt["tags"], **suno_fields)
             labels = dict(publishing.CORE, **{k: v for k, v in publishing.MUSIC_FIELDS})
@@ -305,8 +303,6 @@ class DeliveryMixin:
                 raise Rejected(f"发布文案含禁止字符 {ch}")
         if len(title) > cfg.get("title_max_chars", 100):
             raise Rejected("发布标题过长")
-        bgm = any(s["nativeBgm"] for s in basis["segments"])
-        music = content.get("music") or ("enabled" if bgm or content.get("suno_style") else "backup")
         hashtags = " ".join("#" + t for t in tags)
         fields = dict(title=title, body="\n".join(body), tags=hashtags, **publishing.field_values(content,cfg))
         strict = cfg.get("copy_format") == "instrumental_v1"
@@ -572,12 +568,16 @@ class DeliveryMixin:
             joints.update({"joint:"+a+"-"+b:list(dict.fromkeys([source_to_group[a],source_to_group[b]]))
                            for a,b in zip(base_order,base_order[1:])})
             blocked={gid:[reason for p in parts for reason in blocked.get(p["segment"],[])] for gid,parts in plan["generationMap"].items()}
+        windows_by_segment = {}
+        for shot in plan["shots"]:
+            windows_by_segment.setdefault(shot["segment"], []).append(shot)
         for seg in segs:
             entry = (pr.get("segments") or {}).get(seg["id"])
             if not entry:
                 problems.append(dict(stage="prompts", segment=seg["id"], file=None, problem="缺少提示词"))
                 continue
-            for p in stages.check_segment_prompt(seg["id"], entry, seg["duration_ms"], seg["strategy"], seg["shots"],profile=plan.get("videoProfile")):
+            for p in stages.check_segment_prompt(seg["id"], entry, seg["duration_ms"], seg["strategy"], seg["shots"],
+                                                 profile=plan.get("videoProfile"), windows=windows_by_segment.get(seg["id"], [])):
                 problems.append(dict(stage="prompts", segment=seg["id"], file=f"prompts/{seg['id']}.txt", problem=p["problem"]))
             profile=spec.get("videoProfile",{})
             totals={"audio":0,"video":0}

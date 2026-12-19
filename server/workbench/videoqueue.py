@@ -307,6 +307,17 @@ class VideoQueue:
             record = json.loads(ledger.read_bytes()) if ledger.is_file() else {}
             item["bindings"] = record.get("bindings", [])
             item["skipped"] = record.get("skipped", [])
+            if item["state"] == "需处理" and not ended and (current / "trial.json").is_file():
+                saved = json.loads((current / "trial.json").read_bytes())
+                binding = saved.get("binding", {})
+                if saved.get("status") in ("cloud_failed", "rejected") and binding.get("protocol") == "fal-queue":
+                    from .falvideo import prompt_limit
+                    item["canResubmitVideo"] = True
+                    limit = prompt_limit(binding, {})
+                    length = len(saved.get("prompt", ""))
+                    if limit and length > limit:
+                        item["error"] = (f"实投提示词共 {length} 字符，平台上限 {limit}，超出 {length-limit}。"
+                                         "重新生成时只精简系统承接说明，仍超限则不提交。")
             report = folder / "expert/visual-review.json"
             if report.is_file():
                 item["review"] = json.loads(report.read_bytes())["visualReview"]
@@ -1319,11 +1330,8 @@ class VideoQueue:
                 )
         except Exception as exc:
             receipt = out / "trial.json"
-            status = (
-                json.loads(receipt.read_bytes()).get("status")
-                if receipt.exists()
-                else None
-            )
+            failed = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+            status = failed.get("status")
             state = (
                 "待核对" if status in ("submitting", "submitted", "query_error") else "需处理"
             )
@@ -1353,7 +1361,7 @@ class VideoQueue:
                 if status in VIDEO_STOP_STATES:
                     self._record_video_stop(db, job, status)
                     return
-                if status == "cloud_failed" and not (out/"failed-submission.json").exists():
+                if status == "cloud_failed" and not failed.get("parameterError") and not (out/"failed-submission.json").exists():
                     # A confirmed failure can retry this creative round once. Keep the cloud receipt.
                     videosegment.reset_failed(out)
                     state = "排队中"

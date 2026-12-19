@@ -282,7 +282,7 @@ def review(
         (out / "expert/work").glob("frames-*.jpg"),
         key=lambda p: int(p.stem.split("-")[-1]),
     ) if supports_images(expert_executor, expert_slot.get("model")) else []
-    from . import reviewinputs
+    from . import reviewinputs, reworkwindows
     submitted = reviewinputs.prompt_from_receipt(state)
     windows = [s for s in board["shots"] if s.get("segment") == segment]
     refs, reference_images = reviewinputs.references(
@@ -326,6 +326,7 @@ def review(
         "前序材料只用于理解因果、承接和已锁定要求，不重新评判上游，不把提示词当成画面证据。"
         "结合 previousTakes 中上次失败的改法和这次实拍结果，判断哪些问题仍存在。"
         "如需返工，在 promptQuote 逐字摘录出问题的实投原句（漏写时引相关窗口原句），"
+        + reworkwindows.GUIDANCE +
         "在 reason 指出对应画面时间、可见偏差和影响，likelyCause 写可能原因，不确定时明说。"
         "区分原句漏写、歧义、参考冲突和已写清却未拍出。在 localChange 写具体替换动作，"
         "strategy 解释为什么比原写法更容易拍清。已失败的写法不能只加长、加强语气或重复。"
@@ -371,6 +372,7 @@ def review(
     diagnosis_fields = ("promptQuote", "likelyCause", "strategy")
     if submitted:
         video_decision_schema["properties"].update({k:{"type":"string"} for k in diagnosis_fields})
+        video_decision_schema["properties"]["windowQuotes"] = reworkwindows.quote_schema(range(1, len(windows)+1))
     if future or opinion.get("carryForward"):
         decision_prompt += (
             "\n独审 carryForward 只是后段补图建议，逐条由你裁决，可保留、收窄或拒绝。"
@@ -419,6 +421,12 @@ def review(
                 return "缺少实投原句、可能原因、具体改法或改法依据，请对照本轮实投词补齐"
             if decision["promptQuote"].strip() not in submitted:
                 return "引用与本轮实投原句不符，须逐字摘录对应原文"
+            selected = decision.get("affectedShots") or (
+                opinion.get("affectedShots") if decision.get("useIndependentShots") else [])
+            try:
+                reworkwindows.evidence(submitted, windows, list(dict.fromkeys(selected or [])), decision)
+            except ValueError as exc:
+                return str(exc)
         return ""
 
     problem = correction_reason(verdict["result"])
@@ -439,6 +447,8 @@ def review(
     if chosen["decision"] == "局部返工":
         if submitted:
             chosen["diagnosis"] = {k:v[k] for k in diagnosis_fields}
+            if v.get("windowQuotes"):
+                chosen["diagnosis"]["windowQuotes"] = v["windowQuotes"]
         shots_n = len(brief["shots"])
         raw_shots = v.get("affectedShots")
         if raw_shots:
@@ -590,11 +600,11 @@ def generate(
 ):
     seg, assets, inputs = prepared or load_segment(data, delivery, segment)
     profile = seg.get("videoProfile") or {}
-    if profile.get("maxChars") and len(seg["prompt"]) > profile["maxChars"]:
-        raise ValueError("本轮实投正文超过提示词方案的字符上限")
     if account.get("channel"):
         from . import falvideo
         return falvideo.generate(data, delivery, segment, out, account, (seg, assets, inputs), stop, submit)
+    if profile.get("maxChars") and len(seg["prompt"]) > profile["maxChars"]:
+        raise ValueError("本轮实投正文超过提示词方案的字符上限")
     if profile.get("format") == "happywan":
         from .videochannels import H3
         duration = seg["params"]["duration"]
@@ -781,6 +791,11 @@ def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
         state.update(
             status="cloud_failed" if code == ("FAILED" if is_fal else "805") else "query_error", code=code
         )
+        if is_fal and code == "FAILED":
+            state.update(parameterError=bool(result.get("parameterError")),
+                         message=result.get("message") or "平台未提供具体原因")
+            write_atomic(receipt, canonical(state))
+            raise ValueError("视频生成失败（FAILED）：" + state["message"])
         reason = result.get("data") or {}
         if isinstance(reason, dict):
             detail = reason.get("failedReason", {})
@@ -834,6 +849,23 @@ def _receive_submitted(hub,key,out,state,stop,workbench_video=False):
     return
 
 
+def _bind_windows(data, delivery, segment, prompt, bindings):
+    """Resolve the approved board IDs against playback order, not image order."""
+    from . import videoplan, h3rework, reworkwindows
+    if not any(b.get("shots") for b in bindings):
+        return
+    _, read = videoplan.material(data, delivery)
+    board = [s for s in read("交接来源/制作方案.json")["shots"] if s.get("segment") == segment]
+    spans = {(a, b): i for i, (_, a, b) in enumerate(h3rework.frame_windows(prompt), 1)}
+    ranges = reworkwindows.ranges(prompt, board)
+    targets = {s["id"]: spans[tuple(ranges[i])] for i, s in enumerate(board, 1)}
+    for binding in bindings:
+        if binding.get("shots"):
+            if not set(binding["shots"]) <= targets.keys():
+                raise ValueError("承接决定指向本段以外的分镜")
+            binding["targetWindows"] = sorted({targets[s] for s in binding["shots"]})
+
+
 def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     """Replace a single numbered image in place, pinning the exact reviewed source."""
     from .videoreview import state_frame, pick_source_time
@@ -859,7 +891,8 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
         if dep.get("required"):
             missing_required.append(item)
 
-    for dep in sorted(dependencies, key=lambda d: d["slot"]):
+    dependencies = sorted(dependencies, key=lambda d: d["slot"])
+    for dep in dependencies:
         src = accepted[dep["source"]]
         media = src / "result.mp4"
         report = json.loads((src / "expert/visual-review.json").read_bytes())
@@ -930,10 +963,24 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     from .h3rework import compile_revision, confirmed_rework, submitted_prompt, sync_replaced_refs
     if saved.get("task") or saved.get("status") in ("submitting","rejected"):
         seg["prompt"] = submitted_prompt(saved)
+        # Preserve the evidence used for review, including older receipts which
+        # predate target windows. Never infer new targets for an accepted task.
+        ledger = out / "bindings.json"
+        if ledger.is_file():
+            prior = json.loads(ledger.read_bytes()).get("bindings", [])
+            if bindings == [{k: v for k, v in b.items() if k not in ("shots", "targetWindows")}
+                            for b in prior]:
+                bindings = prior
     elif out.name.startswith("round-") and int(out.name.removeprefix("round-")) > 0:
         seg["prompt"] = confirmed_rework(data, delivery, segment, out, changes[-1] if changes else "", bindings, frame_paths=frame_paths)
     else:
         if bindings:
+            planned = {dep["slot"]: dep.get("shots") for dep in dependencies}
+            for binding in bindings:
+                shots = planned[binding.get("plannedSlot", binding["slot"])]
+                if shots:
+                    binding["shots"] = shots
+            _bind_windows(data, delivery, segment, seg["prompt"], bindings)
             seg["prompt"] = compile_revision(data, delivery, seg["prompt"], [], bindings, out.parent, frame_paths=frame_paths)
         if missing_required:
             from .videojoin import resolve_missing

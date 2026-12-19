@@ -147,6 +147,13 @@ DRAFT_REPAIR_INSTRUCTION = (
 )
 
 
+def score_style(tempo, text):
+    """Keep prose intact when moving a standalone tempo to the delivery prefix."""
+    style = re.sub(r"(?i)(?:\bat\s+)?\b\d{2,3}\s*BPM\b", "", text)
+    style = re.sub(r"[ \t]+([,，;；.])", r"\1", style).strip(" ,，;；")
+    return f"{tempo} BPM, {style}" if style else f"{tempo} BPM"
+
+
 def instrumental_draft_fields(reply, schema, cfg):
     from jsonschema import Draft202012Validator
     errors = []
@@ -162,8 +169,7 @@ def instrumental_draft_fields(reply, schema, cfg):
     if len(fields["tags"]) < required_tags:
         raise ValueError(f"去除固定标签和重复词后，本集还须补足 {required_tags} 个不同的剧情标签")
     tempo = fields.pop("tempoBpm")
-    style = re.sub(r"\b\d{2,3}\s*BPM\b", "", fields["suno_style"], flags=re.I).strip(" ,，")
-    fields["suno_style"] = f"{tempo} BPM, {style}" if style else f"{tempo} BPM"
+    fields["suno_style"] = score_style(tempo, fields["suno_style"])
     # This is the independent post-production score, not music baked into H3 clips.
     fields.setdefault("music", "enabled")
     return fields
@@ -422,6 +428,37 @@ def chapters_from_basis(basis):
     return chapters
 
 
+_CHAPTER_LINE = re.compile(r"^\s*(?:[-•*]\s*)?\[?((?:\d+:)?\d{1,3}:\d{2})\]?(?:\s+|[-–—]\s*)(.*)$")
+_END_TOPICS = re.compile(r"(?:^|\s)((?:#[\w]+\s*)+)$")
+
+
+def youtube_description(raw, aspect_ratio, chapters, segments=None):
+    """Check authored offsets against the issued clock, not the length of a later cut."""
+    text = sanitize_youtube_text(raw)
+    if not text:
+        raise Rejected("YouTube 描述不能为空")
+    if str(aspect_ratio).strip() == "16:9":
+        lines = [m for line in text.splitlines() if (m := _CHAPTER_LINE.fullmatch(line))]
+        if lines and segments:
+            end = cue_time_ms(segments[-1]["at"].split("–")[-1])
+            previous = -1
+            for index, line in enumerate(lines):
+                at = cue_time_ms(line[1])
+                if (at is None or not line[2].strip() or (not index and at != 0)
+                        or at <= previous or (end is not None and at >= end)):
+                    raise Rejected("YouTube 章节须从 00:00 开始，按本集时间递增并写明章节名，不能超出片长")
+                previous = at
+        if not lines and chapters:
+            block = format_chapters_block(chapters)
+            if block:
+                tail = _END_TOPICS.search(text)
+                body = text[:tail.start()].rstrip() if tail else text
+                text = body + "\n\n" + block + ("\n\n" + tail[1] if tail else "")
+    if len(text.encode("utf-8")) > 5000:
+        raise Rejected("YouTube 描述含章节与话题须在 5000 字节以内，请精简正文并保留章节和话题")
+    return text
+
+
 def four_platform_schema():
     """Shared SocialPublisher-aligned 4-platform JSON schema (used by both Normal and Remake modes)."""
     return {
@@ -513,12 +550,11 @@ def four_platform_prompt_rules(*, aspect_ratio="9:16", website=None, is_tiktok_s
     )
 
 
-def normalize_four_platform_copy(raw_platforms, *, aspect_ratio="9:16", chapters=None, cfg=None, fallback_title=""):
+def normalize_four_platform_copy(raw_platforms, *, aspect_ratio="9:16", chapters=None, cfg=None, fallback_title="", segments=None):
     """Validate and normalize 4-platform copy to SocialPublisher hard limits (shared by Normal & Remake)."""
     if not isinstance(raw_platforms, dict):
         raise Rejected("四平台发布文案须为对象")
     cfg = cfg or {}
-    is_long_16_9 = str(aspect_ratio or "").strip() == "16:9"
     yt_raw = raw_platforms.get("youtube") or {}
     fb_raw = raw_platforms.get("facebook") or {}
     ig_raw = raw_platforms.get("instagram") or {}
@@ -530,13 +566,7 @@ def normalize_four_platform_copy(raw_platforms, *, aspect_ratio="9:16", chapters
     yt_title = sanitize_youtube_text(yt_raw.get("title") or fallback_title)[:100]
     if not yt_title:
         raise Rejected("YouTube 标题不能为空")
-    yt_desc = sanitize_youtube_text(yt_raw.get("description") or "")
-    if is_long_16_9 and "00:00" not in yt_desc and chapters:
-        ch_block = format_chapters_block(chapters)
-        if ch_block:
-            yt_desc = yt_desc + "\n\n" + ch_block
-    while len(yt_desc.encode("utf-8")) > 5000:
-        yt_desc = yt_desc[:-20].rstrip()
+    yt_desc = youtube_description(yt_raw.get("description"), aspect_ratio, chapters, segments)
     yt_tags = trim_youtube_tags(yt_raw.get("tags") or "", limit=500)
 
     fb_title = str(fb_raw.get("title") or fallback_title or yt_title).strip()[:255]
@@ -546,6 +576,8 @@ def normalize_four_platform_copy(raw_platforms, *, aspect_ratio="9:16", chapters
     ig_topics = format_plain_topics(ig_raw.get("topics") or ig_raw.get("hashtags") or "", max_count=5)
     ig_budget = max(200, 2200 - len(ig_topics) - 20)
     ig_desc = _clean_description(str(ig_raw.get("description") or "").strip())[:ig_budget].rstrip()
+    if len(re.findall(r"(?<![\w@])@[\w.]+", ig_desc)) > 20:
+        raise Rejected("Instagram 文案最多提及 20 个账号")
 
     tt_title = str(tt_raw.get("title") or fallback_title or yt_title).strip()[:100]
     tt_desc = str(tt_raw.get("description") or "").strip()
@@ -617,8 +649,9 @@ def unified_draft_fields(reply, schema, cfg, *, aspect_ratio="9:16", chapters=No
     """Validate and convert unified 4-platform draft reply into publish artifact content."""
     from jsonschema import Draft202012Validator
     from .structure import bind_windows
+    windows = cfg.get("_segmentWindows")
     if isinstance(reply, dict):
-        bind_windows(reply.get("cues"), (cfg or {}).get("_segmentWindows"))
+        bind_windows(reply.get("cues"), windows)
     errors = []
     for problem in Draft202012Validator(schema).iter_errors(reply):
         path = ".".join(map(str, problem.absolute_path))
@@ -630,6 +663,7 @@ def unified_draft_fields(reply, schema, cfg, *, aspect_ratio="9:16", chapters=No
         aspect_ratio=aspect_ratio,
         chapters=chapters,
         cfg=cfg,
+        segments=windows,
     )
     yt = platforms["youtube"]
     fb = platforms["facebook"]
@@ -643,11 +677,20 @@ def unified_draft_fields(reply, schema, cfg, *, aspect_ratio="9:16", chapters=No
         "cues": reply.get("cues") or [],
     }
     if "tempoBpm" in reply:
-        tempo = reply["tempoBpm"]
-        style = re.sub(r"\b\d{2,3}\s*BPM\b", "", str(reply.get("suno_style") or ""), flags=re.I).strip(" ,，")
-        fields["suno_style"] = f"{tempo} BPM, {style}" if style else f"{tempo} BPM"
-        fields["suno_exclude"] = str(reply.get("suno_exclude") or "vocals").strip() or "vocals"
+        fields["suno_style"] = score_style(reply["tempoBpm"], reply["suno_style"])
+        fields["suno_exclude"] = reply["suno_exclude"].strip()
+    if cfg.get("copy_format") == "instrumental_v1":
+        check_score(fields)
+    if windows is not None:
+        cue_rows(fields["cues"], fields["music"], windows, cfg.get("copy_format") == "instrumental_v1")
     return fields
+
+
+def check_score(fields):
+    if not re.search(r"\b\d{2,3}\s*BPM\b", fields.get("suno_style", ""), re.I):
+        raise Rejected("Style of Music 须写 BPM")
+    if not re.search(r"\bvocals\b", fields.get("suno_exclude", ""), re.I):
+        raise Rejected("Exclude Styles 须排除 vocals")
 
 
 def build_unified_platforms(
@@ -796,6 +839,7 @@ def check_cue_time(cue, segment):
     start, end = [cue_time_ms(v) for v in segment["at"].split("–")]
     if values[0] < start or values[-1] > end or (len(values)==2 and values[0] >= values[1]):
         raise Rejected(f"{segment['segment']} 的对位须落在全片设计时窗 {segment['at']} 内")
+    return tuple(values)
 
 
 def package_cues(cues,original,current):
@@ -806,10 +850,9 @@ def package_cues(cues,original,current):
     for cue in cues:
         sid=cue.get('segment')
         if sid in prior and sid in actual and prior[sid]!=actual[sid]:
-            check_cue_time(cue,dict(segment=sid,at=prior[sid]))
+            points=check_cue_time(cue,dict(segment=sid,at=prior[sid]))
             start,end=map(cue_time_ms,prior[sid].split('–'))
             new_start,new_end=map(cue_time_ms,actual[sid].split('–'))
-            points=[cue_time_ms(s.strip()) for s in re.split(r'[–—~～至到-]',cue['at'])]
             mapped=[new_start+round((t-start)*(new_end-new_start)/(end-start)) for t in points]
             cue=dict(cue,at='–'.join(f'{t//60000:02}:{t//1000%60:02}.{t%1000:03}' for t in mapped))
         result.append(cue)

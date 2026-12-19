@@ -101,7 +101,28 @@ def _probe_duration(asset, raw):
     return duration
 
 
-def compile_request(seg, assets, inputs, channel):
+def prompt_limit(channel, profile):
+    # The official HappyWan endpoint counts the complete request, including references.
+    limits = [spec["maxChars"] for spec in (profile, channel) if spec.get("maxChars")]
+    if channel.get("model") == FAL["model"] and channel.get("site") == FAL["site"]:
+        limits.append(25000)
+    return min(limits, default=None)
+
+
+def fit_prompt(prompt, limit, bindings, hashes):
+    if not limit or len(prompt) <= limit:
+        return prompt
+    from .videoformats import compact_frame_declarations
+    slots = [b["slot"] for b in bindings if 1 <= b["slot"] <= len(hashes)
+             and b.get("imageHash") == hashes[b["slot"] - 1]]
+    shorter = compact_frame_declarations(prompt, slots)
+    if len(shorter) > limit:
+        raise ValueError(f"实投提示词共 {len(prompt)} 字符，精简系统说明后仍有 {len(shorter)} 字符，"
+                         f"字符上限 {limit}，超出 {len(shorter)-limit}。未删改创作内容，未提交视频。")
+    return shorter
+
+
+def compile_request(seg, assets, inputs, channel, *, bindings=()):
     profile, params = seg["videoProfile"], seg["params"]
     def limit(field):
         return min(FAL[field], channel[field], profile.get(field, FAL[field]))
@@ -114,8 +135,6 @@ def compile_request(seg, assets, inputs, channel):
     if type(params["audio"]) is not bool:
         raise ValueError("请核对输出音轨设置")
     groups = {kind: [] for kind in KINDS}
-    if profile.get("maxChars") and len(seg["prompt"])>profile["maxChars"]:
-        raise ValueError("本轮实投正文超过提示词方案的字符上限")
     if len(seg["refs"]) > limit("maxTotal"):
         raise ValueError("参考素材总数超出本集或通道上限")
     for ref in seg["refs"]:
@@ -131,7 +150,8 @@ def compile_request(seg, assets, inputs, channel):
             seconds=min(45,profile.get("max"+kind.title()+"Seconds",45))
             if sum(_duration(a,inputs[a["path"]]) for a in entries)>seconds:
                 raise ValueError(f"参考视频或音频合计不能超过 {seconds} 秒")
-    prompt = seg["prompt"]
+    prompt = fit_prompt(seg["prompt"], prompt_limit(channel, profile), bindings,
+                        [a["sha256"] for a in groups["image"]])
     if not prompt.strip():
         raise ValueError("缺少本轮实投正文")
     from .videoformats import media_labels
@@ -158,6 +178,50 @@ def _address(url, origin=None):
             (origin and (parts.netloc != urlsplit(origin).netloc or parts.query))):
         raise ValueError("服务返回的地址与原连接不符")
     return url
+
+
+def _failure_info(payload, status, key):
+    """Keep the useful validation fields, never the echoed input or full response."""
+    data = payload if isinstance(payload, dict) else {}
+    detail = data.get("detail") or data.get("error") or data.get("message")
+    rows = detail if isinstance(detail, list) else [detail]
+    messages = []
+    invalid_types = ("string_too_long", "validation_error", "invalid_request_error")
+    invalid = status in (400, 422) or data.get("error_type") in invalid_types
+    for row in rows[:3]:
+        if isinstance(row, str):
+            row = {"msg": row}
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get("type") or data.get("error_type") or "")
+        loc = row.get("loc")
+        field = ".".join(map(str, loc)) if isinstance(loc, list) else ""
+        msg = row.get("msg") or row.get("message") or ""
+        if not isinstance(msg, str):
+            msg = ""
+        echo = row.get("input")
+        if isinstance(echo, str) and echo:
+            msg = msg.replace(echo, "[输入内容]")
+        if kind in invalid_types or field.startswith("body."):
+            invalid = True
+        if kind == "string_too_long" and field == "body.prompt":
+            msg = "实投提示词超过平台字符上限。" + msg
+        value = " ".join(filter(None, [field, kind, msg]))
+        if key:
+            value = value.replace(key, "[hidden]")
+        value = re.sub(r"https?://\S+", "[链接]", value)
+        if value:
+            messages.append(value[:240])
+    prefix = f"HTTP {status} " if status >= 400 else ""
+    return dict(parameterError=invalid, message=prefix + ("；".join(messages) or "平台未提供具体原因"))
+
+
+def _failure_response(response, key):
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    return _failure_info(payload, response.status_code, key)
 
 
 class FalQueue:
@@ -252,7 +316,10 @@ class FalQueue:
         status.raise_for_status()
         data = status.json()
         phase = data.get("status")
-        if phase in ("IN_QUEUE", "IN_PROGRESS", "FAILED", "CANCELLED"):
+        key = self.headers["Authorization"].removeprefix("Key ")
+        if phase == "FAILED":
+            return dict(code=phase, **_failure_info(data, status.status_code, key))
+        if phase in ("IN_QUEUE", "IN_PROGRESS", "CANCELLED"):
             return {"code": phase}
         if phase != "COMPLETED":
             raise ValueError("视频队列未返回有效进度，请继续查询原任务")
@@ -260,7 +327,9 @@ class FalQueue:
         if result.status_code in (202, 409):
             return {"code": "RESULT_PENDING"}
         if result.status_code in (400, 422) or data.get("error"):
-            return {"code": "FAILED"}
+            info = (_failure_response(result, key) if result.status_code in (400, 422)
+                    else _failure_info(data, status.status_code, key))
+            return dict(code="FAILED", **info)
         result.raise_for_status()
         url = _address((result.json().get("video") or {}).get("url"))
         return {"code": 0, "data": [dict(nodeId="video", fileType="mp4", fileUrl=url)]}
@@ -277,12 +346,18 @@ def generate(data, delivery, segment, out, account, prepared, stop, submit):
         return receive_existing(delivery, segment, out, account, stop)
     if saved and saved.get("status") not in ("retry_ready", "uploading", "capacity"):
         raise ValueError("此前提交尚待核对，不会自动重提")
-    body, groups = compile_request(seg, assets, inputs, config)
+    ledger = out / "bindings.json"
+    frames = json.loads(ledger.read_bytes()).get("bindings", []) if ledger.is_file() else []
+    body, groups = compile_request(seg, assets, inputs, dict(config, model=account["model"], site=account["site"]),
+                                   bindings=frames)
     binding = dict(protocol="fal-queue", site=account["site"], channel=config["id"],
                    account=account["account"], model=account["model"], keyFingerprint=account["fingerprint"],
                    delivery=delivery, segment=segment, inputHash=sha256_bytes(canonical([seg, assets])))
     if saved and saved["binding"]["inputHash"] != binding["inputHash"]:
         raise ValueError("本轮原稿或参考已变，请先核对原任务")
+    if (saved.get("parameterError") and saved.get("prompt") == body["prompt"]
+            and all(saved["binding"].get(k) == binding[k] for k in ("site", "model"))):
+        raise ValueError("视频参数未改变，未重复提交。" + saved.get("message", "请先修正原错误"))
     if not submit:
         return
     state = dict(binding=binding, prompt=body["prompt"], params={k:v for k,v in body.items() if k != "prompt"},
@@ -325,9 +400,9 @@ def generate(data, delivery, segment, out, account, prepared, stop, submit):
             save()
             raise CloudCapacity("视频通道名额已满")
         if response.status_code in (400, 401, 402, 403, 404, 422):
-            state.update(status="rejected", code=response.status_code)
+            state.update(status="rejected", code=response.status_code, **_failure_response(response, account["key"]))
             save()
-            raise ValueError(f"视频服务拒绝提交（HTTP {response.status_code}）")
+            raise ValueError("视频服务拒绝提交：" + state["message"])
         if not response.is_success:
             raise ValueError("提交后尚未确认接单，请先核对原任务")
         reply = response.json()

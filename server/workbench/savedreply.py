@@ -56,12 +56,42 @@ def whole(wb, run, task, manifest):
     directory = wb.store.run_dir(run['id'])
     stage = task['stage']
     review = run['purpose'] in REVIEW_PASSES
+    if (stage == 'publish' and run['purpose'] == 'create' and not run['base_version_id']
+            and not manifest.get('stageDialogue') and not manifest.get('allowClarify')
+            and {'publish_settings', 'publish_basis'} <= {e['role'] for e in manifest['inputs']}
+            and any((directory / f'raw-response-{i}.txt').is_file() for i in (1, 2))):
+        # A normalized failed result may already have overwritten the correction.
+        # Rebuild in request order, using the same guarded fields as live intake.
+        from . import publishing, publishintake
+        from .db import connect
+        try:
+            with connect(wb.db_path) as db:
+                art = db.execute('SELECT * FROM artifact WHERE id=?',(task['artifact_id'],)).fetchone()
+                cfg, basis = wb._publish_run_basis(db, art, run['id'])
+            cfg = publishintake.draft_config(cfg, basis)
+            schema = publishing.unified_draft_schema(cfg)
+            previous, _ = formatrepair.extract_repair_source(wb.store.manifest_texts(manifest))
+            raw = publishintake.response(directory, run, 1)
+            if run['format_attempts']:
+                previous, raw = raw, publishintake.response(directory, run, 2)
+            kept = publishintake.prepare(previous, schema, cfg)[0] if previous else {}
+            fields = publishintake.draft_fields(raw, kept, schema, cfg)
+            result = document_to_internal(run, task, dict(fields=fields))
+            if not wb._precheck(run, task, 'draft', result):
+                return dict(kind='draft', result=result)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, Rejected, Conflict):
+            return None
+        return None
     for name in ('result.json','failed-result.json','raw-response-2.txt','raw-response-1.txt'):
         path = directory/name
         if not path.is_file():
             continue
         try:
-            raw = formatrepair.extract_complete_json(path.read_text())
+            if stage == 'publish' and not review:
+                from .intake import business_value
+                raw = business_value(path.read_text())
+            else:
+                raw = formatrepair.extract_complete_json(path.read_text())
             if not raw:
                 continue
             dialogue = manifest.get('stageDialogue')
@@ -113,6 +143,12 @@ def whole(wb, run, task, manifest):
                     raw = dict(fields=fields)
                 result = document_to_internal(run,task,raw,None,WRITABLE[stage])
             kind = 'review' if review else 'draft'
+            if stage == 'stress' and run['purpose'] in ('create', 'revise'):
+                from .stressrouting import bind_read, frozen_read
+                text = frozen_read(wb, run, manifest)
+                if not text:
+                    continue
+                bind_read(result, task['artifact_id'], text)
             if result.get('kind') == kind and not wb._precheck(run,task,kind,result):
                 return dict(kind=kind,result=result,**({'creative':creative} if creative else {}))
         except (OSError,ValueError,TypeError,KeyError,IndexError,Rejected,Conflict):
@@ -195,7 +231,7 @@ def candidate(wb, db, run, task, manifest, reason):
         saved = unit(db,wb,run,reason,repair_prompt_body=prompt_body)
         if saved and reason == '分段提示词校验失败':
             from .segmentwriting import reusable_reply
-            if task['stage'] != 'prompts' or not reusable_reply(wb, db, run, task, manifest, saved):
+            if task['stage'] != 'prompts' or not reusable_reply(wb, db, run, task, manifest, saved, same_snapshot=True):
                 return
         return saved
     if reason in WHOLE:

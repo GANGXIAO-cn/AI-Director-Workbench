@@ -415,8 +415,14 @@ def merge(content, updates, scope, data, report, stage):
     if len(selected) != 1:
         raise ValueError('须提交点名条目的完整一行：' + key)
     patch = dict(selected[0])
-    if field == 'assets' and patch == index(content.get('assets', [])).get(key):
-        raise ValueError('未收到点名素材卡的实际修改：' + key)
+    if field == 'assets':
+        original = index(content.get('assets', [])).get(key)
+        if original is None:
+            raise ValueError('找不到点名素材卡：' + key)
+        # Omitted fields carry the original's lettering, scene scope and source bindings.
+        patch = dict(original, **patch)
+        if patch == original:
+            raise ValueError('未收到点名素材卡的实际修改：' + key)
     if field == NOTES:
         expected = scope.get('expectedResponse')
         if expected and any(patch.get(k) != v for k, v in expected.items()):

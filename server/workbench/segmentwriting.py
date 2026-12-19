@@ -8,6 +8,7 @@ from pathlib import Path
 from . import contracts, formatrepair, generationids, prompts, shotrefs, segmentintake, intake, roleassembly
 from .decisions import valid_notes
 from .db import connect, dumps, transaction
+from .errors import Conflict, Rejected
 from .executors.base import ExecOutcome, ExecRequest
 from .filmroles import SelectionChanged
 from .officialh3 import has_unquoted_chinese
@@ -68,6 +69,12 @@ def revision_scope(wb, db, run, manifest, entries):
         named,excluded = result["namedSources"],result["excludedSources"]
     else:
         named,excluded = generationids.revision_targets(directive,groups)
+        if not groups:
+            from .planwriting import revision_locations
+            board = dict(segments=plan.get("layout", {}).get("segments", []), shots=plan.get("shots", []))
+            explicit, protected, _ = revision_locations(board, directive)
+            named = [dict(segment=sid) for sid in explicit]
+            excluded = [dict(segment=sid) for sid in sorted(protected)]
     target = {item["segment"] for item in named}
     blocked = {item["segment"] for item in excluded if "source" not in item}
     if selected and target and selected!=target or (selected | target) & blocked:
@@ -80,6 +87,33 @@ def revision_scope(wb, db, run, manifest, entries):
     elif target:
         result["promptSegments"] = sorted(target)
     return result
+
+
+def submitted_scope(wb, db, run, manifest, plan, base, segments):
+    """The locator or frozen task owns the write scope. A complete response cannot enlarge it."""
+    scope = manifest.get("promptSegments")
+    located = wb.store.run_dir(run["id"]) / "prompt-scope.json"
+    if located.is_file():
+        chosen = json.loads(located.read_bytes())
+        if scope and set(scope) != set(chosen):
+            raise ValueError("留存定位与原任务点名段不一致")
+        manifest = dict(manifest, promptSegments=chosen)
+    if manifest.get("promptRevisionIndex") or manifest.get("promptOrigin") or manifest.get("promptSegments"):
+        manifest = revision_scope(wb, db, run, manifest, [dict(role="plan_layout", text=dumps(plan))])
+    scope = manifest.get("promptSegments")
+    if not scope:
+        if manifest.get("promptRevisionIndex") and not manifest.get("legacyPromptReplyRepair"):
+            raise ValueError("提示词返修缺少原任务点名段，不能接收整稿改写")
+        return {}, segments
+    selected = set(scope)
+    if not selected <= segments.keys():
+        raise ValueError("未收到点名生成段：" + "、".join(sorted(selected - segments.keys())))
+    previous = base.get("segments", {})
+    for sid, item in segments.items():
+        if sid not in selected and (sid not in previous or item != previous[sid]):
+            raise ValueError("提示词返修不能改动未点名段：" + sid)
+    windows = segmentintake.revision_windows(plan, base, manifest)
+    return windows, {sid: item for sid, item in segments.items() if sid in selected}
 
 
 def note_inputs(base, scope, frozen):
@@ -746,7 +780,19 @@ def _complete_entry(fields, sid, spec, original, targets):
                 spec.get("sound",{}),original.get("sound") if original else None)
 
 
-def reusable_reply(wb, db, run, task, manifest, saved):
+def _scope_key(manifest, base_id, sid, window):
+    if not manifest.get("promptSegments"):
+        return None
+    targets, required, bounds, limits = window
+    key = dict(base=base_id, segment=sid, allowed=targets, required=sorted(required),
+               limits=sorted(sorted(group) for group in bounds),
+               excluded=[p for p in manifest.get("excludedSources", []) if p["segment"] == sid])
+    if limits:
+        key["originals"] = limits
+    return key
+
+
+def reusable_reply(wb, db, run, task, manifest, saved, *, same_snapshot=False, refreshed=None, retain=False):
     """Validate only the originally requested unit before claiming its saved reply."""
     from .videogroups import frozen_inputs
     sid = saved["segment"]
@@ -782,9 +828,45 @@ def reusable_reply(wb, db, run, task, manifest, saved):
     _complete_entry(fields,sid,scaffold,original,windows[0])
     validate_entry(wb,db,task["episode_id"],fields,scaffold,layout,shots,plan.get("videoProfile"),
                    previous=original if windows[0] else None,original=original)
-    refreshed = refresh_retry_inputs(wb, db, task, manifest, entries)
+    if refreshed is None:
+        refreshed = refresh_retry_inputs(wb, db, task, manifest, entries)
     refreshed = [dict(e,binary=True,sha256=sha256_bytes(e["data"])) if "data" in e else e for e in refreshed]
-    return replay_keys(entries,scope) == replay_keys(refreshed,scope)
+    # Replaying the original run would also consume the other frozen checkpoints.
+    # With changed siblings, only carry this verified segment into the refreshed run.
+    compare = scope if same_snapshot else [sid]
+    original_keys = replay_keys(entries, compare)
+    if sid not in original_keys or original_keys != replay_keys(refreshed, compare):
+        return False
+    if retain:
+        scoped = scoped_entries(entries, sid, scaffold, layout, shots=shots)
+        if scope:
+            scoped = [e for e in scoped if e["role"] != "base_version"]
+            previous = dict(segments={sid: original},
+                            notes=saved_note_blocks(db, base_id, base.get("notes", "")).get(sid, ""))
+            scoped.append(dict(role="base_version", name="本段原稿", text=render("prompts", previous)))
+        key = segment_basis(scoped, scope=_scope_key(manifest, base_id, sid, windows))
+        retain_segment_evidence(fields, sid, scaffold, json.loads(source.get("director_decisions", "[]")),
+                                plan, previous=original if windows[0] else None, original=original)
+        db.execute("INSERT OR IGNORE INTO prompt_segment_result VALUES(?,?,?,?)",
+                   (run["task_id"],saved["basis"],sid,dumps(dict(fields, _segmentInput=key))))
+    return True
+
+
+def checkpoint_retained_reply(wb, db, run, task, refreshed):
+    """Recover a valid interrupted unit before a retry opens its new input snapshot."""
+    from .savedreply import unit
+    if run["reason"] != "分段提示词校验失败":
+        return
+    try:
+        manifest, digest = wb.store.load_manifest(run["manifest_relpath"])
+        if digest != run["input_hash"] or manifest.get("promptNotesOnly"):
+            return
+        saved = unit(db, wb, run, run["reason"], repair_prompt_body=True)
+        if saved:
+            reusable_reply(wb, db, run, task, manifest, saved, refreshed=refreshed, retain=True)
+    except (ValueError, TypeError, OSError, AttributeError, KeyError, IndexError, Rejected, Conflict):
+        # No proof of an intact reply for the same input: leave the normal repair in charge.
+        return
 
 
 def combined_fields(parts):
@@ -956,13 +1038,7 @@ def write_segments(wb, run, task, manifest, entries):
         if not notes_only and manifest.get("promptShot") and not targets:
             raise ValueError("点名镜头不在本段，保留原稿")
         previous_entry = original if targets else None
-        scope_key = None
-        if scope:
-            scope_key = dict(base=base_id,segment=sid,allowed=targets,required=sorted(required),
-                             limits=sorted(sorted(group) for group in bounds),
-                             excluded=[p for p in manifest.get("excludedSources",[]) if p["segment"]==sid])
-            if limits:
-                scope_key["originals"] = limits
+        scope_key = _scope_key(manifest, base_id, sid, window)
         segment_key = segment_basis(scoped,notes_only,scope=scope_key)
         with transaction(wb.db_path) as db:
             guard(db, stopped)

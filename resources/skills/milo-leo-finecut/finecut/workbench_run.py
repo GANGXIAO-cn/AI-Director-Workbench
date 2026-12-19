@@ -142,6 +142,7 @@ def _burn_optional_captions(work, request, plan, tl):
 
 def finish(work, request, plan):
     rough = str(work / "source.mp4")
+    mix_music = request.get("musicState") != "backup"
     segments = read(work / "segments.json")["segments"]
     grid = read(work / "bgm_beats.json")
     limits, edl, fixes, by_id = [], [], [], {}
@@ -183,6 +184,11 @@ def finish(work, request, plan):
         by_id[clip["segment"]] = offset
         if clip["source_db"]:
             fixes.append((a, b, clip["source_db"]))
+        for window in clip.get("sourceGainWindows", []):
+            left = max(a, offset + window["startMs"] / 1000)
+            right = min(b, offset + window["endMs"] / 1000)
+            if left < right:
+                fixes.append((left, right, window["db"] - clip["source_db"]))
     tl = Timeline(edl, limits)
     # A director's explicitly revised cut retains its exact in/out times.
     skipped = [i for i,c in enumerate(plan["clips"]) if c["segment"] in locked or c["segment"] in plan["timingEdits"] or (tl.clips[i]["fx"] or {}).get("cutaways")]
@@ -190,7 +196,8 @@ def finish(work, request, plan):
     def beats_at(t):
         base = math.floor(t / duration) * duration
         return [base + b for b in grid["beats"]]
-    tl.snap_cuts(beats_at, skip=skipped)
+    if mix_music:
+        tl.snap_cuts(beats_at, skip=skipped)
     if tl.total <= 0:
         raise ValueError("当前剪辑表没有可输出的画面")
     minimum = plan.get("minFinalSeconds", 60) or 0
@@ -205,7 +212,7 @@ def finish(work, request, plan):
         if not probe(source["file"]).get("has_audio"):
             raise ValueError(sid + " 的采用原片缺少剧本对白所需的音轨")
     gaps = []
-    for gap in plan.get("musicBreaks", []):
+    for gap in plan.get("musicBreaks", []) if mix_music else []:
         offset = by_id[gap["segment"]]
         for clip, cut in zip(plan["clips"], tl.clips):
             if clip["segment"] != gap["segment"]:
@@ -215,7 +222,7 @@ def finish(work, request, plan):
                 gaps.append((lo, hi))
     music = []
     at = 0.
-    for pause, resume in sorted(gaps) + [(tl.total, tl.total)]:
+    for pause, resume in sorted(gaps) + [(tl.total, tl.total)] if mix_music else []:
         while at < pause - .0001:
             bg_start = at % duration
             if duration-bg_start < .0001:
@@ -246,7 +253,7 @@ def finish(work, request, plan):
     output_dir.mkdir(exist_ok=True)
     outputs = mux(str(work), str(output_dir), "本集", video=video_for_mux, outro=outro)
     save_timeline(tl, str(work), rough, bgm=request["bgm"], music=music, events=events,
-                  beats=grid if grid["beats"] else None, bgm_gain_db=plan["gain"], outro=outro,
+                  beats=grid if mix_music and grid["beats"] else None, bgm_gain_db=plan["gain"], outro=outro,
                   extra=dict(name="本集", outputs=outputs,
                              captionStyle=plan.get("captionStyle") or request.get("captionStyle") or "brand",
                              captions=plan.get("captions") or request.get("captions") or []))

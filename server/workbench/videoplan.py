@@ -1,4 +1,5 @@
 """Use the episode's own expert to find visible state changes before dispatch."""
+from collections import Counter
 from dataclasses import replace
 import fcntl
 import json
@@ -45,6 +46,21 @@ class RetryablePlanError(ValueError):
     """The expert service could not finish this request yet."""
 
 
+def delivery_reader(root, delivery, manifest_hash):
+    """Check files against an already identified package. This grants no dispatch rights."""
+    m = json.loads((root / "manifest.json").read_bytes())
+    if sha256_bytes(canonical(m)) != manifest_hash or m["deliveryId"] != delivery:
+        raise ValueError("交付清单发生变化")
+
+    def read(rel):
+        path = root / rel
+        if file_sha256(path) != m["files"][rel]:
+            raise ValueError("采用版本发生变化")
+        return json.loads(path.read_bytes()) if path.suffix == ".json" else path.read_text()
+
+    return m, read
+
+
 def material(data, delivery, legacy_index=False):
     with sqlite3.connect(
         (data / "workbench.sqlite").as_uri() + "?mode=ro", uri=True
@@ -55,17 +71,7 @@ def material(data, delivery, legacy_index=False):
         ).fetchone()
     if not row:
         raise ValueError("请选择有效图文交付")
-    root = data / row[0]
-    m = json.loads((root / "manifest.json").read_bytes())
-    if sha256_bytes(canonical(m)) != row[1] or m["deliveryId"] != delivery:
-        raise ValueError("交付清单发生变化")
-
-    def read(rel):
-        path = root / rel
-        if file_sha256(path) != m["files"][rel]:
-            raise ValueError("采用版本发生变化")
-        return json.loads(path.read_bytes()) if path.suffix == ".json" else path.read_text()
-
+    m, read = delivery_reader(data / row[0], delivery, row[1])
     episode = read("episode.json")
     packets = m.get("workbench", {}).get("shotReferencePackets", {})
     if not legacy_index:
@@ -162,12 +168,16 @@ def checked_decisions(slots, context, decisions):
     from .structure import bind_decisions
     decisions = bind_decisions(slots, decisions)
     valid, errors = {}, []
+    counts = Counter(row["target"] for row in decisions
+                     if isinstance(row, dict) and isinstance(row.get("target"), str))
     item_schema = decision_schema()["properties"]["decisions"]["items"]
     for item in decisions:
         try:
             validate(item, item_schema)
             target = item["target"]
-            if target not in slots or target in valid:
+            # Neither copy is authoritative. The expert must resolve this target,
+            # even if only one of the two proposed decisions passed its schema.
+            if target not in slots or counts[target] != 1:
                 raise ValueError("未知或重复的目标段：" + target)
             deps = item["dependencies"]
             if bool(deps) != (item["decision"] == "等待来源"):
@@ -281,16 +291,20 @@ def plan(data: Path, delivery, folder):
             work,
             timeout=PLAN_TIMEOUT,
         )
-        retained = {}
+        retained, unresolved = {}, []
         if partial.is_file():
             previous = json.loads(partial.read_bytes())
             if previous.get("hash") == stamp:
-                retained, _ = checked_decisions(slots, context, previous.get("decisions", []))
+                retained, problems = checked_decisions(slots, context, previous.get("decisions", []))
+                unresolved = previous.get("unresolved") or problems
         from .mediarequests import run_call
         from .videoreview import MediaCallError, MediaSubmissionUnknown
         for attempt in (1, 2):
-            if len(retained) == len(slots):
+            if len(retained) == len(slots) and not unresolved:
                 break
+            if len(retained) == len(slots):
+                req = replace(req, prompt=req.prompt + "\n已知段的决定均已保留。只核对多余项，若无需补段，返回空 decisions。"
+                              + json.dumps(unresolved, ensure_ascii=False))
             if retained:
                 req = replace(req, run_id="video-plan-" + sha256_bytes(canonical([stamp, retained]))[:16],
                     prompt=req.prompt + "\n以下各段决定已保存，原样沿用；只补齐其余段，不得改写已完成段："
@@ -321,13 +335,16 @@ def plan(data: Path, delivery, folder):
                     additionalProperties=False, properties=dict(decisions={"type": "array"})))
                 submitted = answer.structured["decisions"]
                 # Completed segment decisions survive a partial or malformed reply.
-                merged = [*(d for d in submitted if not isinstance(d, dict) or d.get("target") not in retained),
+                merged = [*(d for d in submitted if not isinstance(d, dict)
+                            or not isinstance(d.get("target"), str) or d["target"].strip() not in retained),
                           *retained.values()]
                 valid, errors = checked_decisions(slots, context, merged)
                 for target, decision in retained.items():
                     valid[target] = decision
                 retained = valid
-                write_atomic(partial, canonical(dict(hash=stamp, total=len(slots), decisions=list(retained.values()))))
+                unresolved = errors
+                write_atomic(partial, canonical(dict(hash=stamp, total=len(slots), decisions=list(retained.values()),
+                                                     unresolved=unresolved)))
                 if errors:
                     raise ValueError("；".join(errors))
                 break

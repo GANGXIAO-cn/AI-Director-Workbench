@@ -45,7 +45,11 @@ def normalize(stage, field, value):
     if (stage, field) in JSON_FIELDS and isinstance(value, str):
         try:
             fenced = re.fullmatch(r"\s*```(?:json)?\s*([\[{].*[\]}])\s*```\s*", value, re.S|re.I)
-            value = json.loads(fenced[1] if fenced else value)
+            if stage == "publish":
+                from .intake import unique_pairs
+                value = json.loads(fenced[1] if fenced else value, object_pairs_hook=unique_pairs)
+            else:
+                value = json.loads(fenced[1] if fenced else value)
         except ValueError:
             if field in ("decisionNotes", "productionNoteResponses"):
                 return []

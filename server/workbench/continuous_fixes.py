@@ -159,7 +159,7 @@ class ContinuousFixes:
         scene_ids=set(task['scenes'])|set(task.get('mappedScenes',[]));segment_ids=set(task['segments']);need_ids=set(task['needKeys'])
         targets=set(task.get('targets',[]));scene_ids|=targets;segment_ids|=targets;need_ids|=targets
         fields=targets & set(stages.WRITABLE[stage])
-        if fields:
+        if fields and stage != 'publish':
             # A named field is a precise edit scope as well (e.g. music).
             # Preserve the rest of the document even if the model rewrites it.
             metadata={'decisionNotes','productionNoteResponses','supplements'}

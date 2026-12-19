@@ -18,15 +18,17 @@ INSTRUCTION = (
     '本阶段内容没有实际问题即 adopt；需要修改时，仅退回本阶段有问题的字段。'
     'revise 必须另附 fixes 数组，每项为 {"field":"本阶段可写字段",'
     '"quote":"当前该字段中的准确原文","instruction":"只修改该字段的具体改法"}。'
+    '修改 platforms 时每项另写 platform（youtube、facebook、instagram、tiktok）和 key（实际栏目名）。'
+    '修改 cues 时注明 row（从 1 开始的对位行号），行号和引文须指向同一项。'
+    '修改 extraFields 时用 key 指定子项。'
     '缺失或空字段可用空 quote 说明补什么；不能把参考资料中的句子当成当前发布稿引文。'
     'reason 说明本阶段采用或退回理由，不加入上游重审要求。'
 )
 
 
 def material(wb, db, cid, eid, version, settings):
-    basis = wb._publish_basis(db, eid)
+    cfg, basis = wb._publish_version_basis(db, eid, version['id'] if version.get("source_run_id") else None)
     aspect_ratio = str(basis.get('aspectRatio') or '9:16').strip() or '9:16'
-    project = db.execute('SELECT project_id FROM episode WHERE id=?', (eid,)).fetchone()[0]
     # Do not send script prose or shot actions as review targets. Timing and
     # native audio flags are enough to check the copy's music cues against it.
     context = dict(synopsis=basis.get('synopsis', ''), versions=basis.get('versions', {}),
@@ -41,7 +43,7 @@ def material(wb, db, cid, eid, version, settings):
             history.append(row['reason'])
     return dict(version=version['id'], stage='publish', publishReviewProtocol=PROTOCOL,
                 content={k: v for k, v in version['content'].items() if k in WRITABLE['publish']},
-                adoptedContext=context, settings=settings, publishSettings=wb.publish_settings(project),
+                adoptedContext=context, settings=settings, publishSettings=cfg,
                 writableFields=list(WRITABLE['publish']),
                 revisionHistory=dict(completedRounds=len(history), recentReasons=history[-3:]))
 
@@ -61,6 +63,143 @@ _CHAPTER_HINT = re.compile(r'(?:章节|时间戳|chapters?|timestamps?|00:00)', 
 _CHAPTER_REMOVE = re.compile(r'(?:删除|去掉|移除|去除|删掉|remove|delete|strip)', re.I)
 
 
+def platform_fields(content):
+    """Use stored column names. Facebook and Instagram call hashtags 'topics' on intake."""
+    from .publishintake import FIELDS
+    result = {}
+    for site, fields in FIELDS.items():
+        row = content.get('platforms', {}).get(site) or {}
+        for key in sorted(fields):
+            if key == 'topics' and 'topics' not in row:
+                key = 'hashtags'
+            result[site+'.'+key] = row.get(key, '')
+    return result
+
+
+def selected_columns(doc, ids):
+    columns = platform_fields(doc)
+    result = {}
+    for path in ids:
+        site, key = path.split(".")
+        result.setdefault(site, {})[key] = columns[path]
+    return result
+
+
+def score_fields(values, keys):
+    """Older writers put the two reserved score fields inside extraFields."""
+    extra = values.get("extraFields")
+    if not isinstance(extra, dict):
+        return values
+    result = dict(values)
+    rest = dict(extra)
+    for field in ("suno_style", "suno_exclude"):
+        if field in keys and field in rest:
+            if field in result and result[field] != rest[field]:
+                raise ValueError("同一配乐字段收到两种内容：" + field)
+            result[field] = rest.pop(field)
+    if rest or not extra:
+        result["extraFields"] = rest
+    else:
+        result.pop("extraFields")
+    return result
+
+
+def merge_columns(doc, patch, ids):
+    if not isinstance(patch, dict):
+        raise ValueError("请按平台和栏目提交发布稿修改")
+    result = dict(doc["platforms"])
+    for path in ids:
+        site, key = path.split(".")
+        row = patch.get(site)
+        names = [key]
+        if site in ("facebook", "instagram") and key in ("topics", "hashtags"):
+            names = ["topics", "hashtags"]
+        values = [row[n] for n in names if isinstance(row, dict) and n in row]
+        if not values or any(not isinstance(v, str) or v != values[0] for v in values):
+            raise ValueError("缺少或无法唯一确定点名的发布栏目：" + path)
+        result[site] = dict(result.get(site, {}), **{key: values[0]})
+    return result
+
+
+def sync_aliases(doc, merged, scope):
+    """Keep the three legacy summary fields and their delivered columns in sync."""
+    if not doc.get("platforms"):
+        return
+    platforms = dict(merged["platforms"])
+    for alias, site, key in (("title", "youtube", "title"), ("body", "facebook", "description"),
+                             ("tags", "youtube", "tags")):
+        if site + "." + key in (scope.get("platforms") or []):
+            value = platforms[site][key]
+            if alias == "tags":
+                value = [s.strip() for s in value.split(",") if s.strip()]
+            if alias in scope and merged.get(alias) != value:
+                raise ValueError("摘要与对应发布栏目内容冲突：" + alias)
+            if alias in doc:
+                merged[alias] = value
+        elif alias in scope and merged.get(alias) != doc.get(alias):
+            value = merged[alias]
+            if alias == "tags" and isinstance(value, list):
+                value = ", ".join(value)
+            if not isinstance(value, str):
+                raise ValueError("发布栏目须为文本：" + alias)
+            platforms[site] = dict(platforms[site], **{key: value})
+    merged["platforms"] = platforms
+
+
+def target(fix, content):
+    field, quote = fix["field"], fix["quote"]
+    if field == 'cues' and content.get('cues'):
+        row = fix.get('row')
+        if row is not None and (type(row) is not int or not 1 <= row <= len(content['cues'])):
+            raise ValueError("音乐对位行号超出当前稿")
+        matches = [i for i, cue in enumerate(content['cues'], 1)
+                   if (row is None or row == i) and quote and any(quote in text for text in _strings(cue))]
+        if len(matches) != 1:
+            raise ValueError("请提供与引文一致的唯一音乐对位行号 row")
+        return str(matches[0])
+    if field == "platforms" and content.get("platforms"):
+        columns = platform_fields(content)
+        site = fix.get('platform')
+        key = fix.get('key')
+        # Older decisions may put the literal platform name in the instruction.
+        if not site:
+            sites = set(re.findall(r"\b(youtube|facebook|instagram|tiktok)\b", fix['instruction'].lower(), re.ASCII))
+            if len(sites) == 1:
+                site = sites.pop()
+        matches = []
+        for path, text in columns.items():
+            platform, column = path.split(".")
+            if site is not None and site != platform:
+                continue
+            if key is not None and key != column and not (
+                    platform in ("facebook", "instagram") and {key, column} == {"hashtags", "topics"}):
+                continue
+            if isinstance(text, str) and (quote in text if quote.strip() else not text.strip()):
+                matches.append(path)
+        if len(matches) != 1:
+            raise ValueError("请为发布稿引文指定唯一对应的 platform 和 key")
+        return matches[0]
+    if field == 'extraFields' and content.get('extraFields'):
+        matches = [k for k, v in content[field].items() if (fix.get("key") in (None, k))
+                   and isinstance(v, str) and (quote in v if quote.strip() else not v.strip())]
+        if len(matches) != 1:
+            raise ValueError("扩展发布字段须点名与引文一致的 key")
+        return matches[0]
+    return None
+
+
+def repair_scope(fixes, content):
+    scope = {}
+    for fix in fixes:
+        key = target(fix, content)
+        field = fix["field"]
+        if key is None:
+            scope[field] = None
+        elif key not in scope.setdefault(field, []):
+            scope[field].append(key)
+    return scope
+
+
 def validate_fixes(answer, content, *, aspect_ratio=None):
     if answer.get('action') != 'revise':
         return []
@@ -78,19 +217,18 @@ def validate_fixes(answer, content, *, aspect_ratio=None):
             if _CHAPTER_HINT.search(instr) and not _CHAPTER_REMOVE.search(instr):
                 return [f'本集画幅为 {ratio}（非 16:9 横屏长视频），不适用 YouTube 章节时间戳要求；不得以缺章节退回发布文案']
         quote = fix.get('quote')
+        if not isinstance(quote, str):
+            return ['返修须提供当前栏目原文']
+        try:
+            if target(fix, content) is not None:
+                continue
+        except (ValueError, TypeError) as exc:
+            return [str(exc)]
         texts = list(_strings(content.get(fix['field'])))
         if not isinstance(quote, str) or (quote.strip() and not any(quote in text for text in texts)):
             return ['返修引文须来自当前发布稿对应字段，不能引用已采用分镜的动作']
         if not quote.strip() and any(text.strip() for text in texts):
             return ['非空发布字段须指出当前稿中的准确原文']
-        if fix['field'] == 'cues' and quote.strip():
-            cues = content.get('cues') or []
-            matched_rows = [i for i, cue in enumerate(cues, 1) if any(quote in v for v in _strings(cue))]
-            row_no = fix.get('row')
-            if row_no is not None and (not isinstance(row_no, int) or isinstance(row_no, bool) or not (1 <= row_no <= len(cues))):
-                return [f'cues 条目序号 row 无效（当前共 {len(cues)} 条）']
-            if len(matched_rows) > 1 and row_no not in matched_rows:
-                return [f'cues 中有多条记录包含引文 {quote!r}（第 {"、".join(str(i) for i in matched_rows)} 条），请在 fix 中填写 row 指定具体条目序号']
     return []
 
 

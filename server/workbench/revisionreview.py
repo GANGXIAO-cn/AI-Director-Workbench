@@ -463,9 +463,9 @@ def prepare(wb, cid, stage, vid):
                     if sid not in requested:
                         requested.append(sid)
         if stage == "plan" and not requested:
-            from .planwriting import mentioned_plan_segments
+            from .planwriting import revision_plan_segments
 
-            requested = mentioned_plan_segments(old, order["reason"])
+            requested = revision_plan_segments(old, order["reason"])
         if stage == "plan":
             payload, record = plan_changes(
                 wb,
@@ -479,6 +479,13 @@ def prepare(wb, cid, stage, vid):
             )
             if scene_edits:
                 payload.update(sceneNoteEdits=scene_edits, sceneReasons=detail["sceneReasons"])
+            targets = manifest.get("planShotFields") or detail.get("shotFields")
+            if targets:
+                original, current = indexed(old["shots"]), indexed(new["shots"])
+                payload["shotFieldStatus"] = {
+                    sid: dict(changed=[k for k in keys if original[sid].get(k) != current[sid].get(k)],
+                              unchanged=[k for k in keys if original[sid].get(k) == current[sid].get(k)])
+                    for sid, keys in targets.items() if sid in original and sid in current}
         else:
             changes = changed_fields(old, new)
             anchors = detail.get("anchors") or []
@@ -487,6 +494,11 @@ def prepare(wb, cid, stage, vid):
                 targetsBefore=target_fragments(old, anchors),
                 targetsAfter=target_fragments(new, anchors),
             )
+            from . import manuscriptparts, manuscriptscope
+            scope = manifest.get("manuscriptScope") or detail.get("manuscriptScope")
+            if scope and stage in manuscriptparts.EARLY:
+                scope = manuscriptparts.refine(stage, old, scope, order["reason"], anchors)
+                payload["targetStatus"] = manuscriptscope.progress(stage, old, new, scope)
             visible_fields = set(changes) | set(payload["targetsBefore"]) | set(payload["targetsAfter"])
             record = dict(
                 checked=sorted(visible_fields), inherited=[k for k in new if k not in visible_fields]

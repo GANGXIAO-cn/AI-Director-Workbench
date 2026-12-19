@@ -230,6 +230,15 @@ def check_hold_revision(cuts, scope):
         raise ValueError(f"指定停顿须保留约 {scope['retainSeconds']} 秒，当前为 {retained:.3f} 秒")
 
 
+def director_enabled_score(work, inputs):
+    receipt = work/"音轨修复/result.json"
+    if not receipt.is_file():
+        return False
+    result = json.loads(receipt.read_bytes())
+    return bool(result.get("directorRequest") and result.get("musicSeconds")
+                and result.get("bgmSha256") == inputs["bgmSha256"])
+
+
 def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previous_timeline=None, retry_finding=None,
                  hold_revision=None, pending_changes=None):
     from .filmedit import script_material
@@ -252,7 +261,13 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     requests = changes if pending_changes is None else pending_changes
     corrections = [change["text"] for change in requests if any(op["action"] == "replan" for op in change["edits"])]
     target_ids={op['segment'] for change in requests for op in change['edits'] if op['action']=='replan' and op.get('segment')}
-    windows = [w for change in requests for op in change['edits'] for w in op.get('sourceWindows',[])]
+    from . import cutwindows
+    windows = []
+    for change in requests:
+        for op in change['edits']:
+            if op.get('action') == 'replan' and 'sourceWindows' in op:
+                cutwindows.validate_windows(op)
+                windows.extend(op['sourceWindows'])
     from .filmedit import replan_targets
     for change in requests:
         if (baseline or (work/'expert-plan.json').is_file()) and any(op['action']=='replan' and not op['segment'] for op in change['edits']):
@@ -267,7 +282,10 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     context = dict(minFinalSeconds=min_seconds, outroSeconds=outro_seconds, handoff=brief, clips=inputs["clips"], segments=segments,
                    adoptedScript=screenplay, dialogueDurations=protected, directorCorrections=corrections,
                    issues=reports["issues"], shots=reports["shots"], music={k:beats[k] for k in ("bpm","downbeats","duration")})
-    if inputs.get("bgmListened") and inputs.get("bgmListening"):
+    if inputs.get("musicState") == "backup":
+        context["music"] = {"state": "备用"}
+        rules += "\n本集独立配乐只作备用，不混入，不按备用曲卡拍，保留原声及对白，musicBreaks 填空数组。"
+    elif inputs.get("bgmListened") and inputs.get("bgmListening"):
         context["music"]["试听意见"] = inputs["bgmListening"]
         rules += "\n配乐试听意见的秒数从原曲开头算。结合真实剪点参考情绪与转折，不强行卡拍，不改剧情和对白。"
     if hold_revision:
@@ -275,8 +293,7 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
         rules += ("\n接续上次专家裁决。previousCuts 为候选片实际剪点，只修改点名段在 window 内的停顿，"
                   "以原片秒数填写 cuts，可跳过静止画面中间一段，使停顿合计为 retainSeconds。"
                   "其余画面、段序、剪点、原速和配乐安排沿用，musicBreaks 填空数组。")
-    audio_correction = work/"音轨修复/result.json"
-    if audio_correction.is_file():
+    if director_enabled_score(work, inputs):
         context["directorAudioCorrection"] = (
             "导演已确认使用本集已生成的独立配乐；原片无原生配乐不等于关闭后期配乐。"
             "此前交接中因原生配乐状态产生的全片停乐安排已纠正，不再沿用。"
@@ -301,6 +318,8 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     if baseline and target_ids:
         if windows:
             context['仅可修改以下原拍摄段的片内毫秒区间'] = windows
+            rules += ("\n点名原拍摄段时，仅改指定片内范围。保留同段其余剪点、取景、换镜、原声事件和停乐安排。"
+                      "跨窗口的效果也沿用原样。点名范围内需要保留的效果须列出。")
         context['本轮允许修改的段']=sorted(target_ids)
         context['clips']=[c for c in inputs['clips'] if c['segment'] in target_ids]
         context['segments']=[v for sid,v in zip(source_ids,segments) if sid in target_ids]
@@ -322,6 +341,9 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
         context.pop('handoff',None)
         for name,field in [('previousBaseCuts','cuts'),('previousCutaways','cutaways'),('previousReframes','reframes')]:
             context[name]=[r for r in baseline.get(field,[]) if r['segment'] in target_ids]
+        if windows:
+            for name, field in (("previousMusicBreaks", "musicBreaks"), ("previousEvents", "events")):
+                context[name] = [r for r in baseline.get(field, []) if r["segment"] in target_ids]
         context['previousPublishedTimeline']=[dict(v,segment=cut['segment']) for cut,v in zip(baseline['cuts'],previous_timeline or []) if cut['segment'] in target_ids]
     if local_edit:
         schema = LOCAL_PLAN
@@ -341,7 +363,10 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                   "可在保留镜头的段内原片秒数 start/end 内用 reframes 调整构图（zoom 大于1至4，x/y 为0至1），"
                   "或用 cutaways 换成已采用素材 sourceSegment 从 sourceStart 秒起的等长画面。无操作填空数组。"
                   "只改说明不能改变画面。因剧本或素材限制须保留画面时，沿用原剪点和效果，在 summary 说明理由。")
-    stamp = sha256_bytes(canonical([schema, context, rules, slot, inputs["bgmSha256"]]))
+    basis = [schema, context, rules, slot, inputs["bgmSha256"]]
+    if windows and baseline:
+        basis.append([baseline, previous_timeline])
+    stamp = sha256_bytes(canonical(basis))
     explanation = work / "保留画面说明.json"
     if local_edit and explanation.is_file():
         saved = json.loads(explanation.read_bytes())
@@ -350,6 +375,8 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
     if has_prior_plan:
         saved = json.loads(path.read_bytes())
         if saved["stamp"] == stamp:
+            if windows and baseline:
+                cutwindows.check_plan(baseline, saved["plan"], windows, target_ids)
             return saved["plan"]
     revision_guidance = (
         "导演反馈按原话逐项落实，不得擅自换成别的目标。最新纠错针对上一版成片时间。"
@@ -412,9 +439,8 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                             raise ValueError('请提交所有点名段的剪点')
                         keep=[r for r in baseline.get(field,[]) if r['segment'] not in target_ids]
                         plan[field]=sorted(keep+patches,key=lambda r:source_ids.index(r['segment']))
-                if windows:
-                    from .generationids import check_cuts
-                    check_cuts(baseline, plan, windows)
+                    if windows:
+                        cutwindows.inherit_effects(baseline, plan, windows, source_ids)
                 # Visual review cannot establish where the recorded line ends.
                 # Build protected spans from the assembled sources, including an omitted dialogue segment.
                 if any(c["segment"] not in clips for c in plan["cuts"]):
@@ -429,6 +455,8 @@ def editing_plan(data, delivery, work, inputs, changes=(), baseline=None, previo
                     else:
                         adjusted.extend(c for c in plan["cuts"] if c["segment"] == sid)
                 plan = dict(plan, cuts=adjusted, dialogueDurations=protected)
+                if windows and baseline:
+                    cutwindows.check_plan(baseline, plan, windows, target_ids)
                 check_plan({k:plan[k] for k in PLAN["properties"]}, {
                     sid:dict(c, review=dict(usableStart=0, usableEnd=protected[sid])) if sid in protected else c
                     for sid,c in clips.items()})
@@ -659,11 +687,17 @@ def render(data, delivery, inputs, changes, output):
     request = dict(clips=[dict(c, file=str(data/c["video"])) for c in inputs["clips"]],
                    bgm=str(data/inputs["bgm"]), bgmSha256=inputs["bgmSha256"],
                    includeBrandOutro=policy["includeBrandOutro"])
+    if inputs.get("musicState") == "backup":
+        if director_enabled_score(work, inputs):
+            inputs = dict(inputs, musicState="enabled")
+        else:
+            request["musicState"] = "backup"
     from .filmedit import status
     recovery_path = work/"局部返修交接.json"
     scoped = json.loads(recovery_path.read_bytes()) if recovery_path.is_file() else {}
     hold_revision = scoped if scoped and scoped["revision"] == status(output.parent).get("revision") else None
-    if scoped and scoped.get("inputSha256") == sha256_bytes(canonical(inputs)):
+    if scoped and scoped.get("inputSha256") == sha256_bytes(canonical(
+            json.loads((output.parent/"inputs.json").read_bytes()))):
         request["preserveSourceFrame"] = True
     write_atomic(work/"request.json", canonical(request))
     # Keep the plan of the last published movie across blocked or interrupted attempts.
@@ -693,27 +727,31 @@ def render(data, delivery, inputs, changes, output):
     audio_ops=[op for change in pending for op in change['edits']]
     if published and audio_ops and all(op['action'] in ('source_db','bgm_db') for op in audio_ops):
         from .filmedit import operations
-        audio_ops=operations(audio_ops,{c['segment'] for c in inputs['clips']})
+        audio_ops=operations(audio_ops,{c['segment'] for c in inputs['clips']}, stored=True)
         timeline=frozen['timeline'] if frozen else json.loads((work/'timeline.json').read_bytes())
         edit=frozen['edit'] if frozen else json.loads((work/'edit.json').read_bytes())
-        gains=dict(timeline.get('sourceGainOverrides',{}))
+        from .cutwindows import remix_gains
+        segments = (frozen or {}).get("segments", {})
+        if not frozen and (work/"segments.json").is_file():
+            segments = json.loads((work/"segments.json").read_bytes())
+        updated, intervals = remix_gains(inputs, timeline, edit, segments.get("segments", []), audio_ops)
+        if request.get("musicState") == "backup":
+            updated["music"] = []
+            updated["events"] = [e for e in updated.get("events", []) if e.get("kind") not in ("music_start", "music_stop")]
         gain=timeline.get('bgm_gain_db',edit['gain'])
         for op in audio_ops:
             if op['action']=='bgm_db':gain=op['value']
-            else:gains[op['segment']]=op['value']
-        intervals=[dict(start=t['out0'],end=t['out1'],db=gains[c['segment']]-c.get('source_db',0))
-                   for c,t in zip(edit['clips'],timeline['clips'],strict=True) if c['segment'] in gains]
         folder=work/'音量调整'
         folder.mkdir(exist_ok=True)
         request=dict(movie=str(output.with_name('final.mp4')),sourceAudio=str(work/'cut_raw.mov'),bgm=str(data/inputs['bgm']),
-                     bodySeconds=timeline['total'],music=timeline['music'],sfx=timeline.get('sfx',[]),gain=gain,gainWindows=intervals)
+                     bodySeconds=timeline['total'],music=updated['music'],sfx=timeline.get('sfx',[]),gain=gain,gainWindows=intervals)
         if frozen:request['recipe']=frozen
         write_atomic(folder/'request.json',canonical(request))
         run_skill('remix',folder)
         result=json.loads((folder/'result.json').read_bytes())
         if not result['videoPacketsUnchanged']:raise ValueError('重混视频数据不同')
         os.replace(folder/'remixed.mp4',output)
-        write_atomic(work/'timeline.json',canonical(dict(timeline,bgm_gain_db=gain,sourceGainOverrides=gains)))
+        write_atomic(work/'timeline.json',canonical(dict(updated,bgm_gain_db=gain)))
         return result
     step("工作台正在检查原片与配乐")
     run_skill("prepare", work)
@@ -914,18 +952,20 @@ def render(data, delivery, inputs, changes, output):
 
 def render_plan(work, plan, changes, min_final_seconds=MIN_FINAL_SECONDS):
     from .filmedit import check_dialogue_changes, operations
+    from .cutwindows import set_gain
     cuts = [dict(c, source_db=0) for c in plan["cuts"]]
     protected = plan["dialogueDurations"]
     check_dialogue_changes(changes, protected)
     gain = plan.get("baseGain", -7)
     timing = set(protected).union(plan.get("exactTiming", ()))
     for change in changes:
-        for op in operations(change["edits"], {c["segment"] for c in cuts}):
+        for op in operations(change["edits"], {c["segment"] for c in cuts}, stored=True):
             action, val, sid = op["action"], op["value"], op["segment"]
             items = [c for c in cuts if c["segment"] == sid]
             if action == "restore_dialogue":
                 for c in items:
                     c["source_db"] = 0
+                    c.pop("sourceGainWindows", None)
                 continue
             if action == "replan":
                 continue
@@ -933,7 +973,10 @@ def render_plan(work, plan, changes, min_final_seconds=MIN_FINAL_SECONDS):
                 continue
             if action == "bgm_db":
                 gain = val
-            elif action in ("speed","source_db"):
+            elif action == "source_db":
+                for c in items:
+                    set_gain(c, op)
+            elif action == "speed":
                 for c in items:
                     c[action] = val
             else:

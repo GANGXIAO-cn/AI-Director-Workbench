@@ -100,13 +100,25 @@ def resolve_structured_revisions(revisions, segments, spans):
     return [sid for sid in ids if sid in explicit]
 
 
+def named_segments(text, ids):
+    from .generationids import clauses
+    explicit, excluded = set(), set()
+    for part, readonly in clauses(text):
+        target = excluded if readonly else explicit
+        target.update(sid for sid in ids if re.search(
+            r'(?<![A-Za-z0-9_-])'+re.escape(sid)+r'(?![A-Za-z0-9_-])', part))
+        for word in re.findall(r'第\s*([0-9]+|[一二三四五六七八九十])\s*段', part):
+            n=int(word) if word.isdecimal() else '一二三四五六七八九十'.index(word)+1
+            if 1<=n<=len(ids):
+                target.add(ids[n-1])
+    return explicit, excluded
+
+
 def replan_targets(data,delivery,folder,text,segments,*,spans=None):
+    from .generationids import clauses
     ids=list(segments)
-    explicit={sid for sid in ids if re.search(r'(?<![A-Za-z0-9_-])'+re.escape(sid)+r'(?![A-Za-z0-9_-])',text)}
-    for word in re.findall(r'第([0-9]+|[一二三四五六七八九十])段',text):
-        n=int(word) if word.isdecimal() else '一二三四五六七八九十'.index(word)+1
-        if 1<=n<=len(ids):explicit.add(ids[n-1])
-    windows = feedback_windows(text)
+    explicit, excluded = named_segments(text, ids)
+    windows = [w for part, skip in clauses(text) if not skip for w in feedback_windows(part)]
     if windows and spans is not None:
         explicit = set()
         for start, end in windows:
@@ -117,7 +129,11 @@ def replan_targets(data,delivery,folder,text,segments,*,spans=None):
             if not hits:
                 raise ValueError(f'返修时间 {start:g}–{end:g} 秒未落在本版成片的剪辑表内')
             explicit.update(hits)
+    if explicit & excluded:
+        raise ValueError("剪辑目标与指定保留的片段冲突")
     if explicit:return [sid for sid in ids if sid in explicit]
+    if excluded:
+        raise ValueError("只提到了参考或保留片段，缺少本次修改位置")
     from .videoreview import media_verdict
     schema=dict(type='object',properties=dict(segments=dict(type='array',items=dict(type='string',enum=ids))),
                 required=['segments'],additionalProperties=False)
@@ -129,7 +145,8 @@ def replan_targets(data,delivery,folder,text,segments,*,spans=None):
 
 def bind_director_targets(edits, named, rows):
     """Resolve explicit names once, before any editing action is queued."""
-    lookup = {s["displayId"]:s["id"] for s in rows}
+    lookup = {s["displayId"]:s["id"] for s in rows if s.get("displayId")}
+    sources = {item["source"]: item["segment"] for item in named if "source" in item}
     allowed = {n["segment"] for n in named}
     result = []
     for op in edits:
@@ -139,19 +156,63 @@ def bind_director_targets(edits, named, rows):
         if op["action"] == "replan" and not sid:
             result.extend(dict(op,segment=s) for s in dict.fromkeys(r["segment"] for r in named))
             continue
-        choices = {sid,lookup.get(sid)} & allowed
+        choices = {sid,lookup.get(sid),sources.get(sid)} & allowed
+        if not sid and len(allowed) == 1:
+            choices = set(allowed)
         if len(choices)!=1:
             raise ValueError("本次剪辑操作与点名的生成段不一致")
-        if any("source" in r for r in named) and op["action"] != "replan":
-            result.append(dict(action="replan",value=0,segment=choices.pop()))
+        target = choices.pop()
+        if (any("source" in r and r["segment"] == target for r in named)
+                and op["action"] not in ("replan", "source_db")):
+            result.append(dict(action="replan",value=0,segment=target))
         else:
-            result.append(dict(op,segment=choices.pop()))
+            result.append(dict(op,segment=target))
     return result
 
 
-def operations(raw, segments):
+def director_edits(text, raw, basis, revise):
+    from .generationids import revision_targets
+    ids = [item["段"] for item in basis["分段"]]
+    rows = basis.get("生成段对照", [])
+    if not raw and not revise:
+        return []
+    named, excluded = revision_targets(text, rows)
+    if not rows:
+        targets, skip = named_segments(text, ids)
+        excluded = [dict(segment=s) for s in ids if s in skip]
+        # Preserve combined requests for e.g. one cut and a global music adjustment.
+        if excluded:
+            named = [dict(segment=s) for s in ids if s in targets]
+    if excluded and not named:
+        raise ValueError("只提到了参考或排除范围，不能据此重剪")
+    if any(a["segment"] == b["segment"] and (
+            not a.get("source") or not b.get("source") or a["source"] == b["source"])
+            for a in named for b in excluded):
+        raise ValueError("点名范围与要求保留的位置冲突")
+    if named:
+        if not raw and revise:
+            raw = [dict(action="replan", segment="", value=0)]
+        raw = bind_director_targets(raw, named, rows)
+    edits = operations(raw, ids)
+    for op in edits:
+        matches = [r for r in named if r["segment"] == op["segment"] and "source" in r]
+        if matches:
+            op["sourceWindows"] = matches
+    return edits
+
+
+def operations(raw, segments, *, stored=False):
     from jsonschema import validate
-    validate(raw, SCHEMA["properties"]["edits"])
+    # Only the workbench can attach a source window, after checking the model's response.
+    if stored:
+        from .cutwindows import validate_windows
+        for op in raw:
+            if isinstance(op, dict) and "sourceWindows" in op:
+                validate_windows(op)
+        payload = [{k:v for k,v in op.items() if k != "sourceWindows"} if isinstance(op,dict) else op for op in raw]
+    else:
+        payload = raw
+    validate(payload, SCHEMA["properties"]["edits"])
     for op in raw:
         action, value = op["action"], op["value"]
         if (op["segment"] != "" if action == "bgm_db" else op["segment"] not in segments and not (action=="replan" and not op["segment"])):
@@ -215,11 +276,12 @@ def check_dialogue_changes(changes, protected):
 
 
 def timeline(inputs, changes):
+    from .cutwindows import set_gain
     clips = {c["segment"]:dict(segment=c["segment"], video=c["video"], start=c["review"]["usableStart"],
               end=c["review"]["usableEnd"], speed=1, source_db=0) for c in inputs["clips"]}
     gain = -16
     for change in changes:
-        for op in operations(change["edits"], clips):
+        for op in operations(change["edits"], clips, stored=True):
             kind, value = op["action"], op["value"]
             if kind == "bgm_db":
                 gain = value
@@ -231,7 +293,10 @@ def timeline(inputs, changes):
             elif kind == "trim_tail": c["end"] -= value
             elif kind == "set_start": c["start"] = value
             elif kind == "set_end": c["end"] = value
-            elif kind == "restore_dialogue": c.update(restore_dialogue=True, source_db=0)
+            elif kind == "source_db": set_gain(c, op)
+            elif kind == "restore_dialogue":
+                c.update(restore_dialogue=True, source_db=0)
+                c.pop("sourceGainWindows", None)
             else: c[kind] = value
     return list(clips.values()), gain
 
@@ -278,23 +343,31 @@ def render(data, inputs, changes, output, dialogue=(), *, copy_picture=None):
         if copy_picture is None:
             filters.append(f"[{i}:v]setpts=(PTS-STARTPTS)/{speed},fps=30,scale={width}:{height}:force_original_aspect_ratio=decrease,"
                            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]")
-        source = f"[{i}:a]aresample=48000,asetpts=PTS-STARTPTS,atempo={speed},volume={c['source_db']}dB,apad" if any(
+        local_gain = "".join(
+            f",volume={w['db']-c['source_db']}dB:enable='gte(t,{w['startMs']/1000-start})*lt(t,{w['endMs']/1000-start})'"
+            for w in c.get("sourceGainWindows", []))
+        source = f"[{i}:a]aresample=48000,asetpts=PTS-STARTPTS{local_gain},atempo={speed},volume={c['source_db']}dB,apad" if any(
             s["codec_type"]=="audio" for s in info["streams"]) else "anullsrc=r=48000:cl=stereo"
         filters.append(f"{source},aformat=channel_layouts=stereo,atrim=duration={length}[a{i}]")
         labels.append(f"[v{i}][a{i}]" if copy_picture is None else f"[a{i}]")
         duration += length
     n=len(clips)
-    args.extend(["-stream_loop","-1","-i",str(data/inputs["bgm"])])
+    mix_music = inputs.get("musicState") != "backup"
+    if mix_music:
+        args.extend(["-stream_loop","-1","-i",str(data/inputs["bgm"])])
     if copy_picture is None:
         concat=f"concat=n={n}:v=1:a=1[v][original]"
         video_args=["-map","[v]","-c:v","libx264","-preset","veryfast","-crf","18"]
     else:
         args.extend(["-i",str(copy_picture)])
         concat=f"concat=n={n}:v=0:a=1[original]"
-        video_args=["-map",f"{n+1}:v:0","-c:v","copy"]
-    filters.extend(["".join(labels)+concat,
-                    f"[{n}:a]volume={gain}dB,atrim=duration={duration}[music]",
-                    "[original][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[a]"])
+        video_args=["-map",f"{n+int(mix_music)}:v:0","-c:v","copy"]
+    filters.append("".join(labels)+concat)
+    if mix_music:
+        filters.extend([f"[{n}:a]volume={gain}dB,atrim=duration={duration}[music]",
+                        "[original][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[a]"])
+    else:
+        filters.append("[original]alimiter=limit=0.97:latency=1[a]")
     production_steps.step("工作台正在编码成片")
     result = subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y",*args,"-filter_complex",";".join(filters),
                  *video_args,"-map","[a]","-c:a","aac",
@@ -459,7 +532,7 @@ def _advance_delivery(wb, queue, delivery, source):
     media.finish_publication(folder)
     with connect(wb.db_path) as db:
         changes=notes(db, delivery)
-        project=db.execute("SELECT p.config_id,d.relpath FROM delivery d JOIN episode e ON e.id=d.episode_id "
+        project=db.execute("SELECT p.config_id,d.* FROM delivery d JOIN episode e ON e.id=d.episode_id "
                            "JOIN project p ON p.id=e.project_id WHERE d.id=?", (delivery,)).fetchone()
     revision=revision_for(source,changes)
     previous=status(folder)
@@ -493,8 +566,16 @@ def _advance_delivery(wb, queue, delivery, source):
             record("渲染中", published=last, action=label)
         with production_steps.observe(report):
             inputs=json.loads(source.read_bytes())
+            if (project and "manifest_hash" in project.keys() and project["manifest_hash"]
+                    and inputs.get("bgm") and "musicState" not in inputs):
+                # An old handoff belongs to one checked package, not today's adopted copy.
+                from .videoplan import delivery_reader
+                from .productionmusic import music_state
+                _, read = delivery_reader(queue.data/project["relpath"], delivery, project["manifest_hash"])
+                if music_state(read("episode.json")) == "backup":
+                    inputs = dict(inputs, musicState="backup")
             finding = None
-            if project and project[0] in ("puggy", "marketing_tiktok"):
+            if project and project["config_id"] in ("puggy", "marketing_tiktok"):
                 from . import bundledfinecut
                 work = folder/media.WORK
                 media.start(work)
@@ -503,9 +584,11 @@ def _advance_delivery(wb, queue, delivery, source):
             else:
                 from .effectiveversions import LIMIT, capped_cut, cut_edition
                 from .videoreview import accept_last_cut
-                script, dialogue = script_material(queue.data/project[1]) if project else ({}, set())
+                script, dialogue = script_material(queue.data/project["relpath"]) if project else ({}, set())
                 context=dict(script=script, clips=inputs["clips"], directorChanges=changes, dialogue=sorted(dialogue))
-                if inputs.get("bgmListened") and inputs.get("bgmListening"):
+                if inputs.get("musicState") == "backup":
+                    context["独立配乐"] = "仅备用，保留原声，不自动混入配乐。"
+                elif inputs.get("bgmListened") and inputs.get("bgmListening"):
                     context["配乐试听意见（原曲秒数，仅作剪辑参考）"] = inputs["bgmListening"]
                 ids=[c["segment"] for c in inputs["clips"]]
                 feedback_path = folder / '专家续修.json'
@@ -575,6 +658,14 @@ def _advance_delivery(wb, queue, delivery, source):
                         from .expertrules import media_item
                         actual_changes = [dict(edits=edits), *changes]
                         clips, gain = timeline(inputs, actual_changes)
+                        windows = [w for change in pending_changes for op in change["edits"]
+                                   if op["action"] == "replan" for w in op.get("sourceWindows", [])]
+                        if inherited and windows:
+                            from .cutwindows import check_plan
+                            old, old_gain = timeline(inputs, [dict(edits=inherited["edits"]), *changes])
+                            check_plan(dict(cuts=old), dict(cuts=clips), windows, repair_ids)
+                            if old_gain != gain or any(c["source_db"] != p["source_db"] for c, p in zip(clips, old)):
+                                raise ValueError("指定原拍摄段重剪不能改动整段原声或全片配乐")
                         number = cut_edition(folder, revision, 'plan', stamp)
                         cuthistory.lock_plan(folder, stamp, revision, number, answer, changes)
                         media_item(queue.data, delivery, 'finecut', 'plan', stamp, '13 剪辑稿')

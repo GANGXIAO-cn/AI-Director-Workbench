@@ -165,6 +165,30 @@ def writing_contract(profile):
     return "\n".join([instructions, *blocks, profile.get("supplement",""), *notes])
 
 
+def _frame_declaration(slot, shots, *, short=False):
+    label = f"Image {slot}"
+    relation = ": continuity for shots " if short else " supplies the visible continuity state for shot "
+    return label + relation + ", ".join(shots) + "."
+
+
+def compact_frame_declarations(text, slots):
+    """Only replace exact system declarations, with the same image and ordered shot list."""
+    if not slots or not text.startswith(HAPPY_HEADER):
+        return text
+    definitions = split_sections(text)[0]
+    spans = window_spans(text)
+    replacements = {}
+    for slot in slots:
+        shots = list(dict.fromkeys(str(n) for n, _, _, a, b in spans if f"Image {slot}" in media_labels(text[a:b])))
+        if shots:
+            full = _frame_declaration(slot, shots)
+            if definitions.splitlines().count(full) == 1:
+                replacements[full] = _frame_declaration(slot, shots, short=True)
+    start = text.index(definitions)
+    short = "\n".join(replacements.get(line, line) for line in definitions.split("\n"))
+    return text[:start] + short + text[start+len(definitions):]
+
+
 def sync_frames(text, bindings):
     """Bind actual continuity stills once, replacing stale declarations at the same slot."""
     if not bindings:
@@ -177,7 +201,7 @@ def sync_frames(text, bindings):
         shots = list(dict.fromkeys(str(n) for n, _, _, a, b in spans if label in media_labels(text[a:b])))
         if not shots:
             raise ValueError(f"逐镜正文缺少承接图 {label} 的用途")
-        definition = label + " supplies the visible continuity state for shot " + ", ".join(shots) + "."
+        definition = _frame_declaration(slot, shots)
         old = next((i for i,line in enumerate(lines) if (m:=MEDIA.match(line.strip())) and m[0]==label),None)
         if old is None:
             offset = next((i for i,line in enumerate(lines) if line.startswith(("Video ","Audio "))),len(lines))

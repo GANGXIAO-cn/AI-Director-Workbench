@@ -1,5 +1,6 @@
 """Apply structural corrections to this package's segment, preserving adopted manuscripts."""
 import json
+import re
 
 from . import stages, timeline
 from .db import connect, transaction, dumps
@@ -17,54 +18,149 @@ PATCH = dict(type='object',additionalProperties=False,required=['txt','durations
 
 
 def apply_scoped_replacements(original_txt: str, replacements: list[dict]) -> str:
-    """Apply exact, unique substring replacements so untouched text stays verbatim."""
-    updated = original_txt
+    """Locate every edit against the input, never another edit's output."""
+    spans = []
     for item in replacements:
         before = item['before']
-        after = item['after']
-        count = updated.count(before)
-        if count != 1:
-            raise ValueError(f'定点替换原文必须唯一匹配（当前匹配 {count} 次）：{before[:40]}')
-        updated = updated.replace(before, after, 1)
+        start = original_txt.find(before)
+        if not before or start < 0 or original_txt.find(before, start + 1) != -1:
+            raise ValueError(f'定点替换原文必须唯一匹配：{before[:40]}')
+        spans.append((start, start + len(before), item['after']))
+    updated = original_txt
+    limit = len(original_txt)
+    for start, end, after in sorted(spans, reverse=True):
+        if end > limit:
+            raise ValueError('定点替换的原文范围重叠')
+        updated = updated[:start] + after + updated[end:]
+        limit = start
     return updated
 
 
-def non_timing_edit_errors(original_txt: str, revised_txt: str, problem: str, shots: list[dict]) -> list[str]:
-    """Guard non-timing package patches against rewriting dialogue, timing, or unrelated plot lines."""
-    from difflib import SequenceMatcher
-    errors = []
-    if stages.TIME_RE.findall(original_txt) != stages.TIME_RE.findall(revised_txt):
-        errors.append('非时长包内补正不得修改时间窗')
+def _without_clocks(text):
+    from .videoformats import SPAN
+    if text.startswith('Reference media:'):
+        def mask(match):
+            left = match.start()
+            return match[0][:match.start(2)-left] + '<time>' + match[0][match.end(3)-left:]
+        return SPAN.sub(mask, text)
+    return stages.TIME_RE.sub('<time>', text)
+
+
+def _check_retiming(original, revised, shots, durations):
+    from .h3rework import literal_error, shot_window_mapping
+    from .officialh3 import QUOTED_LITERAL
+    from .videoformats import HAPPY_HEADER
+
+    if error := literal_error(original, revised):
+        raise ValueError('时窗补正须保留原段文字、对白与画面文字：' + error)
+    if original.startswith('subject_definitions:'):
+        # H3 prints a single cut time at the start of a new playback shot.
+        marker = re.compile(r'^(\[Shot (\d+)\][ \t]+At[ \t]+)(\d\d):(\d\d)(?:\.(\d{3}))?(?=[,， \t])', re.M)
+        if marker.sub(r'\g<1><time>', original) != marker.sub(r'\g<1><time>', revised):
+            raise ValueError('时窗补正只能同步本段镜头切点')
+        mapping = shot_window_mapping(original, shots)
+        starts, offset = {}, 0
+        for i, shot in sorted(enumerate(shots, 1), key=lambda pair: pair[1].get('order', 0)):
+            starts.setdefault(mapping[i], offset)
+            offset += durations.get(shot['id'], shot['duration_ms'])
+        if any(starts.get(int(m[2])) != stages.to_ms(*m.groups()[2:]) for m in marker.finditer(revised)):
+            raise ValueError('正文切点须与本段实际播放镜头的起始时间一致')
+        return
+    if _without_clocks(original) != _without_clocks(revised):
+        raise ValueError('时窗补正须保留原段文字与对白')
+    if original.startswith(HAPPY_HEADER):
+        # validate_happywan checks each printed window against the revised board.
+        return
+
+    # Legacy prompts may have one interval spanning several shots. Only map
+    # boundaries actually printed in the source, never invent a cut.
+    before = after = 0
+    cuts = {0: 0}
+    for shot in sorted(shots, key=lambda row: row.get('order', 0)):
+        before += shot['duration_ms']
+        after += durations.get(shot['id'], shot['duration_ms'])
+        cuts[before] = after
+
+    def intervals(text):
+        unquoted = QUOTED_LITERAL.sub(' ', re.sub(r'<d>.*?</d>', ' ', text))
+        return [(stages.to_ms(*m.groups()[:3]), stages.to_ms(*m.groups()[3:]))
+                for m in stages.TIME_RE.finditer(unquoted)]
+
+    old, new = intervals(original), intervals(revised)
+    if len(old) != len(new):
+        raise ValueError('时窗补正须保留原有时间句')
+    for previous, current in zip(old, new):
+        if not 0 <= current[0] < current[1] <= after:
+            raise ValueError('投递文本的时窗倒序或超过本段长度')
+        if any(a in cuts and cuts[a] != b for a, b in zip(previous, current)):
+            raise ValueError('正文中的镜头切点须随指定镜头时长同步，保留未涉及时窗')
+
+
+def _reference_fix(original, revised, problem):
+    from . import officialh3, videoformats
+    labels = re.compile('|'.join((stages.LABEL_RE.pattern, officialh3.MEDIA.pattern, videoformats.MEDIA.pattern)))
+    def label(token):
+        return videoformats.native_label(officialh3.package_text(token))
+    named = {label(m[0]) for m in labels.finditer(problem)}
+    old = [label(m[0]) for m in labels.finditer(original)]
+    new = [label(m[0]) for m in labels.finditer(revised)]
+    return (labels.sub('<ref>', original) == labels.sub('<ref>', revised) and len(old) == len(new)
+            and all(a == b or ((not named or a in named) and a.split()[0] == b.split()[0])
+                    for a, b in zip(old, new)))
+
+
+def _missing_declarations(original, revised, refs):
+    """A newly required asset can need a declaration in the HappyWan header."""
+    from .videoformats import HAPPY_HEADER, MEDIA, native_label
+    if not refs or not original.startswith(HAPPY_HEADER):
+        return False
+    old, sep, body = original.partition('\nStory and camera:')
+    new, marker, after = revised.partition('\nStory and camera:')
+    if not sep or not marker or body != after:
+        return False
+    expected = {native_label(r['label']) for r in refs}
+    existing = {m[0] for line in old.splitlines() if (m := MEDIA.match(line.strip()))}
+    missing = expected - existing
+    if not missing:
+        return False
+    kept = []
+    for line in new.split('\n'):
+        declaration = MEDIA.match(line.strip())
+        if declaration and declaration[0] in missing:
+            missing.remove(declaration[0])
+        else:
+            kept.append(line)
+    return not missing and kept == old.split('\n')
+
+
+def non_timing_edit_errors(original_txt: str, revised_txt: str, problem: str, shots: list[dict], *, refs=()) -> list[str]:
+    """Compare structural tokens, not the similarity of two descriptions."""
+    from .h3rework import literal_error
+    if error := literal_error(original_txt, revised_txt):
+        return ['包内补正不得删改原对白或画面文字：' + error]
     for shot in shots or []:
-        dialogue = shot.get('dialogue')
-        if isinstance(dialogue, str) and dialogue.strip() and dialogue.strip() in original_txt and dialogue.strip() not in revised_txt:
-            errors.append('非时长包内补正不得删改原对白')
-        for cue in shot.get('dialogueCues') or []:
-            line = cue.get('text') or cue.get('line') if isinstance(cue, dict) else None
-            if isinstance(line, str) and line.strip() and line.strip() in original_txt and line.strip() not in revised_txt:
-                errors.append('非时长包内补正不得删改原对白')
-    # Reference-label-only problems must keep non-label body text intact.
-    if problem and any(tok in problem for tok in ('参考标签', '不存在的参考', '缺少参考', '引用标签')):
-        orig_no_label = stages.LABEL_RE.sub('', original_txt)
-        rev_no_label = stages.LABEL_RE.sub('', revised_txt)
-        if orig_no_label != rev_no_label:
-            errors.append('参考标签补正不得改写正文动作与剧情')
-            return errors
-    orig_lines = [line for line in original_txt.splitlines() if line.strip()]
-    rev_lines = [line for line in revised_txt.splitlines() if line.strip()]
-    if len(orig_lines) != len(rev_lines):
-        errors.append('非时长包内补正不得增删原时间句结构')
-        return errors
-    for old_line, new_line in zip(orig_lines, rev_lines):
-        if old_line == new_line:
-            continue
-        old_body = stages.TIME_RE.sub('', old_line).strip()
-        new_body = stages.TIME_RE.sub('', new_line).strip()
-        ratio = SequenceMatcher(None, old_body, new_body).ratio()
-        if ratio < 0.6:
-            errors.append('非时长包内补正超出局部结构范围，禁止改写原动作或剧情')
-            break
-    return errors
+        lines = [shot.get('dialogue')]
+        lines.extend(c.get('text') or c.get('line') for c in shot.get('dialogueCues') or [] if isinstance(c, dict))
+        if any(isinstance(s, str) and s.strip() and original_txt.count(s.strip()) > revised_txt.count(s.strip())
+               for s in lines):
+            return ['包内补正不得删改原对白']
+    if any(t in problem for t in ('参考标签', '不存在的参考', '缺少参考', '引用标签', '引用声明')):
+        if '引用声明' in problem and _missing_declarations(original_txt, revised_txt, refs):
+            return []
+        if not _reference_fix(original_txt, revised_txt, problem):
+            return ['参考标签补正不得改写正文或其他引用']
+        return []
+    if any(t in problem for t in ('起止时间', '时间句缺少', '时间线应在')):
+        # The board itself stays frozen. Only an erroneous printed clock may be restored.
+        try:
+            _check_retiming(original_txt, revised_txt, shots, {})
+        except ValueError as exc:
+            return [str(exc)]
+        return []
+    markers = re.compile(r'^\[Shot \d+\][ \t]*', re.M)
+    if markers.sub('', original_txt) != markers.sub('', revised_txt):
+        return ['包内结构补正不得改写正文、时窗、声音或未点名的引用']
+    return []
 
 
 def key(versions, spec):
@@ -291,19 +387,21 @@ def repair(wb,cid,problem):
                 revised_txt = answer['txt']
                 if not timing and answer.get('replacements'):
                     revised_txt = apply_scoped_replacements(entry['txt'], answer['replacements'])
+                revised_windows = [dict(s, duration_ms=durations.get(s['id'], s['duration_ms'])) for s in shots]
+                if revised_txt == entry['txt'] and revised_windows == shots:
+                    raise ValueError('本次交付补正未改变所报结构问题')
                 revised=dict(entry,txt=revised_txt)
                 from .roleassembly import check
                 check(revised,entry)
                 if timing:
-                    if stages.TIME_RE.sub('',entry['txt'])!=stages.TIME_RE.sub('',revised_txt):
-                        raise ValueError('时窗补正须保留原段文字与对白')
-                    if any(stages.to_ms(*m.groups()[3:])>ms for m in stages.TIME_RE.finditer(revised_txt)):
-                        raise ValueError('投递文本的时窗超过本段长度')
+                    _check_retiming(entry['txt'], revised_txt, shots, durations)
                 else:
-                    boundary_errors = non_timing_edit_errors(entry['txt'], revised_txt, problem.get('problem', ''), shots)
+                    boundary_errors = non_timing_edit_errors(entry['txt'], revised_txt, problem.get('problem', ''), shots,
+                                                             refs=entry.get('refs', ()))
                     if boundary_errors:
                         raise ValueError('；'.join(boundary_errors))
-                errors=stages.check_segment_prompt(sid,revised,ms,seg['strategy'],seg['shots'],profile=ctx['spec'].get('videoProfile'))
+                errors=stages.check_segment_prompt(sid,revised,ms,seg['strategy'],seg['shots'],
+                                                   profile=ctx['spec'].get('videoProfile'),windows=revised_windows)
                 if errors or not answer['reason'].strip():
                     raise ValueError(str(errors) or '缺少修正依据')
                 answer = dict(answer, txt=revised_txt)
@@ -319,10 +417,19 @@ def repair(wb,cid,problem):
             basis=key(ctx['adopted'],ctx['spec'])
             if basis!=key(adopted(db,eid),wb._kickoff(db,eid)['spec']):
                 raise Conflict('当前采用依据已变化，请重新读取交付包')
-            # Keep corrections made by earlier receipt(s) to the same segment.
-            prior=db.execute('SELECT content FROM delivery_segment_patch WHERE episode_id=? AND basis=? AND segment=?',(eid,basis,sid)).fetchone()
-            previous=json.loads(prior[0])['durations'] if prior else {}
+            # Merge only with the segment and bindings the expert saw, never a later reply.
+            patches, refs = ctx['packageState']
+            current, current_refs = snapshot(db, eid, ctx['adopted'], ctx['spec'])
+            if [r for r in refs if r[0] == sid] != [r for r in current_refs if r[0] == sid]:
+                raise Conflict('本段交付参考已经更新，请重新读取交付包')
+            before = dict(patches).get(sid)
+            latest = dict(current).get(sid)
+            previous=json.loads(before)['durations'] if before else {}
             patch=dict(durations={**previous,**durations},txt=answer['txt'],reason=answer['reason'])
-            db.execute('INSERT OR REPLACE INTO delivery_segment_patch VALUES(?,?,?,?)',(eid,basis,sid,dumps(patch)))
-        write_atomic(saved,canonical(answer))
+            if not latest or json.loads(latest) != patch:
+                if latest != before:
+                    raise Conflict('本段交付补正已经更新，请重新读取交付包')
+                db.execute('INSERT OR REPLACE INTO delivery_segment_patch VALUES(?,?,?,?)',(eid,basis,sid,dumps(patch)))
+        if not saved.is_file() or saved.read_bytes() != canonical(answer):
+            write_atomic(saved,canonical(answer))
     return True

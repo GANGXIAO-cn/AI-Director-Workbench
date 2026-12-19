@@ -62,6 +62,14 @@ def _remix(queue, delivery, folder):
                        bgm=str(bgm.resolve()), bodySeconds=timeline["total"],
                        directorRequest="使用已生成配乐只重新混音，视频和剪点不重做",
                        bgmSha256=inputs["bgmSha256"], originalMovieSha256=movie_hash)
+        if timeline.get("sfx"):
+            request["sfx"] = timeline["sfx"]
+        if timeline.get("sourceGainOverrides") or timeline.get("sourceWindowOverrides"):
+            from .cutwindows import remix_gains
+            edit = frozen["edit"] if frozen else media.read(work/"edit.json")
+            segments = frozen["segments"] if frozen else (
+                media.read(work/"segments.json") if (work/"segments.json").is_file() else {})
+            _, request["gainWindows"] = remix_gains(inputs, timeline, edit, segments.get("segments", []), [])
         if frozen:
             request["recipe"] = frozen
         write_atomic(repair/"request.json", canonical(request))

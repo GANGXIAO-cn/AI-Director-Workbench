@@ -341,6 +341,46 @@ def _edit_spans(source,shots,ids):
     return spans
 
 
+def check_revision(before, after, shots, window):
+    """Validate an already assembled reply against the original windows, including on replay."""
+    from difflib import SequenceMatcher
+    from .reworkwindows import ranges
+    targets, required, bounds, limits = window
+    if not targets:
+        return
+    if before.get("refs") != after.get("refs") or before.get("prompt_format") != after.get("prompt_format"):
+        raise ValueError("点名镜头的格式及参考图必须沿用原稿")
+    source, text = before["txt"], after["txt"]
+    original, current = ranges(source, shots), ranges(text, shots)
+    spans = _edit_spans(source, shots, targets)
+    allowed = [(a,b,key) for left,right,key in spans for a,b in limits.get(key, [(left,right)])]
+    touched, covered = set(), set()
+    pos = offset = 0
+    for (left,right), (a,b) in sorted(set((original[i], current[i]) for i in original)):
+        if source[pos:left] != text[offset:a] or left < pos or a < offset:
+            raise ValueError("点名镜头以外的栏目、镜号与时间窗口须保留原稿")
+        old, new = source[left:right], text[a:b]
+        pos, offset = right, b
+        if old == new:
+            continue
+        if _LOCKED.findall(old) != _LOCKED.findall(new):
+            raise ValueError("改句不能变更锁定对白、画面文字或公共栏目")
+        for op, i, j, _, _ in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+            if op == 'equal':
+                continue
+            owners = [(x, y, k) for x, y, k in allowed if x <= left+i <= left+j <= y and x < right and y > left]
+            if len(owners) != 1:
+                raise ValueError("本轮回复改动了未点名的镜头或原句")
+            x, y, key = owners[0]
+            touched.add(key)
+            covered.add((x, y, key))
+    if source[pos:] != text[offset:]:
+        raise ValueError("点名镜头以外的栏目须保留原稿")
+    if (set(required) - touched or any(not group & touched for group in bounds)
+            or any((x, y, k) not in covered for k, pairs in limits.items() for x, y in pairs)):
+        raise ValueError("仍有点名镜头、原拍摄段或原句缺少修改")
+
+
 def _find_original(source,spans,before,shot_id=None):
     match = None
     for start,end,key in spans:

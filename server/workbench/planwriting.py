@@ -148,6 +148,11 @@ def ruling_scope_errors(plan, answer, specs=None):
     errors = shot_scope_errors(plan, segments, scope, anchors=anchors if isinstance(anchors, list) else ())
     if errors:
         return errors
+    required = answer.get('requiredShotFields', {})
+    if not isinstance(required, dict) or any(
+            sid not in (scope or {}) or not isinstance(fields, list) or not fields
+            or any(f not in scope[sid] for f in fields) for sid, fields in required.items()):
+        return ["requiredShotFields 只能列出本场 shotFields 中确实必须改的字段"]
     shot_segments = {shot["segment"] for shot in plan["shots"] if shot["id"] in (scope or {})}
     segment_fields = answer.get("segmentFields", {})
     errors = segment_scope_errors(plan, segments, segment_fields)
@@ -208,7 +213,7 @@ def duration_repair_scope(plan, segment_fields, shot_fields, specs):
     return durations, edits
 
 
-def patch_shot_fields(shot_rows, edited_rows, scope):
+def patch_shot_fields(shot_rows, edited_rows, scope, *, required=None):
     """Apply named properties in place, preserving neighbours and model-echoed fields."""
     if not isinstance(edited_rows, list):
         raise ValueError("须提交点名镜头的 shots 数组")
@@ -248,6 +253,11 @@ def patch_shot_fields(shot_rows, edited_rows, scope):
             retimed_by_seg.setdefault(current[sid]["segment"], set()).add(sid)
 
     for sid in scope:
+        missing = [f for f in (required or {}).get(sid, ()) if f not in patches.get(sid, {}) and not (
+            f == "duration_ms" and sid in unchanged_valid_duration and
+            len(retimed_by_seg.get(current[sid]["segment"], ())) >= 2)]
+        if missing:
+            raise ValueError(f"{sid} 未收到必改字段的实际修改：" + "、".join(missing))
         if patches.get(sid):
             continue
         if (scope[sid] == ["duration_ms"] and sid in unchanged_valid_duration
@@ -308,6 +318,67 @@ def mentioned_plan_segments(plan: dict | None, text: str) -> list[str]:
         if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(sh) + r"(?![A-Za-z0-9_-])", text)
     )
     return [sid for sid in seg_ids if sid in found]
+
+
+def revision_locations(plan, text):
+    """Separate explicit write targets from references, exclusions and quoted dialogue."""
+    from .generationids import clauses
+    from .segmentintake import _shot_ids
+    if not isinstance(plan, dict) or not text:
+        return [], set(), []
+    selected, excluded, shots = set(), set(), []
+    # An asset or tag in a format diagnostic is a noun, e.g. “G01：参考标签与上传顺序不符”.
+    for part, skip in clauses(re.sub(r'参考(?=图|素材|编号|标签|音频|视频)', '', text)):
+        (excluded if skip else selected).update(mentioned_plan_segments(plan, part))
+        if not skip:
+            shots.extend(_shot_ids(plan.get('shots', []), part))
+    ordered = [s['id'] for s in plan.get('segments', []) if s.get('id') in selected]
+    return ordered, excluded - selected, list(dict.fromkeys(shots))
+
+
+def revision_plan_segments(plan, text):
+    """Read-only context gathering continues to use mentioned_plan_segments."""
+    return revision_locations(plan, text)[0]
+
+
+def check_assembled_scope(base, updates, manifest):
+    """A full batch or a retained reply may echo neighbours, never rewrite them."""
+    selected = set(manifest["planSegments"])
+    shot_fields = manifest.get("planShotFields") or {}
+    segment_fields = manifest.get("planSegmentFields") or {}
+    durations = manifest.get("planSegmentDurations") or {}
+    bounded = ({s["segment"] for s in base["shots"] if s["id"] in shot_fields}
+               | segment_fields.keys() | durations.keys())
+    whole = selected - bounded
+    if shot_fields:
+        patch_shot_fields(base["shots"], updates.get("shots"), shot_fields, required=manifest.get("requiredShotFields"))
+    for field, location in (("segments", "id"), ("shots", "segment")):
+        records = updates.get(field)
+        if not isinstance(records, list) or not all(isinstance(r, dict) and r.get(location) for r in records):
+            raise ValueError("分镜整稿缺少本轮拍摄段或镜头")
+        if selected - {r[location] for r in records}:
+            raise ValueError("回包未覆盖点名分镜段")
+
+        def protected(rows):
+            result = []
+            for r in rows:
+                if r[location] in whole:
+                    continue
+                allowed = set(shot_fields.get(r["id"], ())) if field == "shots" else set(segment_fields.get(r["id"], ()))
+                if field == "segments" and r["id"] in durations:
+                    allowed.add("duration_ms")
+                result.append({k: v for k, v in r.items() if k != "order" and k not in allowed})
+            return result
+        if protected(records) != protected(base[field]):
+            raise ValueError("整稿回包改变了未点名的拍摄段、镜头或字段")
+    # A changed shot count shifts global order numbers, never the order of existing segments.
+    previous = [s["id"] for s in base["segments"]]
+    known = set(previous)
+    if [s["id"] for s in updates["segments"] if s["id"] in known] != previous:
+        raise ValueError("分镜返修不能移动原拍摄段")
+    for field in ("segments", "shots"):
+        for order, item in enumerate(updates[field], 1):
+            item["order"] = order
 
 
 def _source_document(entry):
@@ -1009,7 +1080,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
         base_plan = json.loads(db.execute("SELECT content FROM version WHERE id=?", (run["base_version_id"],)).fetchone()[0]) if run["base_version_id"] else None
         scope = manifest.get("planSegments")
         if base_plan and base_plan.get("shots") and not scope:
-            scope=mentioned_plan_segments(base_plan, task['goal'])
+            scope=revision_plan_segments(base_plan, task['goal'])
             if not scope:
                 raise ValueError("已有分镜须先定位本次修改的拍摄段")
         all_segments = shooting_segments(script)
@@ -1037,6 +1108,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
         target_segments = list(all_segments)
 
     shot_fields = manifest.get("planShotFields")
+    required_fields = manifest.get("requiredShotFields", {})
     segment_fields = manifest.get("planSegmentFields", {})
     segment_durations = manifest.get("planSegmentDurations") or {}
     if segment_durations:
@@ -1078,6 +1150,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
             if shot["id"] in effective_shots:
                 shot_scopes.setdefault(shot["segment"], {})[shot["id"]] = effective_shots[shot["id"]]
         basis = sha256_bytes(canonical([basis, shot_fields]))
+        if required_fields:
+            basis = sha256_bytes(canonical([basis, required_fields]))
 
     batches = group_batches(target_segments)
     silent_roles_list = list(production.get("silentRoles") or [])
@@ -1177,6 +1251,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     + "。shots 只交点名镜头的补丁，每项写原 id 和要改的字段。"
                     "本段其他镜头和字段只供理解衔接，由系统继承。"
                 )
+                required = {k: required_fields[k] for k in editable_shots if k in required_fields}
+                if required:
+                    trailer += "\n本段以下各项均须落实：" + dumps(required)
             if not writable:
                 trailer += (
                     f"\n本次分批起草 08 分镜（第 {batch_num}/{len(batches)} 批），仅编写以下拍摄段：{seg_budget_text}。"
@@ -1276,7 +1353,8 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     if sid in segment_durations:
                         segment = dict(segment, duration_ms=segment_durations[sid])
                     originals = [s for s in base_plan["shots"] if s["segment"] == sid]
-                    shots = patch_shot_fields(originals, fields.get("shots"), editable_shots) if editable_shots else originals
+                    shots = patch_shot_fields(originals, fields.get("shots"), editable_shots,
+                                              required=required_fields) if editable_shots else originals
                     if any(s["duration_ms"] != old["duration_ms"] for s, old in zip(shots, originals)):
                         total_ms = sum(s["duration_ms"] for s in shots)
                         if total_ms > timeline.MAX_SEGMENT_MS:

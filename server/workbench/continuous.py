@@ -7,7 +7,7 @@ from functools import partial
 
 from .db import connect, transaction, dumps, new_id
 from .errors import Conflict, Rejected, ExecutorUnavailable, PromptBindingRequired, row
-from . import workflow, revisionreview, stressrouting, localrevision, decisions, productfacts, promptbindings, effectiveversions
+from . import workflow, revisionreview, stressrouting, localrevision, decisions, productfacts, promptbindings, effectiveversions, manuscriptparts
 from .quickstart import QuickStartMixin
 from .continuous_supplements import ContinuousSupplements
 from .continuous_images import ContinuousImages, MaterialWait, cursor_lock
@@ -567,13 +567,13 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         asset_ids=list(dict.fromkeys(a for a in (r.get("assetIds") or []) if isinstance(a,str) and a.strip()))
         original_base=r.get("originalBaseVersionId") or base
         if stage=='plan' and base:
-            from .planwriting import mentioned_plan_segments
+            from .planwriting import revision_plan_segments
             base_plan=self._continuous_version(base)
             is_note_only = bool(
                 (effective_local_edit and effective_local_edit.get('field') == localrevision.NOTES or pending_reminders)
                 and not r.get('segments')
             )
-            scoped=r.get('segments') or ([] if (is_note_only or r.get('repairDecision')) else mentioned_plan_segments(base_plan,r['reason']))
+            scoped=r.get('segments') or ([] if (is_note_only or r.get('repairDecision')) else revision_plan_segments(base_plan,r['reason']))
             # Mixed revision guard: never downgrade to reminder-only localEdit when body segments are specified.
             if (effective_local_edit and effective_local_edit.get('field') == localrevision.NOTES
                     and r.get('segments')):
@@ -1486,6 +1486,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                       before=manuscriptscope.selected(stage,base,scope),
                                       after={k:(version['content'][k][len(base.get(k,[])):] if ids=={'add':'scene'} else
                                                 manuscriptscope.selected(stage,version['content'],{k:ids})[k]) for k,ids in scope.items()})
+                        if stage in manuscriptparts.EARLY:
+                            material['targetStatus'] = manuscriptscope.progress(stage, base, version['content'], scope)
             if stage=='stress':
                 from .topicruntime import read_runtime
                 kickoff = self._kickoff(db,eid)
@@ -1676,6 +1678,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 scope_errors = _ms.validate(answer.get('manuscriptScope'), fields_catalog)
                 if scope_errors:
                     return scope_errors
+                try:
+                    manuscriptparts.refine(stage, version['content'], answer['manuscriptScope'],
+                                           answer['reason'], answer.get('anchors'))
+                except ValueError as exc:
+                    return [str(exc)]
             if answer.get('manuscriptScope') is not None and stage in ('asset_design',):
                 from . import manuscriptscope as _ms
                 fields_catalog = _ms.catalog(stage, version['content'])
@@ -1702,9 +1709,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             if stage=='plan':
                 errors=referenceops.validate(answer,reference_material)
                 if errors:return errors
-                if (answer.get('shotFields') or answer.get('segmentFields')) and answer.get('manuscriptChange') is False:
+                if (answer.get('shotFields') or answer.get('requiredShotFields') or answer.get('segmentFields')) and answer.get('manuscriptChange') is False:
                     return ['只改引用时不填写镜头正文字段']
-                if answer['action']=='revise' and (answer.get('segmentFields') is not None or answer.get('shotFields') is not None or answer.get('segmentDurations') is not None or not (
+                if answer['action']=='revise' and (answer.get('segmentFields') is not None or answer.get('shotFields') is not None or answer.get('requiredShotFields') is not None or answer.get('segmentDurations') is not None or not (
                     (single_local or {}).get('field')=='shots'
                     or (single_local or {}).get('field')==localrevision.NOTES and not answer.get('segments')
                     or (batch_reminders or answer.get('reminderEdit')) and not answer.get('segments')
@@ -1793,6 +1800,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             instruction += (
                 '只改具体镜头时，在 shotFields 逐镜列出可改字段，例如 {"实际镜号":["continuity"]}，'
                 '并在 segments 列所属段。anchors 只列确实要写入的镜号，邻镜只在理由中引用。'
+                '同一镜有多项必须一起落实时，在 requiredShotFields 逐镜列出这些必改字段。仅允许联动的字段不列为必改。'
+                '返修验收时对照本场 shotFieldStatus 核实原问题是否已解决，允许联动但无需改变的字段保留原样。'
                 '补整段总时长时，在 segmentFields 填 {"实际段号":["duration_ms"]}，由系统按已采用的段时长补齐（段总时长已与剧本一致时勿填）。'
                 '调整镜头时长时，单镜 duration_ms 只能为 1000、2000 或 3000 毫秒整数，同段各镜之和须等于本轮确定的段总时长（不填 1500/3500 等非整秒）；'
                 '段总时长沿用已采用预算；确须重排镜头时长时至少点名两个镜头。'
@@ -1804,6 +1813,15 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         if stage in manuscriptscope.STAGES and stage not in ('asset_design','publish'):
             instruction+=' 局部修改时在 manuscriptScope 点名字段，数组字段的值为实际条目编号数组，普通文本字段的值为 null。'
             material['writableLocations']=manuscriptscope.catalog(stage,version['content'])
+            if stage == 'story':
+                parts = manuscriptparts.paragraphs(version['content'].get('synopsis'))
+                if len(parts) > 1:
+                    material['synopsisParagraphs'] = {i: m[0][:40] for i, m in parts.items()}
+                    instruction += '只改梗概部分段落时，synopsis 填 {"paragraphs":["实际段号"]}，参照段不要列入。'
+            if stage == 'characters':
+                instruction += '只改角色卡某字段时，characters 填 {"实际角色编号":["identity"]} 等具体字段，整张卡才填编号数组。'
+            if material.get('targetStatus'):
+                instruction += '逐项核对 targetStatus，未变项须判断是否确需修改。可说明理由沿用原文，只退回仍需改动的条目。'
         if stage=='publish':
             instruction += publishreview.INSTRUCTION
         if stage == 'asset_design':
@@ -1929,7 +1947,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             fields_catalog = manuscriptscope.catalog(stage, version['content'])
             normalized_scope = manuscriptscope.normalize_scope(answer['manuscriptScope'], fields_catalog)
             if not manuscriptscope.validate(normalized_scope, fields_catalog):
-                detail['manuscriptScope'] = normalized_scope
+                detail['manuscriptScope'] = manuscriptparts.refine(
+                    stage, version['content'], normalized_scope, reason, answer.get('anchors'))
         explicit_shots = stage == 'plan' and answer.get('shotFields')
         if isinstance(answer.get('localEdit'), dict) and not explicit_shots:
             detail['localEdit'] = answer['localEdit']
@@ -1946,6 +1965,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             detail['reminderEdits'] = list(answer['reminderEdits'])
         if explicit_shots:
             detail['shotFields'] = explicit_shots
+            if answer.get('requiredShotFields'):
+                detail['requiredShotFields'] = answer['requiredShotFields']
         if stage == 'plan' and answer.get('segmentFields'):
             detail['segmentFields'] = answer['segmentFields']
         if stage == 'plan' and answer.get('segmentDurations'):
@@ -2218,7 +2239,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
 
         self._continuous_confirm_supplements(cid,stage)
 
-    def _continuous_create(self,cid,stage,goal=None,base=None,auto=False,readonly=False,prompt_images=None,format_repair=False,rebuild=False,prompt_segments=None,prompt_notes_only=False,plan_segments=None,repair_decision=None,command_id=None,local_edit=None,manuscript_scope=None):
+    def _continuous_create(self,cid,stage,goal=None,base=None,auto=False,readonly=False,prompt_images=None,format_repair=False,rebuild=False,prompt_segments=None,prompt_notes_only=False,plan_segments=None,repair_decision=None,command_id=None,local_edit=None,manuscript_scope=None,optional_fields=()):
         value=self._continuous_checkpoint(cid); eid=value['episode_id']
         art=self._continuous_art(eid,stage)
         with connect(self.db_path) as db:
@@ -2239,23 +2260,12 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 detail=json.loads(saved[0]) if saved else {}
                 manuscript_scope=detail.get('manuscriptScope')
                 if stage=='publish' and detail.get('fixes'):
-                    manuscript_scope={f['field']:None for f in detail['fixes']}
-                    if 'cues' in manuscript_scope and fields['cues'] is not None:
-                        from .publishreview import _strings
-                        cues=self._continuous_version(base)['cues']
-                        matches=set()
-                        for fix in detail['fixes']:
-                            if fix['field']!='cues':continue
-                            if isinstance(fix.get('row'), int) and 1 <= fix['row'] <= len(cues):
-                                matches.add(str(fix['row']))
-                                continue
-                            found=[str(i) for i,cue in enumerate(cues,1) if any(fix['quote'] in v for v in _strings(cue))]
-                            if len(found)!=1:
-                                manuscript_scope=None
-                                break
-                            matches.update(found)
-                        if manuscript_scope:
-                            manuscript_scope['cues']=sorted(matches)
+                    from .publishreview import repair_scope
+                    try:
+                        manuscript_scope=repair_scope(detail['fixes'],doc)
+                    except ValueError:
+                        # Legacy ambiguous instructions still need the existing local locator.
+                        manuscript_scope=None
             manuscript_scope=manuscript_scope or manuscriptscope.explicit_scope(instruction,fields)
             if not manuscript_scope:
                 raw_scope,_=self._continuous_bounded_json(cid,'当前稿局部定位',base,
@@ -2264,12 +2274,14 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     lambda a:manuscriptscope.validate(a,fields),stage=stage)
                 manuscript_scope = manuscriptscope.normalize_scope(raw_scope, fields)
         if stage=='plan' and base and not readonly and not local_edit and not plan_segments:
-            from .planwriting import mentioned_plan_segments
+            from .planwriting import revision_locations
             board=self._continuous_version(base)
             if board.get('shots'):
-                plan_segments=mentioned_plan_segments(board,instruction)
+                plan_segments,excluded,_=revision_locations(board,instruction)
                 if not plan_segments:
-                    catalog={v['id']:v.get('purpose','') for v in board['segments']}
+                    catalog={v['id']:v.get('purpose','') for v in board['segments'] if v['id'] not in excluded}
+                    if not catalog:
+                        raise Rejected('参考或排除的分镜段不属于本次改稿范围')
                     answer,_=self._continuous_bounded_json(cid,'分镜局部定位',base,
                         '根据修改意见定位当前候选的具体段，返回 {"segments":["段号"]}。',
                         dict(version=base,instruction=instruction,segments=catalog),lambda a:
@@ -2309,8 +2321,9 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 if receipt:prior_job=json.loads(receipt['result'])
         if base and not readonly and not command_id:
             command_id=f'{cid}:local:'+fingerprint([stage,base,instruction,local_edit,manuscript_scope,plan_segments,
-                                                     prompt_segments,prompt_notes_only])
+                                                     prompt_segments,prompt_notes_only,*optional_fields])
         submit=partial(self.create_task,eid,stage,instruction,automatic_run=cid,continuous_report=cid if stage=='stress' and not readonly and not base else None,auto_revise=auto,executor=executor,
+                             **({'optional_fields':optional_fields} if optional_fields else {}),
                              repair_decision=repair_decision,**({'manuscript_scope':manuscript_scope} if manuscript_scope else {}),**({'local_edit':local_edit} if local_edit else {}),creation_role='expert' if readonly and stage=='stress' else 'review' if stage=='stress' else None,
                              base_version_id=base,**({"prompt_segments":prompt_segments,"prompt_notes_only":prompt_notes_only} if prompt_segments or prompt_notes_only else {}),**({"plan_segments":plan_segments} if plan_segments else {}),prompt_images=((not readonly) if prompt_images is None else prompt_images) if stage=='prompts' else None,discussion_only=readonly,workspace_revision=art['revision'] if art and readonly else None,
                              command_id=command_id or f'{cid}:create:{new_id()}',**({'rebuild':True} if rebuild else {}))

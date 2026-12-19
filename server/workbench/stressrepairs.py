@@ -265,6 +265,7 @@ class StressRepairMixin:
         script = self._adopted_content(db,eid,'script') or {}
         scenes = {str(scene['id']):scene for scene in script.get('scenes', [])}
         scene_ids = set()
+        issue_scenes = {}
         if action in ('revise','verify'):
             for item in issues:
                 locations = step.get('locations',{}).get(item['id']) or item.get('locations') or item['issue'].get('sceneIds') or []
@@ -281,6 +282,7 @@ class StressRepairMixin:
                     db.execute("UPDATE repair_plan SET steps=? WHERE id=?",(dumps(steps),pid))
                     return self._advance_repair(db,pid)
                 scene_ids.update(matches)
+                issue_scenes[item['id']] = sorted(matches)
         if action=="revise":
             goal="留在当前剧本审查项，用指定场次的动作解决原问题。只提交点名场次或对应拍摄段的局部修改，保留各项编号与其他内容。上游材料只作标准。"
 
@@ -322,6 +324,7 @@ class StressRepairMixin:
             entries=[dict(role='request',name='本次剧本审查项',text=goal),
                      dict(role='adopted_script',name='script:'+versions['script'],text=dumps(scoped))]
             header['repairSceneIds']=sorted(scene_ids)
+            header['repairIssueScenes']=issue_scenes
         tid,_=self._draft_thread(db,ep["project_id"],eid,aid,stage,goal,executor)
         rid=self._queue_run(db,tid,"revise" if base else "create",base,goal,entries=entries,
                             extra_header=header,message_entries=extra,discussion_only=action in ("early","verify","locate"))

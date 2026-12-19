@@ -4,8 +4,19 @@ import json
 from . import shooting
 from .db import dumps, new_id
 from .storycheck import check_story
+from .manuscriptparts import EARLY
 
 LIMIT = 3
+
+
+def unchanged_draft(stage, content, parent):
+    """Registration and a verbatim return still belong to the underlying draft."""
+    if stage not in EARLY or not parent:
+        return False
+    from .manuscriptscope import NON_BODY_REGISTRATION_KEYS
+    previous = json.loads(parent)
+    return all(content.get(k) == previous.get(k)
+               for k in (content.keys() | previous.keys()) - NON_BODY_REGISTRATION_KEYS)
 
 
 def writes_manuscript(manifest):
@@ -51,11 +62,13 @@ def manuscripts(wb, db, art):
         WHERE kind='director_round' AND json_extract(result,'$.artifact')=? ORDER BY rowid DESC LIMIT 1""",
         (art['id'],)).fetchone()
     rows = db.execute("""SELECT v.*, r.task_id, r.purpose, r.status AS run_status, i.inherited,
+            b.content AS original,
             EXISTS(SELECT 1 FROM command c WHERE c.kind='save_manual'
               AND json_extract(c.result,'$.versionId')=v.id AND NOT EXISTS (
                 SELECT 1 FROM continuous_run cr WHERE cr.episode_id=? AND
                 substr(c.command_id,1,length(cr.id)+1)=cr.id||':')) AS director_edit
         FROM version v LEFT JOIN run r ON r.id=v.source_run_id
+        LEFT JOIN version b ON b.id=v.base_id
         LEFT JOIN expert_rule_item i ON i.subject=v.artifact_id AND i.ref=v.id
         WHERE v.artifact_id=? AND v.rowid>? ORDER BY v.rowid""", (art['episode_id'],art['id'],marker[1] if marker else 0))
     candidates = {}
@@ -63,9 +76,8 @@ def manuscripts(wb, db, art):
     for v in rows:
         if v['origin'] == 'manual' and v['director_edit'] and not v['inherited']:
             # Saving an unfinished or unchanged form is not a new creative instruction.
-            base = db.execute("SELECT content FROM version WHERE id=?", (v['base_id'],)).fetchone()
             content = json.loads(v['content'])
-            if base and content == json.loads(base[0]):
+            if v['original'] and (unchanged_draft(art['stage'],content,v['original']) or content == json.loads(v['original'])):
                 continue
             if wb.adoption_gate(v['id'], db)['formatErrors']:
                 continue
@@ -74,6 +86,8 @@ def manuscripts(wb, db, art):
             candidates.clear()
             start = v['id']
         elif v['origin'] == 'ai' and v['task_id'] and v['run_status']=='succeeded' and not v['inherited']:
+            if art['stage'] in EARLY and unchanged_draft(art['stage'],json.loads(v['content']),v['original']):
+                continue
             candidates[v['task_id']] = v
         elif art['stage'] == 'asset_design' and candidates and v['inherited'] and v['origin'] == 'combined':
             # The expert's registrations are the readable copy of the same checklist.

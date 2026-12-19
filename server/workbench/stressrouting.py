@@ -17,6 +17,29 @@ ITEM_SUBFIELDS = {
 }
 
 
+def frozen_read(wb, run, manifest):
+    """The diagnosis is never evidence of the earlier, script-only read."""
+    if run['base_version_id']:
+        return wb._continuous_version(run['base_version_id']).get('retelling')
+    text = manifest.get("coldRetelling")
+    path = wb.store.run_dir(run["id"]) / "cold-read.json"
+    if not text and path.is_file():
+        text = json.loads(path.read_bytes())["retelling"]
+    if text is not None and (not isinstance(text, str) or not text.strip()):
+        raise ValueError("首次冷读复述为空")
+    return text
+
+
+def bind_read(result, artifact_id, text):
+    """Use the same frozen value on live intake and replay. Errata have their own expert path."""
+    if not text or not isinstance(result, dict) or result.get("kind") != "draft":
+        return
+    changes = result.get("changes")
+    if isinstance(changes, list):
+        result["changes"] = [c for c in changes if not isinstance(c, dict) or c.get("field") != "retelling"]
+        result["changes"].append(dict(targetId=artifact_id, field="retelling", value=text))
+
+
 def parse_report_fields(fields, report):
     """Parse top-level report fields and optional item/subfield paths (e.g. issues.I02.problem)."""
     if not isinstance(fields, list) or not fields or not isinstance(report, dict):

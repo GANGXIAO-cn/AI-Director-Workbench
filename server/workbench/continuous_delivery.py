@@ -5,7 +5,7 @@ from .errors import Conflict, Rejected
 from .productionnotes import same_handoff
 from .workflow import needs_manuscript_review
 from . import deliverybindings
-from .planwriting import mentioned_plan_segments
+from .planwriting import revision_plan_segments
 
 
 def plan_repair_segments(plan, problem):
@@ -19,7 +19,7 @@ def plan_repair_segments(plan, problem):
         if not set(problem['shotIds']) <= by_shot.keys():
             raise Conflict('受影响镜头已变化，重新读取采用分镜')
         return list(dict.fromkeys(by_shot[sid] for sid in problem['shotIds']))
-    return mentioned_plan_segments(plan, problem['problem']) or None
+    return revision_plan_segments(plan, problem['problem']) or None
 
 
 class ContinuousDelivery:
@@ -190,8 +190,19 @@ class ContinuousDelivery:
         from .filmauto import resume_delivery
         start = resume_delivery(self, delivery['id'])
         self._continuous_cursor(cid,stage='delivery',phase='done',deliveryId=delivery['id'])
-        reason = ('交付核验已完成 · 不生成视频，可在第 11 步下载图文包' if start.get('state') == '不生成视频'
-                  else '发布文案与图文交付已完成，视频和配乐由后台接续，专家将自动选材精剪')
+        state = start.get('state')
+        progress = {
+            '不生成视频': '不生成视频，可在第 11 步下载图文包',
+            '历史交付': '本包为历史交付，未再次启动影音制作',
+            '已结束': '本次影音制作已结束',
+            '待开工': '影音制作待开工',
+            '已开工': '影音制作已开工',
+            '开工受阻': '影音制作开工受阻',
+            '等待自动重试': '影音制作等待自动重试',
+        }.get(state, '影音制作状态尚未核实')
+        if state in ('开工受阻', '等待自动重试') and start.get('error'):
+            progress += '，' + start['error']
+        reason = '交付核验已完成 · ' + progress
         self._continuous_update(cid,state='done',reason=reason,choice=None)
         return True
 
