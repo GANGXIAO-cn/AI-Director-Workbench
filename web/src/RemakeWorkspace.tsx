@@ -93,6 +93,8 @@ type RemakeState = {
     channel: string;
     account?: string;
     taskId?: string;
+    canResubmitVideo?: boolean;
+    retryToken?: string;
     startedAt?: number;
     finishedAt?: number | null;
     elapsedSec?: number;
@@ -1527,7 +1529,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                       <div className="rm-video-placeholder is-error">
                         <strong>生成失败{(v.retryCount ?? 0) > 0 ? `（已重试 ${v.retryCount} 次）` : ""}</strong>
                         <div style={{ wordBreak: "break-word" }}>{v.error || "请检查 RunningHub Key 与余额后重试"}</div>
-                        {v.taskId && <div style={{ fontSize: 10, color: "#9ea4b2" }}>保留原任务号：{v.taskId}（点恢复不会重复提交）</div>}
+                        {v.taskId && <div style={{ fontSize: 10, color: "#9ea4b2" }}>原任务号：{v.taskId}{v.canResubmitVideo?"（已失败或取消，重新生成将提交新任务）":"（点恢复不会重复提交）"}</div>}
                       </div>
                     ) : (
                       <div className="rm-video-placeholder">点击下方提交 H3 生成</div>
@@ -1555,9 +1557,9 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                           className="btn primary"
                           style={{ flex: 1 }}
                           disabled={!!busy}
-                          onClick={() => runAction(`恢复/重试 ${seg.label}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/retry`, { method: "POST" }))}
+                          onClick={() => runAction(`恢复/重试 ${seg.label}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/retry${v.retryToken ? "?expected=" + encodeURIComponent(v.retryToken) : ""}`, { method: "POST" }))}
                         >
-                          {v?.taskId ? "↻ 恢复取片（不重提）" : "↻ 原版重试"}
+                          {v?.canResubmitVideo ? "↻ 重新生成本段" : v?.taskId ? "↻ 恢复取片（不重提）" : "↻ 原版重试"}
                         </button>
                       ) : isRunning ? (
                         <button
@@ -1565,7 +1567,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                           style={{ flex: 1 }}
                           disabled={!!busy}
                           title="若服务重启导致进度停滞，可点此恢复查询原任务（不会重复提交）"
-                          onClick={() => runAction(`恢复查询 ${seg.label}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/retry`, { method: "POST" }))}
+                          onClick={() => runAction(`恢复查询 ${seg.label}`, () => apiJson(`/api/remake/sessions/${state.id}/videos/${seg.id}/retry?expected=running`, { method: "POST" }))}
                         >
                           ⏳ 生成中 · 点此续查
                         </button>

@@ -30,6 +30,15 @@ def timing(folder):
     return json.loads(path.read_bytes()) if path.is_file() else {}
 
 
+def retry_token(receipt, version, state):
+    """Bind a click to the displayed attempt, including identical rejections without task IDs."""
+    try:
+        stamp = receipt.stat().st_mtime_ns
+    except FileNotFoundError:
+        stamp = 0
+    return f"{version}-{state}-{stamp}"
+
+
 def fetch_output(
     hub, task, pending: Path, node, *, file_type=None, submitted_at=None, stop=None,
     generation_timeout=None,

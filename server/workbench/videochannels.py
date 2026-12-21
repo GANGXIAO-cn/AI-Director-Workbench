@@ -194,7 +194,7 @@ def bind(queue, db, delivery, episode):
     return limit
 
 
-def account(queue, db, route, saved=None):
+def account(queue, db, route, saved=None, *, remember_key=True):
     config = _connections(db).get(route["channel"])
     if not config:
         raise ValueError("本集原视频连接不存在")
@@ -206,7 +206,7 @@ def account(queue, db, route, saved=None):
     if not key:
         raise ValueError("本集原视频账号缺少密钥，请在视频与配乐通道中检查")
     fp = _fingerprint(key)
-    if not original and not config.get("fingerprint") and not queue.credentials.get(_env(fp)):
+    if remember_key and not original and not config.get("fingerprint") and not queue.credentials.get(_env(fp)):
         # Preserve the first accepted environment key for later read-only recovery.
         queue.credentials.set(_env(fp), key)
     return dict(name="fal:" + config["id"], account=binding.get("account", config["account"]),

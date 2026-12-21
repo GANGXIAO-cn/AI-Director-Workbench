@@ -100,6 +100,24 @@ class WriterRevisionError(ValueError):
     """The writer must correct its reply before this round can be submitted."""
 
 
+class ManualFrameRetryError(WriterRevisionError):
+    """A requested extra correction failed after the normal recheck already ran."""
+
+
+def authorize_frame_retry(directory):
+    """Cover only failures already present on this segment when the director clicked."""
+    revisions = directory / "prompt-revisions"
+    failures = {}
+    for path in revisions.glob("*/frame-correction.json"):
+        if not (path.parent / "edits.json").is_file():
+            raw = path.read_bytes()
+            if json.loads(raw).get("failed"):
+                failures[path.parent.name] = sha256_bytes(raw)
+    if failures:
+        # The active input is known only after binding the frames in prepare().
+        write_atomic(revisions / "frame-retry.json", canonical(failures))
+
+
 def shot_window_mapping(source, windows):
     # Review numbers follow the frozen board array. H3 numbers follow playback order.
     numbers = list(shot_ranges(source))
@@ -567,13 +585,17 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
         if record.is_file():
             return checked(json.loads(record.read_bytes())["edits"])
         checkpoint = folder / "frame-correction.json"
-        progress = json.loads(checkpoint.read_bytes()) if slots and checkpoint.is_file() else {}
+        raw = checkpoint.read_bytes() if slots and checkpoint.is_file() else b""
+        progress = json.loads(raw) if raw else {}
+        grant = folder.parent / "frame-retry.json"
+        pending = json.loads(grant.read_bytes()) if slots and grant.is_file() else {}
+        manual = bool(pending) and pending.get(key) == sha256_bytes(raw)
         correction = progress.get("correction", "")
         for attempt in range(int(bool(correction)), 2):
             executor, slot, connection, _ = episode_expert(data, delivery, "create", "package")
             writer_key = sha256_bytes(canonical(slot))
-            if progress.get("failed") and progress["writer"] == writer_key:
-                raise ValueError("承接改稿已用完本轮补正。换模型或通道后恢复原任务。" + progress["failed"])
+            if progress.get("failed") and progress["writer"] == writer_key and not manual:
+                raise ValueError("承接改稿未完成，可手动重试本段。" + progress["failed"])
             attachments = sorted((frame_paths or {}).items()) if supports_images(executor, slot.get("model")) else []
             legend = "\n".join(f"附件 {i} 对应 " + ("" if happy else "H3 ") + "图号 " + reference(n)
                                for i,(n,_) in enumerate(attachments, 1))
@@ -592,10 +614,19 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
                 images=[path for _,path in attachments], connection=connection,
             )
             step("写稿 AI 正在局部修改镜头提示词")
+            if pending:
+                # A pause before the dispatch check must not spend the director's retry.
+                write_atomic(grant, canonical({}))
+                pending = {}
+            number = attempt + 1
+            if progress.get("failed"):
+                # Track the new attempt before calling the writer, even after a model change.
+                number = progress.get("attempt", 2) + 1
+                write_atomic(checkpoint, canonical(dict(progress, writer=writer_key, attempt=number)))
             result, _ = run_call(
                 executor,
                 req,
-                base_attempt=attempt + 1,
+                base_attempt=number,
                 error_prefix="本段提示词改写未完成：",
                 unknown_message="本段提示词局部改写请求结果未知，已停止自动重试；手动恢复可重新提交未完成改写",
             )
@@ -616,8 +647,10 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
                 correction = "\n上次答复：" + json.dumps(result.structured, ensure_ascii=False) + "\n仅纠正以下校验问题：" + reason
                 message = "写稿人补修后仍未通过：" + reason
                 if slots:
-                    write_atomic(checkpoint, canonical(dict(correction=correction, writer=writer_key,
+                    write_atomic(checkpoint, canonical(dict(correction=correction, writer=writer_key, attempt=number,
                                                             failed=message if attempt else "")))
+                    if manual and attempt:
+                        raise ManualFrameRetryError(message) from exc
                 if attempt:
                     raise WriterRevisionError(message) from exc
         write_atomic(record, canonical(dict(edits=edits, writer=slot)))

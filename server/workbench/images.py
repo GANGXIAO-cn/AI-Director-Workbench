@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
-from . import fixedimage, imagechoices, imageorder, timeline
+from . import fixedimage, imagechoices, imageorder, timeline, assetretry
 from io import BytesIO
 from itertools import zip_longest
 import os
@@ -946,7 +946,7 @@ class ImagesMixin:
         check = getattr(provider, "cannot_retrieve", None)
         return bool(previous["state"] == "unknown" and check and check(rid))
 
-    def _retry_after_image_slot(self, batch, previous, automatic):
+    def _retry_after_image_slot(self, batch, previous, automatic, director_asset=False):
         """A waiting retry must still be safe when the direct channel frees a slot."""
         try:
             if automatic:
@@ -955,6 +955,8 @@ class ImagesMixin:
                     run = row(db, "SELECT state,pause_requested FROM continuous_run WHERE id=?", cid)
                     if run["pause_requested"] or run["state"] not in ("running", "waiting_external"):
                         return False
+            if director_asset:
+                return assetretry.unresolved(self, batch, previous)
             sent = json.loads(previous["route"] or "{}").get("provider", batch["provider"])
             provider = self.image_providers_map.get(sent)
             result = provider.inspect(previous["local_request_id"]) if provider else None
@@ -1004,7 +1006,9 @@ class ImagesMixin:
                     continue
                 if req["replaces_id"]:
                     previous = row(db, "SELECT * FROM image_request WHERE id=?", req["replaces_id"])
-                    if not self._image_retry_confirmed(original_batch, previous):
+                    director_asset = assetretry.authorized(db, batch_id, req["id"])
+                    if not (assetretry.unresolved(self, original_batch, previous) if director_asset
+                            else self._image_retry_confirmed(original_batch, previous)):
                         deferred.add(req["id"])
                         continue
                 ordinal = self._original_ordinal(req)
@@ -1036,7 +1040,7 @@ class ImagesMixin:
                 timeout = image_wait_timeout(db, b["provider"], b["operation"])
             edit_options = {}
             if req["replaces_id"] and hasattr(prov, "in_flight"):
-                edit_options["before_send"] = lambda: self._retry_after_image_slot(original_batch, previous, automatic)
+                edit_options["before_send"] = lambda: self._retry_after_image_slot(original_batch, previous, automatic, director_asset)
             if b["provider"] == "openai-image-api" and inputs:
                 if item.get("markupRegions"):
                     edit_options["markupRegions"] = item["markupRegions"]

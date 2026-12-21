@@ -1,3 +1,4 @@
+import { AssetRetry } from "./AssetRetry";
 import { useEffect, useState } from "react";
 import { blob, cmd, q } from "./api";
 import { ErrorLine, rno, useAction, useQuery } from "./ui";
@@ -144,6 +145,7 @@ export function AssetWorksheet({ctx,space}:{ctx:any;space:React.ReactNode}) {
         await cmd("initialize_asset_worksheet",{episode_id:ctx.eid,version_id:sheet.data!.versionId});await refresh();
       })}>用当前采用清单生成工作单</button></> : <>
     <p>共 {rows.length} 项 · 已有图 {count("已有图")} · 待决定 {pending.length} · 待出图 {count("待出图")} · 待选图 {picks.length} · 已选定用途 {rows.filter(r=>r.adopted_version_id||r.decision==="text_only").length}</p>
+    <AssetRetry offer={ctx.assetRetries} reload={refresh}/>
     <div className="row wrap worksheet-toolbar">
       {pending.length && !ready.length ? <button className="btn primary" onClick={()=>first(pending[0])}>逐项决定复用还是出图</button> :
        ready.length ? <button className="btn primary" disabled={act.busy||!provider||!size} onClick={()=>act.run(async()=>{
@@ -267,6 +269,7 @@ function NeedRow({r,ctx,scenes,library,rows,checked,toggle,change,adopt,required
     <details><summary>出图提示词</summary><textarea aria-label={r.title+"的提示词"} value={prompt} onChange={e=>setPrompt(e.target.value)}/>
       <button className="btn" disabled={act.busy||!!r.request||prompt===r.image_prompt} onClick={()=>edit("edit_prompt",{prompt})}>保存提示词</button></details>
     {!!r.prompt_changed && <div>清单提示词已更新<p>{r.source_prompt}</p><button className="btn" onClick={()=>edit("use_source")}>使用清单提示词</button> <button className="btn" onClick={()=>edit("keep_prompt")}>保留手改提示词</button></div>}
+    <AssetRetry offer={ctx.assetRetries} needKey={r.need_key} reload={()=>onRefresh([])}/>
     {r.request ? <button className="btn" onClick={()=>ctx.openBatch({id:r.request.batchId})}>查看批次</button> : <>
       {["prop","product"].includes(r.kind) && <div>
         <button className="btn" aria-expanded={productPicker} onClick={toggleProducts}>从商品库选主图</button>{" "}

@@ -11,12 +11,12 @@ import threading
 import time
 
 from . import production_steps, videochannels
-from .cloudtask import PollInterrupted, timing
+from .cloudtask import PollInterrupted, retry_token, timing
 from .videoreview import MediaCallError, MediaSubmissionUnknown
 from . import mediarequests
 from .storage import canonical, file_sha256, sha256_bytes, write_atomic
 from .local_credentials import LocalCredentials
-from .h3rework import WriterRevisionError
+from .h3rework import ManualFrameRetryError, WriterRevisionError, authorize_frame_retry
 from . import filmedit, productionmusic, videosegment, videobudget, onlineworkflows, videoimports
 
 VIDEO_STOP_STATES = {"cancelled": "已取消", "timed_out": "已超时"}
@@ -86,6 +86,20 @@ def interrupted_upload(folder, error):
     receipt = json.loads(path.read_bytes()) if path.is_file() else {}
     return (not receipt.get("task") and not receipt.get("nodeInfoList")
             and receipt.get("status") in (None, "uploading"))
+
+
+def rejected_parameters(receipt):
+    # Older attempts could be left at retry_ready by the no-replay parameter guard.
+    return (receipt.get("binding", {}).get("protocol") == "fal-queue"
+            and receipt.get("status") == "retry_ready" and not receipt.get("task")
+            and bool(receipt.get("parameterError")))
+
+
+def _retry_token(job, folder):
+    receipt = folder / "trial.json"
+    if not receipt.is_file() and job["round"] == 0:
+        receipt = folder.parent / "prompt-revisions" / "frame-retry.json"
+    return retry_token(receipt, job["round"], job["state"])
 
 
 class VideoQueue:
@@ -247,6 +261,37 @@ class VideoQueue:
             for idx, a in enumerate(rows)
         ]
 
+    def _account_wait(self, db, accounts, route):
+        """Explain the dispatcher's capacity checks without changing queued jobs."""
+        if route and route["channel"] != "h3":
+            try:
+                account = videochannels.account(self, db, route, remember_key=False)
+            except ValueError as exc:
+                return str(exc)
+            name, pool = account["account"], account["pool"]
+            used, shared = db.execute(
+                "SELECT count(*) FILTER (WHERE fp=?),count(*) FILTER (WHERE pool=?) "
+                "FROM video_assignment JOIN job USING(delivery,segment) WHERE state IN ('生成中','待核对')",
+                (account["fingerprint"], pool)).fetchone()
+            pool_capacity = account["pool_capacity"]
+        else:
+            if not accounts or not accounts[0]["connected"]:
+                return "默认 RunningHub 账号未配置或密钥不可用"
+            account = accounts[0]
+            name, pool = account["name"], account["pool"]
+            active = dict(db.execute(
+                "SELECT account, count(*) FROM ("
+                "SELECT account FROM job WHERE state IN ('生成中','待核对') UNION ALL "
+                "SELECT account FROM soundtrack WHERE state IN ('生成中','待核对')) GROUP BY account"))
+            used = active.get(name, 0)
+            shared = sum(active.get(a["name"], 0) for a in accounts if a["pool"] == pool)
+            pool_capacity = account["poolCapacity"]
+        if db.execute("SELECT 1 FROM cooldown WHERE name=? AND until>?", (account["name"], time.time())).fetchone():
+            return f"账号「{name}」正在等待云端名额，稍后自动派发"
+        if used >= account["capacity"] or (pool and shared >= pool_capacity):
+            return f"账号「{name}」并发已满，空出名额后自动派发"
+        return ""
+
     def view(self, delivery):
         with self.db() as db:
             self.register_old_deliveries(db)
@@ -263,6 +308,10 @@ class VideoQueue:
             control = db.execute(
                 "SELECT paused, ended FROM episode_control WHERE delivery=?", (delivery,)
             ).fetchone()
+            account_wait = ""
+            if (not control or not (control["paused"] or control["ended"])) and any(
+                    r["state"] == "排队中" and not r["error"] for r in rows):
+                account_wait = self._account_wait(db, accounts, route)
             source_changes = videoimports.pending(db, delivery)
             imported = [dict(r) for r in db.execute('SELECT * FROM video_import WHERE delivery=? ORDER BY created_at', (delivery,))]
         from .expertrules import media_hold
@@ -307,12 +356,25 @@ class VideoQueue:
             record = json.loads(ledger.read_bytes()) if ledger.is_file() else {}
             item["bindings"] = record.get("bindings", [])
             item["skipped"] = record.get("skipped", [])
-            if item["state"] == "需处理" and not ended and (current / "trial.json").is_file():
-                saved = json.loads((current / "trial.json").read_bytes())
+            if item["state"] in ("需处理", "待核对", "已超时", "已取消") and not ended and not item["canRetryExpert"]:
+                item["retryToken"] = _retry_token(item, current)
+                receipt = current / "trial.json"
+                saved = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
                 binding = saved.get("binding", {})
-                if saved.get("status") in ("cloud_failed", "rejected") and binding.get("protocol") == "fal-queue":
-                    from .falvideo import prompt_limit
+                status = videosegment.video_query_status(saved)
+                if status in ("cloud_failed", "rejected", "cancelled") or rejected_parameters(saved):
                     item["canResubmitVideo"] = True
+                    if binding.get("protocol") != "fal-queue" and str(saved.get("code")) == "821":
+                        name = f"账号「{item['account']}」" if item["account"] else "RunningHub 账号"
+                        item["error"] = f"{name}付费积分不足（821），补充积分后可直接重试。"
+                elif item["state"] == "需处理" and not saved.get("task") and (
+                        not saved or status in ("uploading", "retry_ready", "capacity")):
+                    item["canRetryPreparation"] = True
+                    if (item["error"] or "").startswith("承接改稿已用完本轮补正。"):
+                        item["error"] = "承接改稿未完成，可手动重试本段。" + item["error"].split("。", 2)[-1]
+                if item.get("canResubmitVideo") and binding.get("protocol") == "fal-queue":
+                    from .falvideo import prompt_limit
+                    item["parameterRejected"] = bool(saved.get("parameterError"))
                     limit = prompt_limit(binding, {})
                     length = len(saved.get("prompt", ""))
                     if limit and length > limit:
@@ -344,7 +406,8 @@ class VideoQueue:
                 reasons = [dep["source"] + "：" + dep["note"]
                            + ("（" + by_segment[dep["source"]]["error"] + "）" if by_segment[dep["source"]]["error"] else "")
                            for dep in item["deps"] if dep["source"] in pending]
-                item["action"] = "等待 " + "；".join(reasons) if reasons else item["error"] or "等待派发"
+                wait = account_wait if not paused and not ended else ""
+                item["action"] = "等待 " + "；".join(reasons) if reasons else item["error"] or wait or "等待派发"
             if item['sourceChanges']:
                 item['action'] = '承接来源已替换，请查看本段与新来源是否接得上：' + '、'.join(item['sourceChanges'])
         if music:
@@ -694,6 +757,8 @@ class VideoQueue:
             raise ValueError('须先找回原视频，不能把未知的视频生成请求当作审片重新提交')
         for target, purpose in pending_pre:
             mediarequests.authorize_retry(target, purpose)
+        if not saved and job["round"] == 0 and any(purpose == "revise" for _, purpose in pending_pre):
+            authorize_frame_retry(folder.parent)
         return '排队中'
 
     def end(self, delivery):
@@ -1290,6 +1355,10 @@ class VideoQueue:
             self.defer_media(job, "排队中", exc)
         except MediaSubmissionUnknown as exc:
             self.update(job, "需处理", error=str(exc))
+        except ManualFrameRetryError as exc:
+            # Recheck the failed checkpoint on the next dispatch. A manual attempt
+            # must not increase the automatic retry count or extend its backoff.
+            self.update(job, "排队中", error="等待自动重试 · " + str(exc)[:300])
         except WriterRevisionError as exc:
             self.defer_media(job, "排队中", exc)
         except MediaCallError as exc:
@@ -1380,17 +1449,24 @@ class VideoQueue:
         finally:
             self.wake.set()
 
-    def retry(self, delivery, segment, *, resubmit_expert=False):
+    def retry(self, delivery, segment, *, resubmit_expert=False, resubmit=False, expected=None):
         with self.db() as db:
             if self._ended_in(db, delivery):
                 raise ValueError("本集制作已结束，无法恢复原任务")
             row = db.execute(
                 "SELECT * FROM job WHERE delivery=? AND segment=?", (delivery, segment)
             ).fetchone()
+            if row and expected is not None and expected != _retry_token(row, self.directory(delivery, segment, row["round"])):
+                return  # A delayed click refreshes the UI, never authorizes another attempt.
             if not row or row["state"] not in ("待核对", "需处理", "审片中", "已取消", "已超时"):
                 raise ValueError("该段没有可恢复的任务")
             path = self.directory(delivery, segment, row["round"]) / "trial.json"
             r = json.loads(path.read_bytes()) if path.exists() else {}
+            terminal = videosegment.video_query_status(r) in ("rejected", "cloud_failed", "cancelled")
+            if expected is not None and terminal and not resubmit:
+                return
+            if resubmit and not terminal and not rejected_parameters(r):
+                raise ValueError("本段状态已变化，请核对当前任务")
             expert = path.parent / "expert"
             resumed_state = None
             if resubmit_expert:
@@ -1408,19 +1484,16 @@ class VideoQueue:
                     raise ValueError('原审片请求仍在处理中，请等待原请求结束')
                 db.execute('UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=?',
                            (delivery, segment, row['round']))
-            if r.get("status") == "submitting" and not r.get("task"):
+            if not r.get("task") and (r.get("status") in ("submitting", "submitted", "query_error", "timed_out")
+                                      or (not r and not resumed_state and row["state"] in ("待核对", "已超时"))):
                 raise ValueError("云端可能已接单，请先核对原任务号")
-            if videosegment.video_query_status(r) in ("rejected", "cloud_failed", "cancelled"):
-                # An explicit recovery after correcting the provider or workflow stays in this same round.
-                previous = path.parent / "failed-submission.json"
-                if previous.is_file():
-                    stamp = sha256_bytes(path.read_bytes())[:16]
-                    archive = path.parent / ("failed-submission-" + stamp + ".json")
-                    if not archive.exists():
-                        from .storage import write_atomic
-                        write_atomic(archive, path.read_bytes())
-                videosegment.reset_failed(path.parent)
+            if terminal:
+                videosegment.reset_failed(path.parent, manual=resubmit)
                 r = json.loads(path.read_bytes())
+            elif resubmit and rejected_parameters(r):
+                write_atomic(path, canonical(dict(r, manualResubmit=True)))
+            elif not r and not resumed_state and row["round"] == 0 and row["state"] == "需处理":
+                authorize_frame_retry(path.parent.parent)
             state = (
                 resumed_state
                 if resumed_state
@@ -1434,6 +1507,9 @@ class VideoQueue:
                 "UPDATE job SET state=?,error='' WHERE delivery=? AND segment=?",
                 (state, delivery, segment),
             )
+            if state == "排队中":
+                db.execute("UPDATE media_retry SET until=0 WHERE delivery=? AND segment=? AND round=? AND until>0",
+                           (delivery, segment, row["round"]))
         self.wake.set()
 
     def start(self):

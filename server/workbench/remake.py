@@ -26,6 +26,7 @@ from typing import Any
 
 from . import finecutmedia as media, fixedvideo, publishing, remakefinecut, remake_catalog, remake_compare, remake_language, remake_progress, spcreative
 from .errors import Rejected
+from .cloudtask import retry_token
 from .storage import canonical, write_atomic
 
 MAX_REF_IMAGES = 9
@@ -311,6 +312,7 @@ class RemakeStore:
         self.wb = wb
         self.root = self.data_root / "remake_sessions"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._video_workers = set()
 
     def list_project_library(self, project_id: str) -> list[dict[str, Any]]:
         """Read real project library entries (with blob image URLs) from workbench DB."""
@@ -597,6 +599,14 @@ class RemakeStore:
             vids = state.setdefault("videos", {})
             for seg in state.get("segments") or []:
                 sid = seg["id"]
+                video = vids.get(sid)
+                if video and video.get("status") == "error":
+                    version = int(video.get("version") or 1)
+                    receipt = remake_compare.run_dir(self, session_id, sid, version) / "trial.json"
+                    video["retryToken"] = retry_token(receipt, version, video["status"])
+                    if video.get("taskId"):
+                        saved = remake_compare.read(receipt) if receipt.is_file() else {}
+                        video["canResubmitVideo"] = bool(saved.get("cloudFailed") and saved.get("taskId") == video["taskId"])
                 found_versions = []
                 for mp4 in sorted(vdir.glob(f"{sid}_R*.mp4")):
                     m = re.fullmatch(rf"{re.escape(sid)}_R(\d+)\.mp4", mp4.name)
@@ -631,7 +641,14 @@ class RemakeStore:
 
     def save(self, state: dict[str, Any]) -> dict[str, Any]:
         state["updatedAt"] = _now()
-        write_atomic(self._state_path(state["id"]), canonical(state))
+        # Retry controls describe a live receipt and must not become part of other saved edits.
+        stored = state
+        if any("retryToken" in v for v in (state.get("videos") or {}).values() if isinstance(v, dict)):
+            stored = dict(state, videos={
+                sid: {k: x for k, x in v.items() if k not in ("canResubmitVideo", "retryToken")}
+                if isinstance(v, dict) else v for sid, v in state["videos"].items()
+            })
+        write_atomic(self._state_path(state["id"]), canonical(stored))
         return state
 
     def details(self, session_id):
@@ -2526,10 +2543,9 @@ class RemakeStore:
         with sem:
             try:
                 trial = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {"files": {}, "seed": secrets.randbelow(2**50)}
-                # Only an explicit terminal failure allows another submission.
+                # Only a director action can retire a failed task. Restart is receive-only.
                 if trial.get("cloudFailed"):
-                    trial.pop("taskId", None)
-                    trial.pop("cloudFailed", None)
+                    raise ValueError("原任务已失败或取消，请手动重新生成本段")
 
                 # Recovery uses the original receipt even if the project cards have since changed.
                 if not trial.get("taskId"):
@@ -2585,6 +2601,9 @@ class RemakeStore:
                     if not trial.get("taskId") and trial.get("submitting"):
                         raise ValueError("云端可能已接单，请核对任务号，不会重复提交")
                     if not trial.get("taskId"):
+                        # An upload can stop before submit. Save its owner with the first handle.
+                        trial.update(account=account["name"], workflowId=workflow_id, site=account["site"],
+                                     keyFingerprint=hashlib.sha256(account["key"].encode()).hexdigest()[:16])
                         _patch_video({"status": "uploading", "statusText": "正在上传参考单图至 RunningHub…", "error": ""})
                         graph = hub.graph(workflow_id)
                         total_imgs = len(assets_map)
@@ -2631,19 +2650,21 @@ class RemakeStore:
                                 "statusText": "正在提交 H3 云端生成任务…" + (f"（第 {cap_try} 次）" if cap_try > 1 else ""),
                                 "error": "",
                             })
-                            trial.update(submitting=True, account=account["name"], workflowId=workflow_id,
-                                         site=account["site"], keyFingerprint=hashlib.sha256(account["key"].encode()).hexdigest()[:16])
+                            trial["submitting"] = True
                             _save_trial()
                             res = hub.submit(workflow_id, nodes, instance)
-                            if res.get("code") not in (None, 0, "0"):
-                                trial["submitting"] = False
-                                _save_trial()
                             reply = res.get("data") or {}
                             tid = reply.get("taskId") if isinstance(reply, dict) else None
                             code_str = str(res.get("code") or "")
                             if tid:
                                 task_id = str(tid)
                                 break
+                            if res.get("code") not in (None, 0, "0"):
+                                trial["submitting"] = False
+                                _save_trial()
+                                if code_str not in ("415", "421"):
+                                    write_atomic(run_dir / f"failed-submission-{time.time_ns()}.json",
+                                                 canonical(dict(trial, code=code_str)))
                             if code_str in ("415", "421") and cap_try < max_cap_retries:
                                 _patch_video({
                                     "status": "retrying",
@@ -2653,6 +2674,8 @@ class RemakeStore:
                                 time.sleep(30)
                                 continue
                             msg = str(res.get("msg") or code_str or "云端未返回任务号").replace(account["key"], "[hidden]")[:300]
+                            if code_str == "821":
+                                msg = f"账号「{account['name']}」付费积分不足（821），补充积分后可直接重试。"
                             raise ValueError(f"RunningHub 提交失败：{msg}")
 
                         trial.update(submitting=False, submittedAt=time.time())
@@ -2694,7 +2717,7 @@ class RemakeStore:
                     code_str = str(result.get("code"))
                     if code_str != "0":
                         if code_str in ("805", "807"):
-                            trial["cloudFailed"] = True
+                            trial.update(cloudFailed=True, cloudCode=code_str)
                             _save_trial()
                         if code_str == "807":
                             raise ValueError("视频生成已取消（原任务查询返回 807）")
@@ -2741,7 +2764,7 @@ class RemakeStore:
                     "updatedAt": _now(),
                 })
 
-    def generate_segment_video(self, session_id: str, segment_id: str, *, dry_run: bool = False, resume_same_version: bool = False, comparison_version=None, suggested_prompt=None) -> dict[str, Any]:
+    def generate_segment_video(self, session_id: str, segment_id: str, *, dry_run: bool = False, resume_same_version: bool = False, comparison_version=None, suggested_prompt=None, expected=None) -> dict[str, Any]:
         import threading
 
         with self._get_state_lock():
@@ -2754,6 +2777,13 @@ class RemakeStore:
             vdir.mkdir(exist_ok=True)
             prev = state["videos"].get(segment_id) or {}
             if resume_same_version and prev.get("status") == "done":
+                return state
+            if expected is not None and expected != prev.get("retryToken", "running"):
+                return state
+            # A queued/uploading status can outlive the process. Only a live worker
+            # blocks another click. The per-version file lock also covers other processes.
+            worker_key = (session_id, segment_id)
+            if worker_key in self._video_workers:
                 return state
             if comparison_version is not None:
                 choice = f"{segment_id}:{comparison_version}"
@@ -2787,15 +2817,21 @@ class RemakeStore:
                     original = json.loads(trial_path.read_bytes())
                 if original.get("submitting") and not original.get("taskId"):
                     raise Rejected("云端可能已接单，请先核对任务号，不会重复提交")
-                if prev.get("taskId") and not original.get("taskId"):
+                if (prev.get("taskId") and not original.get("taskId")
+                        and prev["taskId"] != original.get("resubmittingFrom")):
                     raise Rejected("缺少原任务回执，不能重新提交")
-            pinned = (original.get("account") or prev.get("account")) if original.get("taskId") else None
+            resubmit = bool(original.get("cloudFailed") and original.get("taskId"))
+            if resubmit and (prev.get("status") != "error" or original["taskId"] != prev.get("taskId")):
+                prev.update(status="error", taskId=original["taskId"], error="原任务已失败或取消，请手动重新生成本段")
+                return self.save(state)
+            pinned = (original.get("account") or prev.get("account")) if original.get("taskId") and not resubmit else None
             source = dict(state, models=dict(state.get("models") or {}, videoChannel=pinned)) if pinned else state
             account, workflow_id = (None, "") if dry_run else self._resolve_runninghub_account(source)
-            if original.get("taskId"):
+            if resume_same_version:
+                workflow_id = original.get("workflowId") or prev.get("workflowId") or workflow_id
+            if original.get("taskId") and not resubmit:
                 if not account or (pinned and account["name"] != pinned):
                     raise Rejected("原任务所属的 RunningHub 账号不可用，请检查账号设置")
-                workflow_id = original.get("workflowId") or workflow_id
                 fingerprint = original.get("keyFingerprint")
                 if fingerprint and fingerprint != hashlib.sha256(account["key"].encode()).hexdigest()[:16]:
                     from .videoqueue import VideoQueue
@@ -2805,6 +2841,27 @@ class RemakeStore:
                     account = dict(account, key=previous_key)
                 if original.get("site") in ("https://www.runninghub.ai", "https://www.runninghub.cn"):
                     account = dict(account, site=original["site"])
+            if resume_same_version and not account and not dry_run:
+                raise Rejected("当前 RunningHub 账号未配置或密钥不可用，保留原任务")
+            if resubmit:
+                stamp = hashlib.sha256(canonical(original)).hexdigest()[:16]
+                archive = trial_path.with_name(f"failed-submission-{stamp}.json")
+                if not archive.exists():
+                    write_atomic(archive, canonical(original))
+                original["resubmittingFrom"] = original.pop("taskId")
+                original.pop("cloudFailed")
+                original.pop("cloudCode", None)
+                original.pop("submittedAt", None)
+            if original and not original.get("taskId") and account:
+                fingerprint = hashlib.sha256(account["key"].encode()).hexdigest()[:16]
+                owner = original.get("account") or prev.get("account")
+                changed = (original.get("keyFingerprint", fingerprint) != fingerprint
+                           or (owner and owner != account["name"])
+                           or original.get("site", account["site"]) != account["site"])
+                if changed:
+                    original.update(files={}, account=account["name"], site=account["site"], keyFingerprint=fingerprint)
+                if resubmit or changed:
+                    write_atomic(trial_path, canonical(original))
 
             if comparison_version is not None:
                 if account is None:
@@ -2858,11 +2915,12 @@ class RemakeStore:
                 return self.save(state)
 
             now_ts = time.time()
-            started_at = float(prev.get("startedAt") or now_ts) if (resume_same_version and prev.get("taskId")) else now_ts
+            active_task = original.get("taskId") or ""
+            started_at = float(prev.get("startedAt") or now_ts) if active_task else now_ts
             state["videos"][segment_id] = {
                 "segmentId": segment_id,
                 "status": "queued",
-                "statusText": f"恢复查询原任务（{account['name']}）" if (resume_same_version and prev.get("taskId")) else f"排队等待中（{account['name']}）",
+                "statusText": f"恢复查询原任务（{account['name']}）" if active_task else f"排队等待中（{account['name']}）",
                 "version": version_no,
                 "versionLabel": f"R{version_no:02d}",
                 "videoPath": "",
@@ -2870,7 +2928,7 @@ class RemakeStore:
                 "channel": account["name"],
                 "account": account["name"],
                 "workflowId": workflow_id,
-                "taskId": (original.get("taskId") or prev.get("taskId", "")) if resume_same_version else "",
+                "taskId": active_task,
                 "startedAt": started_at,
                 "finishedAt": None,
                 "elapsedSec": 0.0,
@@ -2880,18 +2938,27 @@ class RemakeStore:
             }
             state["step"] = max(state.get("step", 4), 4)
             saved = self.save(state)
+            self._video_workers.add(worker_key)
 
-        t = threading.Thread(
-            target=self._run_h3_segment_worker,
-            args=(session_id, segment_id, version_no, account, workflow_id),
-            daemon=True,
-        )
-        t.start()
+        def run(*args):
+            try:
+                self._run_h3_segment_worker(*args)
+            finally:
+                with self._get_state_lock():
+                    self._video_workers.discard(worker_key)
+
+        try:
+            threading.Thread(target=run, args=(session_id, segment_id, version_no, account, workflow_id),
+                             daemon=True).start()
+        except Exception:
+            with self._get_state_lock():
+                self._video_workers.discard(worker_key)
+            raise
         return saved
 
-    def retry_segment_video(self, session_id: str, segment_id: str) -> dict[str, Any]:
+    def retry_segment_video(self, session_id: str, segment_id: str, *, expected=None) -> dict[str, Any]:
         """Safely retry or resume a failed/interrupted segment without double-submitting an existing RunningHub taskId."""
-        return self.generate_segment_video(session_id, segment_id, resume_same_version=True)
+        return self.generate_segment_video(session_id, segment_id, resume_same_version=True, expected=expected)
 
     def recover_inflight_media(self) -> list[dict[str, str]]:
         """On server startup, resume polling already-accepted RunningHub video/BGM tasks without resubmitting."""
@@ -2914,7 +2981,9 @@ class RemakeStore:
                         task_id = str(json.loads(trial.read_bytes()).get("taskId") or "")
                 if task_id and v.get("status") in ("generating", "queued", "retrying", "submitting"):
                     try:
-                        self.retry_segment_video(session_id, sid)
+                        result = self.retry_segment_video(session_id, sid)
+                        if result and result["videos"][sid].get("status") == "error":
+                            continue  # A terminal receipt arrived before the last status was saved.
                         resumed.append({"sessionId": session_id, "kind": "video", "segmentId": sid, "taskId": task_id})
                     except Exception:
                         continue

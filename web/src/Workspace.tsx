@@ -1,3 +1,4 @@
+import type { AssetRetryOffer } from "./AssetRetry";
 import {ProductionChat} from "./ProductionChat";
 import {DirectorMovies,VideoProduction,FilmStatusScope} from "./VideoProduction";
 import {TopicRuntimeTag} from "./TopicRuntime";
@@ -42,6 +43,7 @@ import { ColumnDivider, savedWidths, type Widths } from "./WorkspaceColumns";
 import { frameOrientation } from "./specs";
 
 type Ctx = {
+  assetRetries?:AssetRetryOffer;
   location:StoryLocation|null;
   write:(name:string,args:Record<string,any>)=>Promise<any>; locked:boolean; openTrial:()=>void; view: any; eid: string; reload: () => Promise<void>; sel: Selection; setSel: (s: Selection) => void; assets: any[];
   batches: any[]; focus: string | null; setFocus: (v: string | null) => void; openBatch: (b: any) => void;
@@ -105,6 +107,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
   const [cols, setCols] = useState<Widths>(savedWidths);
   useEffect(()=>{try {localStorage.setItem("ws-cols", JSON.stringify(cols));} catch { /* storage disabled */ }}, [cols]);
   const [batch, setBatch] = useState<any>(null);
+  const [assetRetries,setAssetRetries]=useState<AssetRetryOffer>();
   const [showPalettes, setShowPalettes] = useState(false);
   const [showMethod, setShowMethod] = useState(false);
   const [showStageInputs, setShowStageInputs] = useState(false);
@@ -150,7 +153,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
   const focus = stage === "asset_design" && requestedVersion &&
     !stageArtifact?.versions.some((version:any)=>version.id === requestedVersion) ? null : requestedVersion;
   const inputVersion = focus ?? stageArtifact?.adopted_version_id ?? stageArtifact?.versions.at(-1)?.id;
-  const ctx: Ctx = { location, locked:stageArtifact?.editState==="protected", view: v, eid: id, reload, sel, setSel, assets: assets.data ?? [], batches: batches.data ?? [], focus, setFocus,
+  const ctx: Ctx = { assetRetries:assetRetries?.episodeId===id?assetRetries:undefined, location, locked:stageArtifact?.editState==="protected", view: v, eid: id, reload, sel, setSel, assets: assets.data ?? [], batches: batches.data ?? [], focus, setFocus,
     write:(name,args)=>cmd(name,{...args,editor_guard:[stageArtifact.id,stageArtifact.revision]}),
     openBatch: setBatch, openTrial:()=>setTrialRoute(id+":"+stage) };
   const previews = v.artifacts.flatMap((a:any)=>a.versions.map((version:any)=>({
@@ -232,7 +235,7 @@ export default function Workspace({ id, stage }: { id: string; stage: string }) 
         {/* 实测 122：备图工作单也保留导演助手，切换素材页签时对话不消失。 */}
         {productionPage && <ProductionChat key={id+stage} view={v} reload={reload} project={v.episode.project_id} episode={id} stage={stage}
           delivery={routeParams.get("delivery")}/>}
-        {!canvasMode && !productionPage && <Assistant key={id + ":" + stage} composeRef={composeRef} openTrial={ctx.openTrial} openRequirements={()=>setRequirements(true)} view={v} stage={stage} sel={sel} setSel={setSel} reload={reload} focus={focus} batches={ctx.batches} onOpenBatch={setBatch} />}
+        {!canvasMode && !productionPage && <Assistant onAssetRetries={worksheet?setAssetRetries:undefined} key={id + ":" + stage} composeRef={composeRef} openTrial={ctx.openTrial} openRequirements={()=>setRequirements(true)} view={v} stage={stage} sel={sel} setSel={setSel} reload={reload} focus={focus} batches={ctx.batches} onOpenBatch={setBatch} />}
         {preview && <aside className="focus-preview" aria-label="成果预览">
           <header className="spread"><strong>{preview.label}</strong><button className="btn" onClick={()=>setPreviewId("")}>关闭预览</button></header>
           {Object.entries(preview.version.content).map(([field,value])=><section key={field}>

@@ -308,9 +308,9 @@ def router(queue, external, wb=None, worker=None):
         return status(did)
 
     @api.post("/{delivery}/{segment}/retry")
-    def retry(delivery: str, segment: str):
+    def retry(delivery: str, segment: str, resubmit: bool = False, expected: str | None = None):
         require_generation(delivery)
-        call(queue.retry, delivery, segment)
+        call(queue.retry, delivery, segment, resubmit=resubmit, expected=expected)
         return call(queue.view, delivery)
 
     @api.post("/{delivery}/{segment}/expert-retry")

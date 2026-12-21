@@ -16,7 +16,8 @@ from .continuous_judgments import fingerprint
 from .continuous_delivery import ContinuousDelivery
 from .continuous_fixes import ContinuousFixes
 from .storycheck import check_story
-from .continuous_recovery import ContinuousRecovery
+from .continuous_recovery import ContinuousRecovery, IMAGE_RECOVERY_GRACE
+from . import assetretry
 from .stressrepairs import adopted, issue_stage, upstream_basis
 
 STAGES = workflow.ORDER[:6]
@@ -137,6 +138,10 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 missing.update(set(selection(db,ep['project_id'],stage))-set(selection(db,episode_id,stage)))
             decisions=[dict(r) for r in db.execute('SELECT * FROM ai_decision WHERE continuous_id=? ORDER BY created_at,rowid',(saved[0],))] if saved else []
         value=self._continuous_record(saved[0]) if saved else None
+        asset_retries = []
+        if value and value['state'] in ('waiting_external', 'failed'):
+            with connect(self.db_path) as db:
+                asset_retries = assetretry.targets(self, db, value, IMAGE_RECOVERY_GRACE)
         grid_retry=None
         if value and value['state']=='failed':
             with connect(self.db_path) as db:
@@ -188,7 +193,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 image_progress=dict(counts,requests=[dict(r) for r in requests],latestError=latest_error)
                 if value['mode']=='full':
                     value['cursor']['progress']=dict(current=counts['adopted'],total=counts['total'])
-        return dict(run=value,execution=execution,gridRetry=grid_retry,imageProgress=image_progress,methods=methods,decisions=decisions,expert=self.episode_expert(episode_id),issues=self.material_issues(episode_id),methodNotice=f'本项目有 {len(missing)} 份方法本集尚未采用，将按本集现有方法运行' if missing else '')
+        return dict(run=value,execution=execution,gridRetry=grid_retry,assetRetries=asset_retries,imageProgress=image_progress,methods=methods,decisions=decisions,expert=self.episode_expert(episode_id),issues=self.material_issues(episode_id),methodNotice=f'本项目有 {len(missing)} 份方法本集尚未采用，将按本集现有方法运行' if missing else '')
 
     def start_continuous_precheck(self, episode_id, target_stage='stress', command_id=None, image_options=None):
         if target_stage not in ('stress','delivery'): raise Rejected('请选择故事审查或图文交付')
@@ -288,14 +293,27 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             write_atomic(result_path,canonical(answer))
             return answer
 
-    def resume_continuous_precheck(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None):
-        if retry_image_request is not None:
+    def resume_continuous_precheck(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None):
+        if retry_asset_requests is not None:
+            if retry_image_request is not None or expected_hold or release_text:
+                raise Conflict("请单独提交 07 素材补发")
+            with connect(self.db_path) as db:
+                assetretry.selected(self, db, continuous_id, retry_asset_requests, IMAGE_RECOVERY_GRACE)
+        elif retry_image_request is not None:
             with connect(self.db_path) as db:
                 self._check_grid_retry(db,continuous_id,retry_image_request)
 
-    def resume_continuous(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None):
+    def resume_continuous(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None):
         with transaction(self.db_path) as db:
-            if retry_image_request is not None:
+            if retry_asset_requests is not None:
+                if retry_image_request is not None or expected_hold or release_text:
+                    raise Conflict("请单独提交 07 素材补发")
+                payload = [continuous_id, 'assets', retry_asset_requests]
+                if self._existing_command(db, command_id, 'resume_continuous', payload):
+                    return self._continuous_record(continuous_id)
+                result = self._command(db, command_id, 'resume_continuous', payload, lambda: dict(
+                    continuousId=self._claim_asset_retries(db, continuous_id, retry_asset_requests)))
+            elif retry_image_request is not None:
                 payload=[continuous_id,'grid',retry_image_request]
                 if self._existing_command(db,command_id,'resume_continuous',payload):
                     return self._continuous_record(continuous_id)

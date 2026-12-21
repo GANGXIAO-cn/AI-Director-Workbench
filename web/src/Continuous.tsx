@@ -1,3 +1,4 @@
+import { AssetRetry } from "./AssetRetry";
 import {directorText} from "./topics";
 import { useState } from "react";
 import { createPortal } from "react-dom";
@@ -101,7 +102,8 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
     </>:<>
       <p>{gridRetry?run.reason:resubmitUnknown?unknownReason+"当前接口无法查询原请求。会沿用已保存的分段，补发会创建新请求，原请求是否计费仍未知。":segmentMessage(run.reason,segProg)}</p>
       {gridRetry&&<p className="small">沿用原图和修图提示词，只补发一次。未取回的图不计新版，旧请求是否计费仍未知。</p>}
-      <ContinuousRecoveryNote run={run} all/>{run.cursor?.productHold && <details><summary>查看专家暂停依据</summary>
+      {data.assetRetries?.length ? <AssetRetry panel reload={reload} offer={{episodeId:data.episodeId,continuousId:run.id,images:data.assetRetries}}/>
+        : <ContinuousRecoveryNote run={run} all/>}{run.cursor?.productHold && <details><summary>查看专家暂停依据</summary>
         <p>受影响的画面 · {run.cursor.productHold.decision.sceneQuote}</p>
         <p>已核对 · {run.cursor.productHold.decision.checkedInputs}</p>
         <p>替代拍法 · {run.cursor.productHold.decision.alternatives}</p>
@@ -109,7 +111,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
       </details>}<div className="row continuous-actions">{run.cursor?.productHold && run.state==="waiting_external" &&
         <button className="btn" disabled={act.busy} onClick={()=>execute("pause_continuous")}>保持手动暂停</button>}
         {gridRetry?<button className="btn primary" disabled={act.busy} onClick={retryGrid}>仅补发 {gridRetry.segment} 九宫格修图并继续</button>:
-          run.state==="failed" && <button className="btn primary" disabled={act.busy || !!checkingPrompt} onClick={resubmitUnknown?resubmit:promptFailure?resumePrompt:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}
+          run.state==="failed" && !data.assetRetries?.length && <button className="btn primary" disabled={act.busy || !!checkingPrompt} onClick={resubmitUnknown?resubmit:promptFailure?resumePrompt:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}
         {run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>{run.cursor?.expertRuleHold?"放行当前版本并继续":"恢复我的任务"}</button>}{endButton}</div>
     </>}
     {run?.cursor.kickoffAdjustment && <>

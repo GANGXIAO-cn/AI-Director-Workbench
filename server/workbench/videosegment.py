@@ -572,15 +572,19 @@ def reconcile_waiting_video(out):
     return "timed_out"
 
 
-def reset_failed(out):
+def reset_failed(out, *, manual=False):
     receipt = out/"trial.json"
     state = json.loads(receipt.read_bytes())
     if video_query_status(state) not in ("cloud_failed","rejected","cancelled"):
         raise ValueError("只有云端明确失败的任务能重新提交")
     archive = out/"failed-submission.json"
-    if not archive.is_file():
-        write_atomic(archive, canonical(state))
+    if archive.is_file():
+        # Separate attempts can produce byte-identical rejections without a task id.
+        archive = out / f"failed-submission-{time.time_ns()}.json"
+    write_atomic(archive, canonical(state))
     state.update(task=None, status="retry_ready")
+    if manual and state.get("parameterError") and state.get("binding", {}).get("protocol") == "fal-queue":
+        state["manualResubmit"] = True
     write_atomic(receipt, canonical(state))
 
 
@@ -659,8 +663,8 @@ def generate(
         hub = RunningHub(client, site, key)
         new_task = not state.get("task")
         if new_task:
-            if state.get("status") in ("submitting", "rejected"):
-                raise ValueError("此前已提交，请核对 trial.json；不会自动重提")
+            if state.get("status") not in (None, "uploading", "capacity", "retry_ready"):
+                raise ValueError("此前已提交，请核对原任务；不会自动重提")
             step("工作台正在核对 H3 素材和参数")
             graph = hub.graph(workflow)
             instance = account.get("instance") or seg["params"]["instanceType"]

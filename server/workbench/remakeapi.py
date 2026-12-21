@@ -311,8 +311,8 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
         return _guard(lambda: store.generate_segment_video(session_id, segment_id))
 
     @api.post("/sessions/{session_id}/videos/{segment_id}/retry")
-    def retry_video(session_id: str, segment_id: str):
-        return _guard(lambda: store.retry_segment_video(session_id, segment_id))
+    def retry_video(session_id: str, segment_id: str, expected: str | None = None):
+        return _guard(lambda: store.retry_segment_video(session_id, segment_id, expected=expected))
 
     @api.put("/sessions/{session_id}/videos/{segment_id}/select")
     def select_video_version(session_id: str, segment_id: str, body: SelectVersionBody):

@@ -2,7 +2,7 @@
 import json
 import re
 from datetime import datetime
-from . import productfacts
+from . import productfacts, assetretry
 from .db import connect, transaction, dumps, new_id
 from .errors import Conflict, Rejected, row
 from .stressrepairs import adopted
@@ -112,9 +112,11 @@ class ContinuousRecovery:
                     '已停止由旧版回包格式错误触发的返修，从已采用的提示词继续核验交付。',
                     dumps(dict(promptVersion=current['prompts'],sourceRun=attempt['runId'])),self.clock()))
 
-    def _claim_resume(self, db, cid, auto=None, now=None, expected_hold=None, release_text=None):
+    def _claim_resume(self, db, cid, auto=None, now=None, expected_hold=None, release_text=None, asset_scope=None):
         value = row(db, 'SELECT * FROM continuous_run WHERE id=?', cid)
         allowed = (auto is None and value['state'] in ('paused','failed')) or (auto is not None and value['state'] in ('running','waiting_external'))
+        if asset_scope:
+            allowed = value['state'] in ('waiting_external', 'failed') and not value['pause_requested']
         if not allowed or (auto is not None and value['pause_requested']):
             if auto is not None:
                 return None
@@ -209,7 +211,7 @@ class ContinuousRecovery:
         cursor.update(userStamp=actual, base=adopted(db,value['episode_id']), retried={},
                       resumedAt=self.clock() if now is None else now,
                       # Claude 复查：重启恢复（auto=[]）不是“只认领部分受阻项”，不能把旧受阻条目全部挂起。
-                      autoScope=auto if auto else None)
+                      autoScope=asset_scope or auto or None)
         cursor.pop('resumeAfterRestart',None)
         cursor.pop('pendingBlocks',None)
         if cursor.get('queue') and not cursor.get('pendingUserChange'):
@@ -221,7 +223,10 @@ class ContinuousRecovery:
             # Recheck under the same claim as resume, after reconciling director changes.
             from . import savedreply
             savedreply.queue(self,db,cursor['queue'][0],segmented=True)
-        if auto is None:
+        if asset_scope:
+            # A director retry is neither a general restart nor an automatic wake.
+            cursor.pop('explicitResumeRun', None)
+        elif auto is None:
             from .segmentwriting import PROMPT_INPUT_ERROR, PROMPT_REPEAT_ERROR
 
             if cursor.get('queue') and ((value['reason'] or '').startswith((PROMPT_REPEAT_ERROR, '原任务已补正一次，仍未通过')) or db.execute(
@@ -473,7 +478,17 @@ class ContinuousRecovery:
         self._queue_image_replacement(db, current, cursor, req, self.clock(), director_segment=segment)
         return cid
 
-    def _queue_image_replacement(self, db, current, cursor, req, now, *, attempt=None, director_segment=None):
+    def _claim_asset_retries(self, db, cid, ids):
+        current, selected = assetretry.selected(self, db, cid, ids, IMAGE_RECOVERY_GRACE)
+        cursor = json.loads(current['cursor'])
+        scope = [item['blockId'] for item in selected]
+        self._claim_resume(db, cid, asset_scope=scope)
+        for item in selected:
+            req = row(db, 'SELECT * FROM image_request WHERE id=?', item['requestId'])
+            self._queue_image_replacement(db, current, cursor, req, self.clock(), director_asset=item['key'])
+        return cid
+
+    def _queue_image_replacement(self, db, current, cursor, req, now, *, attempt=None, director_segment=None, director_asset=None):
         bid = req["batch_id"]
         n = db.execute("SELECT max(ordinal)+1 FROM image_request WHERE batch_id=?", (bid,)).fetchone()[0]
         nid = new_id()
@@ -482,7 +497,10 @@ class ContinuousRecovery:
         db.execute('INSERT INTO asset_need_request SELECT ?,need_id FROM asset_need_request WHERE request_id=?', (nid, req['id']))
         self._batch_state(db, bid)
         detail = dict(originalRequestId=req["id"], replacementRequestId=nid)
-        if director_segment:
+        if director_asset:
+            reason = "导演授权仅补发一次此张 07 素材图，原请求结果和计费仍未知"
+            detail["directorAssetRetry"] = director_asset
+        elif director_segment:
             reason = f"导演授权仅补发一次 {director_segment} 九宫格修图，旧请求结果仍未知"
             detail["directorGridRetry"] = director_segment
         else:
@@ -527,7 +545,8 @@ class ContinuousRecovery:
                             continue
                         ancestor, retries = req, 0
                         while ancestor['replaces_id']:
-                            retries += 1
+                            if not assetretry.authorized(db, bid, ancestor['id']):
+                                retries += 1
                             ancestor = row(db, 'SELECT * FROM image_request WHERE id=?', ancestor['replaces_id'])
                         if retries >= IMAGE_RECOVERY_RETRIES:
                             exhausted.add(bid)
@@ -535,10 +554,12 @@ class ContinuousRecovery:
                         self._queue_image_replacement(db, current, cursor, req, now, attempt=retries+1)
                         ready.add(bid)
                     # Old queues can survive a restart. Their former timeout is not proof.
-                    queued = db.execute("SELECT p.* FROM image_request q JOIN image_request p ON p.id=q.replaces_id "
+                    queued = db.execute("SELECT p.*,q.id AS replacement_id FROM image_request q JOIN image_request p ON p.id=q.replaces_id "
                                         "WHERE q.batch_id=? AND q.state='pending'", (bid,)).fetchall()
                     if queued:
-                        if any(self._image_retry_confirmed(batch, p) for p in queued):
+                        if any(self._image_retry_confirmed(batch, p) or
+                               (assetretry.authorized(db, bid, p['replacement_id']) and assetretry.unresolved(self, batch, p))
+                               for p in queued):
                             db.execute("UPDATE image_batch SET state='partial' WHERE id=? AND state!='partial'", (bid,))
                             ready.add(bid)
                         else:

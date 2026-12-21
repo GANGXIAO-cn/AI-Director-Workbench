@@ -29,7 +29,7 @@ function TaskElapsed({task,local=false}:{task?:Timing;local?:boolean}) {
 
 type Ref = {name:string;protected:boolean};
 type Binding = {source:string; slot:number; seconds:number|null; note:string};
-type Job = {canResubmitVideo?:boolean;canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
+type Job = {retryToken?:string;canResubmitVideo?:boolean;canRetryPreparation?:boolean;parameterRejected?:boolean;canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
 type Listening = {summary:string;cues:{seconds:number;sound:string;advice:string}[]};
 type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null;listening?:Listening|null};
@@ -119,7 +119,20 @@ function PlanningProgress({plan,paused,start}:{plan:Planning;paused:boolean;star
   </div>;
 }
 
-function resubmitLabel(id:string, paused:boolean) {
+function retryPath(j:Job) {
+  const segment = encodeURIComponent(j.segment);
+  if (j.canRetryExpert) return segment + "/expert-retry";
+  const params = new URLSearchParams();
+  if (j.canResubmitVideo) params.set("resubmit","true");
+  if (j.retryToken) params.set("expected",j.retryToken);
+  return segment + "/retry" + (params.size ? "?" + params : "");
+}
+
+function resubmitLabel(j:Job, id:string, paused:boolean) {
+  const later = paused ? "（恢复派发后执行）" : "";
+  if (j.canRetryPreparation) return `重试 ${id} 生成准备${later}`;
+  if (j.state==="已取消") return `重新提交 ${id} 本轮视频${later}`;
+  if (j.parameterRejected) return `重新提交 ${id}（平台曾拒绝参数）${later}`;
   return paused ? `安排重新生成 ${id}（恢复派发后执行）` : `重新生成 ${id} 本轮视频`;
 }
 
@@ -128,7 +141,8 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
   const produced=jobs.filter(j=>(status.budget?.counts?.[j.segment]??0)>0).length;
   const adopted=jobs.filter(j=>j.state==="已采用" || j.state==="已出片待选剪").length;
   const ended=Boolean(status.ended || status.start?.state==="已结束");
-  const working=jobs.filter(j=>!["已采用","已出片待选剪","已结束"].includes(j.state) && (j.state!=="排队中" || j.deps.length>0 || j.error));
+  const working=jobs.filter(j=>!["已采用","已出片待选剪","已结束"].includes(j.state) &&
+    (j.state!=="排队中" || j.deps.length>0 || j.error || (j.action && j.action!=="等待派发")));
   const active=working.find(j=>["生成中","审片中"].includes(j.state)) ?? working[0];
   if(!jobs.length && !music && !status.start && !status.planning && !cut?.state && !ended && !status.expertRuleHold)return null;
   const cutAction=cut?.action || (cut?.state==="渲染中"?"工作台正在处理精剪":cut?.state);
@@ -144,13 +158,13 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
       {!ended && (cut?.state!=="已出片" || status.expertRuleHold) && <><button className={"btn"+(status.paused?" primary":"")} disabled={busy} onClick={()=>run("pause/"+!status.paused+(status.expertRuleHold?"?expected_hold="+status.expertRuleHold.id:""))}>{status.expertRuleHold?"放行当前版本并继续":status.paused?"恢复本集派发":"暂停本集派发"}</button><button className="btn ghost" disabled={busy} onClick={()=>run("end")}>结束制作</button></>}
       {!ended && !status.paused && !status.planning?.startedAt && status.start?.state==="开工受阻" && <button className="btn primary" disabled={busy} onClick={()=>run("start/retry")}>恢复开工承接</button>}
       {!ended && working.filter(j=>["待核对","需处理","已超时","已取消"].includes(j.state)
-        && (!status.paused || (j.canResubmitVideo && !status.expertRuleHold && !j.canRetryExpert))).map(j=>{
+        && (!status.paused || ((j.canResubmitVideo || j.canRetryPreparation) && !status.expertRuleHold && !j.canRetryExpert))).map(j=>{
         let label = `恢复 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
-        if (j.canResubmitVideo) label = resubmitLabel(status.displayIds?.[j.segment]??j.segment,status.paused);
+        if (j.canResubmitVideo || j.canRetryPreparation) label = resubmitLabel(j,status.displayIds?.[j.segment]??j.segment,status.paused);
         if (j.canRetryExpert) label = `重试 ${status.displayIds?.[j.segment]??j.segment} 专家确认`;
-        if (j.state === "已超时") label = `查询 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
-        if (j.state === "已取消") label = `重新提交 ${status.displayIds?.[j.segment]??j.segment} 本轮视频`;
-        return <button key={j.segment} className="btn" disabled={busy} onClick={()=>run(encodeURIComponent(j.segment)+(j.canRetryExpert?"/expert-retry":"/retry"))}>{label}</button>;
+        if (j.state === "已超时" && !j.canResubmitVideo) label = `查询 ${status.displayIds?.[j.segment]??j.segment} 原任务`;
+        if (j.state === "已取消" && !j.canResubmitVideo) label = `重新提交 ${status.displayIds?.[j.segment]??j.segment} 本轮视频`;
+        return <button key={j.segment} className="btn" disabled={busy} onClick={()=>run(retryPath(j))}>{label}</button>;
       })}
       {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
       {!ended && !status.paused && cut?.state==="精剪待恢复" && <button className="btn primary" disabled={busy} onClick={()=>run("finecut/retry")}>恢复精剪</button>}
@@ -430,14 +444,14 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
               {promptEdition && <span className="small">本轮返工词稿 {promptEdition}</span>}
               {j?.action && j.action!==j.state && <span className="vp-seg-action">{j.action}</span>}
               {j?.cloud?.startedAt && j.account && <span className="tag">{j.account}</span>}
-              {j && j.round>0 && <span className="tag amber">返工 {j.round}/3</span>}
+              {j && j.round>0 && <span className="tag amber">第 {j.round} 次返工</span>}
             </div>
             <div className="vp-seg-ops">
               <TaskElapsed task={j?.cloud}/>
-              {j?.canResubmitVideo && !status.ended && !status.expertRuleHold && !j.canRetryExpert &&
+              {(j?.canResubmitVideo || j?.canRetryPreparation) && !status.ended && !status.expertRuleHold && !j.canRetryExpert &&
                 <button className="btn primary" disabled={act.busy}
-                  onClick={()=>act.run(()=>change(encodeURIComponent(s)+"/retry"))}>
-                  {resubmitLabel(showSegment(s),status.paused)}
+                  onClick={()=>act.run(()=>change(retryPath(j)))}>
+                  {resubmitLabel(j,showSegment(s),status.paused)}
                 </button>}
               {editable && segments.indexOf(s)>0 && <button className="btn" onClick={()=>setEdit(edit===s?"":s)}>编辑承接</button>}
               {j?.state==="已采用" && <button className="btn primary" onClick={()=>setPreview({segment:s,version:"adopted",label:"采用版"})}>预览采用版</button>}

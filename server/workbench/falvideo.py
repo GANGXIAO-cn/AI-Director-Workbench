@@ -355,7 +355,9 @@ def generate(data, delivery, segment, out, account, prepared, stop, submit):
                    delivery=delivery, segment=segment, inputHash=sha256_bytes(canonical([seg, assets])))
     if saved and saved["binding"]["inputHash"] != binding["inputHash"]:
         raise ValueError("本轮原稿或参考已变，请先核对原任务")
-    if (saved.get("parameterError") and saved.get("prompt") == body["prompt"]
+    # A director can explicitly resubmit a rejected request. Automatic recovery
+    # retains the parameter guard. The new upload receipt consumes the grant.
+    if (saved.get("parameterError") and not saved.get("manualResubmit") and saved.get("prompt") == body["prompt"]
             and all(saved["binding"].get(k) == binding[k] for k in ("site", "model"))):
         raise ValueError("视频参数未改变，未重复提交。" + saved.get("message", "请先修正原错误"))
     if not submit:

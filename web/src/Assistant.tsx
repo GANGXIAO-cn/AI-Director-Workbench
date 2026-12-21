@@ -1,3 +1,4 @@
+import type { AssetRetryOffer } from "./AssetRetry";
 import {RoleModelSelect} from "./RoleModelSelect";
 import {SharedFilmProgress} from "./VideoProduction";
 import { ContinuousStatus, ContinuousChoice, segmentMessage } from "./Continuous";
@@ -39,13 +40,20 @@ export function artifactFor(view: any, stage: string) {
 }
 
 /** 导演助手: clarification, progress, draft, review and image-batch cards, plus the composer. */
-export default function Assistant({ view, stage, sel, setSel, reload, focus, batches, onOpenBatch, composeRef, openRequirements, openTrial }: {
+export default function Assistant({ onAssetRetries, view, stage, sel, setSel, reload, focus, batches, onOpenBatch, composeRef, openRequirements, openTrial }: {
+  onAssetRetries?:(offer:AssetRetryOffer|undefined)=>void;
   view: any; stage: string; sel: Selection; setSel: (s: Selection) => void; reload: () => void; focus?: string | null;
   batches: any[]; onOpenBatch: (b: any) => void; openRequirements: () => void; openTrial:()=>void; composeRef?:Ref<(draft:string)=>void>;
 }) {
   const {focusChat,setFocusChat} = useDisplay();
   const {go, active} = useProjectRoute();
   const continuous=useQuery<any>("continuous_view",{episode_id:view.episode.id});
+  // Share the existing progress poll with the worksheet, including the 30-second recheck.
+  useEffect(()=>{
+    if(!onAssetRetries)return;
+    const images=continuous.data?.assetRetries;
+    onAssetRetries(images?.length ? {episodeId:view.episode.id,continuousId:continuous.data.run.id,images} : undefined);
+  },[onAssetRetries,continuous.data,view.episode.id]);
   usePoll(active,()=>continuous.reload(),continuous.data?.run && !["done","cancelled"].includes(continuous.data.run.state)?1500:10000);
   useEffect(()=>{if(continuous.data?.run)reload();},[continuous.data?.run?.updated_at, continuous.data?.execution?.segmentProgress?.done, continuous.data?.execution?.segmentProgress?.current]);
   // 实测 119：连续制作进行中，AI 从导演正在看的阶段推进到下一阶段时，页面跟着跳到新阶段；导演主动打开别的阶段则不打扰。
