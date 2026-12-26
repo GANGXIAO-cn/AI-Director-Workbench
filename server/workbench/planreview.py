@@ -256,15 +256,19 @@ def _normalize_batch_review(
         raise ValueError("独审回包须为 JSON 对象")
     default_obj = batch_seg_ids[0]
     raw_obs = raw.get("observations")
+    problems = []
     if not isinstance(raw_obs, list) or not raw_obs:
-        raise ValueError("observations 须为非空数组")
+        problems.append("observations 须为非空数组")
+        raw_obs = []
     observations = []
-    for item in raw_obs:
+    for n, item in enumerate(raw_obs, 1):
         if not isinstance(item, dict):
-            raise ValueError("observations 每项须为对象")
+            problems.append(f"第 {n} 条 observations 每项须为对象")
+            continue
         evidence = str(item.get("evidence") or "").strip()
         if not evidence:
-            raise ValueError("observations 每项须有非空 evidence")
+            problems.append(f"第 {n} 条 observations 每项须有非空 evidence")
+            continue
         obj_id = str(item.get("objectId") or default_obj).strip() or default_obj
         unit = item.get("unit") if item.get("unit") in ("paragraph", "scene", "shot", "segment", "grid_cell") else "segment"
         anchor = str(item.get("anchor") or obj_id).strip() or obj_id
@@ -278,15 +282,18 @@ def _normalize_batch_review(
 
     raw_issues = raw.get("issues", [])
     if not isinstance(raw_issues, list):
-        raise ValueError("issues 须为数组")
+        problems.append("issues 须为数组")
+        raw_issues = []
     valid_categories = {"setting", "decision", "continuity", "clarity", "feasibility", "format", "source", "other"}
     issues = []
-    for item in raw_issues:
+    for n, item in enumerate(raw_issues, 1):
         if not isinstance(item, dict):
-            raise ValueError("issues 每项须为对象")
+            problems.append(f"第 {n} 条 issues 每项须为对象")
+            continue
         reason = str(item.get("reason") or "").strip()
         if not reason:
-            raise ValueError("issues 每项须有非空 reason")
+            problems.append(f"第 {n} 条 issues 每项须有非空 reason")
+            continue
         loc = item.get("location") if isinstance(item.get("location"), dict) else {}
         obj_id = str(loc.get("objectId") or default_obj).strip() or default_obj
         unit = loc.get("unit") if loc.get("unit") in ("paragraph", "scene", "shot", "segment", "grid_cell") else "segment"
@@ -337,7 +344,8 @@ def _normalize_batch_review(
         "observations": observations,
         "issues": issues,
     }
-    problems = contracts.validate(normalized)
+    if not problems:
+        problems = contracts.validate(normalized)
     if problems:
         raise ValueError("；".join(problems))
     return normalized
@@ -484,12 +492,13 @@ def review_plan_segments(wb, run, task, manifest, entries):
             return scoped_with_images, images
 
         repair = manifest.get("segmentRepair", {})
-        first_attempt = 1
+        from . import corrections
+        first_attempt = corrections.unit_start(work, run, manifest, batch_label, basis)
         correction_path = work.parent / "pending-correction.json"
         if correction_path.is_file() and not manifest.get("_savedUnit"):
             correction = json.loads(correction_path.read_bytes())
             if (correction["basis"], correction["segment"]) == (basis, batch_label):
-                first_attempt, repair = 2, correction
+                first_attempt, repair = max(first_attempt, correction.get("attempt", 2)), correction
         cross_run_format_only = (
             repair.get("segment") == batch_label
             and bool(repair.get("formatOnly"))
@@ -530,7 +539,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
         )
 
         normalized = None
-        last_attempt = 1 if manifest.get("_savedUnit") or manifest.get("segmentRepair", {}).get("segment") == batch_label else 2
+        last_attempt = corrections.unit_limit(manifest, batch_label)
         for attempt in range(first_attempt, last_attempt + 1):
             with connect(wb.db_path) as db:
                 before_dispatch(db, stopped)
@@ -571,12 +580,14 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 format_ok = formatrepair.can_repair_format_only(
                     previous, failure_origin=failure_origin, kind="review"
                 )
-                if attempt == last_attempt:
+                if not corrections.unit_failure(work, run, manifest, batch_label, basis, attempt, exc,
+                                                decoded=isinstance(outcome.structured, dict),
+                                                checks=corrections.review_checks(outcome.structured), format_only=format_ok):
                     receipt = dict(segment=batch_label, error=err_text, previousResponse=previous, formatOnly=format_ok)
                     raise SceneFailure(batch_label, "分段独审校验失败", err_text, outcome, receipt)
                 # If paused before correction or interrupted after acceptance
                 # of attempt two, never submit the original first prompt again.
-                write_atomic(correction_path, canonical(dict(basis=basis, segment=batch_label, error=err_text,
+                write_atomic(correction_path, canonical(dict(basis=basis, segment=batch_label, attempt=attempt+1, error=err_text,
                                                              previousResponse=previous, formatOnly=format_ok)))
                 if format_ok:
                     request.images = []
@@ -608,6 +619,7 @@ def review_plan_segments(wb, run, task, manifest, entries):
                 "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
                 (tid, basis, cache_key, dumps(record)),
             )
+        corrections.unit_passed(work, run, manifest, batch_label, basis, attempt)
         return record, outcome
 
     from threading import Event

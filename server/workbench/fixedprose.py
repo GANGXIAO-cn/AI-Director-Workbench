@@ -228,11 +228,13 @@ def grid_identity(line, roles):
 
 _FEATURE = re.compile(
     r"\b(?:(?:amber|green|golden|hazel|emerald[- ]green)\s+(eyes?)|"
-    r"(?:chubby(?: orange)?|round|plump|full|narrow|oval)\s+(cheeks?|jaw|face)|pink\s+(nose))\b"
+    r"(?:chubby(?: orange)?|round|plump|full|narrow|oval)\s+(cheeks?|jaw|(?:wet |damp )?face)|pink\s+(nose))\b"
     r"(?![- ](?:sticker|print|drawing|mask|poster|patch|button|logo|toy|paint|pattern)\b)", re.I)
 _PROTECTED = re.compile(r"<d>.*?</d>|" + QUOTED_LITERAL.pattern, re.S)
 _ACTOR = re.compile(r"<Subject \d+>|\b(?:MILO|LEO|woman|owner|dog|boy|girl|man|child|baker|neighbor)\b", re.I)
-_OWNED = re.compile(r"(?:^['’]s|\b(?:his|her|its))\s+(?:[\w-]+,?\s+){0,3}$", re.I)
+_OWNED = re.compile(
+    r"(?:^['’]s|\b(?:his|her|its))\s+(?:[\w-]+,?\s+){0,3}"
+    r"(?:(?:face|eyes?|cheeks?|nose|jaw|fur|ears?),?\s+and\s+)?$", re.I)
 _EXPRESSION = re.compile(
     r"\s+(?:narrow|widen|wide|open|clos|quiver|trembl|shak|squint|blink|lock|fix|flash|dart|water|"
     r"twitch|glanc|stare|glare|look|filled|focused|tracking|bright|visible|squeez|half-|turn|"

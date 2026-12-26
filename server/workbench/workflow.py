@@ -63,20 +63,21 @@ CONTRACTS = {
 CONTRACTS["asset_design"] += fixedimage.GUIDE
 
 
+ROW_FIELDS = {
+    "characters": ("characters", "id", ("name", "identity", "goal", "behavior")),
+    "world": ("rules", "id", ("rule", "choiceImpact")),
+    "treatment": ("scenes", "id", ("heading", "event", "result")),
+    "acting": ("scenes", "sceneId", ("objective", "obstacle", "strategy", "beats")),
+}
+
+
 def check(stage, content, *, new_receipt=False):
     """Validate typed results, without pretending to score creative quality."""
     if stage not in FIELDS:
         return []
     errors = []
-    required = {
-        "characters": ("characters", "id", ("name", "identity", "goal", "behavior")),
-        "world": ("rules", "id", ("rule", "choiceImpact")),
-        "treatment": ("scenes", "id", ("heading", "event", "result")),
-        "asset_design": ("assets", "id", ("kind", "description", "imagePrompt")),
-        "acting": ("scenes", "sceneId", ("objective", "obstacle", "strategy", "beats")),
-    }
-    if stage in required:
-        field, id_key, keys = required[stage]
+    if stage in ROW_FIELDS:
+        field, id_key, keys = ROW_FIELDS[stage]
         items = content.get(field)
         if not isinstance(items, list) or not items:
             if stage == "characters":
@@ -94,42 +95,12 @@ def check(stage, content, *, new_receipt=False):
                 seen.add(code)
             if stage == "characters" and "identityRequired" in item and type(item["identityRequired"]) is not bool:
                 errors.append(f"第 {n} 项 identityRequired 须为布尔值")
-            missing = [key for key in keys if not item.get(key) and not
-                       (stage == "asset_design" and key == "imagePrompt" and
-                        (item.get("evidenceStatus") in ("verified", "provided", "candidate")
-                         or item.get('libraryEntryId') or item.get('sourceMode') == 'uploaded_original'
-                         or (item.get('kind') in ('prop','product') and item.get('productCode'))))]
+            missing = [key for key in keys if not item.get(key)]
             if missing:
                 errors.append(f"第 {n} 项缺少实际内容：{'、'.join(missing)}")
     if stage == "asset_design":
-        from .worksheet import dependency_errors
-        if not errors:
-            errors.extend(dependency_errors(content["assets"]))
-        key_visuals=[a for a in content.get("assets",[]) if isinstance(a,dict) and a.get("keyVisual") is True]
-        if len(key_visuals)>3:errors.append("关键视觉每集最多三项")
-        for asset in content.get("assets",[]):
-            if not isinstance(asset,dict):continue
-            if asset.get('productCode') is not None and (not isinstance(asset['productCode'],str) or not asset['productCode'].strip()):
-                errors.append('商品编号须为本集目录中的文字编号')
-            if "keyVisual" in asset and type(asset["keyVisual"]) is not bool:errors.append("keyVisual 须为布尔值")
-            if asset.get("keyVisual") and (asset.get("kind") not in ("character","identity","scene") or asset.get("kind") in ("character","identity") and asset.get("evidenceStatus")=="verified"):
-                errors.append("关键视觉只用于新角色身份图或主场景首次出现")
-        state_keys=set()
-        for asset in content.get("assets",[]):
-            if not isinstance(asset,dict) or not asset.get("stateId") or not asset.get("roleId"):
-                continue
-            if not all(isinstance(asset[k],str) for k in ("stateId","roleId")):
-                errors.append("角色及状态编号须为文本")
-                continue
-            # A prop's owner is not a costume or a character state.
-            if asset.get("kind") not in ROLE_STATE_KINDS:
-                continue
-            key=(asset["roleId"],asset["stateId"])
-            if key in state_keys:
-                errors.append("同一角色的状态编号须唯一")
-            state_keys.add(key)
-    if stage == "asset_design" and content.get("strategy") not in ("lightweight", "premium"):
-        errors.append("素材策略须为 lightweight 或 premium")
+        from .assetintake import inventory
+        return inventory(content)
     if stage == "stress":
         if any(not isinstance(content.get(f), str) or not content[f].strip() for f in ("retelling","scope", "diagnosis")):
             errors.append("故事审查须写明冷读复述、范围和诊断结论")
@@ -137,18 +108,30 @@ def check(stage, content, *, new_receipt=False):
             if not isinstance(content.get(f), list):
                 errors.append(f"{f} 须为 JSON 数组，无问题时填 []")
     if stage == "stress" and new_receipt:
-        notes = content.get("productionNotes")
-        if not isinstance(notes, list):
-            errors.append("productionNotes 须为数组")
-        else:
-            for n, note in enumerate(notes, 1):
-                if not isinstance(note, dict) or any(not isinstance(note.get(k), str) or not note[k].strip() for k in ("id", "note")):
-                    errors.append(f"productionNotes 第 {n} 项 id、note 须为非空字符串")
-                elif not isinstance(note.get("sceneIds"), list) or any(not isinstance(x, str) for x in note["sceneIds"]):
-                    errors.append(f"productionNotes 第 {n} 项 sceneIds 须为字符串数组")
-        for n, option in enumerate(content.get("options", []) if isinstance(content.get("options"), list) else [], 1):
-            if not isinstance(option, dict) or type(option.get("changesCore")) is not bool:
-                errors.append(f"options 第 {n} 项 changesCore 须为布尔值")
+        errors.extend(report_item_errors(content))
+    return errors
+
+
+def report_item_errors(content, submitted_issues=None):
+    """Extra checks on new reports. The normal content gate already checked the arrays."""
+    errors = []
+    if isinstance(submitted_issues, list):
+        for n, issue in enumerate(submitted_issues, 1):
+            if not isinstance(issue, dict) or issue.get("severity") not in ("blocking", "normal"):
+                errors.append(f"issues 第 {n} 项：故事审查每条问题须明确分级 severity 为 blocking 或 normal")
+    notes = content.get("productionNotes")
+    if not isinstance(notes, list):
+        errors.append("productionNotes 须为数组")
+    else:
+        for n, note in enumerate(notes, 1):
+            if not isinstance(note, dict) or any(not isinstance(note.get(k), str) or not note[k].strip() for k in ("id", "note")):
+                errors.append(f"productionNotes 第 {n} 项 id、note 须为非空字符串")
+            if isinstance(note, dict) and (not isinstance(note.get("sceneIds"), list)
+                                          or any(not isinstance(x, str) for x in note["sceneIds"])):
+                errors.append(f"productionNotes 第 {n} 项 sceneIds 须为字符串数组")
+    for n, option in enumerate(content.get("options", []) if isinstance(content.get("options"), list) else [], 1):
+        if not isinstance(option, dict) or type(option.get("changesCore")) is not bool:
+            errors.append(f"options 第 {n} 项 changesCore 须为布尔值")
     return errors
 
 

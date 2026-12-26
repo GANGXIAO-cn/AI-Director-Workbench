@@ -77,6 +77,28 @@ def normalize(stage, field, value):
     return value
 
 
+def readable_field_errors(stage, parsed):
+    """Check only supplied, independently readable values. No adoption or inferred omissions."""
+    if stage == "stress":
+        from . import structure
+        from copy import deepcopy
+        report = deepcopy(parsed)
+        report.setdefault("productionNotes", [])
+        structure.normalize_draft(stage, report, {}, {})
+        problems = workflow.report_item_errors(report, parsed.get("issues"))
+        problems.extend(f"{key} 须为 JSON 数组，无问题时填 []" for key in ("issues", "options")
+                        if key in parsed and not isinstance(parsed[key], list))
+        return problems
+    if stage == "script":
+        from .shooting import writing_problems
+        return ((check_content(stage, parsed) if "scenes" in parsed else [])
+                + (writing_problems(stage, parsed) if "shootingSegments" in parsed else []))
+    if stage == "asset_design" and "assets" in parsed:
+        return workflow.check(stage, dict({"strategy": "lightweight"}, **parsed))
+    field = {"characters": "characters", "world": "rules", "treatment": "scenes", "story": "synopsis"}.get(stage)
+    return check_content(stage, parsed) if field in parsed else []
+
+
 def to_ms(m, s, ms):
     return (int(m) * 60 + int(s)) * 1000 + int(ms or 0)
 
@@ -102,40 +124,59 @@ def expected_labels(refs: list[dict]) -> list[str]:
     return out
 
 
-def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=(), *, windows=None, profile=None) -> list[dict]:
+def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: str, shot_ids=(), *, windows=None, profile=None, checks=None) -> list[dict]:
     problems = []
+    if not isinstance(entry, dict):
+        return [dict(segment=seg_id, problem="本段提示词须为对象")]
     refs = entry.get("refs", [])
     txt = entry.get("txt", "")
-    if not isinstance(refs, list) or any(not isinstance(r, dict) or r.get("kind") not in KIND_LABEL for r in refs):
-        return [dict(segment=seg_id, problem="refs 须为含有效素材类型的数组")]
-    for ref in refs:
+    refs_known = isinstance(refs, list)
+    if not refs_known:
+        problems.append(dict(segment=seg_id, problem="refs 须为含有效素材类型的数组"))
+        refs = []
+    for n, ref in enumerate(refs, 1):
+        if not isinstance(ref, dict) or not isinstance(ref.get("kind"), str) or ref["kind"] not in KIND_LABEL:
+            problems.append(dict(segment=seg_id, problem=f"refs 第 {n} 项须为含有效素材类型的对象"))
+            refs_known = False
+            if not isinstance(ref, dict):
+                continue
+        if isinstance(ref.get("assetVersionId"), (dict, list)):
+            problems.append(dict(segment=seg_id, problem=f"refs 第 {n} 项的素材版本编号无效"))
+            refs_known = False
         if "shots" in ref:
             shots = ref["shots"]
             if (not isinstance(shots, list) or not shots or any(not isinstance(s, str) or s not in shot_ids for s in shots)
                     or len(set(shots)) != len(shots)):
-                problems.append(dict(segment=seg_id, problem="作用镜头须为本段实际镜号且不得重复"))
+                problems.append(dict(segment=seg_id, problem=f"参考第 {n} 项的作用镜头须为本段实际镜号且不得重复"))
     if not isinstance(entry.get("sound", {}), dict):
         problems.append(dict(segment=seg_id, problem="sound 须为声音对象，包含 bgm、ambience、dialogue"))
-    if not isinstance(txt, str):
-        return problems + [dict(segment=seg_id, problem="TXT 须为文本")]
-    if not txt.strip():
+    text_known = isinstance(txt, str)
+    if not text_known:
+        problems.append(dict(segment=seg_id, problem="TXT 须为文本"))
+    elif not txt.strip():
         problems.append(dict(segment=seg_id, problem="TXT 为空"))
-    if entry.get("assembly"):
+    if entry.get("assembly") and refs_known and text_known:
         from .roleassembly import check
         try:
             check(entry)
         except (ValueError, KeyError, TypeError) as exc:
             problems.append(dict(segment=seg_id, problem=f"角色定稿与实际绑定不符：{exc}"))
-    if [r.get("label") for r in refs] != expected_labels(refs):
+    if refs_known and [r.get("label") for r in refs] != expected_labels(refs):
         problems.append(dict(segment=seg_id, problem="参考标签与上传顺序不符"))
-    labels = {r.get("label") for r in refs}
+    labels_known = refs_known and all(isinstance(r.get("label"), str) for r in refs)
     happy = entry.get("prompt_format") == "happywan"
     profile = profile or {}
     if profile and (profile.get("format") == "happywan") != happy:
         problems.append(dict(segment=seg_id, problem="正文格式与本集选择的方案不符"))
-    for label in sorted(set() if happy else set(LABEL_RE.findall(txt)) - labels):
-        problems.append(dict(segment=seg_id, problem=f"正文引用了不存在的参考 {label}"))
-    counts = {k: sum(1 for r in refs if r["kind"] == k) for k in KIND_LABEL}
+    if not happy and text_known and labels_known:
+        labels = {r["label"] for r in refs}
+        mentioned = set(LABEL_RE.findall(txt))
+        if entry.get("prompt_format") == "h3_official":
+            from .officialh3 import package_text
+            mentioned.update(LABEL_RE.findall(package_text(txt)))
+        for label in sorted(mentioned - labels):
+            problems.append(dict(segment=seg_id, problem=f"正文引用了不存在的参考 {label}"))
+    counts = {k: sum(1 for r in refs if isinstance(r, dict) and r.get("kind") == k) for k in KIND_LABEL}
     if profile or happy:
         from .videochannels import H3, FAL
         from .officialh3 import package_text
@@ -143,42 +184,57 @@ def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: s
         for key, actual, name in (("maxImages",counts["image"],"图片"), ("maxVideos",counts["video"],"视频"),
                                   ("maxAudios",counts["audio"],"音频"), ("maxTotal",len(refs),"参考合计"),
                                   ("maxSeconds",duration_ms/1000,"秒数")):
+            if not refs_known and key != "maxSeconds":
+                continue
             limit = min(cap[key], profile.get(key,cap[key]))
             if actual > limit:
                 problems.append(dict(segment=seg_id,problem=f"{name}需要 {actual:g}，上限 {limit}"))
-        if counts["image"] < 1:
+        if refs_known and counts["image"] < 1:
             problems.append(dict(segment=seg_id,problem="请提供本段实际参考图"))
         if duration_ms < profile.get("minSeconds",0)*1000:
             problems.append(dict(segment=seg_id,problem="本段低于所选方案最短时长"))
-        size = len(txt if happy else package_text(txt))
-        if profile.get("maxChars") and size > profile["maxChars"]:
+        size = len(txt if happy else package_text(txt)) if text_known else None
+        if checks is not None and size and profile.get("maxChars"):
+            checks["length"] = size <= profile["maxChars"]
+        if size is not None and profile.get("maxChars") and size > profile["maxChars"]:
             problems.append(dict(segment=seg_id,problem=f"正文含引用共 {size} 字符，超过上限 {profile['maxChars']}，精简重复描述，保留原话、时序及引用"))
-    elif not 1 <= counts["image"] <= 9 or len(refs) > 12 or counts["video"] > 1 or counts["audio"] > 3:
+    elif refs_known and (not 1 <= counts["image"] <= 9 or len(refs) > 12 or counts["video"] > 1 or counts["audio"] > 3):
         problems.append(dict(segment=seg_id, problem="参考数量超出限制（1–12 项，图片1–9、视频≤1、音频≤3）"))
-    if strategy == "grid" and (len(refs) != 1 or not refs[0].get("grid")):
+    if refs_known and strategy == "grid" and (len(refs) != 1 or not refs[0].get("grid")):
         problems.append(dict(segment=seg_id, problem="grid 段的交付输入只能是本段一张九宫格"))
-    if len({r.get("assetVersionId") for r in refs}) != len(refs):
+    if refs_known and len({r.get("assetVersionId") for r in refs}) != len(refs):
         problems.append(dict(segment=seg_id, problem="同段参考重复"))
+    if not text_known:
+        return problems
     if happy:
-        from .videoformats import validate_happywan
-        try:
-            validate_happywan(txt, refs, duration_ms, windows)
-        except ValueError as exc:
-            problems.append(dict(segment=seg_id,problem=str(exc)))
+        from .videoformats import happywan_problems
+        shared_cuts = {}
+        issues = happywan_problems(txt, refs if labels_known else None, duration_ms, windows, shared_cuts=shared_cuts, checks=checks)
+        for n, issue in enumerate(issues):
+            finding = dict(segment=seg_id, problem=issue)
+            if n in shared_cuts:
+                finding["sharedCut"] = shared_cuts[n]
+            problems.append(finding)
         return problems
     if entry.get("prompt_format") in ("h3_official", "readable_v3"):
         from .h3rework import shot_ranges, shot_window_mapping
         from .officialh3 import package_text
         official = entry["prompt_format"] == "h3_official"
         packed = package_text(txt) if official else txt
+        if official and not packed.startswith("subject_definitions:"):
+            problems.append(dict(segment=seg_id, problem="本段官方提示词缺少开头 subject_definitions:"))
+        if checks is not None and official:
+            checks["subject_definitions"] = packed.startswith("subject_definitions:")
         try:
-            if official and not packed.startswith("subject_definitions:"):
-                raise ValueError("本段官方提示词缺少开头 subject_definitions:")
             if windows is None:
                 shot_ranges(packed)
             else:
                 shot_window_mapping(packed, windows)
+            if checks is not None:
+                checks["windows"] = True
         except ValueError as exc:
+            if checks is not None:
+                checks["windows"] = False
             problems.append(dict(segment=seg_id, problem=str(exc)))
     if entry.get("prompt_format") == "readable_v3":
         try:
@@ -186,9 +242,6 @@ def check_segment_prompt(seg_id: str, entry: dict, duration_ms: int, strategy: s
         except (TypeError, ValueError) as exc:
             problems.append(dict(segment=seg_id, problem=str(exc)))
     if entry.get("prompt_format") == "h3_official":
-        from .officialh3 import package_text
-        for label in sorted(set(LABEL_RE.findall(package_text(txt))) - labels):
-            problems.append(dict(segment=seg_id, problem=f"正文引用了不存在的参考 {label}"))
         return problems
     for a, b in time_gaps(txt, duration_ms):
         problems.append(dict(segment=seg_id, problem=f"时间句缺少 {a / 1000:g}–{b / 1000:g} 秒"))
@@ -207,11 +260,23 @@ def check_content(stage: str, content: dict, plan: dict | None = None) -> list[s
         return errors
     if stage == "script":
         scenes = content.get("scenes") or []
-        if not isinstance(scenes, list) or not scenes or not all(isinstance(s, dict) and isinstance(s.get("action"), str)
-                                                                  and s["action"].strip() for s in scenes):
+        if not isinstance(scenes, list) or not scenes:
             return ["分场剧本须有实际内容"]
-        ids = [s.get("id") for s in scenes]
-        return [] if all(isinstance(i, str) and i.strip() for i in ids) and len(ids) == len(set(ids)) else ["剧情阶段须有唯一场号供镜头追溯"]
+        errors, seen = [], {}
+        for n, scene in enumerate(scenes, 1):
+            if not isinstance(scene, dict):
+                errors.append(f"第 {n} 场不是有效记录，分场剧本须有实际内容")
+                continue
+            sid = scene.get("id")
+            if not isinstance(sid, str) or not sid.strip():
+                errors.append(f"第 {n} 场缺少场号，剧情阶段须有唯一场号供镜头追溯")
+            elif sid in seen:
+                errors.append(f"第 {n} 场与第 {seen[sid]} 场重号 {sid}，剧情阶段须有唯一场号供镜头追溯")
+            else:
+                seen[sid] = n
+            if not isinstance(scene.get("action"), str) or not scene["action"].strip():
+                errors.append(f"第 {n} 场缺少 action 动作，分场剧本须有实际内容")
+        return errors
     if stage == "plan":
         if not content.get("shots") or not content.get("segments"):
             return ["制作方案须有镜头和生成段"]

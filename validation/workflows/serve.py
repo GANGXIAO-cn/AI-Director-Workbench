@@ -23,6 +23,57 @@ if __name__ == "__main__":
         # Historical receipt inspection must not dispatch unrelated queued jobs from the source snapshot.
         for rid in env.wb.pending_runs():
             env.wb.stop_run(rid)
+    elif os.environ.get("ADW_TEST_SAME_MODEL_RESUME"):
+        from test_asset_intake import pads, patch
+        from test_continuous_wake import run_record
+        from workbench.continuous import Halt
+        from workbench.executors.fake import draft
+        wb = env.wb
+        _, eid = env.new_episode(name="原模型恢复")
+        env.adopt_story(eid)
+        env.save_adopt(eid, "script", dict(scenes=[
+            dict(id=f"S{n:02}", heading="室内", action="灯面写着“WARM”。" if n in (1,3,4,9) else "关灯。")
+            for n in range(1, 10)]))
+        wb.set_optional_stage(eid, "stress", True, "已确认")
+        wb.open_stage(eid, "asset_design")
+        wb.set_cooperation_mode(eid, "expert", "advanced")
+        writer = env.role_executor(eid, "create", "asset_design")
+        writer.script = [lambda r: draft(r, strategy="lightweight", assets=pads()),
+                         lambda r: draft(r, assets=[patch("off", "S02")]),
+                         lambda r: draft(r, assets=[patch("off", "S09")]),
+                         lambda r: draft(r, assets=[patch("on", "S03")])]
+        rid = wb.create_task(eid, "asset_design", "按采用稿起草清单")["runId"]
+        env.drain(rid)
+        cid = run_record(env, eid, stage="asset_design", progressStage="asset_design", phase="draft")
+        with env.db() as db:
+            stamp = wb._continuous_user_stamp(db, eid, [rid])
+        wb._continuous_cursor(cid, queue=[rid], ownedRuns=[rid], runId=rid, userStamp=stamp)
+        wb._continuous_update(cid, state="failed", reason="原任务已补正一次，仍未通过")
+        # Use real resume and queue logic, ending the fixture at first complete manuscript.
+        def advance(owner):
+            try:
+                wb._continuous_execute(owner)
+            except Halt:
+                pass
+            return wb._continuous_record(owner)
+        wb._advance_continuous = advance
+    elif os.environ.get("ADW_TEST_CORRECTION_CHECKS"):
+        from test_asset_intake import pads, patch, prop
+        from workbench.executors.fake import draft
+        wb = env.wb
+        pid, eid = env.new_episode(name="补正查验")
+        env.adopt_story(eid)
+        env.save_adopt(eid, "script", dict(scenes=[
+            dict(id=f"S{n:02}", heading="第几场", action="灯面写着“WARM”。") for n in range(1, 10)]))
+        wb.set_optional_stage(eid, "stress", True, "已确认")
+        wb.open_stage(eid, "asset_design")
+        wb.set_cooperation_mode(eid, "expert", "advanced")
+        writer = env.role_executor(eid, "create", "asset_design")
+        writer.script = [lambda req: draft(req, assets=[patch("off", "S09")]),
+                         lambda req: draft(req, assets=[patch("on", "S03")])]
+        cards = [*pads()[9:11], prop("灯座", dependsOn=["off"]), prop("保留原件")]
+        wb.save_manual(env.art(eid, "asset_design")["id"], None,
+                       dict(strategy="lightweight", assets=cards), "manual-"+eid)
     elif os.environ.get("ADW_TEST_CONTINUOUS_PREVIEW"):
         from continuous_preview_fixture import prepare
         prepare(env,folder)

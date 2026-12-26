@@ -1,5 +1,6 @@
 """Readable project rules and the source files frozen at episode kickoff."""
 import json
+import re
 
 from .errors import Rejected
 
@@ -37,7 +38,7 @@ def source_blocks(kind, data):
             blocks.append(dict(key=f"{section}.{key}", label=label, text=value[field],
                                version=value.get("version" if prompt else "video_zh_version"),
                                description=value.get("zh") if not prompt else None,
-                               english=value.get("video_en"), imageSha=value.get("sha256"),
+                               english=value.get("en" if prompt else "video_en"), imageSha=value.get("sha256"),
                                imageVersion=value.get("role_version")))
     return blocks
 
@@ -61,6 +62,10 @@ def replace_block(kind, data, key, text, version, english=None):
         raise Rejected("本集来源没有此固定块")
     field, ver = ("zh", "version") if section == "blocks" else ("video_zh", "video_zh_version")
     record[field], record[ver] = text, version
+    if key == "blocks.visual_style" and (english is not None or record.get("en")):
+        if not isinstance(english, str) or not english.strip() or re.search(r"[\u3400-\u9fff]|[\r\n]", english.strip()):
+            raise Rejected("请填写一行画面风格英文定稿")
+        record["en"] = english.strip()
     if section in ("roles", "pair_rules") and (english is not None or "video_en" in record):
         if not isinstance(english, str) or not english.strip():
             raise Rejected("请同时填写本版角色标准的中英文原文")

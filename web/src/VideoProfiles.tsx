@@ -2,10 +2,10 @@ import {useEffect, useState} from "react";
 import {cmd} from "./api";
 import {ErrorLine, useAction, useQuery} from "./ui";
 
-type Selection = {videoChannel?:string; videoProfileId?:string; skipVideoGeneration?:boolean};
+type Selection = {musicChannel?:string; videoChannel?:string; videoProfileId?:string; skipVideoGeneration?:boolean};
 export type Profile = Record<string,any>;
 export type Templates = {profiles:Profile[];formatLimits:Record<string,Record<string,number>>};
-type Catalog = Templates & {channels:Profile[]; defaultId:string};
+type Catalog = Templates & {musicDefault?:string; channels:Profile[]; defaultId:string};
 // Project tabs stay mounted when the director opens Settings.
 export function useDefaultTemplateChange(pid:string,reload:()=>Promise<void>) {
   useEffect(()=>{
@@ -30,17 +30,19 @@ export function SkipVideo({value,change}:{value:Selection;change:(v:Selection)=>
 }
 
 type Picker = {
-  pid:string; value:Selection; change?:(v:Selection)=>void;
+  music?:boolean; pid:string; value:Selection; change?:(v:Selection)=>void;
   aspectRatio?:string; frozenProfile?:Profile; onValidityChange?:(valid:boolean)=>void;
 };
 
-export function VideoProfiles({pid,value,change,aspectRatio,frozenProfile,onValidityChange}:Picker) {
+export function VideoProfiles({pid,value,change,aspectRatio,frozenProfile,onValidityChange,music}:Picker) {
   const query=useQuery<Catalog>("video_profiles",{project_id:pid});
   // A project tab can stay mounted while the director edits a template in Settings.
   useEffect(()=>{
     const refresh=(e:Event)=>{if((e as CustomEvent).detail===pid) void query.reload();};
     window.addEventListener("video-templates-changed",refresh);
-    return ()=>window.removeEventListener("video-templates-changed",refresh);
+    const musicChanged=()=>void query.reload();
+    window.addEventListener("music-channel-changed",musicChanged);
+    return ()=>{window.removeEventListener("video-templates-changed",refresh);window.removeEventListener("music-channel-changed",musicChanged);};
   },[pid,query.reload]);
   const {profiles:library=[],channels=[],defaultId,formatLimits={}}=query.data??{};
   const profiles=library.map(p=>frozenProfile && frozenProfile.id===p.id?frozenProfile:p);
@@ -67,6 +69,12 @@ export function VideoProfiles({pid,value,change,aspectRatio,frozenProfile,onVali
         {!channel&&cid!=="none"&&<option value={cid}>所选通道不可用</option>}
         {channels.map(c=><option value={c.id} key={c.id}>{c.name}{c.id===defaultId?" · 默认":""}{!c.enabled?" · 已停用":!c.connected?" · 未配置":""}</option>)}
       </select></label>
+      {music&&!manual&&<label>独立配乐　<select aria-label="独立配乐通道" value={value.musicChannel||"default"}
+          onChange={e=>change?.({...value,musicChannel:e.target.value})}>
+        {!frozenProfile&&<option value="default">随默认（{query.data.musicDefault==="sound"?"GPT Sound":"Suno"}）</option>}
+        <option value="suno">RunningHub · Suno</option>
+        <option value="sound">Codex · GPT Sound</option>
+      </select></label>}
     </div>
     {profile&&<div className="small ink2">
       {profile.format==="happywan"?"HappyWan":"H3"} · 英文描述 · 保留对白和画面原文 · {profile.grouping==="natural"?"相邻原段可自然合写":"按原拍摄段"}<br/>
@@ -86,9 +94,9 @@ export function EpisodeVideo({pid,ep,refresh}:{pid:string;ep:any;refresh:()=>Pro
   const [value,setValue]=useState<Selection|null>(null);
   const [valid,setValid]=useState(true);
   const act=useAction();
-  if(!value)return <button className="btn" onClick={()=>setValue({videoChannel:ep.effective.videoChannel||"h3",videoProfileId:ep.effective.videoProfileId||"h3"})}>起草前更换视频模板或通道</button>;
-  return <div className="col"><VideoProfiles pid={pid} frozenProfile={ep.effective.videoProfile} aspectRatio={ep.effective.aspectRatio} onValidityChange={setValid}
-    value={{...value,skipVideoGeneration:!!ep.effective.skipVideoGeneration}} change={({videoChannel,videoProfileId})=>setValue({videoChannel,videoProfileId})}/>
+  if(!value)return <button className="btn" onClick={()=>setValue({musicChannel:ep.effective.musicChannel||"suno",videoChannel:ep.effective.videoChannel||"h3",videoProfileId:ep.effective.videoProfileId||"h3"})}>起草前更换视频模板或通道</button>;
+  return <div className="col"><VideoProfiles music pid={pid} frozenProfile={ep.effective.videoProfile} aspectRatio={ep.effective.aspectRatio} onValidityChange={setValid}
+    value={{...value,skipVideoGeneration:!!ep.effective.skipVideoGeneration}} change={({videoChannel,videoProfileId,musicChannel})=>setValue({videoChannel,videoProfileId,musicChannel})}/>
     <div className="row"><button className="btn primary" disabled={act.busy||!valid} onClick={()=>act.run(async()=>{
       await cmd("episode_spec_change",{episode_id:ep.id,key:"videoSelection",value,confirm:true});
       await refresh();setValue(null);

@@ -1,6 +1,11 @@
 {
   "schemaVersion": 1,
   "configId": "puggy",
+  "videoStyle": {
+    "zh": "照片级写实摄影，真实猫毛、服装、人物、场景及道具质感，自然光影，与参考素材保持一致。禁止卡通、动漫及明显的三维渲染感。",
+    "en": "Photorealistic live-action cinematography. Authentic fur, fabrics, human features, environments and prop textures, with natural lighting and shadows. Match the reference images. No cartoon, anime or stylized CGI.",
+    "legacyInstruction": "Begin the story and camera summary of every segment with the following visual style exactly once, verbatim. Apply it to the entire frame, including background crowds. Do not repeat it in individual shots."
+  },
   "name": "PUGGY ROOM",
   "summary": "胖橘猫 MILO 与 LEO、女主人的家庭荒诞喜剧短片系列。",
   "methodPack": "unified-film@draft",

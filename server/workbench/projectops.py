@@ -353,7 +353,7 @@ class ProjectOpsMixin(HistoryMixin, VideoProfiles):
                     "SELECT 1 FROM artifact a JOIN version v ON v.artifact_id=a.id WHERE a.episode_id=? AND a.stage='prompts'",(episode_id,)).fetchone():
                     raise Rejected("09 已开始，保留起草时的方案和通道")
                 before = k["spec"]
-                requested = {f:value[f] for f in ("videoChannel","videoProfileId") if f in value}
+                requested = {f:value[f] for f in ("videoChannel","videoProfileId","musicChannel") if f in value}
                 selection = freeze(self,db,ep["project_id"],{**before, **requested},previous=before)
                 value = {f:selection[f] for f in VIDEO_FIELDS if f in selection}
             else:

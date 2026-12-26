@@ -12,7 +12,7 @@ STATUS = {
 }
 REASONS = {
     "submission_unknown":"请求已发送，等待核对原任务", "truncated_response":"服务端达到输出长度上限", "empty_response":"通道返回空回复",
-    "model_not_found":"当前账号或通道无法使用所选模型，请切换到可用模型",
+    "model_not_found":"当前账号或通道暂时无法使用所选模型，请核对服务配置。恢复可用后可继续用原模型",
     "quota":"通道额度不足或达到频率限制", "authentication":"通道认证失败，请核对登录状态或凭证",
     "unavailable":"本机找不到执行器", "schema":"返回内容不符合所需格式", "timeout":"等待通道回执超时",
     "network":"与通道的连接中断", "executor_error":"执行器运行出错", "disconnect":"与通道的连接中断",
@@ -116,7 +116,11 @@ def page(db,run_directory,project_id=None,offset=0,limit=40):
                     reason=receipt_reason(r),hasPrivateDetail=bool(r["diagnostic"]),
                     needsReconcile=kind=="image" and r["state"] in ("unknown","submitted"))
         if r["dispatch_dir"]:
-            traces = api_receipts(run_directory(r["dispatch_dir"]))
+            directory = run_directory(r["dispatch_dir"])
+            if kind == "stage" and ((directory / "validation-attempt-1.json").is_file()
+                    or stage and r["stage"] in ("plan", "prompts") and next(directory.glob("*/validation-attempt-1.json"), None)):
+                item["hasChecks"] = True
+            traces = api_receipts(directory)
             if traces:
                 item["apiReceipts"] = traces
         items.append(item)

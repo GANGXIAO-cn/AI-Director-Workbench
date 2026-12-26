@@ -227,14 +227,15 @@ class ContinuousRecovery:
             # A director retry is neither a general restart nor an automatic wake.
             cursor.pop('explicitResumeRun', None)
         elif auto is None:
-            from .segmentwriting import PROMPT_INPUT_ERROR, PROMPT_REPEAT_ERROR
+            from .segmentwriting import PROMPT_INPUT_ERROR
 
-            if cursor.get('queue') and ((value['reason'] or '').startswith((PROMPT_REPEAT_ERROR, '原任务已补正一次，仍未通过')) or db.execute(
-                """SELECT 1 FROM run WHERE id=? AND status='failed'
-                   AND reason IN (?, '分段独审校验失败', '分段分镜校验失败', '分段提示词校验失败')""",
-                (cursor['queue'][0], PROMPT_INPUT_ERROR),
-            ).fetchone()):
-                cursor['recheckPromptRun'] = cursor['queue'][0]
+            from .continuous import FORMAT_REASONS
+            cursor.pop('recheckPromptRun', None)
+            head = cursor['queue'][0] if cursor.get('queue') else None
+            failed = db.execute("SELECT reason FROM run WHERE id=? AND status='failed'", (head,)).fetchone()
+            if failed and (failed[0] or '').split(' → 已重试为 ')[0] in (
+                    *FORMAT_REASONS, PROMPT_INPUT_ERROR, '分段独审校验失败', '分段分镜校验失败', '分段提示词校验失败'):
+                cursor['recheckPromptRun'] = head
             if cursor.get('queue') and db.execute(
                 """SELECT 1 FROM run r JOIN task t ON t.id=r.task_id
                    WHERE r.id=? AND t.stage='plan' AND r.status='failed' AND r.reason='整稿校验失败'""",
@@ -242,7 +243,7 @@ class ContinuousRecovery:
             ).fetchone():
                 cursor['reassemblePlanRun'] = cursor['queue'][0]
             cursor['formatRound']=cursor.get('formatRound',0)+1
-            cursor['explicitResumeRun'] = cursor.get('runId')
+            cursor['explicitResumeRun'] = cursor.get('recheckPromptRun') or cursor.get('runId')
             cursor['wakeCounts']={}
             for image in cursor.get('images',{}).values():image['interruptionRetries']=0
             for need in cursor.get('stoppedNeeds') or []:
@@ -263,19 +264,23 @@ class ContinuousRecovery:
         return cid
 
     def _claim_prompt_recheck(self, db, cid, cursor, rid):
-        """After a deliberate model change, retry only the rejected order's last step."""
+        """Explicitly retry only the rejected order's last step, once per failed receipt."""
         direct = cursor.get('directRuns', {})
         initial = next((root for root, actual in direct.items() if actual == rid), rid)
         command = db.execute("""SELECT command_id FROM command WHERE command_id GLOB ?
             AND kind='create_task' AND json_extract(result,'$.runId')=?""",
             (cid + ':image-prompt*', initial)).fetchone()
-        if not command or command[0].endswith(':manual-recheck'):
+        if not command:
             return
         run = row(db, 'SELECT * FROM run WHERE id=?', direct.get(initial, rid))
+        if run['status'] not in ('failed', 'succeeded'):
+            return
         slot = self._continuous_retry_slot(cid, run)
-        if slot and (slot['provider'], slot.get('model')) != (run['provider'], run['requested_model']):
-            selection = {k:slot.get(k) for k in ('provider', 'model', 'effort')}
-            cursor.setdefault('imagePromptRetries', {})[command[0]] = dict(runId=run['id'], selection=selection)
+        selection = ({k: slot.get(k) for k in ('provider', 'model', 'effort')} if slot else
+                     dict(provider=run['provider'], model=run['requested_model'], effort=run['requested_effort']))
+        base = command[0].split(':manual-recheck', 1)[0]
+        cursor.setdefault('imagePromptRetries', {})[base] = dict(
+            runId=run['id'], selection=selection, command=base + ':manual-recheck:' + run['id'])
 
     def _retire_missing_approval(self, db, item, cursor):
         """Retire only the old expert gate, never create a director decision."""

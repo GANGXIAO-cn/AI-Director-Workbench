@@ -9,15 +9,38 @@ from .executors.base import ExecOutcome
 from .executors.chat_api import UNKNOWN_REPLY
 
 
-def claim(db, pid, original, turn, header):
+LOCAL_TIMEOUT = "本机 Codex 选题构思超时，任务已结束。点击「继续本轮」只补未完成的选题。"
+
+
+def local_timeout(reason):
+    # Older Codex processes appended a standalone timeout line on exit (return code 124).
+    return reason == LOCAL_TIMEOUT or (reason or "").rstrip().split("\n")[-1].strip() == "timeout"
+
+
+def _expired_writer(db, store, pending):
+    if pending.get("provider") != "codex" or "body" in pending or pending.get("responseId"):
+        return False
+    attempt, number = pending["attempt"], pending["number"]
+    prior = db.execute("SELECT reason FROM free_turn WHERE attempt=? AND provider='codex' AND status='failed'",
+                       (attempt,)).fetchone()
+    if not prior or not local_timeout(prior[0]):
+        return False
+    root = store.run_dir(attempt)
+    return not any(path.exists() for path in (root / f"raw-response-{number}.txt",
+                   root / "work" / f"intake-{number}.json", root / "work" / f"api-dispatch-{number}.json"))
+
+
+def claim(db, pid, original, turn, header, store):
     key = original.get("roundId", original["runId"]) if original else turn
     header["roundId"] = key
     if original:
         old = original["runId"]
-        active = db.execute("SELECT turn FROM sp_round WHERE project_id=? AND id=?", (pid,key)).fetchone()
+        active = db.execute("SELECT turn,pending FROM sp_round WHERE project_id=? AND id=?", (pid,key)).fetchone()
         if active and active[0] != old:
             raise Conflict("本轮已有更新的执行记录，请查看最新进度")
         if active:
+            if active[1] and _expired_writer(db, store, json.loads(active[1])):
+                db.execute("UPDATE sp_round SET pending=NULL WHERE id=? AND turn=?", (key,old))
             db.execute("UPDATE sp_round SET turn=? WHERE id=?", (turn,key))
         previous = (records(db,pid,old) if original.get("researchFormat")==2
                     else topicresearch.completed_cards(db,pid,old))
@@ -70,6 +93,14 @@ def generate(wb,manifest,turn,request,dispatch,citations,sources,history,complet
         else:
             out = dispatch(request)
         if not out.ok:
+            if not pending and out.error_class == "timeout":
+                with connect(wb.db_path) as db:
+                    current = db.execute("SELECT pending FROM sp_round WHERE id=? AND turn=?", (key,turn)).fetchone()
+                saved = json.loads(current[0]) if current and current[0] else {}
+                if saved.get("provider") == "codex" and local_timeout(out.diagnostic or "timeout"):
+                    out = replace(out, diagnostic=LOCAL_TIMEOUT)
+                else:
+                    out = replace(out, diagnostic="选题构思请求超时，尚未确认结果。请沿原连接核对。")
             if out.error_class not in ("submission_unknown","pending","timeout","network","unknown"):
                 with transaction(wb.db_path) as db:
                     db.execute("UPDATE sp_round SET pending=NULL WHERE id=? AND turn=?",(key,turn))

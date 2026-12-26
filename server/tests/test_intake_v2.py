@@ -418,7 +418,7 @@ def test_generic_publish_never_syndicated_on_wakes(tmp_path):
     cid=run_record(env,eid,stage='publish')
     writer=env.role_executor(eid,'create',stage='publish')
     writer.script=[lambda req:ExecOutcome(True,text='### 标题\nOnly One Title\n### 简介\nOne body.'),
-                   lambda req:ExecOutcome(True,text='### YouTube\nTitle: Still incomplete')]
+                   *[lambda req:ExecOutcome(True,text='### YouTube\nTitle: Still incomplete')]*3]
     before=len(writer.calls)
     rid=wb.create_task(eid,'publish','发布文案')['runId']
     wb._continuous_cursor(cid,queue=[rid],ownedRuns=[rid],runId=rid)
@@ -427,7 +427,9 @@ def test_generic_publish_never_syndicated_on_wakes(tmp_path):
             claim(wb,cid,auto=[] if cycle!=2 else None)
         with pytest.raises(Halt):
             wb._continuous_execute(cid)
-        assert len(writer.calls)==before+2
+        # One verified YouTube field, one bounded remaining-fields correction.
+        # Wakes add nothing. Only cycle 2 is a new explicit director action.
+        assert len(writer.calls)==before+(3 if cycle<2 else 4)
         assert not env.art(eid,'publish')['versions']
 
 

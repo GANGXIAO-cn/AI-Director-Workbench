@@ -149,7 +149,7 @@ QUERIES = {
     "asset_version", "library", "image_providers", "system_image_channel", "episode_image_channel", "batch_view", "episode_batches", "compare_cells", "image_references",
     "prompt_signals", "prompt_review_status", "publish_settings", "compose_publish", "delivery_checklist", "delivery_problems", "delivery_view", "verify_delivery",
     "enhancement_catalog", "closure_view", "similar", "project_baselines", "source_styles", "source_topics", "topics", "group_view", "model_catalog", "validate_selection", "regress_pack", "pack_versions", "compare_packs", "stage_methods", "custom_methods", "custom_method_text", "project_stage_methods", "script_plan_budget", "acting_review",
-    "storage_status", "packager_status", "project_todos", "project_overview", "adoption_preview", "canvas_view", "ref_questions", "activity_log", "stage_checklist", "task_records", "executor_identity", "run_manifest", "run_methods", "version_sources", "version_inputs", "input_text", "probe",
+    "storage_status", "packager_status", "project_todos", "project_overview", "adoption_preview", "canvas_view", "ref_questions", "activity_log", "stage_checklist", "task_records", "executor_identity", "run_manifest", "run_checks", "run_methods", "version_sources", "version_inputs", "input_text", "probe",
 }
 ASYNC = {"fix_after_delivery", "quick_start", "start_continuous", "resume_continuous","execute_batch", "ask_cut"}
 
@@ -427,7 +427,7 @@ def create_app(wb: Workbench | None = None, inline_worker=False, token: str | No
             wb.check_role_models(body["executor"].values())
         return queued(wb.create_task(eid, body["stage"], body["goal"], body.get("autoRevise", False),
                                      body.get("executor"), body.get("commandId"), base_version_id=body.get("baseVersionId"),
-                                     local_edit=body.get("localEdit")))
+                                     local_edit=body.get("localEdit"), required_assets=body.get("requiredAssets")))
 
     @app.post("/api/tasks/{tid}/messages")
     def message(tid: str, body: dict = Body(...)):

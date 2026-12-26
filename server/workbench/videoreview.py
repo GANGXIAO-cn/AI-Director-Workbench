@@ -389,6 +389,41 @@ class MediaSubmissionUnknown(MediaCallError):
     """No safe automatic resubmission or remote retrieval is available."""
 
 
+def _review_image_copy(path, cache_dir, digest):
+    """Return an original-resolution JPEG review copy for non-JPEG images without touching originals."""
+    source_path = Path(path)
+    try:
+        raw_size = source_path.stat().st_size
+    except OSError:
+        return source_path
+    cached = cache_dir / f"{digest[:16]}.jpg"
+    if cached.is_file():
+        return cached
+    try:
+        with Image.open(source_path) as source:
+            if source.format == "JPEG":
+                return source_path
+            if source.mode in ("RGBA", "LA") or (source.mode == "P" and "transparency" in source.info):
+                rgba = source.convert("RGBA")
+                rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                rgb.paste(rgba, mask=rgba.split()[3])
+            else:
+                rgb = source.convert("RGB")
+            out = io.BytesIO()
+            save_opts = dict(format="JPEG", quality=92, optimize=True)
+            if source.info.get("icc_profile"):
+                save_opts["icc_profile"] = source.info["icc_profile"]
+            rgb.save(out, **save_opts)
+            compressed = out.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return source_path
+    if len(compressed) >= raw_size:
+        return source_path
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic(cached, compressed)
+    return cached
+
+
 def media_verdict(data, delivery, role, purpose, folder, prompt, schema, images=()):
     from .mediarequests import request_lock
     with request_lock(folder, purpose):
@@ -460,6 +495,7 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
         elif purpose == "finecut_decision" and "revisions" in fields:
             prompt = ("采用时 revisions 填 []。返修时逐项填写 change、segment、start 和 end，"
                       "按段定位时未用的时间填 null，按成片时间定位时未用的段号填 null。" + prompt)
+    review_images = [_review_image_copy(p, folder / "review-copies", h) for p, h in zip(images, image_hashes)]
     req = ExecRequest(
         purpose + "-" + basis[:16],
         purpose,
@@ -470,7 +506,7 @@ def _media_verdict(data, delivery, role, purpose, folder, prompt, schema, images
         folder,
         slot.get("model"),
         slot.get("effort"),
-        images=list(images),
+        images=review_images,
         connection=connection,
         independent_review=role == "review",
     )

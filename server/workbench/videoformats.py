@@ -75,7 +75,7 @@ def split_sections(text):
     return sections
 
 
-def window_spans(text):
+def window_spans(text, *, numbering_errors=None):
     """Work in original string offsets so a local edit never rewrites adjacent prose."""
     left = re.search(r"^Shots:", text, re.M)
     right = re.search(r"^Sound:", text, re.M)
@@ -90,53 +90,103 @@ def window_spans(text):
     for m in matches:
         if m[1]:
             if int(m[1]) != number+1:
-                raise ValueError("按播放顺序从 [Shot 1] 连续编号")
+                message = "按播放顺序从 [Shot 1] 连续编号"
+                if numbering_errors is None:
+                    raise ValueError(message)
+                numbering_errors.append(f"第 {len(result)+1} 个窗口：{message}")
             number += 1
         if not number:
-            raise ValueError("首镜须标明 [Shot 1]")
+            if numbering_errors is None:
+                raise ValueError("首镜须标明 [Shot 1]")
+            numbering_errors.append("首镜须标明 [Shot 1]")
+            number = 1
         result.append((number, Decimal(m[2])*1000, Decimal(m[3])*1000,
                        left.end()+m.start(4), left.end()+m.end(4)))
     return result
 
 
-def validate_happywan(text, refs, duration_ms, windows=None):
-    definitions, story, _, sound, music = split_sections(text)
-    if not all(re.search(r"[a-zA-Z]",QUOTED_LITERAL.sub("",v)) for v in (story,sound,music)):
-        raise ValueError("请在引文外用英文说明故事、声音及音乐安排")
-    for line in definitions.splitlines():
-        if line.strip() and not re.search(r"[a-zA-Z]",MEDIA.sub("",QUOTED_LITERAL.sub("",line))):
-            raise ValueError("请用英文说明每份参考素材的用途")
+def happywan_problems(text, refs, duration_ms, windows=None, *, shared_cuts=None, checks=None):
+    """Keep separate findings for the writer and for the scoped delivery repair."""
+    problems = []
+    try:
+        definitions, story, _, sound, music = split_sections(text)
+    except ValueError as exc:
+        definitions = None
+        problems.append(str(exc))
+    else:
+        if not all(re.search(r"[a-zA-Z]", QUOTED_LITERAL.sub("", v)) for v in (story, sound, music)):
+            problems.append("请在引文外用英文说明故事、声音及音乐安排")
+        for n, line in enumerate(definitions.splitlines(), 1):
+            if line.strip() and not re.search(r"[a-zA-Z]", MEDIA.sub("", QUOTED_LITERAL.sub("", line))):
+                problems.append(f"参考第 {n} 行：请用英文说明每份参考素材的用途")
     plain = QUOTED_LITERAL.sub("", text)
     if has_unquoted_chinese(text) or re.search(r"<(?:Picture|Subject|Video|Audio) \d+>|@(?:图|视频|音频)\d+", plain):
-        raise ValueError("描述须用英文，素材按类别标为 Image 1、Video 1、Audio 1，原语言台词和画面文字保留引号")
-    ordered = [native_label(r["label"]) for r in refs]
-    declared = [m[0] for line in definitions.splitlines() if (m := MEDIA.match(line.strip()))]
-    for kind in LABELS.values():
-        if [n for n in declared if n.startswith(kind)] != [n for n in ordered if n.startswith(kind)]:
-            raise ValueError(f"{kind} 的引用声明与实际素材不一致，每份素材按上传顺序另起一行写明编号及用途")
-    unknown = set(media_labels(text)) - set(ordered)
-    if unknown:
-        raise ValueError("正文引用了不存在的参考 " + "、".join(sorted(unknown)))
-    spans = window_spans(text)
+        problems.append("描述须用英文，素材按类别标为 Image 1、Video 1、Audio 1，原语言台词和画面文字保留引号")
+    if refs is not None:
+        ordered = [native_label(r["label"]) for r in refs]
+        if definitions is not None:
+            declared = [m[0] for line in definitions.splitlines() if (m := MEDIA.match(line.strip()))]
+            for kind in LABELS.values():
+                if [n for n in declared if n.startswith(kind)] != [n for n in ordered if n.startswith(kind)]:
+                    problems.append(f"{kind} 的引用声明与实际素材不一致，每份素材按上传顺序另起一行写明编号及用途")
+        unknown = set(media_labels(text)) - set(ordered)
+        if unknown:
+            problems.append("正文引用了不存在的参考 " + "、".join(sorted(unknown)))
+    try:
+        prior = len(problems)
+        spans = window_spans(text, numbering_errors=problems)
+        if checks is not None:
+            checks["numbering"] = len(problems) == prior
+            checks["windows"] = bool(not windows or len(spans) == len(windows))
+    except ValueError as exc:
+        if checks is not None:
+            checks["windows"] = False
+        if definitions is not None or ("Shots:" in text and "Sound:" in text):
+            problems.append(str(exc))
+        return problems
     board = sorted(windows or [], key=lambda s:s.get("order", 0))
     if board and len(spans) != len(board):
-        raise ValueError("提示词时间段数量与冻结分镜窗口不符")
-    previous = 0
+        problems.append("提示词时间段数量与冻结分镜窗口不符")
+        board = []  # No trustworthy mapping for per-window cuts, durations or dialogue.
+    previous = expected = 0
+    shifted_end = None
     for i, (shot, start, end, a, b) in enumerate(spans):
-        if start != previous or end <= start or (board and end-start != board[i]["duration_ms"]):
-            raise ValueError(f"第 {i+1} 个分镜窗口的起止时间与本段时间线不符")
+        expected_end = expected + board[i]["duration_ms"] if board else None
+        prior, shifted_end = shifted_end, None
+        valid_time = start == previous and end > start and (not board or end-start == board[i]["duration_ms"])
+        if checks is not None and board:
+            checks[f"{i+1}.time"] = valid_time and start == expected
+            checks[f"{i+1}.action"] = bool(re.search(r"[a-zA-Z]", QUOTED_LITERAL.sub("", text[a:b])))
+            checks[f"{i+1}.dialogue"] = all(cue.get("text", "").strip() in text[a:b]
+                                              for cue in board[i].get("dialogueCues", []))
+        if not valid_time:
+            # Only an unbroken pair with both outer edges on the frozen board
+            # can be traced to one displaced cut. Keep both window diagnostics.
+            if shared_cuts is not None and board and end > start:
+                if prior is not None and start == previous and end == expected_end:
+                    shared_cuts[prior] = shared_cuts[len(problems)] = i
+                elif start == previous == expected and end != expected_end:
+                    shifted_end = len(problems)
+            problems.append(f"第 {i+1} 个分镜窗口的起止时间与本段时间线不符")
         if board and i and (board[i].get("continuation") == "same") != (shot == spans[i-1][0]):
-            raise ValueError(f"第 {i+1} 个窗口须沿用分镜的切镜或同镜延续关系")
+            problems.append(f"第 {i+1} 个窗口须沿用分镜的切镜或同镜延续关系")
         if not re.search(r"[a-zA-Z]", QUOTED_LITERAL.sub("", text[a:b])):
-            raise ValueError(f"第 {i+1} 个窗口缺少英文动作描述")
+            problems.append(f"第 {i+1} 个窗口缺少英文动作描述")
         if board:
-            for cue in board[i].get("dialogueCues",[]):
-                words = cue.get("text","").strip()
+            for cue in board[i].get("dialogueCues", []):
+                words = cue.get("text", "").strip()
                 if words and words not in text[a:b]:
-                    raise ValueError(f"第 {i+1} 个窗口缺少已采用对白原话「{words}」")
-        previous = end
+                    problems.append(f"第 {i+1} 个窗口缺少已采用对白原话「{words}」")
+        previous, expected = end, expected_end
     if previous != duration_ms:
-        raise ValueError(f"本段时间线应在 {duration_ms / 1000:g} 秒结束")
+        problems.append(f"本段时间线应在 {duration_ms / 1000:g} 秒结束")
+    return problems
+
+
+def validate_happywan(text, refs, duration_ms, windows=None):
+    problems = happywan_problems(text, refs, duration_ms, windows)
+    if problems:
+        raise ValueError("；".join(problems))
 
 
 def writing_contract(profile):
@@ -189,6 +239,11 @@ def compact_frame_declarations(text, slots):
     return text[:start] + short + text[start+len(definitions):]
 
 
+def frame_line(binding, label, shots):
+    from .outputtemplates import fill
+    return fill(binding["frameTemplate"], dict(label=label, shots=", ".join(shots)))
+
+
 def sync_frames(text, bindings):
     """Bind actual continuity stills once, replacing stale declarations at the same slot."""
     if not bindings:
@@ -201,9 +256,18 @@ def sync_frames(text, bindings):
         shots = list(dict.fromkeys(str(n) for n, _, _, a, b in spans if label in media_labels(text[a:b])))
         if not shots:
             raise ValueError(f"逐镜正文缺少承接图 {label} 的用途")
-        definition = _frame_declaration(slot, shots)
+        binding = next(b for b in bindings if b["slot"] == slot)
+        templated = bool(binding.get("frameTemplate"))
+        definition = frame_line(binding, label, shots) if templated else _frame_declaration(slot, shots)
         old = next((i for i,line in enumerate(lines) if (m:=MEDIA.match(line.strip())) and m[0]==label),None)
-        if old is None:
+        if templated:
+            if old is not None:
+                lines.pop(old)
+            positions = [(i, int(m[2])) for i, row in enumerate(lines)
+                         if (m := MEDIA.match(row.strip())) and m[1] == "Image"]
+            offset = next((i for i, n in positions if n > slot), positions[-1][0]+1 if positions else 0)
+            lines.insert(offset, definition)
+        elif old is None:
             offset = next((i for i,line in enumerate(lines) if line.startswith(("Video ","Audio "))),len(lines))
             lines.insert(offset,definition)
         else:

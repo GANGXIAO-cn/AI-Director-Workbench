@@ -596,8 +596,8 @@ function Popover({ configs, listNotice, topicQuery, projectLabel, kind, close, p
     <SkipVideo value={settings.video} change={settings.setVideo}/></div>
     <ExecutorPlanFields plan={settings.executorPlan} onChange={settings.setExecutorPlan}/>
     <NewEpisodeImageChannel/>
-    <VideoProfiles pid={projectId} value={{...settings.preset,...settings.video}} aspectRatio={settings.ratio || settings.preset?.aspectRatio || "9:16"}
-      onValidityChange={settings.setValidVideo} change={v=>settings.setVideo({...settings.video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId})}/>
+    <VideoProfiles music pid={projectId} value={{...settings.preset,...settings.video}} aspectRatio={settings.ratio || settings.preset?.aspectRatio || "9:16"}
+      onValidityChange={settings.setValidVideo} change={v=>settings.setVideo({...settings.video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId,musicChannel:v.musicChannel})}/>
     <label>运行模式　<select aria-label="运行模式" value={settings.runMode} onChange={e => settings.setRunMode(e.target.value)}><option value="expert">专家</option><option value="manual">手工</option></select></label>
     {settings.quick && <p className="muted small">{settings.video.skipVideoGeneration?"保留本集的起草与审核设置。":settings.runMode==="manual"?"开工后进入本集，由你逐阶段推进。":"专家自动选稿、派返修并推进到交片。开拍后可以关闭页面。"}</p>}
     {settings.advanced && <button className="btn" onClick={settings.advanced}>调整完整开工设置…</button>}

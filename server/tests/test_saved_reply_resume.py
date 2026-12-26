@@ -171,8 +171,11 @@ def test_unusable_old_reply_stays_failed_without_new_dispatch(tmp_path,monkeypat
     (wb.store.run_dir(rid)/'raw-response-2.txt').write_text('{"synopsis":')
     with transaction(wb.db_path) as db:
         wb._finish(rid,'failed',reason='回包两次不符合契约',diagnostic='正文截断',attempts=1,db=db)
+    # No explicit permission on wake: the truncated text stays rejected with zero sends.
+    from test_continuous_format_switch import claim
+    claim(wb, cid, auto=[])
     with pytest.raises(Halt):
-        resume_queue(env,eid,rid,'story',monkeypatch,cid)
+        wb._continuous_execute(cid)
     assert not env.codex.calls and not env.ag.calls
     assert not env.art(eid,'story')['versions']
     assert wb._continuous_record(cid)['state']=='failed'

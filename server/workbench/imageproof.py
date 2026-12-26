@@ -187,8 +187,15 @@ def costume_inscriptions(fixed):
             if (_WARDROBE.search(part) or _GARMENT.search(part)) and _INSCRIPTION.search(part)] if fixed else []
 
 
-def _lettering(context, raw):
-    items = [f"{i['object']}（{i['position']}）只写「{i['text']}」" for i in context['specified']]
+def _lettering(context, raw, *, legacy=False):
+    # Each citation was checked separately. Only the instruction on this image is shared.
+    items, seen = [], set()
+    for item in context['specified']:
+        requirement = canonical({k: v for k, v in item.items() if k != 'sceneId'})
+        if not legacy and requirement in seen:
+            continue
+        seen.add(requirement)
+        items.append(f"{item['object']}（{item['position']}）只写「{item['text']}」")
     inscriptions = costume_inscriptions(fixedimage.from_context(context))
     if inscriptions:
         items.extend(inscriptions)
@@ -270,7 +277,8 @@ def valid(wb, db, proof):
                 return False
             card = dict(card, imageText=proof['context']['specified'])
         return (raw == proof['source'] and _context(wb, db, proof['eid'], card, image_prompt=proof['raw']) == proof['context']
-                and _lettering(proof['context'], proof['raw']) == proof['lettering'])
+                and (_lettering(proof['context'], proof['raw']) == proof['lettering']
+                     or _lettering(proof['context'], proof['raw'], legacy=True) == proof['lettering']))
     except (Rejected, ValueError, imageorder.StaleProof):
         return False
 
@@ -328,6 +336,43 @@ def editable_ruling(answer, *, decision="approve"):
     return answer
 
 
+def ruling_conflicts(wb, proofs, answer):
+    """Reject a provably impossible order in the existing expert turn, before any writer is sent."""
+    if answer.get("action") != "revise" or not isinstance(answer.get("findings"), list):
+        return []
+    problems = []
+    for finding in answer["findings"]:
+        if not isinstance(finding, dict):
+            continue
+        key = finding.get("id") or (next(iter(proofs)) if len(proofs) == 1 else None)
+        if finding.get("target") == "fixed":
+            if answer.get("editableApproved") is not True:
+                problems.append(f"{key or '本次清单'} 的固定原文不可改。请保留原文，列清仍需修改的位置，"
+                                "核对其余内容后明确哪些已通过。")
+            continue
+        quote = finding.get("removeText")
+        if not isinstance(quote, str) or not quote.strip():
+            continue
+        if not isinstance(key, str) or key not in proofs:
+            problems.append(f"请指定要删改「{quote}」的实审素材卡")
+            continue
+        proof = proofs[key]
+        raw = proof["raw"]
+        if raw.count(quote) != 1:
+            problems.append(f"{key} 无法唯一定位删改原句「{quote}」，请逐字点名该处原文")
+            continue
+        with connect(wb.db_path) as db:
+            locked = role_passages(wb, db, proof["eid"], raw, card=proof["context"]["card"])
+        offset = raw.index(quote)
+        for text in locked:
+            start = raw.index(text)
+            if start < offset + len(quote) and offset < start + len(text):
+                problems.append(f"{key} 要删改的「{quote}」与必须逐字保留的「{text}」重叠。请保留原文，"
+                                "只调整可改的画面要求，无法兼顾时说明限制。")
+                break
+    return problems
+
+
 def approved(proofs, answer):
     if answer['action'] == 'adopt':
         return set(proofs)
@@ -353,13 +398,13 @@ def prompt_task(wb, eid, stage, instruction, *, command_id, bounded_judgment, ci
     if stage == 'asset_design':
         with connect(wb.db_path) as db:
             if cid:
-                # Only the failed check/repair can receive one explicit model switch.
+                # One explicit retry belongs to the failed check/repair only.
                 # Keep the other decisions and orders, even for the same card.
                 retries = db.execute("SELECT json_extract(cursor,'$.imagePromptRetries') FROM continuous_run WHERE id=?",
                                      (cid,)).fetchone()
                 resumed = json.loads(retries[0]).get(command_id) if retries and retries[0] else None
                 if resumed:
-                    command_id += ':manual-recheck'
+                    command_id = resumed.get('command') or command_id + ':manual-recheck'
                     kwargs.update(correction_of=resumed['runId'], executor=dict(create=resumed['selection']))
             prior = db.execute("""SELECT c.result,r.manifest_relpath,r.input_hash FROM command c
                 JOIN run r ON r.id=json_extract(c.result,'$.runId') JOIN task t ON t.id=r.task_id
@@ -380,6 +425,7 @@ def _ask(wb, cid, proof):
     """Independent per-card receipts avoid using the shared writing queue in parallel workers."""
     eid = proof['eid']
     instruction = ('07 付费前逐卡核对。' + CHECK +
+                   ' 要删改特定原文时，在对应 finding 的 removeText 中逐字引用唯一位置。'
                    ' 只提交 JSON 对象，action 为 approve 或 revise，reason 给出具体依据。'
                    ' 若旧卡漏传剧本原文或只覆盖部分物件，选 revise，附本图完整 imageText 数组，逐条用 object、position、text'
                    ' 引用已有物件、位置和完整原文。若还要修改画面，在 findings 中另列 change、event 或 reference 意见交给作者。'
@@ -399,18 +445,22 @@ def _ask(wb, cid, proof):
             answer = json.loads(reply, object_pairs_hook=unique_pairs)
         except (ValueError, TypeError):
             answer = None
+        problems = []
         if (isinstance(answer, dict) and answer.get('action') in ('approve','revise')
                 and isinstance(answer.get('reason'), str) and answer['reason'].strip()
                 and isinstance(answer.get('findings', []), list)
                 and not (answer.get('imageText') and answer['action'] != 'revise')):
-            return editable_ruling(answer), actual
+            problems = ruling_conflicts(wb, {proof["key"]: proof}, answer)
+            if not problems:
+                return editable_ruling(answer), actual
         with connect(wb.db_path) as db:
             used = db.execute('SELECT format_attempts FROM run WHERE id=?', (actual,)).fetchone()[0]
         if used:
             break  # channel parsing and the business decision share one correction
         previous = actual
-        data.update(previousReply=reply, formatErrors=['需明确 approve 或 revise 及非空理由'])
-    raise Unapproved('本卡的出图全文未收到有效的专家决定', actual)
+        data.update(previousReply=reply, formatErrors=problems or ['需明确 approve 或 revise 及非空理由'])
+    detail = '：' + '；'.join(problems) if problems else ''
+    raise Unapproved('本卡的出图全文未收到有效的专家决定' + detail, actual)
 
 
 def ensure(wb, cid, need, raw, *, repair=False, prefix=''):

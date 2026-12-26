@@ -1,0 +1,18 @@
+{
+  "happywan": {
+    "reference": "{{label}}: {{description}}",
+    "shot": "{{marker}}{{time}} | {{panel}}{{action}}",
+    "body": "Reference media:\n{{references}}\n{{pair_rules}}\nStory and camera:\n{{visual_style}}\n{{story}}\nShots:\n{{shots}}\nSound:\n{{sound}}\nMusic: {{music}}",
+    "identity": "{{character}}",
+    "frame": "{{label}}: Continuity reference.",
+    "cue": "Continue from {{label}}."
+  },
+  "h3": {
+    "reference": "{{label}}: {{description}}",
+    "shot": "{{marker}}{{time}} | {{panel}}{{action}}",
+    "body": "subject_definitions:\n{{references}}\n{{pair_rules}}\nsummary:\n{{visual_style}}\n{{story}}\nretention_analysis:\nPreserve the defined identities.\ndetailed_description:\n{{shots}}\noverall_soundscape:\n{{sound}}\nnon_diegetic_music:\n{{music}}",
+    "identity": "{{character}}",
+    "frame": "{{label}}: Continuity reference.",
+    "cue": "Continue from {{label}}."
+  }
+}

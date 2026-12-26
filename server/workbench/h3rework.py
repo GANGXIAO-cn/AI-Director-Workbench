@@ -81,6 +81,35 @@ def displaced_links(text, bindings):
     return links
 
 
+def _h3_frames(text, bindings):
+    """Preserve existing subject numbers. Added stills have no independent character identity."""
+    frames = sorted((b for b in bindings if b.get("frameTemplate")), key=lambda b:b["slot"])
+    if not frames or not text.startswith("subject_definitions:"):
+        return text
+    intro, marker, body = text.partition("\nsummary:")
+    if not marker:
+        raise ValueError("缺少 H3 主体定义后的摘要")
+    lines = intro.split("\n")
+    windows = frame_windows(text)
+    picture = re.compile(r"^(?:(<Subject \d+> from ))?<Picture (\d+)>:")
+    for binding in frames:
+        slot = binding["slot"]
+        tag = f"<Picture {slot}>"
+        shots = [str(n) for n, a, b in windows if tag in official_tokens(text[a:b])]
+        if not shots:
+            raise ValueError("逐镜正文缺少承接图 " + tag + " 的用途")
+        prior = next(((i, m) for i, row in enumerate(lines)
+                      if (m := picture.match(row)) and int(m[2]) == slot), None)
+        prefix = ""
+        if prior:
+            lines.pop(prior[0])
+            prefix = prior[1][1] or ""
+        positions = [(i, int(m[2])) for i, row in enumerate(lines) if (m := picture.match(row))]
+        offset = next((i for i, n in positions if n > slot), positions[-1][0]+1 if positions else 1)
+        lines.insert(offset, prefix + videoformats.frame_line(binding, tag, shots))
+    return "\n".join(lines) + marker + body
+
+
 def sync_replaced_refs(text, bindings, *, detach=()):
     if text.startswith(videoformats.HAPPY_HEADER):
         return videoformats.sync_frames(text, bindings)
@@ -90,7 +119,7 @@ def sync_replaced_refs(text, bindings, *, detach=()):
     spans = [span for key, (span, displaced) in links.items() if displaced or key in detach]
     for a, b in sorted(spans, reverse=True):
         text = text[:a] + text[b:]
-    return text
+    return _h3_frames(text, bindings)
 
 
 review_prefix = re.compile(r"^(?:\[Shot \d+\]\s*)+")
@@ -437,7 +466,11 @@ def attach_frames(source, edits, bindings):
         if not chosen or not chosen <= eligible:
             raise ValueError(f"承接用途须对应实际动作：{use}。可选窗口 {allowed or '本段'}，请在对应原句选择 frameUses")
         for i in chosen - explicit:
-            prefixes[i].append(f"Continue from {tag}. ")
+            if binding.get("cueTemplate"):
+                from .outputtemplates import fill
+                prefixes[i].append(fill(binding["cueTemplate"], {"label": tag}) + " ")
+            else:
+                prefixes[i].append(f"Continue from {tag}. ")
     for edit, prefix in zip(result, prefixes):
         edit["after"] = "".join(prefix) + edit["after"]
     return result
@@ -471,6 +504,8 @@ def compile_revision(data, delivery, source, changes, bindings, directory, *, as
             assignment["allowedWindows"], changes, {})
         assignment = dict(assignment, windowQuotes=quotes)
     materials = revision_inputs(source, changes, bindings)
+    if any(b.get("frameTemplate") for b in bindings):
+        materials["frameLayout"] = [[b["frameTemplate"], b["cueTemplate"]] for b in bindings]
     # Complete workbench bindings have a source segment. Archived, unscoped
     # receipts keep their original protocol and request key.
     automatic = all(b.get("source") for b in bindings)

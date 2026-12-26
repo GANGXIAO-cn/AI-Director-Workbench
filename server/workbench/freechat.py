@@ -528,6 +528,9 @@ class FreeChatMixin(topicresearch.TopicResearchMixin):
                                           (dumps(saved),turn_id)).rowcount:
                             raise Conflict("原请求仍需核对")
                 request = prepared
+                if request.purpose == "topic_research":
+                    # Only card writing and supplements. Search and summary use the original request.
+                    request = replace(request, timeout=1800)
                 receipt = canonical(dict(replyFormat=request.reply_format, provider=provider, model=choice.get("model"), effort=choice.get("effort")))
                 write_atomic(request.workdir.parent / f"dispatch-{request.attempt}.json", receipt)
                 write_atomic(request.workdir.parent / "dispatch.json", receipt)

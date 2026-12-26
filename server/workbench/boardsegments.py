@@ -1078,8 +1078,10 @@ def write_local(wb, run, task, manifest, entries):
                 request.prompt = wb._format_repair_prompt(
                     prompt, repair.get("previousResponse"), [repair["error"]]
                 )
-            last_attempt = 1 if manifest.get("_savedUnit") else 2
-            for attempt in range(1,last_attempt+1):
+            from . import corrections
+            last_attempt = corrections.unit_limit(manifest, sid)
+            first_attempt = corrections.unit_start(work, run, manifest, sid, basis)
+            for attempt in range(first_attempt, last_attempt+1):
                 request.attempt = attempt
                 from .savedreply import take_unit
                 replaying = "_savedUnit" in manifest
@@ -1102,6 +1104,7 @@ def write_local(wb, run, task, manifest, entries):
                         diagnostic=sid + "：" + outcome.diagnostic,
                         outcome=outcome,
                     )
+                decoded = False
                 try:
                     if not outcome.ok:
                         raise ValueError(outcome.diagnostic)
@@ -1118,6 +1121,7 @@ def write_local(wb, run, task, manifest, entries):
                     fields = {r["field"]: json.loads(r["value"]) for r in changes}
                     if len(fields) != len(changes):
                         raise ValueError("同一字段重复修改")
+                    decoded = True
                     if registration:
                         evidence_rows = fields[lr.NOTES][0]["evidence"]
                         sources = {s["id"]: s for s in packet["shots"]}
@@ -1159,7 +1163,8 @@ def write_local(wb, run, task, manifest, entries):
                     TypeError,
                     AttributeError,
                 ) as exc:
-                    if attempt == last_attempt:
+                    if not corrections.unit_failure(work, run, manifest, sid, basis, attempt, exc,
+                                                    decoded=decoded, checks=getattr(exc, "checks", None)):
                         previous = outcome.structured
                         raw = work.parent / f"raw-response-{attempt}.txt"
                         if previous is None and raw.is_file():
@@ -1184,6 +1189,7 @@ def write_local(wb, run, task, manifest, entries):
                     "INSERT OR REPLACE INTO prompt_segment_result VALUES(?,?,?,?)",
                     (task["id"], basis, sid, dumps(fields)),
                 )
+            corrections.unit_passed(work, run, manifest, sid, basis, attempt)
         if registration:
             quotes.extend(fields["evidence"])
             if not expected:

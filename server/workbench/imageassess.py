@@ -424,6 +424,7 @@ class ImageAssessmentMixin:
 
     def assess_images(self,episode_id,version_ids,command_id,need_key=None,context=None,continuous_id=None):
         round_prefix = command_id
+        prior = []
         cursor = self._continuous_record(continuous_id)['cursor'] if continuous_id else {}
         if continuous_id:
             saved_rid, _ = self._prior_image_assess_state(command_id)
@@ -440,7 +441,10 @@ class ImageAssessmentMixin:
                     round_prefix = item[0].rsplit(':format:',1)[0]
                     break
         first = None
-        for attempt in range(3):
+        # The initial pair is still bounded. Replay any extra authorized history
+        # and allow at most one new call for the exact failed receipt below.
+        retained = sum(item[0].startswith(round_prefix + ":format:") for item in prior)
+        for attempt in range(max(2, retained + 1)):
             cmd_id = f'{round_prefix}:format:{attempt}'
             existing_rid = self._existing_assess_run(cmd_id)
             if existing_rid:
@@ -470,11 +474,9 @@ class ImageAssessmentMixin:
                 if last_run['status'] != 'succeeded':
                     raise
                 exhausted = attempt >= 1 or last_run['format_attempts']
-                if exhausted and attempt < 2 and cursor.get('explicitResumeRun') == rid:
-                    slot = self._continuous_retry_slot(continuous_id, last_run)
-                    if slot and (slot['provider'], slot.get('model')) != (last_run['provider'], last_run['requested_model']):
-                        exhausted = False
-                if exhausted and not (attempt < 2 and self._existing_assess_run(f'{round_prefix}:format:{attempt+1}')):
+                if exhausted and cursor.get('explicitResumeRun') == rid:
+                    exhausted = False
+                if exhausted and not self._existing_assess_run(f'{round_prefix}:format:{attempt+1}'):
                     if continuous_id and not parallel_worker():
                         self._continuous_problem(
                             continuous_id,

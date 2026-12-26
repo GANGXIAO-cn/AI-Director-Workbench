@@ -2,6 +2,7 @@ import { AssetRetry } from "./AssetRetry";
 import {directorText} from "./topics";
 import { useState } from "react";
 import { createPortal } from "react-dom";
+import { CorrectionChecks } from "./CorrectionChecks";
 import { ModelReply } from "./ModelReply";
 import { ContinuousRecoveryNote } from "./ContinuousRecovery";
 import { ProjectMethodSync } from "./UploadedMethods";
@@ -36,6 +37,11 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
     await reload();
   });
   const execute=(name:string,target_stage="stress")=>act.run(async()=>{await cmd(name,run && name!=="start_continuous"?{continuous_id:run.id,...(name==="resume_continuous" && run.cursor?.expertRuleHold?{expected_hold:run.cursor.expertRuleHold}:{})}:{episode_id:data.episodeId,target_stage});await reload();});
+  const resumeStopped=()=>act.run(async()=>{
+    const id=data.execution?.id;
+    await cmd("resume_continuous",{continuous_id:run.id,...(id?{expected_run_id:id,command_id:`resume-stopped:${run.id}:${id}:${run.updated_at}`}:{})});
+    await reload();
+  });
   const stage=({assets:"07 出图",delivery:"交付核验",publish:"发布文案",package:"H3 出包"} as Record<string,string>)[run?.cursor?.stage]??FILM_STAGES.find(([s])=>s===run?.cursor?.stage)?.[1]??"01 故事方向";
   const progress=run?.cursor?.progress;
   const imaging=["images","image_review","image_fix"].includes(run?.cursor?.phase);
@@ -48,7 +54,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
     data.execution?.reason==="分段提示词校验失败" && ["create","revise","parallel"].includes(data.execution.purpose);
   const resumePrompt=()=>act.run(async()=>{
     const id=data.execution.id;
-    await cmd("resume_continuous",{continuous_id:run.id,command_id:`resume-prompt:${run.id}:${id}`});
+    await cmd("resume_continuous",{continuous_id:run.id,expected_run_id:id,command_id:`resume-prompt:${run.id}:${id}`});
     setRequestedResume(id);
     await reload();
   });
@@ -101,6 +107,10 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
       <div className="row continuous-actions"><button className="btn" disabled={act.busy || !!run.pause_requested} onClick={()=>execute("pause_continuous")}>{run.pause_requested?"本次调用结束后暂停":"暂停"}</button>{endButton}</div>
     </>:<>
       <p>{gridRetry?run.reason:resubmitUnknown?unknownReason+"当前接口无法查询原请求。会沿用已保存的分段，补发会创建新请求，原请求是否计费仍未知。":segmentMessage(run.reason,segProg)}</p>
+      {data.execution?.id && !imaging && !gridRetry && <>
+        {run.state==="failed" && !resubmitUnknown && <p className="small">可直接沿用原模型和通道。恢复时先核对已保存的内容，只续做未完成项。</p>}
+        <CorrectionChecks runId={data.execution.id} status={data.execution.status}/>
+      </>}
       {gridRetry&&<p className="small">沿用原图和修图提示词，只补发一次。未取回的图不计新版，旧请求是否计费仍未知。</p>}
       {data.assetRetries?.length ? <AssetRetry panel reload={reload} offer={{episodeId:data.episodeId,continuousId:run.id,images:data.assetRetries}}/>
         : <ContinuousRecoveryNote run={run} all/>}{run.cursor?.productHold && <details><summary>查看专家暂停依据</summary>
@@ -111,7 +121,7 @@ export function ContinuousStatus({data,error,reload}:{data:any;error:string|null
       </details>}<div className="row continuous-actions">{run.cursor?.productHold && run.state==="waiting_external" &&
         <button className="btn" disabled={act.busy} onClick={()=>execute("pause_continuous")}>保持手动暂停</button>}
         {gridRetry?<button className="btn primary" disabled={act.busy} onClick={retryGrid}>仅补发 {gridRetry.segment} 九宫格修图并继续</button>:
-          run.state==="failed" && !data.assetRetries?.length && <button className="btn primary" disabled={act.busy || !!checkingPrompt} onClick={resubmitUnknown?resubmit:promptFailure?resumePrompt:()=>execute("resume_continuous")}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}
+          run.state==="failed" && !data.assetRetries?.length && <button className="btn primary" disabled={act.busy || !!checkingPrompt} onClick={resubmitUnknown?resubmit:promptFailure?resumePrompt:resumeStopped}>{resubmitUnknown?"补发未完成请求并继续":"从已有稿件恢复"}</button>}
         {run.state==="paused"&&<button className="btn primary" disabled={act.busy} onClick={()=>execute("resume_continuous")}>{run.cursor?.expertRuleHold?"放行当前版本并继续":"恢复我的任务"}</button>}{endButton}</div>
     </>}
     {run?.cursor.kickoffAdjustment && <>

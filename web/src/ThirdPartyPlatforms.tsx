@@ -16,6 +16,7 @@ type Catalog = {channels:Channel[]; defaultId:string};
 export function ThirdPartyPlatforms({ initialSection = "keys" }: { initialSection?: Section }) {
   const [section, setSection] = useState<Section>(initialSection);
   const [catalog,setCatalog] = useState<Catalog>({channels:[],defaultId:"h3"});
+  const [music,setMusic] = useState("");
   const [selected,setSelected] = useState("h3");
   const [notice,setNotice] = useState("");
   const [error,setError] = useState("");
@@ -23,6 +24,8 @@ export function ThirdPartyPlatforms({ initialSection = "keys" }: { initialSectio
   useEffect(() => { setSection(initialSection); setSelected("h3"); }, [initialSection]);
   useEffect(() => {
     let live = true;
+    videoApi<{channel:string}>("GET","music-channel").then(r=>{if(live)setMusic(r.channel);})
+      .catch(e=>{if(live)setError(String(e));});
     videoApi<Catalog>("GET","channels").then(data=>{ if(live)setCatalog(data); })
       .catch(e=>{ if(live)setError(String(e)); });
     return ()=>{ live=false; };
@@ -36,8 +39,20 @@ export function ThirdPartyPlatforms({ initialSection = "keys" }: { initialSectio
   return <section className="set-page">
     <header className="set-header"><div>
       <h1>视频与配乐通道</h1>
-      <p className="set-subtitle">默认视频通道用于新开工的剧集。已开工的剧集保留原选择，配乐继续使用 RunningHub。</p>
+      <p className="set-subtitle">视频和独立配乐分别选择。修改默认值只影响新开工的剧集。</p>
     </div></header>
+    <div className="row" style={{marginBottom:18,flexWrap:"wrap"}}>
+      <label>默认独立配乐　<select aria-label="默认独立配乐" value={music} disabled={!music||act.busy}
+        onChange={e=>{const id=e.target.value;void act.run(async()=>{
+          const saved=await videoApi<{channel:string}>("PUT","music-channel/"+id);
+          setMusic(saved.channel);window.dispatchEvent(new Event("music-channel-changed"));
+          setNotice("已保存默认配乐通道，已开工剧集保持原选择");
+        });}}>
+        {!music&&<option value="">读取中…</option>}
+        <option value="suno">RunningHub · Suno</option><option value="sound">Codex · GPT Sound</option>
+      </select></label>
+      <span className="small muted">GPT Sound 使用本机 Codex 登录，单次最长 180 秒。</span>
+    </div>
     <div className="project-mode-tabs" style={{marginTop:0}} role="tablist" aria-label="视频平台">
       <div className="project-mode-tablist">
         {tabs.map(([id,label])=><button type="button" role="tab" key={id}

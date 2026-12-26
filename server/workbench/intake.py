@@ -6,17 +6,38 @@ from .executors.base import ExecOutcome
 from .executors.chat_api import UNKNOWN_REPLY
 from .storage import canonical, sha256_bytes, write_atomic
 
+PAUSED_CORRECTION = '补正前已暂停，恢复时接续原稿'
 
-def save(request, result):
-    if request.reply_format == 'legacy-v1' or not result.ok:
+
+def keep_first_reply(request, result):
+    """An unsent correction must restart from the original receipt, including a format rejection."""
+    marker = request.workdir / 'intake-1.json'
+    if marker.is_file():
+        return
+    if result.ok:
+        save(request, result, track_legacy=True)
+    elif result.error_class == 'schema':
+        raw = request.workdir.parent / 'raw-response-1.txt'
+        write_atomic(marker, canonical(dict(
+            runId=request.run_id, purpose=request.purpose, schemaError=True,
+            digest=sha256_bytes(raw.read_bytes()) if raw.is_file() else None)))
+
+
+def save(request, result, *, track_legacy=False):
+    if not result.ok or (request.reply_format == 'legacy-v1' and not track_legacy):
         return
     folder = request.workdir
     raw = folder.parent / f'raw-response-{request.attempt}.txt'
     if result.text is not None and not raw.exists():
         write_atomic(raw, result.text.encode())
+    structured = result.text is None and isinstance(result.structured, dict) and not raw.exists()
+    if structured:
+        # Some adapters return a parsed document even for a direct text request.
+        # Preserve its actual format, so replay uses the same decoder as live intake.
+        write_atomic(raw, canonical(result.structured))
     if raw.is_file():
         write_atomic(folder / f'intake-{request.attempt}.json', canonical(dict(
-            runId=request.run_id, purpose=request.purpose, replyFormat=request.reply_format,
+            runId=request.run_id, purpose=request.purpose, replyFormat="legacy-v1" if structured else request.reply_format,
             digest=sha256_bytes(raw.read_bytes()), model=result.reported_model)))
 
 
@@ -32,6 +53,14 @@ def recover(wb, request):
     if saved.get('runId') != request.run_id or saved.get('purpose') != request.purpose:
         return ExecOutcome(False, error_class='submission_unknown', diagnostic=UNKNOWN_REPLY)
     if marker.is_file():
+        if saved.get('schemaError') and request.attempt == 1:
+            from .corrections import read_record
+            proof = read_record(folder.parent, 1)
+            if (proof.get('run') == request.run_id and proof.get('phase') == 'schema'
+                    and proof.get('decision', {}).get('allowed')
+                    and (sha256_bytes(raw.read_bytes()) if raw.is_file() else None) == saved['digest']):
+                return ExecOutcome(False, error_class='schema', diagnostic=proof['problems'][0])
+            return ExecOutcome(False, error_class='submission_unknown', diagnostic=UNKNOWN_REPLY)
         if not raw.is_file() or sha256_bytes(raw.read_bytes()) != saved['digest']:
             return ExecOutcome(False, error_class='submission_unknown', diagnostic='原回复不完整，已保留原请求')
     elif saved.get('api') == 'responses' and saved.get('responseId'):
@@ -62,6 +91,26 @@ def recover(wb, request):
         return ExecOutcome(False, error_class='schema', diagnostic='原任务已完成，回包格式待核对')
 
 
+def whole_receipt(directory, run):
+    """A claimed third send must be tied to this input and its own, intact receipt."""
+    from .corrections import read_record
+    try:
+        proof = read_record(directory, 2)
+        if ((proof.get("run"), proof.get("input"), proof.get("attempt")) != (run["id"], run["input_hash"], 2)
+                or not proof["decision"]["allowed"] or not proof["decision"]["progress"]):
+            return False
+        marker = directory / "work" / "intake-3.json"
+        record = json.loads((marker if marker.is_file() else directory / "work" / "api-dispatch-3.json").read_bytes())
+        if (record.get("runId"), record.get("purpose")) != (run["id"], run["purpose"]):
+            return False
+        if marker.is_file():
+            return record["digest"] == sha256_bytes((directory / "raw-response-3.txt").read_bytes())
+        return bool(record.get("api") == "responses" and record.get("responseId") and (
+            record.get("state") == "submitted" or record.get("responseStatus") == "completed"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def queue_received(wb, db, run):
     """Only queue a receipt belonging to a current input snapshot."""
     try:
@@ -82,11 +131,13 @@ def pending_segment_failure(wb, rid, basis):
 
 def _queue_received(wb, db, run):
     if run['status'] != 'failed' or run['reason'] not in (
-            'submission_unknown', '服务重启时中断', '运行未完成', '回包无法入库', '已收到回包，入库完成前服务中断'):
+            PAUSED_CORRECTION, 'submission_unknown', '服务重启时中断', '运行未完成', '回包无法入库', '已收到回包，入库完成前服务中断'):
         return False
     folder = wb.store.run_dir(run['id']) / 'work'
-    number = 1 + int(bool(run['format_attempts']))
+    number = 1 + int(run['format_attempts'])
     manifest, digest = wb.store.load_manifest(run['manifest_relpath'])
+    if number == 3 and (manifest.get("correctionLimit") != 2 or not whole_receipt(folder.parent, run)):
+        return False
     progress = db.execute("SELECT * FROM prompt_segment_progress WHERE run_id=?", (run['id'],)).fetchone()
     segment = progress and manifest.get("stage")=="prompts" and run['purpose'] in ('create','revise','parallel')
     storyboard = progress and manifest.get('stage') == 'plan'
@@ -97,9 +148,18 @@ def _queue_received(wb, db, run):
         for prefix in ('plan-batch-', 'plan-patch-', 'review-scene-'):
             for path in folder.parent.glob(prefix + '*/work/api-dispatch-*.json'):
                 record = json.loads(path.read_bytes())
-                if (record.get('runId') == run['id'] and record.get('purpose') == run['purpose']
-                        and record.get('api') == 'responses' and record.get('responseId')):
+                retrievable = (record.get('runId') == run['id'] and record.get('purpose') == run['purpose']
+                               and record.get('api') == 'responses' and record.get('responseId'))
+                if record.get('state') == 'submitted' and not retrievable:
+                    # An earlier completed scene is not a receipt for a later, unknown request.
+                    return False
+                if retrievable:
                     receipts.append((record.get('state') == 'submitted', path))
+            if manifest.get("correctionLimit") == 2:
+                for path in folder.parent.glob(prefix + '*/work/intake-*.json'):
+                    record = json.loads(path.read_bytes())
+                    if (record.get("runId"), record.get("purpose")) == (run["id"], run["purpose"]):
+                        receipts.append((False, path))
         pending = [path.parent for submitted, path in receipts if submitted]
         # Two interrupted 08 reviews may each have an accepted response.
         # The resumed parent retrieves them in their original scene directories.
@@ -132,7 +192,7 @@ def _queue_received(wb, db, run):
             if deferred and sid != deferred['pending']:
                 continue
             work = segment_work(folder.parent,plan,index,sid)
-            for attempt in (2, 1):
+            for attempt in ((3, 2, 1) if manifest.get("correctionLimit") == 2 else (2, 1)):
                 marker = work / f'intake-{attempt}.json'
                 dispatch = work / f'api-dispatch-{attempt}.json'
                 if not marker.is_file() and not dispatch.is_file():

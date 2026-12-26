@@ -292,6 +292,29 @@ def prepare(raw, schema, cfg):
         return {}, None, []
 
 
+def combined_source(raw, kept, schema):
+    """Rejoin only validated leaves. Keep the original if the next reply cannot be decoded."""
+    from .publishreview import score_fields
+    if not kept:
+        return raw
+    try:
+        patch = read(raw)
+        if isinstance(patch, dict):
+            patch = score_fields(patch, schema['properties'])
+    except ValueError:
+        patch = {}
+    return json.dumps(merge(kept, patch, partial=True), ensure_ascii=False)
+
+
+def before_attempt(directory, run, schema, cfg, source=None):
+    """Reconstruct the exact approved partial manuscript immediately before the last dispatch."""
+    kept = prepare(source, schema, cfg)[0] if source else {}
+    for attempt in range(1, int(run["format_attempts"]) + 1):
+        source = combined_source(response(directory, run, attempt), kept, schema)
+        kept = prepare(source, schema, cfg)[0]
+    return kept
+
+
 def retry_source(entries, directory, run, latest):
     """Carry accepted leaves through a model switch, including a partial second reply."""
     from .formatrepair import extract_repair_source
@@ -302,7 +325,7 @@ def retry_source(entries, directory, run, latest):
     cfg = draft_config(publishing.settings(json.loads(inputs['publish_settings'])), json.loads(inputs['publish_basis']))
     schema = publishing.unified_draft_schema(cfg)
     source, _ = extract_repair_source(entries)
-    for attempt in range(1, 2 + int(bool(run['format_attempts']))):
+    for attempt in range(1, 2 + int(run['format_attempts'])):
         if not (directory / f'raw-response-{attempt}.txt').is_file():
             continue
         raw = response(directory, run, attempt)

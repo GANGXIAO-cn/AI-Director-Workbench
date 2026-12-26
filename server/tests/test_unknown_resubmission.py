@@ -83,7 +83,7 @@ def test_replacement_does_not_bypass_background_or_live_requests(tmp_path, monke
     wb = env.wb
     if blocked == 'responses':
         receipt = json.loads(marker.read_bytes())
-        receipt.update(api='responses', background=True)
+        receipt.update(api='responses', background=True, responseId='resp_existing123')
         marker.write_text(json.dumps(receipt))
     elif blocked == 'running':
         with transaction(wb.db_path) as db:
@@ -97,3 +97,22 @@ def test_replacement_does_not_bypass_background_or_live_requests(tmp_path, monke
     with pytest.raises(Rejected):
         wb.retry_run(rid, resubmit_unknown='true')
     assert len(calls) == 1
+
+
+def test_responses_disconnect_before_response_id_allows_explicit_resubmission(tmp_path, monkeypatch):
+    env, eid, aid, rid, marker, calls = interrupted_run(tmp_path, monkeypatch)
+    wb = env.wb
+    receipt = json.loads(marker.read_bytes())
+    receipt.update(api='responses', background=True, errorPhase='response_headers')
+    receipt.pop('responseId', None)
+    marker.write_text(json.dumps(receipt))
+    cid = run_record(env, eid)
+    wb._continuous_cursor(cid, queue=[rid], ownedRuns=[rid], runId=rid)
+    with pytest.raises(Halt):
+        wb._continuous_execute(cid)
+    assert wb._continuous_record(cid)['state'] == 'failed'
+    assert wb.continuous_view(eid)['execution']['canResubmitUnknown']
+    wb.save_stage_executor(aid, 'create', 'codex')
+    child = wb.retry_run(rid, resubmit_unknown=True, command_id='manual-responses-no-id')['runId']
+    wb.execute_run(child)
+    assert len(calls) == 1 and len(env.codex.calls) == 1

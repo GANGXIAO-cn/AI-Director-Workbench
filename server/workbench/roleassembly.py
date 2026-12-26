@@ -2,10 +2,10 @@
 from copy import deepcopy
 import re
 
-from . import officialh3, videoformats
+from . import officialh3, videoformats, outputtemplates
 from .errors import Rejected
 
-GUIDE = """只交一个 JSON 对象，不写栏目头、主体号、素材号、镜号或时间码。按冻结分镜的窗口顺序交稿。
+LEGACY_GUIDE = """只交一个 JSON 对象，不写栏目头、主体号、素材号、镜号或时间码。按冻结分镜的窗口顺序交稿。
 {"draft":{"summary":"英文故事和拍法","uses":["按实际附件顺序逐项说明英文用途，固定身份图留空字符串"],
 "events":[{"action":[{"role":"从出镜名单选择"}," hands the key to ",{"role":"接收者"},"."],"changes":[]}],
 "soundscape":"英文环境声及动作声音","music":"None"}}
@@ -14,6 +14,13 @@ GUIDE = """只交一个 JSON 对象，不写栏目头、主体号、素材号、
 连续窗口沿用同一变化就重复同一项，系统在开头合并范围。服装、伤痕、污渍和状态仅填 changes。
 固定外观由工作台逐字提供，禁止改写、翻译或重复。动作、摘要、保留栏、风格、负面词及备注不得再描述外观。
 保留动作、表情、机位、声音和原语言对白、价格及画面文字。素材用途只说明所用物件或用途。"""
+
+
+GUIDE = """只交一个 JSON 对象，不写栏目头、主体号、素材号、镜号或时间码。按分镜窗口顺序，每个 action 写本镜动作、表情、机位和必要的可见变化。
+初次出现的必要状态或本镜真正发生的变化随动作简述，例如水花打湿衣摆。后续不重复未变状态，不列角色状态表，不交 changes。
+固定角色外观、同框比例由工作台逐字提供，不重复。保留原语言对白、画面文字与声音。
+action 可用英文句，也可按阅读顺序组合英文与 {"role":"本窗口 visibleRoles 中的角色键"} 或 {"asset":"本镜绑定的 assetVersionId"}。
+素材用途简短说明用途，不复述人物外观或剧情。"""
 
 
 def paired(standards):
@@ -123,6 +130,80 @@ def fragments(contract):
             yield pair["text"]
 
 
+APPEARANCE_ERROR = "请只在对应镜头随动作写必要变化，不复述固定角色外观"
+
+
+class AppearanceError(ValueError):
+    """The editable sentences are carried separately from the human diagnostic."""
+
+    def __init__(self, message, targets=()):
+        super().__init__(message)
+        self.targets = targets
+
+
+def _appearance_feedback(events, actors, identity):
+    """Explain the same checks that rejected the draft. Never edit the manuscript."""
+    from .fixedprose import motion
+    findings, targets = [], []
+    section, shot, window = "摘要 summary", None, 0
+    headings = {"Shots:":"逐镜", "detailed_description:":"逐镜", "retention_analysis:":"保留要求",
+                "Sound:":"声音 soundscape", "overall_soundscape:":"声音 soundscape",
+                "Music:":"配乐 music", "non_diegetic_music:":"配乐 music"}
+    for line in events.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        heading, sep, rest = line.partition(":")
+        if sep and heading+sep in headings:
+            section = headings[heading+sep]
+            line = rest.strip()
+        where = section
+        if section == "逐镜":
+            span = videoformats.SPAN.fullmatch(line)
+            if span:
+                window += 1
+                shot = span[1] or shot
+                where = f"第 {shot} 镜 {span[2]}–{span[3]} 秒（第 {window} 个窗口 action）"
+                line = span[4]
+        # Keep quoted words in the original sentence, but never diagnose them.
+        revised = motion(line, actors)
+        from .appearance_edits import sentences as split_sentences
+        sentences = split_sentences(line)
+        suggestions = split_sentences(revised)
+        if len(sentences) != len(suggestions):
+            sentences, suggestions = [line], [revised]
+        for sentence, suggested in zip(sentences, suggestions):
+            fixes = []
+            for hit in identity.finditer(officialh3.QUOTED_LITERAL.sub("", sentence)):
+                actor = hit["actor"] or hit["named"]
+                if hit["named"]:
+                    fixes.append(f"「{hit[0]}」去掉体型、毛色和品种，只保留 {actor}、实际干湿状态和动作")
+                elif hit["plural"]:
+                    fixes.append("删去重复的家猫尺寸、体态、猫爪特征和同框比例。这一句若只有固定设定，改句留空")
+                elif hit["wardrobe"]:
+                    fixes.append(f"「{hit[0]}」不要重述固定衣着，只保留 {actor} 的动作和实际发生的衣着变化")
+                else:
+                    fixes.append(f"「{hit[0]}」所在的整段外观介绍（含相连的品种、体型、姿态、固定服装及括号）"
+                                 f"只用 {actor} 指代，表示所属时用 {actor}'s")
+            if suggested != sentence:
+                if fixes:
+                    fixes.append("同时去掉五官颜色和形状，保留表情和动作")
+                else:
+                    fixes.append(f"仅去掉固定特征修饰词，建议改为「{suggested}」")
+            if fixes:
+                advice = "。".join(fixes) + "。"
+                findings.append(f"{where}原句「{sentence}」\n改法：" + advice)
+                key = {"摘要 summary":"summary", "声音 soundscape":"soundscape", "配乐 music":"music"}.get(section)
+                path = ("events", window-1, "action") if section == "逐镜" and window else (key,)
+                targets.append(dict(path=path, where=where, before=sentence, advice=advice,
+                                    optional=any(h["plural"] for h in identity.finditer(
+                                        officialh3.QUOTED_LITERAL.sub("", sentence)))))
+    message = APPEARANCE_ERROR
+    if findings:
+        message += "。只改下列原句，保留动作、可见变化、对白和道具文字，其他内容逐字不动。\n" + "\n".join(findings)
+    return AppearanceError(message, targets)
+
+
 def check(entry, original=None):
     contract = (original or entry).get("assembly")
     if not contract:
@@ -139,6 +220,9 @@ def check(entry, original=None):
         if not role["grid"] and role.get("imageSha") and ref.get("sha256") != role["imageSha"]:
             raise ValueError(f'{role["role"]} 原图指纹不符')
     text = entry["txt"]
+    style = contract.get("visualStyle")
+    if style and text.count(style) != 1:
+        raise ValueError("成稿须逐字保留本集画面风格一次")
     head = (original or entry).get("lockedHeader","")
     if not head or not text.startswith(head) or entry.get("lockedHeader")!=head:
         raise ValueError("固定区只读，请在本次变化或镜头中修改")
@@ -167,13 +251,25 @@ def check(entry, original=None):
     _,found,events=body.partition(marker)
     if not found:
         raise ValueError("可变区缺少故事和镜头栏目")
+    inline = outputtemplates.inline(contract.get("outputTemplate"))
+    if inline and re.search(r"(?im)^(?:State of |Appearance of |Temporary change for )(?:Image |<Subject )", text):
+        raise ValueError("请把必要变化写进对应镜头，不单列角色状态")
     if actors:
         plain=officialh3.QUOTED_LITERAL.sub("",events)
         owners="|".join(map(re.escape,sorted(actors,key=len,reverse=True)))
-        if motion(plain,actors)!=plain or re.search(
-                rf"(?<![\w])(?:{owners})(?![\w])(?:,? (?:is |still )?(?:wears?|wearing|dressed in)\b|"
-                r"[, ]+(?:is )?(?:an? |the )?(?:fat orange tabby|(?:lean )?brown.grey tabby|normal house.cat size)\b)",
-                plain,re.I):
+        # Modifiers can precede a name. A collective description may use
+        # "are" instead of the singular copula; keep the legacy detector frozen.
+        extra = (rf"|(?<!\w)(?:fat|lean|plump|chubby|orange|brown[-– ]gr[ae]y|tabby)"
+                 rf"(?: (?:orange|brown[-– ]gr[ae]y|tabby|cat))*,? "
+                 rf"(?:(?:partially |still |slightly )?(?:wet|damp|soaked) )?(?P<named>{owners})(?!\w)") if inline else ""
+        identity = re.compile(
+            rf"(?<![\w])(?P<actor>{owners})(?![\w])(?:(?P<wardrobe>,? (?:is |still )?(?:wears?|wearing|dressed in)\b)|"
+            + r"[, ]+(?:is )?" + (r"(?P<plural>are )?" if inline else "")
+            + r"(?:an? |the )?(?:fat orange tabby|(?:lean )?brown.grey tabby|normal house.cat size)\b)" + extra,
+            re.I)
+        if motion(plain,actors)!=plain or identity.search(plain):
+            if inline:
+                raise _appearance_feedback(events, actors, identity)
             raise ValueError("镜头只写事件，外观和服装变化请移到开头")
     if original and [(r["assetVersionId"],r["label"]) for r in original["refs"]] != [
             (r["assetVersionId"],r["label"]) for r in entry["refs"]]:
@@ -237,8 +333,13 @@ def render(entry, spec):
         raise ValueError(DRAFT_TYPE_ERROR)
     fmt, refs = spec["prompt_format"], deepcopy(spec["refs"])
     happy = fmt=="happywan"
+    layout = contract.get("outputTemplate")
+    style = contract.get("visualStyle", "")
     windows = contract["windows"]
     events = draft.get("events",[])
+    if outputtemplates.inline(layout) and isinstance(events, list) and any(
+            isinstance(e, dict) and e.get("changes") for e in events):
+        raise ValueError("请把必要变化写进对应窗口的 action，去掉单列的 changes")
     if problem := event_shape_error(events):
         raise ValueError(problem)
     if not windows or len(events)!=len(windows):
@@ -263,7 +364,8 @@ def render(entry, spec):
         active = list(dict.fromkeys(n for n,w in zip(numbers,windows) if w["id"] in shots))
         return " in shots " + ", ".join(map(str,active)) if active else ""
     lines = []
-    for ref in refs:
+    ordered = sorted(refs, key=lambda r: r["kind"] != "image") if outputtemplates.inline(layout) else refs
+    for ref in ordered:
         key = ref["assetVersionId"]
         who = [r for r in roles if r["asset"]==key]
         lead = media[key] if happy else names[key]+" from "+media[key]
@@ -271,16 +373,20 @@ def render(entry, spec):
         if ref.get("grid"):
             details.append("Nine-panel storyboard. Each panel is a separate visual reference.")
         for r in who:
-            details.append("Identity"+scope(r["shots"])+". "+r["text"])
+            details.append(outputtemplates.fill(layout["identity"],dict(scope=scope(r["shots"]),character=r["text"]))
+                           if layout else "Identity"+scope(r["shots"])+". "+r["text"])
         if not who or ref.get("grid"):
             use = usage[key]
             if use:
                 details.append(_body(use,names,actors))
             elif not ref.get("grid"):
                 raise ValueError("未注明素材用途："+ref["label"])
-        lines.append(lead+": "+" ".join(details))
-    lines.extend(p["text"] for r in roles for p in r.get("pairs",[]))
-    locked = ("Reference media:\n" if happy else "subject_definitions:\n")+"\n".join(lines)+"\n"
+        description = " ".join(details)
+        lines.append(outputtemplates.fill(layout["reference"],dict(label=lead,description=description))
+                     if layout else lead+": "+description)
+    pairs = [p["text"] for r in roles for p in r.get("pairs",[])]
+    if not layout:
+        locked = ("Reference media:\n" if happy else "subject_definitions:\n")+"\n".join(lines+pairs)+"\n"
     changes, actions, clock = {}, [], 0
     for i,(event,w,n) in enumerate(zip(events,windows,numbers)):
         visible = casts[i]
@@ -307,25 +413,48 @@ def render(entry, spec):
         marker = f"[Shot {n}] " if not i or numbers[i-1]!=n else ""
         window = f"{clock/1000:g}–{stop/1000:g} s"
         cell = f"Panel {w['gridCell']}. " if w.get("gridCell") else ""
-        actions.append(marker+window+" | "+cell+action)
+        actions.append(outputtemplates.fill(layout["shot"],dict(marker=marker,time=window,panel=cell,action=action))
+                       if layout else marker+window+" | "+cell+action)
         clock = stop
-    extra = []
+    extra, grouped = [], {}
     for (key,actor,text,aid),runs in changes.items():
+        ranges = []
+        source = " from "+media[aid] if aid else ""
         for start,end in runs:
             left = sum(w["duration_ms"] for w in windows[:start])
             right = sum(w["duration_ms"] for w in windows[:end+1])
-            source = " from "+media[aid] if aid else ""
-            extra.append(f"Temporary change for {actor} ({left/1000:g}–{right/1000:g} s){source}: {text}")
+            period = f"{left/1000:g}–{right/1000:g} s"
+            if layout:
+                ranges.append(period)
+            else:
+                extra.append(f"Temporary change for {actor} ({period}){source}: {text}")
+        if layout:
+            grouped.setdefault((key,actor), []).append(outputtemplates.fill(layout["change"],dict(
+                ranges=", ".join(ranges), source=source, change=text)))
+    for (_,actor), states in grouped.items():
+        extra.append(outputtemplates.fill(layout["group"],dict(actor=actor,states=" ".join(states))))
     summary = _body(draft["summary"],names,actors)
     sound = _body(draft["soundscape"],names,actors)
     music = _body(draft.get("music") or "None",names,actors)
-    if happy:
-        body = ["Story and camera:",summary,"Shots:",*actions,"Sound:",sound,"Music: "+music]
+    if layout:
+        if style and summary.startswith(style):
+            summary = summary[len(style):].lstrip()
+        if not summary:
+            raise ValueError("请提供本段故事和摄影描述")
+        locked, rendered = outputtemplates.compose(layout, dict(
+            references="\n".join(lines), pair_rules="\n".join(pairs), character_changes="\n".join(extra),
+            visual_style=style, story=summary, shots="\n".join(actions), sound=sound,
+            music="N/A" if not happy and music=="None" else music))
     else:
-        body = ["summary:",summary,"retention_analysis:","Preserve the defined identities and scoped changes.",
-                "detailed_description:",*actions,"overall_soundscape:",sound,"non_diegetic_music:",
-                "N/A" if music=="None" else music]
-    result = dict(entry, txt=locked+"\n".join(extra+body), lockedHeader=locked, assembly=contract, draft=draft,
+        # Old kickoffs have no layout. Preserve their original bytes on repair and rebind.
+        if happy:
+            body = ["Story and camera:",summary,"Shots:",*actions,"Sound:",sound,"Music: "+music]
+        else:
+            body = ["summary:",summary,"retention_analysis:","Preserve the defined identities and scoped changes.",
+                    "detailed_description:",*actions,"overall_soundscape:",sound,"non_diegetic_music:",
+                    "N/A" if music=="None" else music]
+        rendered = locked+"\n".join(extra+body)
+    result = dict(entry, txt=rendered, lockedHeader=locked, assembly=contract, draft=draft,
                   refs=refs, prompt_format=fmt, materialUses=deepcopy(spec.get("materialUses",[])))
     check(result)
     return result

@@ -1,4 +1,5 @@
 import type { AssetRetryOffer } from "./AssetRetry";
+import { CorrectionChecks } from "./CorrectionChecks";
 import {RoleModelSelect} from "./RoleModelSelect";
 import {SharedFilmProgress} from "./VideoProduction";
 import { ContinuousStatus, ContinuousChoice, segmentMessage } from "./Continuous";
@@ -24,15 +25,16 @@ export type Selection = { label: string; data: Record<string, any> } | null;
 const STAGE_ART: Record<string, string> = Object.fromEntries([...FILM_STAGES.map(([key]) => [key,key]), ["publish","publish"]]);
 
 const RUN_FAILURE: Record<string,string> = {
-  schema: "没有按要求的格式回复，已自动重试一次仍不合格。可以重试，或换一个执行器重试。",
+  schema: "没有收到可读取的完整回稿。可沿用原模型和通道重试。",
   authentication: "登录已失效。请在终端重新登录后重试，或换一个执行器重试。",
-  timeout: "等待回复超时。可以重试，或换一个执行器重试。",
-  network: "网络连接中断。可以重试，或换一个执行器重试。",
-  "回包两次不符合契约": "回复两次都不符合格式要求。可以重试，或换一个执行器重试。",
+  timeout: "等待回复超时。可以继续用原模型和通道重试。",
+  network: "网络连接中断。可以继续用原模型和通道重试。",
+  "回包两次不符合契约": "本次回稿仍有未完成项。可以继续用原模型和通道重试。",
+  "原任务已补正两次，仍未通过": "已自动补正两次。可以继续用原模型和通道重试未完成项。",
 };
 function runFailureText(r:any) {
   const name = PROVIDER_LABEL[r.provider] ?? r.provider;
-  return `${name} ${RUN_FAILURE[r.reason] ?? "运行失败：" + (segmentMessage(r.reason,r.segmentProgress) || "原因未知") + "。可以重试，或换一个执行器重试。"}`;
+  return `${name} ${RUN_FAILURE[r.reason] ?? "运行失败：" + (segmentMessage(r.reason,r.segmentProgress) || "原因未知") + "。可以继续用原模型和通道重试。"}`;
 }
 
 export function artifactFor(view: any, stage: string) {
@@ -244,9 +246,10 @@ export default function Assistant({ onAssetRetries, view, stage, sel, setSel, re
           <div key={r.id} className="mcard" data-chat-kind="action"><div className="small error">{runFailureText(r)}</div>
             {/* 实测 143：失败说人话，原始信息收进技术详情；可换执行器重试 */}
             <div className="row" style={{ marginTop: 8, flexWrap: "wrap", gap: 6 }}>
-              <button className="btn" onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id }); reload(); })}>按当前角色设置重试</button>
+              <button className="btn" disabled={act.busy} onClick={() => act.run(async () => { await cmd("retry_run", { run_id: r.id, command_id: `retry-run:${r.id}` }); await reload(); })}>按当前角色设置重试</button>
 
             </div>
+            <CorrectionChecks runId={r.id} status={r.status}/>
             {r.diagnostic && <details><summary className="small muted">查看技术详情</summary><pre className="chat-prose">{segmentMessage(r.diagnostic,r.segmentProgress)}</pre></details>}</div>))}
         {art?.stage === "story" && draftV && !draftV.gate.review && !live.length && (
           <div className="mcard story-next" data-chat-kind="choice" key={draftV.id}>

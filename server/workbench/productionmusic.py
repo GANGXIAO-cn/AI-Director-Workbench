@@ -1,4 +1,4 @@
-"""An episode soundtrack shares RunningHub capacity with its video segments."""
+"""Independent episode music. Only Suno shares RunningHub capacity with video."""
 import json
 import re
 import secrets
@@ -39,7 +39,16 @@ def brief(episode):
             "body", fields.get("title", "")
         )
         style += " " + " ".join(str(c["action"]) for c in cues if c.get("action"))
+    channel = episode.get("musicChannel", "suno")
+    if channel not in ("suno", "sound"):
+        raise ValueError("独立配乐通道不可用")
+    sound = {}
+    if channel == "sound":
+        from .codexsound import duration
+        sound = dict(channel=channel, seconds=duration(episode["design_duration_s"]),
+                     cues=wb.get("finecut", {}).get("cues", []))
     return dict(
+        **sound,
         publish=pub,
         musicState=music_state(episode),
         style=style,
@@ -132,6 +141,30 @@ def _auto_retry_cloud_failure(queue, db, delivery, task, error):
     return False
 
 
+def _sound(queue, row, save):
+    from . import codexsound
+    from .expertrules import register_media
+    delivery = row["delivery"]
+    folder = queue.root / delivery / "music"
+    def record(state):
+        save(attempted=int(state["submitted"]), task=state.get("task"), error="")
+    try:
+        path = codexsound.render(folder, json.loads(row["brief"]), record,
+                                 lambda: queue.check_dispatch(delivery), queue.stop_signal(delivery),
+                                 attempted=row["attempted"], task=row["task"])
+        register_media(queue.data, delivery, "package", "music", file_sha256(path), "12 配乐")
+        save(audio=str(path.relative_to(queue.data)), state="已就绪", error="")
+    except PollInterrupted:
+        raise
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, codexsound.SoundError) else "GPT Sound 配乐未完成，请核对原任务。"
+        save(state="待核对" if not isinstance(exc, codexsound.Terminal) else "配乐失败", error=reason)
+    finally:
+        with queue.db() as db:
+            if queue._ended_in(db, delivery):
+                db.execute("UPDATE soundtrack SET state='已结束',error='导演已结束制作' WHERE delivery=?", (delivery,))
+
+
 def generate(queue, job, account):
     delivery = job["delivery"]
 
@@ -151,6 +184,8 @@ def generate(queue, job, account):
                     "SELECT * FROM soundtrack WHERE delivery=?", (delivery,)
                 ).fetchone()
             )
+        if json.loads(row["brief"]).get("channel") == "sound":
+            return _sound(queue, row, save)
         if not row["task"] and row["attempted"]:
             raise ValueError("上次提交未取得任务号，请核对云端记录")
         with httpx.Client(timeout=120) as client:
@@ -303,7 +338,7 @@ def generate(queue, job, account):
                 state = "生成中"
             db.execute(
                 "UPDATE soundtrack SET state=?,error=? WHERE delivery=?",
-                (state, str(exc).replace(account["key"], "[hidden]")[:350], delivery),
+                (state, str(exc).replace(account["key"], "[hidden]")[:350] if account else "配乐处理未完成，请核对原任务。", delivery),
             )
     finally:
         queue.wake.set()

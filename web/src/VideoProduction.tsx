@@ -32,7 +32,7 @@ type Binding = {source:string; slot:number; seconds:number|null; note:string};
 type Job = {retryToken?:string;canResubmitVideo?:boolean;canRetryPreparation?:boolean;parameterRejected?:boolean;canImport?:boolean;onlineVersions?:number[];sourceChanges?:string[];imports?:{id:string;filename:string;duration:number;createdAt:number;selected:boolean}[];canRetryExpert?:boolean;action?:string;cloud?:Timing;reworks?:Rework[];changes?:string[];segment:string; state:string; deps:Binding[]; bindings?:(Binding & {plannedSlot?:number})[]; skipped?:{slot:number;reason:string}[]; round:number; account:string|null; error:string; review?:{reason:string;cutAdvice?:string;join?:string}};
 type Profile = {name:string;site:string;instance:string;capacity:number;pool:string;poolCapacity:number;connected:boolean};
 type Listening = {summary:string;cues:{seconds:number;sound:string;advice:string}[]};
-type Music = {action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null;listening?:Listening|null};
+type Music = {channel?:string;action?:string;cloud?:Timing;state:string;error:string;audio:string|null;handoff:string|null;listening?:Listening|null};
 function ListeningNotes({music}:{music?:Music|null}) {
   const notes=music?.listening;
   if(!notes)return null;
@@ -166,7 +166,7 @@ function FilmProgress({status,run,busy}:{status:Status;run:(path:string)=>void;b
         if (j.state === "已取消" && !j.canResubmitVideo) label = `重新提交 ${status.displayIds?.[j.segment]??j.segment} 本轮视频`;
         return <button key={j.segment} className="btn" disabled={busy} onClick={()=>run(retryPath(j))}>{label}</button>;
       })}
-      {!ended && !status.paused && music?.error && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
+      {!ended && !status.paused && music?.error && music.state!=="配乐失败" && <button className="btn" disabled={busy} onClick={()=>run("bgm/retry")}>{music.state==="云端失败"?"重试配乐任务":"恢复配乐任务"}</button>}
       {!ended && !status.paused && cut?.state==="精剪待恢复" && <button className="btn primary" disabled={busy} onClick={()=>run("finecut/retry")}>恢复精剪</button>}
       {!ended && cut?.state==="修改受阻" && cut?.hasUserChanges && <button className="btn" disabled={busy} onClick={()=>run("finecut/undo")}>撤销上一条修改并重试</button>}
     </div>
@@ -400,7 +400,7 @@ export function VideoProduction({delivery,episode,full=false,finecut=false,autom
       {status.music && <div className="vp-bgm">
         <div className="vp-bgm-info">
           <div className="vp-bgm-title">
-            <strong>本集 BGM {status.editions?.music}</strong>
+            <strong>本集 BGM {status.editions?.music} · {status.music.channel==="sound"?"Codex · GPT Sound":"RunningHub · Suno"}</strong>
             <span className={`tag ${stateTone(status.music.state)}`}>{status.music.action || status.music.state}</span>
           </div>
           <ListeningNotes music={status.music}/>

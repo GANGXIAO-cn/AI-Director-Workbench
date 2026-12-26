@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import acting, contracts, decisions, productionnotes, formatrepair, prompts, shooting, shotrefs, timeline
+from . import acting, contracts, corrections, decisions, productionnotes, formatrepair, prompts, shooting, shotrefs, timeline
 from .db import connect, dumps, transaction
 from .executors.base import ExecOutcome, ExecRequest
 from .replyformat import bind_writing_reply, document_to_internal, scoped_changes
@@ -18,6 +18,41 @@ SHOT_TEXT_FIELDS = frozenset({
 SHOT_EDIT_FIELDS = SHOT_TEXT_FIELDS | {"dialogueCues", "duration_ms", "propStates", "visibleRoles"}
 
 
+class PlanErrors(ValueError):
+    """Keep every failed or pending location and retain the text contract for old callers."""
+    def __init__(self, issues, checks=None):
+        self.checks = checks or {}
+        self.issues = issues
+        super().__init__("；".join(i["message"] for i in issues))
+
+
+class PlanCheck:
+    def __init__(self):
+        self.issues = []
+        self.pending_totals = set()
+        self.inspected = set()
+
+    def observe(self, shot, fields):
+        self.inspected.update((shot, field) for field in fields)
+
+    def add(self, message, *, segment=None, shot=None, field=None, status="error", **where):
+        self.issues.append(dict(segment=segment, shot=shot, field=field, message=message, status=status, **where))
+
+    def wait_for_time(self, sid):
+        self.pending_totals.add(sid)
+
+    def finish(self):
+        for sid in sorted(self.pending_totals):
+            self.add(f"{sid} 镜长合计待核，先核实本段缺失或无效的镜头时长", segment=sid,
+                     field="duration_ms", status="pending")
+        if self.issues:
+            invalid = {(i["shot"], field) for i in self.issues if i["status"] == "error"
+                       for field in (i.get("fields") or [i["field"]])}
+            facts = {f"{shot}.{field}": (shot, field) not in invalid
+                     for shot, field in sorted(self.inspected)}
+            raise PlanErrors(self.issues, facts)
+
+
 def shot_scope_errors(plan, segments, scope, *, anchors=()):
     """Validate the expert's exact write targets against the candidate."""
     shots = {row["id"]: row["segment"] for row in plan.get("shots", [])}
@@ -26,15 +61,20 @@ def shot_scope_errors(plan, segments, scope, *, anchors=()):
         return ["请为点名修改的镜头填写 shotFields，并列出可改字段"] if named else []
     if not isinstance(scope, dict) or not scope:
         return ["shotFields 须为镜号到可改字段数组的对象"]
-    if any(sid not in shots or shots[sid] not in segments for sid in scope):
-        return ["shotFields 只能点名本轮拍摄段里的实际镜头"]
-    if any(not isinstance(fields, list) or not fields or any(
-        not isinstance(field, str) or field not in SHOT_EDIT_FIELDS for field in fields
-    ) for fields in scope.values()):
-        return ["shotFields 须列出每个镜头的可改内容字段"]
+    errors = []
+    for sid, fields in scope.items():
+        if sid not in shots or shots[sid] not in segments:
+            errors.append(f"{sid}：shotFields 只能点名本轮拍摄段里的实际镜头")
+            continue
+        if not isinstance(fields, list) or not fields:
+            errors.append(f"{sid}：shotFields 须列出每个镜头的可改内容字段")
+            continue
+        invalid = [str(k) for k in fields if not isinstance(k, str) or k not in SHOT_EDIT_FIELDS]
+        if invalid:
+            errors.append(f"{sid}：shotFields 须列出每个镜头的可改内容字段，不可改：" + "、".join(invalid))
     if named - scope.keys():
-        return ["请为每个点名修改的镜头列出可改字段"]
-    return []
+        errors.append("请为每个点名修改的镜头列出可改字段：" + "、".join(sorted(named - scope.keys())))
+    return errors
 
 
 def segment_scope_errors(plan, segments, scope):
@@ -44,27 +84,37 @@ def segment_scope_errors(plan, segments, scope):
     structural = {"id", "order", "scene", "sceneId", "shots", "shotIds", "segment", "origin"}
     if not isinstance(scope, dict):
         return ["segmentFields 须按段号列出要改的段字段"]
+    errors = []
     for sid, fields in scope.items():
         allowed = (standard | set(rows.get(sid, {}))) - structural
-        if sid not in segments or not isinstance(fields, list) or not fields or any(
-            not isinstance(field, str) or field not in allowed for field in fields
-        ):
-            return [f"{sid} 须点名本轮拍摄段及其可改字段：" + "、".join(sorted(allowed))]
-    return []
+        invalid = [str(k) for k in fields if not isinstance(k, str) or k not in allowed] if isinstance(fields, list) else []
+        if sid not in segments or not isinstance(fields, list) or not fields or invalid:
+            why = "（不可改：" + "、".join(invalid) + "）" if invalid else ""
+            errors.append(f"{sid} 须点名本轮拍摄段及其可改字段{why}：" + "、".join(sorted(allowed)))
+    return errors
 
 
-def patch_segment_fields(original, submitted, fields):
+def patch_segment_fields(original, submitted, fields, *, check=None):
     sid = original["id"]
+    findings = check or PlanCheck()
     matches = [s for s in submitted if isinstance(s, dict) and s.get("id") == sid] if isinstance(submitted, list) else []
-    if len(matches) != 1 or any(f not in matches[0] for f in fields):
-        raise ValueError(f"{sid} 须提交点名的段字段：" + "、".join(fields))
-    patch = {f: matches[0][f] for f in fields}
-    for field, value in patch.items():
+    row = matches[0] if len(matches) == 1 else {}
+    missing = [k for k in fields if k not in row]
+    if missing:
+        findings.add(f"{sid} 须提交点名的段字段：" + "、".join(missing), segment=sid, fields=missing)
+    patch = {}
+    for field in fields:
+        if field not in row:
+            continue
         expected = type(original[field]) if original.get(field) is not None else (list if field == "cells" else str)
-        if type(value) is not expected:
-            raise ValueError(f"{sid} 的 {field} 格式无效")
-    if all(original.get(f) == v for f, v in patch.items()):
-        raise ValueError(f"{sid} 未收到点名段字段的实际修改")
+        if type(row[field]) is not expected:
+            findings.add(f"{sid} 的 {field} 格式无效", segment=sid, field=field)
+        else:
+            patch[field] = row[field]
+    if len(patch) == len(fields) and all(original.get(f) == v for f, v in patch.items()):
+        findings.add(f"{sid} 未收到点名段字段的实际修改", segment=sid, fields=fields)
+    if check is None:
+        findings.finish()
     return dict(original, **patch)
 
 
@@ -88,7 +138,7 @@ def duration_order_errors(plan, segment_fields, shot_fields, specs=None, segment
             shots_by_seg.setdefault(shot["segment"], []).append(shot)
 
     if segment_durations:
-        return [f"专家不得改写已采用段长；由系统核对镜头加总与 {timeline.MAX_SEGMENT_MS}ms 硬上限"]
+        errors.append(f"专家不得改写已采用段长；由系统核对镜头加总与 {timeline.MAX_SEGMENT_MS}ms 硬上限")
 
     def seg_budget(sid):
         seg = segs_by_id.get(sid) or {}
@@ -143,31 +193,36 @@ def duration_order_errors(plan, segment_fields, shot_fields, specs=None, segment
 
 def ruling_scope_errors(plan, answer, specs=None):
     segments = answer.get("segments") or []
+    if not isinstance(segments, list) or any(not isinstance(k, str) for k in segments):
+        return ["请按本场实际段号填写 segments"]
     anchors = answer.get("anchors")
     scope = answer.get("shotFields")
     errors = shot_scope_errors(plan, segments, scope, anchors=anchors if isinstance(anchors, list) else ())
-    if errors:
-        return errors
-    required = answer.get('requiredShotFields', {})
+    scope = scope if isinstance(scope, dict) else {}
+    required = answer.get("requiredShotFields", {})
     if not isinstance(required, dict) or any(
-            sid not in (scope or {}) or not isinstance(fields, list) or not fields
+            not isinstance(scope.get(sid), list) or not isinstance(fields, list) or not fields
             or any(f not in scope[sid] for f in fields) for sid, fields in required.items()):
-        return ["requiredShotFields 只能列出本场 shotFields 中确实必须改的字段"]
-    shot_segments = {shot["segment"] for shot in plan["shots"] if shot["id"] in (scope or {})}
+        errors.append("requiredShotFields 只能列出本场 shotFields 中确实必须改的字段")
     segment_fields = answer.get("segmentFields", {})
-    errors = segment_scope_errors(plan, segments, segment_fields)
-    if errors:
-        return errors
+    errors.extend(segment_scope_errors(plan, segments, segment_fields))
+    if not isinstance(segment_fields, dict):
+        segment_fields = {}
+    shot_segments = {s["segment"] for s in plan["shots"] if s["id"] in scope}
     partial = shot_segments | set(segment_fields)
     whole = answer.get("wholeSegments", [])
     if (not isinstance(whole, list) or any(not isinstance(sid, str) for sid in whole)
             or set(whole) & partial or set(whole) | partial != set(segments)):
-        return ["每个返修段须点名镜头字段、段字段，或在确需整段重排时列入 wholeSegments"]
+        errors.append("每个返修段须点名镜头字段、段字段，或在确需整段重排时列入 wholeSegments")
     seg_durs = answer.get("segmentDurations")
-    if seg_durs is not None:
-        if not isinstance(seg_durs, dict) or any(sid not in set(segments) for sid in seg_durs):
-            return ["segmentDurations 仅可填写本次返修 segments 内的段号与目标毫秒数"]
-    return duration_order_errors(plan, segment_fields, scope, specs=specs, segment_durations=seg_durs)
+    if seg_durs is not None and (not isinstance(seg_durs, dict) or any(sid not in segments for sid in seg_durs)):
+        errors.append("segmentDurations 仅可填写本次返修 segments 内的段号与目标毫秒数")
+    # Check only legible, in-scope time requests. An unrelated bad field cannot mask them.
+    timed_segments = {k: v for k, v in segment_fields.items() if k in segments and isinstance(v, list)}
+    local = {s["id"] for s in plan["shots"] if s["segment"] in segments}
+    timed_shots = {k: v for k, v in scope.items() if k in local and isinstance(v, list)}
+    errors.extend(duration_order_errors(plan, timed_segments, timed_shots, specs=specs, segment_durations=seg_durs))
+    return errors
 
 
 def order_segment_fields(db, decision, base):
@@ -213,58 +268,98 @@ def duration_repair_scope(plan, segment_fields, shot_fields, specs):
     return durations, edits
 
 
-def patch_shot_fields(shot_rows, edited_rows, scope, *, required=None):
-    """Apply named properties in place, preserving neighbours and model-echoed fields."""
-    if not isinstance(edited_rows, list):
-        raise ValueError("须提交点名镜头的 shots 数组")
+def patch_shot_fields(shot_rows, edited_rows, scope, *, required=None, check=None, silent_roles=()):
+    """Inspect every named field on a copy. A bad value is not a second, missing value."""
+    findings = check or PlanCheck()
     current = {shot["id"]: shot for shot in shot_rows}
-    patches = {}
+    patches, submitted, invalid = {}, {}, {}
     unchanged_valid_duration = set()
-    for row in edited_rows:
+    if not isinstance(edited_rows, list):
+        findings.add("须提交点名镜头的 shots 数组", field="shots")
+        edited_rows = []
+    for n, row in enumerate(edited_rows, 1):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-            raise ValueError("镜头补丁须填写原镜号 id")
-        sid = row["id"]
-        if sid not in scope:
+            findings.add(f"第 {n} 项镜头补丁须填写原镜号 id", field="id", row=n)
             continue
-        if sid in patches:
-            raise ValueError("点名镜头重复：" + sid)
+        if row["id"] in scope:
+            submitted.setdefault(row["id"], []).append(row)
+
+    for sid, rows in submitted.items():
+        if sid not in current:
+            findings.add(f"点名镜头不在本段：{sid}", shot=sid, field="id")
+            continue
+        segment = current[sid]["segment"]
+        if len(rows) > 1:
+            findings.add("点名镜头重复：" + sid, segment=segment, shot=sid, field="id")
+            if "duration_ms" in scope[sid]:
+                findings.wait_for_time(segment)
+            continue
+        row = rows[0]
+        findings.observe(sid, [field for field in scope[sid] if field in row])
+        patch = patches[sid] = {}
+        invalid[sid] = set()
         for field in scope[sid]:
-            if field == "duration_ms" and field in row:
-                val = row[field]
-                if not isinstance(val, int) or isinstance(val, bool) or val not in (1000, 2000, 3000):
-                    raise ValueError(f"{sid} 的 duration_ms 格式无效")
-                if val == current[sid].get("duration_ms"):
-                    unchanged_valid_duration.add(sid)
-        patch = {k: row[k] for k in scope[sid] if k in row and row[k] != current[sid].get(k)}
-        for field, value in patch.items():
+            if field not in row:
+                continue
+            value = row[field]
             expected = str if field in SHOT_TEXT_FIELDS else {
                 "duration_ms": int, "propStates": dict, "visibleRoles": list, "dialogueCues": list,
             }[field]
             if (not isinstance(value, expected) or (field in ("action", "camera") and not value.strip())
-                    or (field == "duration_ms" and value not in (1000, 2000, 3000))):
-                raise ValueError(f"{sid} 的 {field} 格式无效")
-        patches[sid] = patch
+                    or (field == "duration_ms" and (type(value) is not int or value not in (1000, 2000, 3000)))):
+                findings.add(f"{sid} 的 {field} 格式无效", segment=segment, shot=sid, field=field)
+                invalid[sid].add(field)
+                if field == "duration_ms":
+                    findings.wait_for_time(segment)
+            elif value != current[sid].get(field):
+                patch[field] = value
+            elif field == "duration_ms":
+                unchanged_valid_duration.add(sid)
+        for n, cue in enumerate(patch.get("dialogueCues", []), 1):
+            if isinstance(cue, dict) and str(cue.get("speaker") or "").strip().casefold() in silent_roles:
+                findings.add(f"{sid} 第 {n} 句 · {cue['speaker']} 是项目设定中的无对白角色",
+                             segment=segment, shot=sid, field="dialogueCues", line=n)
 
-    # When >=2 shots in the same segment are retimed together (e.g. 2000+2000+2000 -> 3000+1000+2000),
-    # allow an unchanged duration-only shot as long as at least 2 shots in that segment actually retimed.
-    retimed_by_seg = {}
+    # A joint retime may explicitly echo one unchanged duration in the same segment.
+    retimed = {}
     for sid, patch in patches.items():
-        if "duration_ms" in patch and sid in current:
-            retimed_by_seg.setdefault(current[sid]["segment"], set()).add(sid)
-
+        if "duration_ms" in patch:
+            retimed.setdefault(current[sid]["segment"], set()).add(sid)
     for sid in scope:
-        missing = [f for f in (required or {}).get(sid, ()) if f not in patches.get(sid, {}) and not (
-            f == "duration_ms" and sid in unchanged_valid_duration and
-            len(retimed_by_seg.get(current[sid]["segment"], ())) >= 2)]
+        if sid in submitted and sid not in patches:
+            continue
+        segment = current.get(sid, {}).get("segment")
+        echo = sid in unchanged_valid_duration and (
+            len(retimed.get(segment, ())) >= 2 or segment in findings.pending_totals)
+        missing = [f for f in (required or {}).get(sid, ())
+                   if f not in patches.get(sid, {}) and f not in invalid.get(sid, ())
+                   and not (f == "duration_ms" and echo)]
         if missing:
-            raise ValueError(f"{sid} 未收到必改字段的实际修改：" + "、".join(missing))
-        if patches.get(sid):
-            continue
-        if (scope[sid] == ["duration_ms"] and sid in unchanged_valid_duration
-                and len(retimed_by_seg.get(current[sid]["segment"], ())) >= 2):
-            continue
-        raise ValueError("未收到点名镜头的实际修改：" + sid)
+            findings.add(f"{sid} 未收到必改字段的实际修改：" + "、".join(missing),
+                         segment=segment, shot=sid, fields=missing)
+        elif not (patches.get(sid) or invalid.get(sid) or scope[sid] == ["duration_ms"] and echo):
+            findings.add("未收到点名镜头的实际修改：" + sid, segment=segment, shot=sid, fields=scope[sid])
+    if check is None:
+        findings.finish()
     return [dict(shot, **patches[shot["id"]]) if shot["id"] in patches else shot for shot in shot_rows]
+
+
+def measurable_segments(board):
+    """Read-only fallback for partial 08 checks. No inferred clock or changes to legacy windows."""
+    from collections import Counter, defaultdict
+    from .structure import rows
+    segments, shots = rows(board.get("segments")), rows(board.get("shots"))
+    segments_by_id = Counter(s["id"] for s in segments if isinstance(s.get("id"), str))
+    counts = Counter(s["id"] for s in shots if isinstance(s.get("id"), str))
+    by_segment = defaultdict(list)
+    for shot in shots:
+        if isinstance(shot.get("segment"), str):
+            by_segment[shot["segment"]].append(shot)
+    for sid, group in by_segment.items():
+        if segments_by_id[sid] == 1 and all(
+                isinstance(s.get("id"), str) and counts[s["id"]] == 1
+                and type(s.get("duration_ms")) is int and s["duration_ms"] > 0 for s in group):
+            yield dict(id=sid, duration_ms=sum(s["duration_ms"] for s in group))
 
 
 def shooting_segments(script: dict | None) -> list[dict]:
@@ -687,9 +782,11 @@ def normalize_and_validate_batch(
                 raise ValueError('局部返修不能改动其他段')
             fields[field] = [row for row in rows if row.get(scope_key) in spec_by_id]
 
+    checks = PlanCheck()
     raw_segments = fields.get("segments")
     if not isinstance(raw_segments, list) or not raw_segments:
-        raise ValueError("本批须提供 segments 数组，覆盖本批全部段号：" + "、".join(batch_ids))
+        checks.add("本批须提供 segments 数组，覆盖本批全部段号：" + "、".join(batch_ids), field="segments")
+        raw_segments = []
 
     # Match segments by id first, or positionally if exact length and ids omitted.
     matched_segs: dict[str, dict] = {}
@@ -698,20 +795,25 @@ def normalize_and_validate_batch(
         pairs = list(zip(batch_specs, raw_segments))
     else:
         pairs = []
-        for item in raw_segments:
+        for pos, item in enumerate(raw_segments, 1):
             if not isinstance(item, dict):
-                raise ValueError("segments 每项须为对象")
+                checks.add(f"segments 每项须为对象，第 {pos} 项无法定位", field="segments", row=pos)
+                continue
             sid = item.get("id")
             if not isinstance(sid, str) or sid.strip() not in spec_by_id:
-                raise ValueError(f"segments 包含不属于本批的段号：{sid}（本批应为 {'、'.join(batch_ids)}）")
+                checks.add(f"segments 包含不属于本批的段号：{sid}（本批应为 {'、'.join(batch_ids)}）",
+                           field="id", row=pos)
+                continue
             sid = sid.strip()
             if sid in matched_segs:
-                raise ValueError(f"segments 段号重复：{sid}")
+                checks.add(f"segments 段号重复：{sid}", segment=sid, field="id", row=pos)
+                matched_segs[sid] = None
+                continue
             matched_segs[sid] = item
-            pairs.append((spec_by_id[sid], item))
-        if set(matched_segs) != set(batch_ids):
+        pairs = [(spec_by_id[k], item) for k, item in matched_segs.items() if item is not None]
+        if raw_segments and set(matched_segs) != set(batch_ids):
             missing = [sid for sid in batch_ids if sid not in matched_segs]
-            raise ValueError("本批 segments 缺少段号：" + "、".join(missing))
+            checks.add("本批 segments 缺少段号：" + "、".join(missing), field="segments", missing=missing)
 
     ordered_seg_raw: dict[str, dict] = {}
     for spec, raw_seg in pairs:
@@ -724,22 +826,31 @@ def normalize_and_validate_batch(
     raw_shots = fields.get("shots")
     shots_by_seg: dict[str, list[dict]] = {sid: [] for sid in batch_ids}
     if isinstance(raw_shots, list) and raw_shots:
-        for item in raw_shots:
+        for pos, item in enumerate(raw_shots, 1):
             if not isinstance(item, dict):
-                raise ValueError("shots 每项须为对象")
+                checks.add(f"shots 每项须为对象，第 {pos} 项无法定位", field="shots", row=pos)
+                checks.pending_totals.update(batch_ids)
+                continue
             sid = item.get("segment")
             if (not isinstance(sid, str) or not sid.strip()) and len(batch_ids) == 1:
                 sid = batch_ids[0]
             elif isinstance(sid, str):
                 sid = sid.strip()
-            if sid not in shots_by_seg:
-                raise ValueError(f"镜头所属段号不属于本批：{sid}（本批应为 {'、'.join(batch_ids)}）")
+            if not isinstance(sid, str) or sid not in shots_by_seg:
+                checks.add(f"镜头所属段号不属于本批：{sid}（本批应为 {'、'.join(batch_ids)}）",
+                           field="segment", row=pos)
+                continue
             shots_by_seg[sid].append(dict(item))
     elif nested_shots:
         for sid in batch_ids:
-            shots_by_seg[sid] = [dict(s) for s in nested_shots.get(sid, []) if isinstance(s, dict)]
+            for pos, item in enumerate(nested_shots.get(sid, []), 1):
+                if isinstance(item, dict):
+                    shots_by_seg[sid].append(dict(item))
+                else:
+                    checks.add(f"{sid} 第 {pos} 镜须为对象", segment=sid, field="shots", row=pos)
+                    checks.wait_for_time(sid)
     else:
-        raise ValueError("本批缺少 shots 镜头数组")
+        checks.add("本批缺少 shots 镜头数组", field="shots")
 
     normalized_segments: list[dict] = []
     normalized_shots: list[dict] = []
@@ -749,14 +860,16 @@ def normalize_and_validate_batch(
     for spec in batch_specs:
         sid = spec["id"]
         seg_order = spec["order"]
-        raw_seg = ordered_seg_raw[sid]
+        raw_seg = ordered_seg_raw.get(sid, {})
         seg_shots = shots_by_seg[sid]
         if not seg_shots:
-            raise ValueError(f"{sid} 缺少镜头")
+            if raw_shots or nested_shots:
+                checks.add(f"{sid} 缺少镜头", segment=sid, field="shots")
+            checks.wait_for_time(sid)
 
         strategy = raw_seg.get("strategy") or "flex"
         if strategy not in ("flex", "grid"):
-            raise ValueError(f"{sid} 的 strategy 须为 flex 或 grid")
+            checks.add(f"{sid} 的 strategy 须为 flex 或 grid", segment=sid, field="strategy")
 
         seg_out = dict(raw_seg)
         # System owns segment id and global order.
@@ -770,7 +883,7 @@ def normalize_and_validate_batch(
         same_positions = len(inherited) == len(seg_shots) and all(not s.get('id') for s in seg_shots)
         for local_idx, raw_shot in enumerate(seg_shots, 1):
             sys_id = canonical_shot_id(sid, seg_order, local_idx)
-            old_shot = inherited[local_idx-1] if same_positions else old_by_id.get(raw_shot.get('id'))
+            old_shot = inherited[local_idx-1] if same_positions else old_by_id.get(str(raw_shot.get('id')))
             if old_shot and old_shot['segment'] == sid:
                 sys_id = old_shot['id']
             alias_map[local_idx] = sys_id
@@ -791,22 +904,25 @@ def normalize_and_validate_batch(
             shot["order"] = local_idx
             shot.pop("rhythmShot", None)
 
+            checks.observe(sys_id, ("duration_ms", "action", "camera", "visibleRoles", "propStates", "dialogueCues"))
             dur = shot.get("duration_ms")
             inherited_duration = old_shot and old_shot['segment'] == sid and dur == old_shot['duration_ms']
             if type(dur) is not int or dur <= 0 or (dur not in (1000, 2000, 3000) and not inherited_duration):
-                raise ValueError(f"{sys_id} 观看窗口须为 1000、2000 或 3000 毫秒整数，当前为 {dur!r}")
+                checks.add(f"{sys_id} 观看窗口须为 1000、2000 或 3000 毫秒整数，当前为 {dur!r}",
+                           segment=sid, shot=sys_id, field="duration_ms")
+                checks.wait_for_time(sid)
 
             if not isinstance(shot.get("action"), str) or not shot["action"].strip():
-                raise ValueError(f"{sys_id} 缺少 action 动作说明")
+                checks.add(f"{sys_id} 缺少 action 动作说明", segment=sid, shot=sys_id, field="action")
             if not isinstance(shot.get("camera"), str) or not shot["camera"].strip():
-                raise ValueError(f"{sys_id} 缺少 camera 构图或机位说明")
+                checks.add(f"{sys_id} 缺少 camera 构图或机位说明", segment=sid, shot=sys_id, field="camera")
 
             roles = shot.get("visibleRoles")
             if not isinstance(roles, list):
-                raise ValueError(f"{sys_id} 缺少 visibleRoles 数组（空镜填 []）")
+                checks.add(f"{sys_id} 缺少 visibleRoles 数组（空镜填 []）", segment=sid, shot=sys_id, field="visibleRoles")
             props = shot.get("propStates")
             if not isinstance(props, dict):
-                raise ValueError(f"{sys_id} 缺少 propStates 对象（无道具填 {{}}）")
+                checks.add(f"{sys_id} 缺少 propStates 对象（无道具填 {{}}）", segment=sid, shot=sys_id, field="propStates")
 
             clean_shots.append(shot)
 
@@ -817,22 +933,28 @@ def normalize_and_validate_batch(
             if cues is None:
                 continue
             if not isinstance(cues, list):
-                raise ValueError(f"{shot['id']} 的 dialogueCues 须为数组")
+                checks.add(f"{shot['id']} 的 dialogueCues 须为数组", segment=sid, shot=shot["id"], field="dialogueCues")
+                continue
             fixed_cues = []
-            for cue in cues:
+            for number, cue in enumerate(cues, 1):
+                where = dict(segment=sid, shot=shot["id"], field="dialogueCues", line=number)
                 if not isinstance(cue, dict):
-                    raise ValueError(f"{shot['id']} 的 dialogueCues 每项须为对象")
+                    checks.add(f"{shot['id']} 的 dialogueCues 第 {number} 项须为对象", **where)
+                    continue
                 c = dict(cue)
                 raw_through = c.pop("throughShotIndex", None)
                 if raw_through is None:
                     raw_through = c.get("throughShot")
                 if raw_through is not None and raw_through != "":
-                    c["throughShot"] = _resolve_local_shot_ref(raw_through, alias_map, f"{shot['id']} throughShot")
+                    try:
+                        c["throughShot"] = _resolve_local_shot_ref(raw_through, alias_map, f"{shot['id']} throughShot 第 {number} 句")
+                    except ValueError as exc:
+                        checks.add(str(exc), **where)
                 else:
                     c.pop("throughShot", None)
                 speaker = str(c.get("speaker") or "").strip().casefold()
                 if speaker and speaker in silent_roles:
-                    raise ValueError(f"{shot['id']} · {c.get('speaker')} 是项目设定中的无对白角色")
+                    checks.add(f"{shot['id']} 第 {number} 句 · {c.get('speaker')} 是项目设定中的无对白角色", **where)
                 fixed_cues.append(c)
             shot["dialogueCues"] = fixed_cues
 
@@ -840,43 +962,61 @@ def normalize_and_validate_batch(
         if strategy == "grid":
             cells = seg_out.get("cells")
             if not isinstance(cells, list) or len(cells) != 9:
-                raise ValueError(f"{sid} 为 grid 段，须提供 9 项 cells")
+                checks.add(f"{sid} 为 grid 段，须提供 9 项 cells", segment=sid, field="cells")
+                cells = cells if isinstance(cells, list) else []
             if not isinstance(seg_out.get("gridPrompt"), str) or not seg_out["gridPrompt"].strip():
-                raise ValueError(f"{sid} 为 grid 段，须提供非空 gridPrompt")
+                checks.add(f"{sid} 为 grid 段，须提供非空 gridPrompt", segment=sid, field="gridPrompt")
             fixed_cells = []
             for idx, cell in enumerate(cells, 1):
                 if not isinstance(cell, dict):
-                    raise ValueError(f"{sid} 第 {idx} 格须为对象")
+                    checks.add(f"{sid} 第 {idx} 格须为对象", segment=sid, field="cells", cell=idx)
+                    continue
                 c = dict(cell)
                 raw_ref = c.pop("shotIndex", None)
                 if raw_ref is None:
                     raw_ref = c.get("shotId")
-                c["shotId"] = _resolve_local_shot_ref(raw_ref, alias_map, f"{sid} 九宫格第 {idx} 格")
+                try:
+                    c["shotId"] = _resolve_local_shot_ref(raw_ref, alias_map, f"{sid} 九宫格第 {idx} 格")
+                except ValueError as exc:
+                    checks.add(str(exc), segment=sid, field="shotId", cell=idx)
                 if not isinstance(c.get("visual"), str) or not c["visual"].strip():
-                    raise ValueError(f"{sid} 九宫格第 {idx} 格缺少 visual 画面描述")
+                    checks.add(f"{sid} 九宫格第 {idx} 格缺少 visual 画面描述", segment=sid, field="visual", cell=idx)
                 fixed_cells.append(c)
             seg_out["cells"] = fixed_cells
 
+        if sid in checks.pending_totals:
+            # The clock and rhythm table need reliable windows. Check other segments independently.
+            continue
         total_ms = sum(s["duration_ms"] for s in clean_shots)
-        if legacy_max_ms is not None:
+        if total_ms > timeline.MAX_SEGMENT_MS:
+            checks.add(f"{sid} 段内窗口合计 {total_ms}ms，超过 15 秒，须在动作完成处拆段",
+                       segment=sid, field="duration_ms")
+        elif legacy_max_ms is not None:
             if not timeline.MIN_SEGMENT_MS <= total_ms <= legacy_max_ms:
-                raise ValueError(f"{sid} 段内窗口合计 {total_ms}ms，超出本集拍摄段时长范围")
+                checks.add(f"{sid} 段内窗口合计 {total_ms}ms，超出本集拍摄段时长范围", segment=sid, field="duration_ms")
         elif total_ms != spec["duration_ms"]:
-            raise ValueError(f"{sid} 段内窗口合计 {total_ms}ms，与剧本拍摄预算 {spec['duration_ms']}ms 不一致")
+            checks.add(f"{sid} 段内窗口合计 {total_ms}ms，与剧本拍摄预算 {spec['duration_ms']}ms 不一致",
+                       segment=sid, field="duration_ms")
 
         normalized_segments.append(seg_out)
         normalized_shots.extend(clean_shots)
         per_segment[sid] = dict(segment=seg_out, shots=clean_shots)
+        unit = dict(segments=[seg_out], shots=clean_shots)
+        for message in acting.report(unit)["errors"]:
+            checks.add(message, segment=sid, field="dialogueCues")
+        if all(isinstance(s.get("visibleRoles"), list) and isinstance(s.get("propStates"), dict)
+               and isinstance(s.get("action"), str) and isinstance(s.get("camera"), str) for s in clean_shots):
+            try:
+                shotrefs.board_rows(unit)
+            except (ValueError, KeyError, TypeError) as exc:
+                checks.add(str(exc), segment=sid, field="shots")
+    checks.finish()
 
+    # Keep the strict whole-batch checks, including ID collisions and original-order checks.
     mini_plan = dict(segments=normalized_segments, shots=normalized_shots)
     problems = [p["problem"] if not p["segment"] else f"{p['segment']}：{p['problem']}" for p in timeline.check(mini_plan)]
-    problems.extend(acting.report(mini_plan)["errors"])
     if legacy_max_ms is None:
         problems.extend(shooting.writing_problems("plan", mini_plan, {"shootingSegments": batch_specs}))
-    try:
-        shotrefs.board_rows(mini_plan)
-    except (ValueError, KeyError, TypeError) as exc:
-        problems.append(str(exc))
     if problems:
         raise ValueError("；".join(dict.fromkeys(problems)))
 
@@ -1224,8 +1364,11 @@ def write_plan_segments(wb, run, task, manifest, entries):
         repair_format_only = False
         per_seg_result = None
         batch_meta: dict = {}
-        last_attempt = 1 if manifest.get("_savedUnit") or manifest.get("segmentRepair", {}).get("segment") == batch_label else 2
-        for attempt in range(1, last_attempt + 1):
+        work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        last_attempt = corrections.unit_limit(manifest, batch_label)
+        first_attempt = corrections.unit_start(work, run, manifest, batch_label, basis)
+        for attempt in range(first_attempt, last_attempt + 1):
             with connect(wb.db_path) as db:
                 if db.execute("SELECT status FROM run WHERE id=?", (rid,)).fetchone()[0] != "running":
                     return []
@@ -1288,8 +1431,6 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     prompt = wb._format_repair_prompt(prompt, repair.get("previousResponse"), [repair["error"]],
                                                       patch_only=bool(writable))
 
-            work = wb.store.run_dir(rid) / f"plan-batch-{batch_num:02d}" / "work"
-            work.mkdir(parents=True, exist_ok=True)
             request = ExecRequest(
                 rid, run["purpose"], "draft", prompt, None if document else contracts.writing_schema(),
                 run["session_mode"], work, run["requested_model"], run["requested_effort"],
@@ -1339,6 +1480,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     fields[key] = normalize("plan", key, c["value"])
                 failure_stage = "content"
                 if writable:
+                    checks = PlanCheck()
                     sid = batch_ids[0]
                     segment = next(s for s in base_plan["segments"] if s["id"] == sid)
                     from .structure import bind_unique
@@ -1347,20 +1489,25 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     if isinstance(fields.get("shots"),list) and len(fields["shots"]) == 1:
                         bind_unique(fields["shots"], "id", editable_shots or {})
                     if editable_segment:
-                        segment = patch_segment_fields(segment, fields.get("segments"), editable_segment)
+                        segment = patch_segment_fields(segment, fields.get("segments"), editable_segment, check=checks)
                     if sid in durations:
                         segment = dict(segment,duration_ms=durations[sid])
                     if sid in segment_durations:
                         segment = dict(segment, duration_ms=segment_durations[sid])
                     originals = [s for s in base_plan["shots"] if s["segment"] == sid]
                     shots = patch_shot_fields(originals, fields.get("shots"), editable_shots,
-                                              required=required_fields) if editable_shots else originals
-                    if any(s["duration_ms"] != old["duration_ms"] for s, old in zip(shots, originals)):
+                                              required=required_fields, check=checks,
+                                              silent_roles=silent_roles) if editable_shots else originals
+                    if sid not in checks.pending_totals and any(
+                            s["duration_ms"] != old["duration_ms"] for s, old in zip(shots, originals)):
                         total_ms = sum(s["duration_ms"] for s in shots)
                         if total_ms > timeline.MAX_SEGMENT_MS:
-                            raise ValueError(f"{sid} 修改后总时长 {total_ms}ms 超过单段硬上限 {timeline.MAX_SEGMENT_MS}ms")
-                        if total_ms != unsaved_batch[0]["duration_ms"]:
-                            raise ValueError("修改镜头时长须符合本段时长预算")
+                            checks.add(f"{sid} 修改后总时长 {total_ms}ms 超过单段硬上限 {timeline.MAX_SEGMENT_MS}ms",
+                                       segment=sid, field="duration_ms")
+                        elif total_ms != unsaved_batch[0]["duration_ms"]:
+                            checks.add(f"{sid} 修改镜头时长须符合本段时长预算，实际 {total_ms}ms，"
+                                       f"应为 {unsaved_batch[0]['duration_ms']}ms", segment=sid, field="duration_ms")
+                    checks.finish()
                     per_seg_result, batch_meta = {sid: dict(segment=segment, shots=shots)}, {}
                 else:
                     per_seg_result, batch_meta = normalize_and_validate_batch(
@@ -1386,7 +1533,9 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     batch_specs=unsaved_batch,
                     writable=WRITABLE["plan"],
                 )
-                if attempt == last_attempt:
+                if not corrections.unit_failure(work, run, manifest, batch_label, basis, attempt, exc,
+                                                decoded=failure_stage == "content",
+                                                checks=getattr(exc, "checks", None), format_only=format_ok):
                     receipt = dict(segment=batch_label, error=str(exc), previousResponse=previous, formatOnly=format_ok)
                     (wb.store.run_dir(rid) / "segment-repair.json").write_bytes(canonical(receipt))
                     return wb._finish(
@@ -1412,6 +1561,7 @@ def write_plan_segments(wb, run, task, manifest, entries):
                     "ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",
                     (tid, basis, sid, dumps(record)),
                 )
+        corrections.unit_passed(work, run, manifest, batch_label, basis, attempt)
 
     if (shot_fields or segment_fields or segment_durations) and set(shot_scopes) | segment_fields.keys() | segment_durations.keys() == set(scope):
         assembled = {}

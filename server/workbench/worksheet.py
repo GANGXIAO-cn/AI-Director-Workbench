@@ -4,6 +4,7 @@ import re
 
 from .db import connect, dumps, new_id, transaction
 from .errors import Conflict, Rejected, row
+from .assetintake import dependency_errors, issue
 
 
 CATEGORIES = {"character":"identity", "identity":"identity", "scene":"scene", "location":"scene",
@@ -44,31 +45,6 @@ def asset_product_code(asset):
     return asset.get('productCode') or None
 
 
-def dependency_errors(assets):
-    graph = {}
-    for item in assets:
-        key = item.get("id")
-        dependencies = item.get("dependsOn", [])
-        if not isinstance(key, str) or not key:
-            return ["素材清单条目须有唯一 id"]
-        if not isinstance(dependencies, list) or any(not isinstance(d, str) for d in dependencies):
-            return [f"{key} 的 dependsOn 须为素材编号数组"]
-        if len(set(dependencies)) != len(dependencies):
-            return [f"{key} 含重复依赖"]
-        graph[key] = dependencies
-    missing = [(key, d) for key, deps in graph.items() for d in deps if d not in graph]
-    if missing:
-        return [f"{key} 依赖的素材不存在：{d}" for key, d in missing]
-    pending = dict(graph)
-    while pending:
-        ready = [key for key, deps in pending.items() if not any(d in pending for d in deps)]
-        if not ready:
-            return ["素材依赖存在循环：" + "、".join(pending)]
-        for key in ready:
-            pending.pop(key)
-    return []
-
-
 class WorksheetMixin:
     def _derive_asset_sources(self, db, eid, assets):
         """Record the source of AI-drafted cards. A source alone never verifies a visual requirement."""
@@ -104,7 +80,7 @@ class WorksheetMixin:
                 continue
             item['evidenceStatus'] = status
 
-    def _asset_library_sources(self, db, episode_id, assets):
+    def _asset_library_sources(self, db, episode_id, assets, *, check=None):
         """Resolve declared originals, including version references in pre-ID drafts."""
         wanted = [a for a in assets if a.get('libraryEntryId') is not None or
                   (a.get('evidenceStatus') == 'candidate' and not a.get('imagePrompt')
@@ -118,7 +94,7 @@ class WorksheetMixin:
             (episode_id,)).fetchall()
         sources, errors = {}, []
         for item in wanted:
-            category = CATEGORIES.get(item.get('kind'), item.get('kind'))
+            category = CATEGORIES.get(str(item.get('kind')), item.get('kind'))
             explicit = item.get('libraryEntryId')
             # Older inventories supplied stable versioned references in usage, without entry IDs.
             refs = set(re.findall(r'(?<![A-Za-z0-9_@.-])[A-Za-z0-9_-]+@[A-Za-z0-9_-]+(?![A-Za-z0-9_@.-])',
@@ -128,13 +104,15 @@ class WorksheetMixin:
                        and (e['category'] == category or (category == 'state' and e['category'] == 'costume'))
                        and (category != 'identity' or item.get('roleId') in json.loads(e['roles']))]
             if explicit is not None and (asset_product_code(item) or item.get('sourceVersionIds') or item.get('sourceMode') == 'uploaded_original'):
-                errors.append(f"{item['id']} 请明确选用商品原图或复用库原图")
+                errors.append(issue(check, f"{item['id']} 请明确选用商品原图或复用库原图",
+                                    [item['id']], ["libraryRef","productCode","sourceVersionIds","sourceMode"]))
             elif len(matches) == 1:
                 sources[item['id']] = matches[0]
             elif explicit is None and category == 'identity' and item.get('stateId') in (None,'','base','default') and self._resolve_fixed_role_id(db, episode_id, item.get('roleId')):
                 continue  # Worksheet initialization takes the project's registered identity original.
             else:
-                errors.append(f"{item['id']} 须引用本项目已核准、类别对应的复用库编号；需新出图时填写出图提示词")
+                errors.append(issue(check, f"{item['id']} 须引用本项目已核准、类别对应的复用库编号；需新出图时填写出图提示词",
+                                    [item['id']], ["libraryRef","imagePrompt"]))
         return sources, errors
 
     def _worksheet_active(self,db,eid,continuous_id):
@@ -143,9 +121,9 @@ class WorksheetMixin:
         if run['episode_id']!=eid or run['state']!='running' or run['pause_requested']:
             raise Conflict('制作已暂停，图片结果保留为候选')
 
-    def _asset_design_errors(self, db, episode_id, assets, *, reuse=None):
-        errors = dependency_errors(assets)
-        _, source_errors = reuse if reuse is not None else self._asset_library_sources(db, episode_id, assets)
+    def _asset_design_errors(self, db, episode_id, assets, *, reuse=None, check=None, dependencies=True):
+        errors = dependency_errors(assets, check=check) if dependencies else []
+        _, source_errors = reuse if reuse is not None else self._asset_library_sources(db, episode_id, assets, check=check)
         errors.extend(source_errors)
         ep = self._episode_in(db, episode_id)
         _, catalog = self._project_resources(db, ep['project_id'], episode_id)
@@ -155,20 +133,25 @@ class WorksheetMixin:
         for item in assets:
             scene_ids = item.get('sceneIds', [])
             if not isinstance(scene_ids, list):
-                errors.append(f"{item['id']} 的 sceneIds 须为场号数组")
+                errors.append(issue(check, f"{item['id']} 的 sceneIds 须为场号数组",
+                                    [item['id']], ["sceneIds"]))
             else:
                 for position, scene_id in enumerate(scene_ids):
                     if not isinstance(scene_id, str) or scene_id not in scenes:
-                        errors.append(f"{item['id']} 的 sceneIds[{position}] 须为采用剧本内的场号，实收 {scene_id!r}")
+                        errors.append(issue(check, f"{item['id']} 的 sceneIds[{position}] 须为采用剧本内的场号，实收 {scene_id!r}",
+                                            [item['id']], ["sceneIds"], positions=[position + 1]))
             code = asset_product_code(item)
             if code is not None and (not isinstance(code, str) or code not in codes):
-                errors.append(item['id'] + ' 的商品编号不在本集目录中')
+                errors.append(issue(check, item['id'] + ' 的商品编号不在本集目录中',
+                                    [item['id']], ["productCode"]))
             from .productoriginals import uploaded_originals
             ids = item.get('sourceVersionIds', [])
             if not isinstance(ids, list) or any(not isinstance(v, str) for v in ids):
-                errors.append(item['id'] + ' 的 sourceVersionIds 须为上传原图编号数组')
+                errors.append(issue(check, item['id'] + ' 的 sourceVersionIds 须为上传原图编号数组',
+                                    [item['id']], ["sourceVersionIds"]))
             elif ids and not set(ids) <= {v['versionId'] for v in uploaded_originals(db, episode_id)}:
-                errors.append(item['id'] + ' 引用的商品原图不属于本集实际上传的原图')
+                errors.append(issue(check, item['id'] + ' 引用的商品原图不属于本集实际上传的原图',
+                                    [item['id']], ["sourceVersionIds"]))
         chars = (self._adopted_content(db, episode_id, 'characters') or {}).get('characters') or []
         if chars:
             known_roles = {str(c.get('id')).casefold() for c in chars if isinstance(c, dict) and c.get('id')}
@@ -177,7 +160,8 @@ class WorksheetMixin:
                 if isinstance(role_id, str) and role_id.strip():
                     if (role_id.strip().casefold() not in known_roles
                             and not self._resolve_fixed_role_id(db, episode_id, role_id)):
-                        errors.append(f"{item['id']} 的角色编号 {role_id} 不在本集角色表或项目固定角色清单中")
+                        errors.append(issue(check, f"{item['id']} 的角色编号 {role_id} 不在本集角色表或项目固定角色清单中",
+                                            [item['id']], ["roleId"]))
         return errors
 
     def _sync_asset_needs(self, db, episode_id, version_id, previous_id=None):

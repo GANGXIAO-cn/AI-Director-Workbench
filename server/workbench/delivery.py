@@ -421,6 +421,17 @@ class DeliveryMixin:
         checked=set()
         evidence={}
         problems, _=self.delivery_problems(episode_id,scope,segments,False,_checked=checked,_evidence=evidence)
+        for issue in problems:
+            # The checklist displays the primary segment and file already. Keep this
+            # summary out of the automated repair key used by continuous production.
+            others = issue.get("locations", [])[1:]
+            if others:
+                issue["problem"] += "。同一文件还用于" + "、".join(
+                    f"{loc['segment']} 的 {loc['file']}" for loc in others)
+            if issue.get("pendingReference"):
+                issue["problem"] += "。原文件可读后再核对必用图引用"
+            if issue.get("windowProblems"):
+                issue["problem"] = "同一切点：" + "；".join(issue["windowProblems"])
         groups=(("稿件与待复核的修改",{"story","characters","world","treatment","script","stress","asset_design","publish","recheck"}),
                 ("分段、时长与角色",{"plan","spec","cast"}),
                 ("提示词、参考文件与必用图",{"prompts","assets","space","review"}))
@@ -560,6 +571,20 @@ class DeliveryMixin:
             ]
         image_usage = {}
         decoded_images = {}
+        # A missing original can have a different upload label in every segment.
+        # Preserve the first repair address and keep every affected use on that finding.
+        unavailable = {}
+
+        def missing_file(vid, sid, label, message):
+            if vid not in unavailable:
+                unavailable[vid] = dict(stage="assets", segment=sid, file=label, problem=message,
+                                        affectedSegments=[], locations=[])
+                problems.append(unavailable[vid])
+            issue = unavailable[vid]
+            if sid not in issue["affectedSegments"]:
+                issue["affectedSegments"].append(sid)
+            issue["locations"].append(dict(segment=sid, file=label))
+
         order=[s['id'] for s in sorted(plan.get('segments',[]),key=lambda s:s['order'])]
         joints={'joint:'+a+'-'+b:[a,b] for a,b in zip(order,order[1:])}
         source_to_group={part["segment"]:gid for gid,parts in plan.get("generationMap",{}).items() for part in parts}
@@ -576,14 +601,34 @@ class DeliveryMixin:
             if not entry:
                 problems.append(dict(stage="prompts", segment=seg["id"], file=None, problem="缺少提示词"))
                 continue
+            cut_findings = {}
             for p in stages.check_segment_prompt(seg["id"], entry, seg["duration_ms"], seg["strategy"], seg["shots"],
                                                  profile=plan.get("videoProfile"), windows=windows_by_segment.get(seg["id"], [])):
-                problems.append(dict(stage="prompts", segment=seg["id"], file=f"prompts/{seg['id']}.txt", problem=p["problem"]))
+                cut = p.get("sharedCut")
+                if cut in cut_findings:
+                    cut_findings[cut]["windowProblems"].append(p["problem"])
+                    continue
+                issue = dict(stage="prompts", segment=seg["id"], file=f"prompts/{seg['id']}.txt", problem=p["problem"])
+                if cut is not None:
+                    issue["windowProblems"] = [p["problem"]]
+                    cut_findings[cut] = issue
+                problems.append(issue)
             profile=spec.get("videoProfile",{})
             totals={"audio":0,"video":0}
-            for ref in entry.get("refs", []):
+            refs = entry.get("refs") if isinstance(entry, dict) else None
+            for ref in refs if isinstance(refs, list) else []:
+                if not isinstance(ref, dict) or not isinstance(ref.get("assetVersionId"), str):
+                    continue  # Already reported by the per-reference check above.
+                vid = ref["assetVersionId"]
+                if vid in unavailable:
+                    missing_file(vid, seg["id"], ref.get("label"), unavailable[vid]["problem"])
+                    continue
                 try:
-                    data = self.asset_bytes(ref["assetVersionId"])
+                    data = self.asset_bytes(vid)
+                except (NotFound, OSError, ValueError) as exc:
+                    missing_file(vid, seg["id"], ref.get("label"), f"素材缺失或指纹不符：{exc}")
+                    continue
+                try:
                     kind=ref.get("kind")
                     if kind in totals and profile:
                         asset=self.asset_version(ref["assetVersionId"])
@@ -599,13 +644,12 @@ class DeliveryMixin:
                     elif len(data) > MAX_FILE:
                         problems.append(dict(stage="assets", segment=seg["id"], file=ref["label"], problem="单素材超过 30 MiB"))
                     elif ref.get("kind") == "image":
-                        image_usage.setdefault(sha256_bytes(data), set()).add(seg["id"])
-                        vid = ref["assetVersionId"]
                         if vid not in decoded_images:
                             decoded_images[vid] = image_size(data) is not None
                         if not decoded_images[vid]:
-                            problems.append(dict(stage="assets", segment=seg["id"], file=ref["label"],
-                                                 problem="采用的图片原文件无法完整解码"))
+                            missing_file(vid, seg["id"], ref.get("label"), "采用的图片原文件无法完整解码")
+                        else:
+                            image_usage.setdefault(sha256_bytes(data), set()).add(seg["id"])
                 except (NotFound, OSError, ValueError) as exc:
                     problems.append(dict(stage="assets", segment=seg["id"], file=ref.get("label"), problem=f"素材缺失或指纹不符：{exc}"))
             for reason in blocked.get(seg["id"], []):
@@ -631,6 +675,12 @@ class DeliveryMixin:
                                          + (reason or "对应镜头须绑定商品参考，并随该段交付")))
         frozen, choice_problems = imagechoices.check_scope(required, plan, scope, [s["id"] for s in segs], image_usage)
         for issue in choice_problems:
+            source = unavailable.get(issue.get("versionId"))
+            if source and issue.get("kind") == "required_reference" and set(issue["affectedSegments"]).issubset(source["affectedSegments"]):
+                # The version is already referenced. Recheck the binding once the file
+                # can be read, without issuing a second order to add that same reference.
+                source["pendingReference"] = True
+                continue
             if issue.get('kind') == 'binding_drift':
                 issue['planVersionId'] = adopted['plan']
             problems.append(issue)
@@ -642,7 +692,7 @@ class DeliveryMixin:
                                  bindingRevision=d['revision'], previousAction=d['oldAction'],
                                  shotIds=[d["shotId"]], problem=d["reason"]))
         for rule in frozen:
-            if rule["sha256"] in image_usage:
+            if rule["sha256"] in image_usage or rule["versionId"] in unavailable:
                 continue
             try:
                 self.store.read_blob(rule["sha256"])
@@ -886,6 +936,8 @@ class DeliveryMixin:
                         design_duration_s=package_ms / 1000, video_check=dict(status="not_tested"),
                         assets=[{k: a[k] for k in ("id", "path", "type", "sha256", "origin", "version", "name", "category")} for a in assets],
                         workbench=dict(deliveryId=did, adopted=ctx["adopted"], requiredImages=ctx["requiredImages"], flow="storyboard-translation-v1"))
+        if spec.get("musicChannel"):
+            manifest["musicChannel"] = spec["musicChannel"]
         if spec.get("videoProfile"):
             manifest.update(videoChannel=spec["videoChannel"],videoModel=spec["videoModel"],
                             videoProfile=spec["videoProfile"],generationOrder=[s["id"] for s in ctx["lay"]["segments"]],

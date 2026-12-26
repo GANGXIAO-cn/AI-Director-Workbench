@@ -313,6 +313,7 @@ class RemakeStore:
         self.root = self.data_root / "remake_sessions"
         self.root.mkdir(parents=True, exist_ok=True)
         self._video_workers = set()
+        self._sound_workers = set()
 
     def list_project_library(self, project_id: str) -> list[dict[str, Any]]:
         """Read real project library entries (with blob image URLs) from workbench DB."""
@@ -1777,7 +1778,7 @@ class RemakeStore:
             "additionalProperties": False,
         }
         from .executors.base import ExecRequest
-        from .roleassembly import GUIDE, paired
+        from .roleassembly import LEGACY_GUIDE as GUIDE, paired
         modern = paired(self._standards(state))
         if modern:
             prompt = (GUIDE + "\n按下列每个两秒窗口分别交一项，最后一项按剩余时长。每个事件另交 visible 数组，"
@@ -2989,7 +2990,13 @@ class RemakeStore:
                         continue
             bgm = state.get("bgm") or {}
             bgm_task = str(bgm.get("taskId") or "").strip() if isinstance(bgm, dict) else ""
-            if bgm_task and bgm.get("status") in ("generating", "queued", "retrying"):
+            if bgm.get("channel")=="sound" and bgm.get("status") in ("queued","submitting","generating"):
+                try:
+                    self.generate_bgm(session_id, resume=True)
+                    resumed.append({"sessionId":session_id, "kind":"bgm", "segmentId":"bgm"})
+                except Rejected:
+                    continue
+            elif bgm_task and bgm.get("status") in ("generating", "queued", "retrying"):
                 try:
                     self.generate_bgm(session_id, resume=True)
                     resumed.append({"sessionId": session_id, "kind": "bgm", "segmentId": "bgm", "taskId": bgm_task})
@@ -3190,13 +3197,49 @@ class RemakeStore:
                     "updatedAt": _now(),
                 })
 
-    def generate_bgm(self, session_id: str, *, prompt: str = "", exclude: str = "", resume: bool = False) -> dict[str, Any]:
-        """Explicitly triggered by director to generate an optional standalone BGM track via RunningHub Suno."""
+    def _sound_worker(self, sid, job):
+        from . import codexsound
+        folder = self._dir(sid) / "bgm" / job["take"]
+        def patch(**values):
+            with self._get_state_lock():
+                state = self.load(sid)
+                if state["bgm"].get("take") == job["take"]:
+                    state["bgm"].update(values)
+                    self.save(state)
+        def record(receipt):
+            patch(status="generating", statusText="GPT Sound 正在处理配乐",
+                  canRecover=bool(receipt.get("task")), submitted=receipt["submitted"])
+        try:
+            path = codexsound.render(folder, job["spec"], record, attempted=job.get("submitted",False))
+            patch(status="done", audioPath=str(path), error="", statusText="独立 BGM 已生成",
+                  finishedAt=time.time(), elapsedSec=round(time.time()-job["startedAt"],1))
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, codexsound.SoundError) else "GPT Sound 未完成配乐，已保留原任务。"
+            patch(status="error", error=error, statusText=error, terminal=isinstance(exc,codexsound.Terminal),
+                  elapsedSec=round(time.time()-job["startedAt"],1))
+        finally:
+            with self._get_state_lock():
+                self._sound_workers.discard(sid)
+
+    def generate_bgm(self, session_id: str, *, prompt: str = "", exclude: str = "", resume: bool = False,
+                     channel: str = "default") -> dict[str, Any]:
+        """Only the director starts a new take. Recovery keeps its original channel and inputs."""
         import threading
 
         with self._get_state_lock():
             state = self.load(session_id)
             prev = state.get("bgm") or {}
+            if session_id in self._sound_workers:
+                return state
+            if resume:
+                channel = prev.get("channel", "suno")
+            elif channel == "default":
+                owner = getattr(self.wb, "parent", self.wb)
+                channel = owner.get_setting("music-channel","suno") if hasattr(owner,"get_setting") else "suno"
+            if channel not in ("sound","suno"):
+                raise Rejected("请选择配乐通道")
+            if not resume and prev.get("channel")=="sound" and prev.get("status")=="error" and prev.get("submitted") and not prev.get("terminal"):
+                raise Rejected("请先核对原配乐任务，未重复生成")
             if not resume and prev.get("status") in ("queued", "submitting", "generating", "retrying"):
                 return state
             default_prompt = (
@@ -3205,6 +3248,28 @@ class RemakeStore:
             )
             style_prompt = prompt.strip() or str(prev.get("prompt") or "").strip() or default_prompt
             excl = exclude.strip() or str(prev.get("exclude") or "vocals, singing, lyrics, spoken word").strip()
+            if channel=="sound":
+                from . import codexsound
+                if resume:
+                    if prev.get("terminal") or prev.get("status")=="done" or not prev.get("take"):
+                        raise Rejected("当前没有可恢复的 GPT Sound 任务")
+                    job = dict(prev, status="queued", statusText="正在核对原配乐任务", error="")
+                else:
+                    timeline = self._compute_final_timeline(state)
+                    total = timeline[-1]["t1"] if timeline else (state.get("video") or {}).get("duration",0)
+                    try:
+                        seconds = codexsound.duration(total)
+                    except ValueError as exc:
+                        raise Rejected(str(exc)) from exc
+                    job = dict(channel="sound", take=uuid.uuid4().hex, status="queued", statusText="GPT Sound 排队中",
+                               prompt=style_prompt, exclude=excl, useInFinecut=False, gainDb=prev.get("gainDb",-14),
+                               startedAt=time.time(), spec=dict(seconds=seconds, style=style_prompt, exclude=excl,
+                                                              seed=uuid.uuid4().int % (2**31)))
+                state["bgm"] = job
+                saved = self.save(state)
+                self._sound_workers.add(session_id)
+                threading.Thread(target=self._sound_worker, args=(session_id,job), daemon=True).start()
+                return saved
             account, workflow_id = self._resolve_runninghub_suno(state)
             if account is None:
                 raise Rejected("未配置可用的 RunningHub Key，无法调用 Suno 生成独立 BGM")
@@ -3215,6 +3280,7 @@ class RemakeStore:
 
             now_ts = time.time()
             state["bgm"] = {
+                "channel": "suno",
                 "status": "queued",
                 "statusText": f"恢复查询原配乐任务（{account['name']}）" if (resume and prev.get("taskId")) else f"独立 BGM 排队中（{account['name']}）",
                 "prompt": style_prompt,

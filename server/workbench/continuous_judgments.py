@@ -66,7 +66,7 @@ class ContinuousJudgments:
                 return None, ['业务 JSON 无效：'+str(exc)]
 
         from .continuous import PROGRESS, production_position
-        from . import assetnoteexpert
+        from . import assetnoteexpert, corrections
         assignment = stage == 'asset_design' and kind == assetnoteexpert.MAP_KIND
         pos=production_position(value['cursor'])
         if value.get('mode')!='fix' and kind in ('选图决定','旧修图操作补齐','素材商品关联') and pos==PROGRESS.index('plan'):
@@ -181,21 +181,34 @@ class ContinuousJudgments:
         # to this same decision, including after a restart or a different error.
         attempts = receipt['attempts']
         problems = []
-        for attempt in range(3):
+        for attempt in range(max(3, len(attempts) + 1)):
             if scene_stop is not None and (scene_stop.is_set() or attempt):
-                # Reuse the original bounded correction and model-switch logic.
+                # The original decision owns any follow-up, even after a pause.
                 raise ResumeSceneSerially()
             failure = attempts[attempt-1] if attempt else receipt.get('priorFailure', {})
             if attempt and len(attempts) <= attempt:
                 prior = failure.get('actualRunId') or failure['runId']
+                origin = attempts[0].get("actualRunId") or attempts[0]["runId"]
                 with connect(self.db_path) as db:
-                    last_run = dict(db.execute("SELECT * FROM run WHERE id=?", (prior,)).fetchone())
-                exhausted = attempt >= 2 or last_run['format_attempts'] or receipt.get('priorFailure')
-                if exhausted:
-                    if (receipt.get('manualRetry') or value['cursor'].get('explicitResumeRun') != prior):
-                        break
-                    slot = self._continuous_retry_slot(cid, last_run)
-                    if not slot or (slot['provider'], slot.get('model')) == (last_run['provider'], last_run['requested_model']):
+                    original = db.execute("SELECT * FROM run WHERE id=?", (origin,)).fetchone()
+                    latest = db.execute("SELECT * FROM run WHERE id=?", (prior,)).fetchone()
+                header, digest = self.store.load_manifest(original["manifest_relpath"])
+                used = attempt - 1 + int(original["format_attempts"])
+                progress = None
+                if used == 1 and original["format_attempts"] == 1:
+                    inner = corrections.read_record(self.store.run_dir(origin), 1)
+                    if (inner.get("run") == origin and inner.get("input") == digest
+                            and inner.get("unreadable") and failure.get("checks", {}).get("decoded")):
+                        progress = "原回复可读，已核对业务必填项"
+                elif used == 1:
+                    progress = corrections.business_progress(attempts[0], failure)
+                decision = corrections.state(header, used, failure["problems"], progress=progress,
+                    blocked=bool(receipt.get("priorFailure") or receipt.get("manualRetry")
+                                 or latest["status"] != "succeeded" or original["input_hash"] != digest))
+                failure["decision"] = decision
+                save_receipt()
+                if not decision["allowed"]:
+                    if receipt.get('manualRetry') == prior or value['cursor'].get('explicitResumeRun') != prior:
                         break
                     receipt['manualRetry'] = prior
             if len(attempts) > attempt and attempts[attempt].get('problems'):
@@ -246,7 +259,8 @@ class ContinuousJudgments:
                 actual = self._continuous_record(cid)['cursor']['runId']
             raw = json.loads((self.store.run_dir(actual)/'result.json').read_text())['reply']
             answer, problems = read_answer(raw)
-            attempts[attempt].update(actualRunId=actual, reply=raw, problems=problems)
+            attempts[attempt].update(actualRunId=actual, reply=raw, problems=problems,
+                                     checks=corrections.business_checks(kind, answer))
             if not problems:
                 receipt.update(result=answer, runId=actual)
             save_receipt()

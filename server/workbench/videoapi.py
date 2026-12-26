@@ -53,6 +53,17 @@ def router(queue, external, wb=None, worker=None):
         path = call(archive, queue.data.parent/"output"/"技能包")
         return FileResponse(path, media_type="application/zip", filename=path.name)
 
+    @api.get("/music-channel")
+    def music_default():
+        return {"channel": call(wb.get_setting, "music-channel", "suno") if wb else "suno"}
+
+    @api.put("/music-channel/{channel}")
+    def save_music_default(channel: Literal["suno", "sound"]):
+        if not wb:
+            raise Rejected("请从主工作台设置配乐")
+        call(wb.put_setting, "music-channel", channel)
+        return {"channel": channel}
+
     @api.get("/channels")
     def channels():
         return call(videochannels.catalog, queue)

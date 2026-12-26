@@ -13,6 +13,7 @@ import { Decisions, DecisionAdoption, DecisionMessageSummary, episodeScenes } fr
 import { StageInputs, InputGroups } from "./StageInputs";
 import { Supplements, RoleStates } from "./Supplements";
 import { StageChecklist } from "./StageChecklist";
+import { AssetFindings } from "./CorrectionChecks";
 import { FILM_FIELDS, FILM_STAGES, NEXT_FILM_STAGE, OPTIONAL_FILM_STAGES } from "./workflow";
 import { StageTrial } from "./StageTrial";
 import { VersionCompare } from "./VersionCompare";
@@ -562,11 +563,12 @@ function FilmDocument({stage,ctx}: {stage:string;ctx:Ctx}) {
       : "在导演助手选择“起草”，写下本阶段要求，生成待采用稿。"}</p>}
     {current && <>
       {stage==="asset_design" && current.gate.formatErrors.length>0
-        ? <aside className="film-output asset-errors"><strong>清单已生成，补全以下内容后才能采用</strong><ul>{current.gate.formatErrors.map((error:string,i:number)=><li key={i}>{error}</li>)}</ul><button className="btn" disabled={ctx.locked || act.busy || art.tasks.some((t:any)=>t.runs.some((r:any)=>["running","queued"].includes(r.status)))} onClick={()=>act.run(async()=>{
+        ? <aside className="film-output asset-errors"><strong>清单已生成，补全以下内容后才能采用</strong><AssetFindings check={current.gate.assetCheck} errors={current.gate.formatErrors}/>
+          {current.gate.assetCheck?.canRepair && <button className="btn" disabled={ctx.locked || act.busy || art.tasks.some((t:any)=>t.runs.some((r:any)=>["running","queued"].includes(r.status)))} onClick={()=>act.run(async()=>{
             await ctx.write("create_task",{episode_id:ctx.eid,stage,base_version_id:current.id,workspace_revision:art.revision,
-              goal:"只修正当前清单中以下具体问题，保留其余有效内容。已有补充沿用原记录。\n"+current.gate.formatErrors.join("\n")});
+              repair_asset_checklist:true,goal:"只修正当前清单里作家可补交的问题，保留其余内容和已有登记。"});
             ctx.setFocus(null);await ctx.reload();
-          })}>让创作助手修正并生成新稿</button><ErrorLine error={act.error}/></aside>
+          })}>让创作助手修正并生成新稿</button>}<ErrorLine error={act.error}/></aside>
         : current.gate.formatErrors.map((error:string,i:number)=><p className="error" key={i}>{error}</p>)}
       {stage==="characters" && current.gate.formatErrors.length>0 && <button className="btn primary"
         disabled={ctx.locked || act.busy || art.tasks.some((t:any)=>t.runs.some((r:any)=>["queued","running"].includes(r.status)))}

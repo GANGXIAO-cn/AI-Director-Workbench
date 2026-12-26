@@ -77,6 +77,7 @@ function TemplateEditor({pid,setBusy,dirty,setDirty}:{pid:string;setBusy:(v:bool
   const preview=useQuery<{presets:KickoffPreset[]}>(pid?"kickoff_preview":null,{project_id:pid});
   const [selected,setSelected]=useState<string|null>(null);
   const [draft,setDraft]=useState<Profile|null>(null);
+  const layouts=useRef<Record<string,Profile>>({});
   const [notice,setNotice]=useState("");
   const action=useAction();
   if(!catalog.data)return <div className={catalog.error?"error":"muted"}>{catalog.error||"正在读取模板…"}</div>;
@@ -93,7 +94,7 @@ function TemplateEditor({pid,setBusy,dirty,setDirty}:{pid:string;setBusy:(v:bool
   };
   const start=(p:Profile|null)=>{
     if(dirty&&!window.confirm("当前模板尚未保存，放弃更改？"))return;
-    action.clear();setNotice("");setDirty(false);setDraft(null);
+    action.clear();setNotice("");setDirty(false);setDraft(null);layouts.current={};
     if(p) setSelected(p.id);
     else {
       const base=profiles.find(item=>item.id==="h3")!;
@@ -102,13 +103,14 @@ function TemplateEditor({pid,setBusy,dirty,setDirty}:{pid:string;setBusy:(v:bool
     }
   };
   const changeFormat=(format:string)=>{
+    layouts.current[edit.format]=edit.outputTemplate;
     const original=profiles.find(p=>p.id===edit.format)!;
     const next=profiles.find(p=>p.id===format)!;
     const fields={...edit.sections};
     for(const {id} of sections){
       if(fields[id]===original.sections[id])fields[id]=next.sections[id];
     }
-    update({format,sections:fields,instructions:edit.instructions===original.instructions?next.instructions:edit.instructions,
+    update({format,outputTemplate:layouts.current[format]??next.outputTemplate,sections:fields,instructions:edit.instructions===original.instructions?next.instructions:edit.instructions,
       h3Example:edit.h3Example??next.h3Example});
   };
   const save=()=>action.run(async()=>{
@@ -116,7 +118,7 @@ function TemplateEditor({pid,setBusy,dirty,setDirty}:{pid:string;setBusy:(v:bool
     try{
       const saved=await cmd<Profile>("save_video_profile",{project_id:pid,profile:edit});
       await catalog.reload();
-      setSelected(saved.id);setDraft(null);setDirty(false);setNotice("已保存「"+saved.name+"」");
+      layouts.current={};setSelected(saved.id);setDraft(null);setDirty(false);setNotice("已保存「"+saved.name+"」");
       window.dispatchEvent(new CustomEvent("video-templates-changed",{detail:pid}));
     }finally{setBusy(false);}
   });
@@ -177,12 +179,29 @@ function TemplateEditor({pid,setBusy,dirty,setDirty}:{pid:string;setBusy:(v:bool
             <select aria-label={n} disabled={locked||(edit.soundMode==="off"&&k!=="soundMode")} value={edit[k]} onChange={e=>update({[k]:e.target.value})}>
               <option value="inherit">跟随本集</option><option value="on">开启</option><option value="off">{k==="soundMode"?"静音":"关闭"}</option></select></label>)}</div>
         </div>
-        <div className="vt-block"><h3>写作模板</h3><p>工作台先插入固定角色定稿，再列本次变化。镜头只写事件。示例编号不用于本集，必需原图不可省略。{!locked&&"点击栏目旁的短语，在光标处插入英文写作要求。"}</p>
+        {edit.outputTemplate && <div className="vt-block">
+          <h3>最终输出模板</h3>
+          <p>双花括号中的参数由工作台替换。角色、同框比例和画面风格英文定稿来自项目「制作基准」，无需在这里重复填写。各参数保留一次，沿用所选格式的栏目顺序。</p>
+          {([
+            ["body","成稿结构","references 按实际图序收录角色和素材，pair_rules 为同框比例，原图和承接图按图号连续排列。visual_style 可放在开头或故事栏。"],
+            ["reference","素材引用行","保留行首的 label 和冒号。description 为角色定稿或该素材的用途说明。"],
+            ["identity","固定角色行","character 为锁定的角色英文原文。可选 scope 表示出镜范围。"],
+            ["frame","承接图引用行","12 按图号放入参考图列表。保留行首的 label 和冒号，可选 shots 为适用镜号。"],
+            ["cue","承接镜头引用","12 补入对应镜头的承接图提示，label 为实际图号。"],
+            ["shot","逐镜行","保留开头的镜号、时间和格位参数。action 包含本镜动作、必要的状态变化、镜头与声音。"]
+          ] as const).map(([key,label,help])=><label key={key} className="vt-field">{label}
+            <span className="small muted">{help}</span>
+            <textarea className="vt-output" aria-label={label} readOnly={locked} spellCheck={false}
+              rows={key==="body"?15:2} value={edit.outputTemplate[key]}
+              onChange={e=>update({outputTemplate:{...edit.outputTemplate,[key]:e.target.value}})}/>
+          </label>)}
+        </div>}
+        <div className="vt-block"><h3>给写稿模型的要求</h3><p>这里控制写什么、详略和拍法。成稿排版使用上方模板。必要变化随动作写在对应镜头，未变状态不重复。示例编号不用于本集，必需原图不可省略。{!locked&&"点击栏目旁的短语，在光标处插入英文写作要求。"}</p>
           <label className="vt-field">总写作要求<textarea aria-label="总写作要求" required rows={6} readOnly={locked} value={edit.instructions} onChange={e=>update({instructions:e.target.value})}/></label>
           {sections.map(section=><WritingSection key={section.id} section={section} locked={locked} value={edit.sections?.[section.id]??""}
             change={text=>update({sections:{...edit.sections,[section.id]:text}})}/>)}
           {edit.format==="h3"&&edit.h3Example!=null&&<details className="vt-example">
-            <summary>H3 六节格式示例</summary>
+            <summary>H3 六节格式示例（仅供参考）</summary>
             <textarea aria-label="H3 六节格式示例" rows={10} readOnly={locked} value={edit.h3Example}
               onChange={e=>update({h3Example:e.target.value})}/>
           </details>}

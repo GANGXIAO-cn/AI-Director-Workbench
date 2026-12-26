@@ -69,6 +69,7 @@ class H3PackageBody(BaseModel):
 
 
 class BgmGenerateBody(BaseModel):
+    channel: str = "default"
     prompt: str = ""
     exclude: str = ""
     resume: bool = False
@@ -240,7 +241,7 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
     @api.post("/sessions/{session_id}/bgm/generate")
     def generate_bgm(session_id: str, body: BgmGenerateBody | None = None):
         b = body or BgmGenerateBody()
-        return _guard(lambda: store.generate_bgm(session_id, prompt=b.prompt, exclude=b.exclude, resume=b.resume))
+        return _guard(lambda: store.generate_bgm(session_id, prompt=b.prompt, exclude=b.exclude, resume=b.resume, channel=b.channel))
 
     @api.patch("/sessions/{session_id}/bgm")
     def patch_bgm(session_id: str, body: BgmPatchBody):
@@ -352,7 +353,7 @@ def router(data_root: Path, wb: Any = None) -> APIRouter:
         elif kind == "bgm":
             bgm = state.get("bgm") or {}
             p = Path(bgm.get("audioPath") or "")
-            media_type = "audio/mpeg"
+            media_type = "audio/wav" if p.suffix.lower()==".wav" else "audio/mpeg"
         elif kind == "segment" and segmentId:
             if version is not None:
                 p = store._dir(session_id) / "generated_videos" / f"{segmentId}_R{int(version):02d}.mp4"

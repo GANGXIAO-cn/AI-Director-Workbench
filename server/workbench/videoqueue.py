@@ -302,7 +302,7 @@ class VideoQueue:
             accounts = self.account_profiles(db)
             route = db.execute("SELECT * FROM video_route WHERE delivery=?", (delivery,)).fetchone()
             music = db.execute(
-                "SELECT state,account,error,audio,handoff,task,attempted FROM soundtrack WHERE delivery=?",
+                "SELECT state,account,error,audio,handoff,task,attempted,COALESCE(json_extract(brief,'$.channel'),'suno') AS channel FROM soundtrack WHERE delivery=?",
                 (delivery,),
             ).fetchone()
             control = db.execute(
@@ -423,6 +423,8 @@ class VideoQueue:
                     music["action"] = "工作台正在取回配乐" if music["cloud"].get("phase")=="下载" else "配乐服务已接单"
                 else:
                     music["action"] = "配乐提交结果待确认" if music["attempted"] else "工作台正在准备配乐"
+            if music["channel"] == "sound":
+                music["task"] = None  # Sound receipts remain private to the worker.
         cut = filmedit.status((self.data/music["handoff"]).parent) if music and music["handoff"] else {}
         if cut.get("published") and not (self.data/music["handoff"]).with_name("final.mp4").is_file():
             cut["published"] = None
@@ -904,7 +906,7 @@ class VideoQueue:
             music_jobs = [
                 dict(r, segment=None, deps="[]", adopted=None)
                 for r in db.execute(
-                    "SELECT delivery,state,account,task FROM soundtrack WHERE state IN ('排队中','生成中','待核对') ORDER BY rowid"
+                    "SELECT delivery,state,account,task,json_extract(brief,'$.channel') AS channel FROM soundtrack WHERE state IN ('排队中','生成中','待核对') ORDER BY rowid"
                 )
             ]
             jobs = music_jobs + jobs
@@ -970,6 +972,11 @@ class VideoQueue:
                 if any((ident[0], d["source"]) not in adopted for d in deps):
                     continue
                 account = None
+                if job["segment"] is None and job.get("channel") == "sound":
+                    if job["state"] == "排队中":
+                        db.execute("UPDATE soundtrack SET state='生成中',error='' WHERE delivery=?", (ident[0],))
+                    launches.append((ident, job, None, [], {}))
+                    continue
                 route = routes.get(ident[0]) if job["segment"] is not None else None
                 if route and job["state"] in ("排队中", "生成中"):
                     path = self.directory(*ident, job["round"]) / "trial.json"
@@ -989,7 +996,7 @@ class VideoQueue:
                                 or pool and sum(p == pool for _, p in active_fal) >= account["pool_capacity"]):
                             continue
                     else:
-                        # Music always uses the RunningHub default, independently of the video connection.
+                        # Suno uses the RunningHub default, independently of the video connection.
                         if not accounts:
                             continue
                         account = accounts[0]

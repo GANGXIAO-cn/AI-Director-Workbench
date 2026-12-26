@@ -182,7 +182,8 @@ def inventory_for_writer(inventory):
     return inventory
 
 
-def bind_library(db, wb, run, manifest, items):
+def bind_library(db, wb, run, manifest, items, *, check=None):
+    from .assetintake import issue
     from .worksheet import CATEGORIES
     candidates = [x for x in rows(items) if x.get('libraryRef') or x.get('libraryEntryId') or
                   (x.get('evidenceStatus')=='candidate' and not x.get('imagePrompt')
@@ -196,6 +197,13 @@ def bind_library(db, wb, run, manifest, items):
         return
     library = inventory_for_writer(json.loads(wb.store.read_blob(frozen['sha256'])))['library']
     by_ref = {r['libraryRef']:r for r in library}
+
+    def invalid(item, reason):
+        message = reason + '：' + str(item.get('id'))
+        if check is None:
+            raise ValueError(message)
+        issue(check, message, [item.get("id")], ["libraryRef"])
+
     for item in candidates:
         explicit = item.get('libraryEntryId')
         ref = item.get('libraryRef')
@@ -207,15 +215,17 @@ def bind_library(db, wb, run, manifest, items):
                 ref = refs.pop()
         if not isinstance(ref,str) or ref.strip() not in by_ref:
             if item.get('libraryRef'):
-                raise ValueError('素材未在本次复用清单中唯一定位：'+str(item.get('id')))
+                invalid(item, '素材未在本次复用清单中唯一定位')
             continue
         source = by_ref[ref.strip()]
-        category = CATEGORIES.get(item.get('kind'))
+        category = CATEGORIES.get(str(item.get('kind')))
         if source['category']!=category and not (category=='state' and source['category']=='costume'):
-            raise ValueError('复用原图类别与素材不符：'+str(item.get('id')))
+            invalid(item, '复用原图类别与素材不符')
+            continue
         if explicit and explicit!=source['libraryEntryId']:
-            if db.execute('SELECT 1 FROM library_entry WHERE id=?',(explicit,)).fetchone():
-                raise ValueError('素材所选原图与复用标记冲突：'+str(item.get('id')))
+            if not isinstance(explicit, str) or db.execute('SELECT 1 FROM library_entry WHERE id=?',(explicit,)).fetchone():
+                invalid(item, '素材所选原图与复用标记冲突')
+                continue
         item['libraryEntryId'] = source['libraryEntryId']
         item.pop('libraryRef',None)
 

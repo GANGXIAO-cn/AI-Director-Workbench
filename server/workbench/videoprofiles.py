@@ -1,5 +1,6 @@
 """Project video writing presets. Resolve once at kickoff, never during replay."""
 import json
+from . import outputtemplates
 
 from .db import connect, dumps, new_id, transaction
 from .errors import Rejected, row
@@ -8,7 +9,7 @@ from .videochannels import H3, FAL, catalog, connection_settings
 FIELDS = ("maxSeconds", "maxImages", "maxVideos", "maxAudios", "maxTotal",
           "minSeconds", "maxChars", "maxVideoSeconds", "maxAudioSeconds")
 MODES = ("soundMode", "nativeMusic", "ambience", "effects", "voices")
-VIDEO_FIELDS = {"videoProfile", "videoProfileId", "videoChannel", "videoModel", "videoOutput", "skipVideoGeneration"}
+VIDEO_FIELDS = {"videoProfile", "videoProfileId", "videoChannel", "videoModel", "videoOutput", "skipVideoGeneration", "musicChannel"}
 
 
 SECTION_NAMES = {"references":"参考素材", "scene":"本段画面", "shots":"逐镜画面与声音", "sound":"全段声音"}
@@ -25,9 +26,11 @@ def defaults():
     return [
         dict(id="h3", name="H3 · 按原拍摄段", format="h3", language="en", grouping="original",
              instructions=vf.H3_GENERAL, sections=dict(vf.H3_SECTIONS), h3Example=vf.H3_EXAMPLE,
+             outputTemplate=outputtemplates.default("h3"),
              **FORMAT_LIMITS["h3"], **common),
         dict(id="happywan", name="HappyWan · 自然合写", format="happywan", language="en", grouping="natural",
              instructions=vf.HAPPYWAN_GENERAL, sections=dict(vf.HAPPYWAN_SECTIONS),
+             outputTemplate=outputtemplates.default("happywan"),
              **FORMAT_LIMITS["happywan"], **common),
     ]
 
@@ -72,12 +75,24 @@ def validate(raw):
         raise Rejected("最短秒数不能大于最长秒数")
     if out.get("minSeconds",0)>FORMAT_LIMITS[out["format"]]["maxSeconds"]:
         raise Rejected("模板最短秒数超过该写作格式的最长秒数")
+    out["outputTemplate"] = outputtemplates.validate(
+        raw.get("outputTemplate", outputtemplates.default(out["format"])), out["format"])
     return out
 
 
 def profiles(db,pid):
     rec = db.execute("SELECT value FROM app_setting WHERE key=?",("video-profiles:"+pid,)).fetchone()
-    return defaults() + (json.loads(rec[0]) if rec else [])
+    custom = json.loads(rec[0]) if rec else []
+    style = outputtemplates.project_style(db, pid) if custom else {}
+    for item in custom:
+        if "outputTemplate" not in item:
+            item["outputTemplate"] = outputtemplates.default(item["format"])
+            # Import only the old, exact project copy. Never discard a director's own wording.
+            if style.get("legacyInstruction") and item.get("supplement") == style["legacyInstruction"]+"\n"+style["en"]:
+                item["supplement"] = ""
+        else:
+            item["outputTemplate"] = outputtemplates.library_layout(item["outputTemplate"], item["format"])
+    return defaults() + custom
 
 
 def options(wb):
@@ -90,6 +105,17 @@ def freeze(wb,db,pid,spec,*,previous=None):
     if type(spec.get("skipVideoGeneration",False)) is not bool:
         raise Rejected("请确认本集是否生成视频")
     manual = spec.get("skipVideoGeneration", False)
+    music = spec.get("musicChannel")
+    if music in (None, "default"):
+        if previous is not None:
+            music = previous.get("musicChannel", "suno")
+        else:
+            row = db.execute("SELECT value FROM app_setting WHERE key='music-channel'").fetchone()
+            music = json.loads(row[0]) if row else "suno"
+    if music not in ("suno", "sound"):
+        raise Rejected("请选择独立配乐通道")
+    if music == "sound" or "musicChannel" in spec:
+        spec["musicChannel"] = music
     key = spec.get("videoChannel")
     if manual and not key and not spec.get("videoProfileId"):
         # Legacy text-only requests did not supply a template.
@@ -140,7 +166,7 @@ class VideoProfiles:
         with connect(self.db_path) as db:
             result = dict(profiles=profiles(db,project_id),formatLimits=FORMAT_LIMITS)
         if not templates_only:
-            result.update(options(self))
+            result.update(options(self), musicDefault=self.get_setting("music-channel", "suno"))
         return result
 
     def save_video_profile(self,project_id,profile,command_id):

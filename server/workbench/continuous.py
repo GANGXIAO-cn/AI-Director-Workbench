@@ -17,7 +17,7 @@ from .continuous_delivery import ContinuousDelivery
 from .continuous_fixes import ContinuousFixes
 from .storycheck import check_story
 from .continuous_recovery import ContinuousRecovery, IMAGE_RECOVERY_GRACE
-from . import assetretry
+from . import assetretry, assetintake, corrections
 from .stressrepairs import adopted, issue_stage, upstream_basis
 
 STAGES = workflow.ORDER[:6]
@@ -40,7 +40,7 @@ def registration_order(order):
                 and (edit or order.get('noteKey') or order.get('pendingReminder') or order.get('pendingReminders')))
 
 ACTIVE = ('running','paused','waiting_external')
-FORMAT_REASONS = {'schema', '回包两次不符合契约', '已收到回包，未通过入库校验'}
+FORMAT_REASONS = {'schema', '回包两次不符合契约', '已收到回包，未通过入库校验', corrections.EXHAUSTED}
 
 
 candidate_scope=ContextVar('continuous_candidate',default=None)
@@ -293,7 +293,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             write_atomic(result_path,canonical(answer))
             return answer
 
-    def resume_continuous_precheck(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None):
+    def resume_continuous_precheck(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None,
+                                  expected_run_id=None):
         if retry_asset_requests is not None:
             if retry_image_request is not None or expected_hold or release_text:
                 raise Conflict("请单独提交 07 素材补发")
@@ -303,7 +304,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             with connect(self.db_path) as db:
                 self._check_grid_retry(db,continuous_id,retry_image_request)
 
-    def resume_continuous(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None):
+    def resume_continuous(self, continuous_id, command_id=None, expected_hold=None, release_text=None, retry_image_request=None, retry_asset_requests=None,
+                                  expected_run_id=None):
         with transaction(self.db_path) as db:
             if retry_asset_requests is not None:
                 if retry_image_request is not None or expected_hold or release_text:
@@ -320,7 +322,15 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 result=self._command(db,command_id,'resume_continuous',payload,
                                      lambda:dict(continuousId=self._claim_grid_retry(db,continuous_id,retry_image_request)))
             else:
-                result=self._command(db,command_id,'resume_continuous',[continuous_id, expected_hold] if expected_hold else continuous_id,
+                payload = [continuous_id, expected_hold] if expected_hold else continuous_id
+                if expected_run_id:
+                    # A second tab showing the old failure may never authorize the next failed run.
+                    cursor = json.loads(row(db, 'SELECT cursor FROM continuous_run WHERE id=?', continuous_id)['cursor'])
+                    if cursor.get('runId') != expected_run_id:
+                        return self._continuous_record(continuous_id)
+                if self._existing_command(db, command_id, 'resume_continuous', payload):
+                    return self._continuous_record(continuous_id)
+                result=self._command(db,command_id,'resume_continuous',payload,
                                      lambda:dict(continuousId=self._claim_resume(db,continuous_id,expected_hold=expected_hold,release_text=release_text)))
         return self._advance_continuous(result['continuousId'])
 
@@ -900,7 +910,7 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                                        role=role,model=run['requested_model'],effort=run['requested_effort'])
             block['cause']='format_retry'
             block['failureFingerprint']=fingerprint([stage,run.get('base_version_id'),(run.get('reason') or '').split(' → 已重试为 ')[0],reason])
-            self._continuous_problem(cid,f"本轮已{verb}（{run['provider']}），将按原任务自动补正回包：{reason}",stage=stage,blocks=[block])
+            self._continuous_problem(cid,f"本轮已{verb}（{run['provider']}），将核对原任务进度：{reason}",stage=stage,blocks=[block])
         return self.retry_run(run['id'], command_id=f"{cid}:format-switch:{cursor.get('formatRound',0)}:{run['id']}")['runId']
 
     def _continuous_checkpoint(self, cid):
@@ -1275,6 +1285,13 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                 from .segmentwriting import PROMPT_INPUT_ERROR, PROMPT_REPEAT_ERROR
 
                 failure = (run.get('reason') or '').split(' → 已重试为 ')[0]
+                if run['task_stage'] == 'asset_design' and failure == assetintake.BLOCKED:
+                    if self._release_effective_manuscript(
+                            cid, self._continuous_art(value['episode_id'], 'asset_design'), failed=rid):
+                        raise UserChange()
+                    self._continuous_update(cid, state='failed', cursor=cursor,
+                                            reason=failure+'：'+(run.get('diagnostic') or ''))
+                    raise Halt()
                 if run['task_stage'] == 'prompts' and failure == PROMPT_INPUT_ERROR:
                     if cursor.pop('recheckPromptRun', None) == rid:
                         retry = self.retry_run(rid, **self._continuous_retry_slot(cid, run),
@@ -1320,21 +1337,20 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
                     if writer and self._release_effective_manuscript(
                             cid, self._continuous_art(value['episode_id'], run['task_stage']), failed=rid):
                         raise UserChange()
-                    manual = cursor.pop('recheckPromptRun', None) == rid
-                    slot = self._continuous_retry_slot(cid, run) if manual else {}
-                    # Only an explicit resume of the failed 09 writer can reuse the same model.
-                    # Consume the claim before retrying. The child receives one segment correction.
-                    prompt_resume = (manual and cursor.get('explicitResumeRun') == rid and writer
-                                     and run['task_stage'] == 'prompts' and failure == '分段提示词校验失败')
-                    switched = slot and (slot['provider'], slot.get('model')) != (run['provider'], run['requested_model'])
-                    if prompt_resume or switched:
+                    # Authorization is for this exact failed run, independent of the selected model.
+                    manual = cursor.pop('recheckPromptRun', None) == rid and cursor.get('explicitResumeRun') == rid
+                    if manual:
+                        slot = self._continuous_retry_slot(cid, run)
+                        prompt_resume = writer and run['task_stage'] == 'prompts' and failure == '分段提示词校验失败'
                         retry = self.retry_run(rid, **slot, command_id=f'{cid}:manual-prompt-repair:{rid}')
+                        cursor.pop('explicitResumeRun', None)
                         cursor['queue'][0] = retry['runId']
                         if prompt_resume and retry['runId'] != rid:
                             cursor['promptResumeRun'] = retry['runId']
                         self._continuous_update(cid, cursor=cursor)
                         continue
-                    message = PROMPT_REPEAT_ERROR if run['task_stage'] == 'prompts' else '原任务已补正一次，仍未通过'
+                    message = (corrections.EXHAUSTED if run['format_attempts'] >= 2 else
+                               PROMPT_REPEAT_ERROR if run['task_stage'] == 'prompts' else '原任务已补正一次，仍未通过')
                     self._continuous_update(cid, state='failed', cursor=cursor,
                                             reason=message+'：'+(run.get('diagnostic') or failure))
                     raise Halt()
@@ -1582,6 +1598,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         def validate(answer):
             if not isinstance(answer,dict) or answer.get('action') not in actions or not isinstance(answer.get('reason'),str) or not answer['reason'].strip():
                 return ['缺少有效采用决定或理由']
+            if prompt_checks and (conflicts := imageproof.ruling_conflicts(self, prompt_checks, answer)):
+                return conflicts
             if prompt_checks and 'approvedPromptKeys' in answer:
                 approved = answer['approvedPromptKeys']
                 if (not isinstance(approved, list) or any(not isinstance(k,str) or k not in prompt_checks for k in approved)
@@ -1866,9 +1884,11 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
             actions={'adopt','revise_report'}
             instruction=stressrouting.INSTRUCTION + imageproof.SCRIPT + ' reply 提交含 action、reason 的 JSON；仅 revise_report 另填 reportFields。'
             from .effectiveversions import manuscripts
-            report_art = self._continuous_art(self._continuous_record(cid)['episode_id'], 'stress')
+            current = self._continuous_record(cid)
+            report_art = self._continuous_art(current['episode_id'], 'stress')
             with connect(self.db_path) as db:
-                material['reportLimitReached'] = len(manuscripts(self, db, report_art)[1]) >= stressrouting.REPORT_LIMIT
+                material['reportLimitReached'] = (current['cursor'].get('stressReports', 0) >= stressrouting.REPORT_LIMIT
+                                                  or len(manuscripts(self, db, report_art)[1]) >= effectiveversions.LIMIT)
             if material['reportLimitReached']:
                 instruction+=' 已达到整份报告上限，请作最终取舍。报告本身确有硬伤时，只允许点名字段的局部勘误。'
         if revision:
@@ -2651,12 +2671,8 @@ class ContinuousMixin(ContinuousRecovery, QuickStartMixin, ContinuousSupplements
         except Halt:
             pass
         except stressrouting.ReportLimitReached as exc:
-            self._continuous_cursor(cid,nextRepair=None,queue=[],conflictRecovery=None)
-            art=self._continuous_art(eid,'stress')
-            latest=art['adopted_version_id'] or (art['versions'][-1]['id'] if art and art['versions'] else None)
-            if latest:
-                self._continuous_adopt(cid,'stress',latest)
-                raise UserChange()
+            # The normal stage path already considered the current candidate and effective
+            # releases. Never promote an ignored draft or clear other work to bypass this cap.
             self._continuous_update(cid,state='failed',reason=str(exc),choice=None)
         except localrevision.RegistrationMismatch as exc:
             # The write was rolled back. Repeating the same transaction cannot

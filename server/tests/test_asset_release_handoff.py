@@ -359,7 +359,9 @@ def test_invalid_expert_response_cannot_release_a_manuscript(tmp_path, monkeypat
         assert result['state'] == 'waiting_external'
         wb.pause_continuous(cid)
     result = wb.resume_continuous(cid, command_id='resume-same-model')
-    assert calls == prior
+    assert calls == prior + [assetnoteexpert.MAP_KIND]
+    assert env.codex.calls[-1].model != 'changed-expert'
+    prior = list(calls)
     assert not arrived and not env.images.sent
     assert not env.art(eid, 'asset_design')['adopted_version_id']
     with env.db() as db:

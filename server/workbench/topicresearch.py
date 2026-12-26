@@ -331,7 +331,7 @@ class TopicResearchMixin:
                 if feedback is not None:
                     db.execute("INSERT INTO sp_research VALUES(?,?,?)",(project_id,turn,dumps(feedback)))
                 from .researchround import claim
-                claim(db,project_id,original,turn,header)
+                claim(db,project_id,original,turn,header,self.store)
                 digest, rel = self.store.freeze(turn, header, entries)
                 db.execute("UPDATE free_turn SET input_hash=?,manifest_relpath=? WHERE id=?", (digest,rel,turn))
                 return dict(turnId=turn, attemptId=attempt)
@@ -361,7 +361,10 @@ class TopicResearchMixin:
             from . import topicsearch
             searches = {r["turn"]:r for r in db.execute("SELECT id,turn,search FROM sp_round WHERE project_id=?",(project_id,))}
             enabled = row(db,"SELECT config_id FROM project WHERE id=?", project_id)["config_id"]=="puggy"
+            from .researchround import LOCAL_TIMEOUT, local_timeout
             for run in runs:
+                if run["provider"] == "codex" and run["status"] == "failed" and local_timeout(run["reason"]):
+                    run["reason"] = LOCAL_TIMEOUT
                 record = searches.get(run["id"])
                 if record and record["search"] and enabled:
                     run["search"] = topicsearch.display(self,project_id,record,viewer)

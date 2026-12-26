@@ -39,7 +39,7 @@ function Diff({before,after,beforeEn,afterEn}:{before:string;after:string;before
 
 function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:Block;done:()=>void;cancel:()=>void}) {
   const draftKey=["baseline-draft",pid,source.kind,block.key,source.revision,source.sha256].join(":");
-  const paired=source.kind==="characterStandard";
+  const paired=source.kind==="characterStandard" || block.key==="blocks.visual_style";
   const [english,setEnglish]=useState(()=>sessionStorage.getItem(draftKey+"-en") ?? block.english ?? "");
   const [text,setText]=useState(()=>sessionStorage.getItem(draftKey) ?? block.text);
   const [preview,setPreview]=useState<Preview|null>(null);
@@ -58,6 +58,7 @@ function Editor({pid,source,block,done,cancel}:{pid:string;source:Source;block:B
   const executor=provider || providers.data?.providers[0] || "";
   function change(value:string) {sessionStorage.setItem(draftKey,value);setText(value);setPreview(null);}
   return <section className="card cyan baseline-edit"><div className={ai?"baseline-compose with-assistant":"baseline-compose"}><div><h3>修订{block.label}</h3>
+    {block.key==="blocks.visual_style" && <p>H3 和 HappyWan 共用这里的英文定稿。新集开工时保存该版本，已开工剧集保持原样。</p>}
     {paired && <b>中文定稿</b>}<textarea aria-label="修订正文" rows={6} value={text} onChange={e=>change(e.target.value)}/>
     {paired && <label>英文定稿<textarea lang="en" rows={6} value={english} onChange={e=>{setEnglish(e.target.value);sessionStorage.setItem(draftKey+"-en",e.target.value);setPreview(null);}}/></label>}
     <div className="row"><button className="btn" onClick={()=>setAI(!ai)}>让 AI 起草修订</button>

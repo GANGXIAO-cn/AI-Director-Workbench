@@ -31,8 +31,14 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             "SELECT asset_version_id,shot_id,cell FROM grid_cell_binding WHERE plan_version_id=? ORDER BY cell", (plan_id,))}
     blocks=json.loads(files.get("promptStandard","{}")).get("blocks",{})
     standards=json.loads(files.get("characterStandard","{}"))
-    from . import roleassembly
+    from . import roleassembly, outputtemplates
     paired = roleassembly.paired(standards)
+    profile = plan.get("videoProfile") or {}
+    layout = profile.get("outputTemplate")
+    # Projects with only legacy, free-form manuscripts can still opt into an
+    # edited layout or a project-level English style without redoing their cast.
+    use_layout = layout and (layout != outputtemplates.default(profile["format"])
+                             or blocks.get("visual_style", {}).get("en"))
     roles=standards.get("roles",{})
     from .videogroups import matrix as group_cast
     original_cast = wb.cast_matrix(eid)
@@ -216,14 +222,18 @@ def draft(wb, eid, *, bindings_only=False, segments=None):
             except ValueError as exc:
                 raise Rejected(f"{sid} {exc}") from exc
             out[sid]=dict(refs=list(refs.values()),materialUses=inherited_uses,sound=sound)
-            if paired:
+            if paired or use_layout:
+                if not paired:
+                    fixed_roles = [dict(r, shots=fixed_scopes.get(r["role"]) or seg["shots"])
+                                   for r in fixed_roles]
                 for vid,ref in refs.items():
                     ref["sha256"]=assets[vid]["sha256"]
                 windows = [dict(byid[s]) for s in seg["shots"]]
                 if grid:
                     for w in windows:
                         w["gridCell"] = cells.get((next(iter(refs)),w["id"]))
-                out[sid]["assembly"]=roleassembly.scaffold(fixed_roles,list(refs.values()),windows)
+                out[sid]["assembly"]=outputtemplates.bind(
+                    roleassembly.scaffold(fixed_roles,list(refs.values()),windows),profile,blocks)
             if fixed_roles:
                 out[sid]["fixedRoles"] = fixed_roles
             continue

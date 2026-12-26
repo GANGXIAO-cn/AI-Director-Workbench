@@ -1,5 +1,6 @@
 """Writable fields and row IDs of a single manuscript correction."""
 import json
+from collections import Counter
 
 from . import manuscriptparts, stages
 from .errors import Rejected
@@ -31,10 +32,13 @@ class MissingTargets(ValueError):
             if not targets or not isinstance(rows, list):
                 continue
             base = {str(r[key]): r for r in original.get(field, [])}
+            counts = Counter(str(r.get(key, '')) for r in rows if isinstance(r, dict))
             for item in rows:
                 if not isinstance(item, dict):
                     continue
                 code = str(item.get(key, ''))
+                if stage == "asset_design" and field == "assets" and counts[code] != 1:
+                    continue
                 if code not in targets or code not in base or dict(base[code], **item) == base[code]:
                     continue
                 if isinstance(targets, dict):
@@ -49,7 +53,7 @@ class MissingTargets(ValueError):
 
 def retained_rows(folder, manifest):
     """The receipt for this run and the frozen input of an explicit provider switch."""
-    for index in (2, 1):
+    for index in ((3, 2, 1) if manifest.get("correctionLimit") == 2 else (2, 1)):
         path = folder / f'validation-attempt-{index}.json'
         if path.is_file():
             received = json.loads(path.read_bytes()).get('acceptedRows')
@@ -328,6 +332,13 @@ def merge(stage, doc, scope, updates, decision_codes=(), removed=(), *, optional
         if any(str(r[key]) in dropped for r in patch):raise ValueError('已声明移除的条目仍出现在修改稿中')
         if stage in ROW_RECOVERY and field not in optional_fields:
             missing = set(scope[field]) - dropped - {str(r[key]) for r in patch if set(r) - {key}}
+            if stage == 'asset_design' and field == 'assets':
+                repeated = [k for k, n in Counter(str(r[key]) for r in patch).items() if n > 1]
+                if repeated:
+                    messages = ['局部修订编号重复：' + '、'.join(repeated)]
+                    if missing:
+                        messages.append('未收到点名条目：' + '、'.join(sorted(missing)))
+                    raise MissingTargets('；'.join(messages), scope, updates)
             if missing:
                 raise MissingTargets('未收到点名条目：'+'、'.join(sorted(missing)), scope, updates)
         if not patch and not dropped:raise ValueError('回包未包含点名条目')

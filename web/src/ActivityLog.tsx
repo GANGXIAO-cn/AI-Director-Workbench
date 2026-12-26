@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ScrollText } from "lucide-react";
+import { CorrectionChecks } from "./CorrectionChecks";
 import { Modal, useQuery } from "./ui";
 
 type ApiReceipt = {
@@ -16,7 +17,7 @@ type ApiReceipt = {
     completion_tokens_details?:{reasoning_tokens?:number}}; errorPhase?:string;
 };
 type Receipt = {id:string;project:string;episode:string|null;batch:string|null;time:number|null;label:string;
-  status:string;reason:string;needsReconcile:boolean;hasPrivateDetail:boolean;apiReceipts?:ApiReceipt[]};
+  status:string;reason:string;needsReconcile:boolean;hasPrivateDetail:boolean;hasChecks?:boolean;apiReceipts?:ApiReceipt[]};
 const warning="请先核对通道回执。此时重发可能重复扣费。";
 const date=(time:number|null)=>time===null ? "时间未记录" : new Date(time*1000).toLocaleString();
 const timeoutLabels: Record<string,string> = {
@@ -103,6 +104,7 @@ function LogPanel({projects,initial,close}:{projects:{id:string;name:string}[];i
     {log.data?.items.map(r=><article className="card activity-row" key={r.id}>
       <div className="spread"><b>{r.label} · {r.status}</b><small>{date(r.time)}</small></div>
       <p>{r.reason}</p>{r.needsReconcile&&<p className="amber">{warning}</p>}
+      {r.hasChecks && <CorrectionChecks runId={r.id} summary status={r.status}/>}
       {!!r.apiReceipts?.length && <details><summary>API 调用记录</summary>
         {r.apiReceipts.map(trace=><p className="small" key={trace.clientRequestId}>{apiReceiptSummary(trace)}</p>)}
       </details>}

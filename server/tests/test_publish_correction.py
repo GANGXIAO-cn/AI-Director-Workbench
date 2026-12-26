@@ -268,7 +268,7 @@ def test_wrong_chapter_repaired_without_replacing_other_platforms(tmp_path):
     assert env.request(rid).schema["properties"]["platforms"]["properties"]["youtube"]["required"] == ["description"]
 
 
-def test_switch_after_incomplete_correction_keeps_both_replies_and_allows_one_request(tmp_path):
+def test_switch_after_incomplete_correction_keeps_both_replies_and_allows_one_request(tmp_path, legacy_text_snapshot):
     env, eid, writer, full = setup_copy(tmp_path, 3)
     wb = env.wb
     first = dict(full, cues=full["cues"][:1])

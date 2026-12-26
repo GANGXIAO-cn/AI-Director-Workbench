@@ -108,12 +108,30 @@ def complete_diagnosis(db, kickoff, diagnosis):
     return diagnosis + '\n\n' + notice if notice else diagnosis
 
 
-def register_dispatch(db, cid, eid, rid):
-    """Called inside create_task's command transaction, including queue ownership."""
+def prepare_dispatch(db, cid, eid):
+    """Check a whole report before creating its files, under create_task's write transaction."""
     record = row(db, 'SELECT * FROM continuous_run WHERE id=? AND episode_id=?', cid, eid)
     cursor = json.loads(record['cursor'])
     if record['state'] != 'running' or record['pause_requested'] or cursor.get('pendingUserChange'):
         raise Conflict('连续制作状态已变化，请从当前进度接续')
+    # A second caller can arrive before the first one consumes a queued or returned report.
+    # Only reuse this run's own whole report, never an expert judgment or a local erratum.
+    if cursor.get('queue'):
+        pending = db.execute("""SELECT r.id AS runId,t.id AS taskId,t.artifact_id AS artifactId,h.id AS threadId
+            FROM json_each(?) q JOIN run r ON r.id=q.value JOIN task t ON t.id=r.task_id
+            JOIN thread h ON h.task_id=t.id WHERE t.episode_id=? AND t.stage='stress'
+            AND r.purpose='create' AND r.base_version_id IS NULL
+            AND json_extract(t.executor_plan,'$.creationRole')='review' ORDER BY q.key LIMIT 1""",
+            (dumps(cursor['queue']), eid)).fetchone()
+        if pending:
+            return cursor, dict(pending)
+    if cursor.get('stressReports', 0) >= REPORT_LIMIT:
+        raise ReportLimitReached('06 本轮整份报告发起次数已到上限，请核对原任务回稿，已有完整报告交专家裁决')
+    return cursor, None
+
+
+def register_dispatch(db, cid, cursor, rid):
+    """Commit the reservation, run and command receipt together."""
     cursor['stressRouting'] = 1
     cursor['stressReports'] = cursor.get('stressReports', 0) + 1
     cursor['nextRepair'] = None
@@ -294,13 +312,10 @@ def correct_report_fields(wb, cid, report, order, fields, *, retelling_scenes=No
                 return ['只返回专家点名的字段：'+dumps(other)]
             try:merged = {**report['content'], **changes, **scoped_changes(answer)}
             except ValueError as exc:return [str(exc)]
-            issues = merged.get('issues')
-            if not isinstance(issues,list) or any(not isinstance(i,dict) or i.get('severity') not in ('normal','blocking') for i in issues):
-                return ['每条问题须有明确分级']
             with connect(wb.db_path) as db:
                 art = row(db,'SELECT * FROM artifact WHERE id=?', report['artifact_id'])
                 errors = wb._content_gate(db,art,merged,check_supplement_conflicts=False)['formatErrors']
-            return errors + workflow.check('stress', merged, new_receipt=True)
+            return errors + workflow.report_item_errors(merged, merged.get('issues'))
         diag_instruction = '按专家指出的报告错误局部订正。reply 只返回 fields 中的字段及其完整值，保留其他已确认问题和编号。'
         diag_material = dict(fields=other,report={k:([r for r in report['content'][k] if r[keys[k]] in scope[k]] if k in scope else report['content'].get(k)) for k in other},reason=order['reason'],settings=settings)
         if explicit_subfields:

@@ -310,7 +310,8 @@ def recover_reply(wb, db, run):
     if run['reason'] not in (*INTERRUPTED, '运行未完成'):
         return False
     task = db.execute('SELECT * FROM task WHERE id=?', (run['task_id'],)).fetchone()
-    for attempt in (2, 1):
+    from .corrections import numbers
+    for attempt in numbers(run):
         path = directory / f'raw-response-{attempt}.txt'
         if not path.is_file():
             continue

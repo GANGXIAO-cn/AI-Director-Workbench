@@ -48,7 +48,8 @@ def test_h3_whitespace_fallback_changes_only_requested_shot():
 
 
 @pytest.mark.parametrize('legacy',[False,True])
-def test_format_wake_restores_last_failure_and_reuses_success(tmp_path,legacy):
+@pytest.mark.parametrize('switch_model',[False,True])
+def test_format_wake_restores_last_failure_and_reuses_success(tmp_path,legacy,switch_model):
     env,case,cid,_=finishing_fixture(tmp_path);wb=env.wb
     def valid(a):return [] if a=={'value':1} else ['value 必须为 1']
     def execute(wb):
@@ -66,18 +67,22 @@ def test_format_wake_restores_last_failure_and_reuses_success(tmp_path,legacy):
     wb._continuous_update(cid,state='paused')
     with transaction(wb.db_path) as db:
         wb._claim_resume(db,cid)
-    env.codex.script=[reply({'value':1})]
+    # The director may give the same model one try, including on a legacy decision.
+    original = env.codex.calls[-1].model
+    env.codex.script=[reply({'value':9}),reply({'value':1})]
     with pytest.raises(Halt):execute(wb)
-    assert len(env.codex.calls)==before
-    if legacy:
-        wb.save_stage_executor(env.art(case['eid'],'plan')['id'],'create','codex','changed-model')
-    else:
-        wb.save_episode_expert(case['eid'],'codex','changed-model')
+    assert len(env.codex.calls)==before+1 and env.codex.calls[-1].model==original
+    assert 'value 必须为 1' in env.codex.calls[-1].prompt and '"value": 9' in env.codex.calls[-1].prompt
+    if switch_model:
+        if legacy:
+            wb.save_stage_executor(env.art(case['eid'],'plan')['id'],'create','codex','changed-model')
+        else:
+            wb.save_episode_expert(case['eid'],'codex','changed-model')
     wb._continuous_update(cid,state='paused')
     with transaction(wb.db_path) as db:
         wb._claim_resume(db,cid)
     assert execute(wb)=={'value':1}
-    assert len(env.codex.calls)==before+1 and env.codex.calls[-1].model=='changed-model'
+    assert len(env.codex.calls)==before+2 and env.codex.calls[-1].model==('changed-model' if switch_model else original)
     assert 'value 必须为 1' in env.codex.calls[-1].prompt
     assert '"value": 9' in env.codex.calls[-1].prompt
     calls=len(env.codex.calls)

@@ -6,6 +6,8 @@ workbench checks verbatim citations, never infers signs from dialogue or names.
 import json
 import re
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from . import supplements
 from .db import dumps
@@ -82,17 +84,39 @@ def _confirmed(db, eid, scope):
             if r["state"] == "confirmed" and (scope is None or scope.intersection(r["scenes"]))]
 
 
+_reading = ContextVar("script_evidence", default=None)
+
+
+@contextmanager
+def shared_evidence():
+    """One DB snapshot per checklist, including all cards with different scene scopes."""
+    token = _reading.set({})
+    try:
+        yield
+    finally:
+        _reading.reset(token)
+
+
 def evidence(db, eid, card):
     """Let the expert compare even a missing citation with the actual script."""
-    row = db.execute("""SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id
-                        WHERE a.episode_id=? AND a.stage='script'""", (eid,)).fetchone()
-    script = json.loads(row[0]) if row else {}
+    reading = _reading.get()
+    key = db, eid
+    if reading is not None and key in reading:
+        script, confirmed = reading[key]
+    else:
+        row = db.execute("""SELECT v.content FROM artifact a JOIN version v ON v.id=a.adopted_version_id
+                            WHERE a.episode_id=? AND a.stage='script'""", (eid,)).fetchone()
+        script = json.loads(row[0]) if row else {}
+        confirmed = _confirmed(db, eid, None)
+        if reading is not None:
+            reading[key] = script, confirmed
     scope = card.get("sceneIds") or card.get("sceneId")
     if scope and not isinstance(scope, list):
         scope = [scope]
     scenes = [dict(id=s["id"], action=s["action"]) for s in script.get("scenes", [])
               if not scope or s["id"] in scope]
-    return dict(scenes=scenes, supplements=_confirmed(db, eid, {s["id"] for s in scenes}))
+    ids = {s["id"] for s in scenes}
+    return dict(scenes=scenes, supplements=[item for item in confirmed if ids.intersection(item["scenes"])])
 
 
 _QUOTED = re.compile(
@@ -115,30 +139,45 @@ def _verbatim(text, source):
     return False
 
 
-def card_text(db, eid, card):
-    """Resolve the optional per-image references without inventing any text."""
+def inspect_text(db, eid, card):
+    """Resolve each usable row independently. The index belongs to this receipt only."""
     rows = card.get("imageText", [])
     if not isinstance(rows, list):
-        raise ValueError("素材卡的 imageText 必须是逐项引用的数组")
+        return {}, [dict(fields=["imageText"], message="素材卡的 imageText 必须是逐项引用的数组")]
     if not rows:
-        return []
+        return {}, []
     basis = evidence(db, eid, card)
-    actions = {s["id"]: s["action"] for s in basis["scenes"]}
-    fields = ("object", "position", "text")
-    sources = {sid: [action, *(s["statement"] for s in basis["supplements"] if sid in s["scenes"])]
-               for sid, action in actions.items()}
-    result = []
-    for row in rows:
-        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in fields):
-            raise ValueError("剧情文字引用须写明物件、位置和完整英文原文")
-        scene, text = row.get("sceneId"), row["text"]
-        matched = [sid for sid, quotes in sources.items() if any(_verbatim(text, s) for s in quotes)]
-        non_latin = any(c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in text)
-        if non_latin or not matched:
-            raise ValueError(f"{row['object']}字样“{text}”与本图适用场次的剧本及已确认补充的英文原文不符，请逐字引用，不得另拟")
-        if len(matched) == 1:
-            scene = matched[0]
-        elif scene not in matched:
-            raise ValueError(f"{row['object']}字样“{text}”在多场出现，请区分实际出处：{'、'.join(matched)}")
-        result.append(dict(sceneId=scene, **{k: row[k] for k in fields}))
-    return result
+    sources = {s["id"]: [s["action"], *(p["statement"] for p in basis["supplements"] if s["id"] in p["scenes"])]
+               for s in basis["scenes"]}
+    resolved, problems = {}, []
+    for index, row in enumerate(rows, 1):
+        item = row if isinstance(row, dict) else {}
+        missing = [k for k in ("object", "position", "text")
+                   if not isinstance(item.get(k), str) or not item[k].strip()]
+        if missing:
+            problems.append(dict(index=index, fields=missing, message="剧情文字引用须写明物件、位置和完整英文原文，缺少"
+                                 + "、".join(missing)))
+        if "text" in missing:
+            continue
+        scene, text = item.get("sceneId"), item["text"]
+        matched = {sid: [s for s in quotes if _verbatim(text, s)] for sid, quotes in sources.items()}
+        matched = {sid: facts for sid, facts in matched.items() if facts}
+        label = f"{item.get('object', '')}（{item.get('position', '')}）字样“{text}”"
+        if not matched or any(c.isalpha() and "LATIN" not in unicodedata.name(c, "") for c in text):
+            problems.append(dict(index=index, fields=["text", "sceneId"], evidence=sources,
+                                 message=label + "与本图适用场次的剧本及已确认补充的英文原文不符，请逐字引用，不得另拟"))
+        elif len(matched) > 1 and (not isinstance(scene, str) or scene not in matched):
+            problems.append(dict(index=index, fields=["sceneId"], evidence=matched,
+                                 message=label + "在多场出现，请区分实际出处：" + "、".join(matched)))
+        elif not missing:
+            resolved[index] = dict(item, sceneId=next(iter(matched)) if len(matched) == 1 else scene)
+    return resolved, problems
+
+
+def card_text(db, eid, card):
+    """Only a fully verified set may enter an image order."""
+    resolved, problems = inspect_text(db, eid, card)
+    if problems:
+        raise ValueError("；".join(f"第 {p['index']} 条字样：{p['message']}" if "index" in p
+                                   else p["message"] for p in problems))
+    return list(resolved.values())

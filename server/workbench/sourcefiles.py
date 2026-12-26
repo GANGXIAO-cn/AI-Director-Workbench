@@ -53,9 +53,12 @@ class SourceFilesMixin(BaselineRevisionMixin, ProjectLibraryMixin, RoleAssetMixi
             raise Rejected("此项目来源不支持基准修订")
         last = db.execute("SELECT relpath,sha256,revision FROM baseline_revision WHERE project_id=? AND kind=? ORDER BY revision DESC LIMIT 1",
                           (pid,kind)).fetchone()
-        if last:
-            return (last["relpath"],self.store.read_blob(last["sha256"])), last["revision"]
-        return read_named(prod if prod is not None else production(db,pid),kind), 0
+        found = ((last["relpath"],self.store.read_blob(last["sha256"])) if last else
+                 read_named(prod if prod is not None else production(db,pid),kind))
+        if found and kind == "promptStandard":
+            from .outputtemplates import project_style, translated
+            found = (found[0], translated(found[1], project_style(db, pid)))
+        return found, last["revision"] if last else 0
 
     def _freeze_sources(self, db, eid, pid):
         prod = production(db, pid)

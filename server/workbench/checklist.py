@@ -232,4 +232,5 @@ def stage_checklist(wb, episode_id, stage, version_id=None, delivery_id=None, sc
         methods = entries(configured)
         return dict(stage=stage,version=version and dict(id=version["id"],number=version["display_no"]),
                     checks=checks,methodStage=NAMES[config_stage],methods=methods,
+                    sourceRunId=version["source_run_id"] if version else None,
                     creationMethods=version_methods(wb,db,version) if version else [])

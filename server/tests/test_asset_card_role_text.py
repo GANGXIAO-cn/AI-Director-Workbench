@@ -138,7 +138,8 @@ def test_costume_inscription_after_a_comma_is_protected_but_ticket_is_editable(t
     assert '全图无字' in imageproof._lettering(context, original.replace('，上面印有“STAFF, 07”', ''))
 
 
-def test_uncorrected_order_resumes_at_the_writer_that_returned_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change_writer", [False, True])
+def test_uncorrected_order_resumes_at_the_writer_that_returned_it(tmp_path, monkeypatch, change_writer):
     from test_continuous_images import fixture
     env, eid, _ = fixture(tmp_path)
     wb = env.wb
@@ -156,13 +157,16 @@ def test_uncorrected_order_resumes_at_the_writer_that_returned_it(tmp_path, monk
     assert len(checks(env)) == 1 and not env.images.sent
     before = len(env.codex.calls)
     monkeypatch.setattr(wb, '_continuous_finish_stages', lambda owner: False)
-    assert wb.resume_continuous(cid, command_id='same-writer')['state'] == 'failed'
+    assert wb.changed_continuous_runs(now=wb.clock()+600) == []
     assert len(env.codex.calls) == before and not env.images.sent
-    wb.save_stage_executor(art['id'], 'create', 'codex', 'new-writer')
-    result = wb.resume_continuous(cid, command_id='changed-writer')
+    previous_writer = env.codex.calls[-1].model
+    if change_writer:
+        wb.save_stage_executor(art['id'], 'create', 'codex', 'new-writer')
+    result = wb.resume_continuous(cid, command_id='changed-writer' if change_writer else 'same-writer')
     assert result['state'] == 'running', result['reason']
     assert len(env.codex.calls) == before + 2
-    assert env.codex.calls[before].model == 'new-writer' and len(checks(env)) == 2
+    assert env.codex.calls[before].model == ('new-writer' if change_writer else previous_writer)
+    assert len(checks(env)) == 2
     assert '门框右侧' in checks(env)[-1]['full'] and env.images.sent == 1
     assert env.art(eid, 'asset_design')['adopted_version_id'] == art['adopted_version_id']
 
@@ -240,8 +244,14 @@ def test_unapproved_card_never_reopens_the_checklist_or_resends_approved_cards(t
     assert before and [key for key, _ in seen].count('bell') == 2
     count = len(env.codex.calls)
     monkeypatch.setattr(wb, '_continuous_finish_stages', lambda owner: False)
-    assert wb.resume_continuous(cid, command_id='same')['state'] == 'failed'
+    assert wb.changed_continuous_runs(now=wb.clock()+600) == []
     assert len(env.codex.calls) == count and env.images.sent == 1
+    assert wb.resume_continuous(cid, command_id='same')['state'] == 'failed'
+    assert len(env.codex.calls) == count + 1 and env.images.sent == 1
+    assert seen[-1][0] == 'bell' and seen[-1][1] != 'new-reviewer'
+    assert wb.resume_continuous(cid, command_id='same')['state'] == 'failed'
+    assert len(env.codex.calls) == count + 1 and env.images.sent == 1
+    count = len(env.codex.calls)
     wb.save_episode_expert(eid, 'codex', 'new-reviewer')
     result = wb.resume_continuous(cid, command_id='changed')
     assert result['state'] == 'running', result['reason']

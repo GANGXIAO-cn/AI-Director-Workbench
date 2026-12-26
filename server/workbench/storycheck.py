@@ -23,28 +23,38 @@ def cast_records(block: str) -> dict:
     if not isinstance(block,str):
         raise ValueError("本集角色表须为 Markdown 表格文本。" + CAST_FORMAT)
     header, roles = None, {}
-    for line in block.splitlines():
+    errors, seen = [], set()
+    for n, line in enumerate(block.splitlines(), 1):
         if not line.strip().startswith("|"):
             continue
         cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
         if set(CAST_COLUMNS) <= set(cells):
             if header or len(set(cells)) != len(cells):
-                raise ValueError("本集角色表列名重复。" + CAST_FORMAT)
+                errors.append(f"第 {n} 行本集角色表列名重复")
+                continue
             header = cells
             continue
         if not header or all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
             continue
         if len(cells) != len(header):
-            raise ValueError("本集角色表列数与表头不符。" + CAST_FORMAT)
+            errors.append(f"第 {n} 行本集角色表列数与表头不符")
+            continue
         row = dict(zip(header, cells))
-        if not all(row[k] and not PLACEHOLDER.search(row[k]) for k in CAST_COLUMNS):
-            raise ValueError("本集角色表缺少实际角色信息（三列都须填写实际内容）。" + CAST_FORMAT)
+        missing = [k for k in CAST_COLUMNS if not row[k] or PLACEHOLDER.search(row[k])]
+        if missing:
+            errors.append(f"第 {n} 行本集角色表缺少实际角色信息：" + "、".join(missing))
         rid = row["角色ID"]
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", rid) or rid in roles:
-            raise ValueError("角色ID无效或重复：" + rid + "。" + CAST_FORMAT)
-        if row["独立身份基准"] not in ("需要", "不需要"):
-            raise ValueError("独立身份基准须写需要／不需要。" + CAST_FORMAT)
+        if "角色ID" not in missing:
+            if not re.fullmatch(r"[a-z][a-z0-9-]*", rid) or rid in seen:
+                errors.append(f"第 {n} 行角色ID无效或重复：" + rid)
+            seen.add(rid)
+        if "独立身份基准" not in missing and row["独立身份基准"] not in ("需要", "不需要"):
+            errors.append(f"第 {n} 行独立身份基准须写需要／不需要")
+        if missing or rid in roles:
+            continue
         roles[rid] = dict(description=row["身份与作用"], identityRequired=row["独立身份基准"] == "需要")
+    if errors:
+        raise ValueError("；".join(errors) + "。" + CAST_FORMAT)
     if not roles:
         raise ValueError("本集角色表须含角色ID、身份与作用、独立身份基准及实际数据，未找到含这三列表头的表格。" + CAST_FORMAT)
     return roles

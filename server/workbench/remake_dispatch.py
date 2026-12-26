@@ -169,7 +169,7 @@ def recover_legacy_batch(store, directory, request, single_batch, reader):
     marker, receipt = pending[0]
     if receipt.get("api") != "responses" or not receipt.get("responseId"):
         status = f"HTTP {receipt['status']}" if receipt.get("status") else "未收到 HTTP 状态码"
-        raise Rejected(f"{receipt['model']} 的历史请求{status}，没有可查询的任务号。可更换看画面型号后重新确认分段。")
+        raise Rejected(f"{receipt['model']} 的历史请求{status}，没有可查询的任务号。请先核对原请求，确认未接单或已失败后，可沿用原型号重新确认分段。")
     executor = store.wb.executors.get(receipt["provider"])
     if not executor or executor.config()["binding"] != receipt["binding"]:
         raise Rejected("历史请求的原连接不可用")

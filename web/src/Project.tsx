@@ -162,7 +162,7 @@ function EpisodeCard({ e, projectId, archived, onKick, reload }: { e: any; archi
 
 
 import {SkipVideo, VideoProfiles, useDefaultTemplateChange} from "./VideoProfiles";
-type VideoChoice = {videoChannel?:string;videoProfileId?:string;skipVideoGeneration?:boolean};
+type VideoChoice = {musicChannel?:string;videoChannel?:string;videoProfileId?:string;skipVideoGeneration?:boolean};
 export type KickoffPreset = {name:string;rev:number;values:Record<string,any>};
 type KickoffSettings = {
   preset:KickoffPreset; video:VideoChoice; ratio:string; mode:"manual"|"expert";
@@ -172,6 +172,7 @@ type KickoffSettings = {
 // Resolve each field independently. Older presets did not store a template.
 export function kickoffVideo(preset:VideoChoice | undefined, video:VideoChoice) {
   return {
+    ...(video.musicChannel && video.musicChannel!=="default" ? {musicChannel:video.musicChannel}:{}),
     videoChannel:video.videoChannel || preset?.videoChannel || "default",
     videoProfileId:video.videoProfileId || preset?.videoProfileId || "h3",
     skipVideoGeneration:!!video.skipVideoGeneration,
@@ -282,8 +283,8 @@ export function Kickoff({ projectId, prefill, onClose, onReturn, pictures=[] }: 
           <select aria-label="本集画幅覆盖" value={ratioOverride} onChange={e=>setRatioOverride(e.target.value)}><option value="">沿用预设画幅</option>{Object.keys(specChoices.aspectRatio).map(r=><option key={r} value={r}>{r}</option>)}</select>
           <SkipVideo value={video} change={setVideo}/>
           <button className="pill" onClick={()=>setManagePresets(true)}>管理预设</button></div>
-        <VideoProfiles pid={projectId} value={{...chosen.values,...video}} aspectRatio={effectiveSpec.aspectRatio}
-          onValidityChange={setValidVideo} change={v=>setVideo({...video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId})}/>
+        <VideoProfiles music pid={projectId} value={{...chosen.values,...video}} aspectRatio={effectiveSpec.aspectRatio}
+          onValidityChange={setValidVideo} change={v=>setVideo({...video,videoChannel:v.videoChannel,videoProfileId:v.videoProfileId,musicChannel:v.musicChannel})}/>
         <span className="muted small">{!!prefill.paletteCards?.length && <span>本集色卡 · {prefill.paletteCards.map((c:{name:string})=>c.name).join("、")}　</span>}{prefill.style ? "本集风格：" + prefill.style : "沿用项目风格"}</span></div></div>
       <div className="formrow"><CooperationSelect value={cooperation} onChange={setCooperation}/></div>
       <div className="formrow"><span className="muted">运行模式</span><Pills value={mode} onChange={setMode} options={[["manual", "手工"], ["expert", "专家"]]} /></div>
@@ -296,7 +297,7 @@ export function Kickoff({ projectId, prefill, onClose, onReturn, pictures=[] }: 
         <ul className="small" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
           <li>设定 {p.settings.length} 条：{p.settings.length ? `每集必须遵守 ${required} 条会进入故事独审的检查项` : "设定为空，首集可独立成集"}</li>
           {relation === "continue" && pre && <li>前集遗留：{p.carriedFacts.join("；") || "无"}</li>}
-          <li>规格：{Object.entries(effectiveSpec).filter(([k])=>!["videoProfileId","videoChannel","skipVideoGeneration"].includes(k)).map(([k,v])=>(specLabels[k] ?? k)+" "+(specChoices[k]?.[String(v)] ?? String(v))).join(" · ")}</li>
+          <li>规格：{Object.entries(effectiveSpec).filter(([k])=>!["videoProfileId","videoChannel","skipVideoGeneration","musicChannel"].includes(k)).map(([k,v])=>(specLabels[k] ?? k)+" "+(specChoices[k]?.[String(v)] ?? String(v))).join(" · ")}</li>
         </ul>
       </div>
       <div className="card">

@@ -155,7 +155,13 @@ def test_auto_descendant_inherits_budget_but_director_can_retry(tmp_path,recover
     c=wb.retry_run(b,command_id=f'{cid}:{recovery}:{b}')['runId'];fail(wb,c)
     claim(wb,cid,auto=[])
     assert wb._continuous_record(cid)['cursor'].get('formatRound',0)==0
-    if boundary=='continue':claim(wb,cid)
+    if boundary=='continue':
+        # A director resume, unlike waking the stopped chain, explicitly permits one more attempt.
+        claim(wb,cid)
+        wb._continuous_execute(cid)
+        assert len(env.ag.calls) + len(env.codex.calls) == 1
+        assert len(decisions(env,cid))==1 and not wb._continuous_record(cid)['cursor']['queue']
+        return
     elif boundary=='manual':
         m=wb.retry_run(c,command_id='director-retry')['runId'];fail(wb,m)
     with pytest.raises(Halt):wb._continuous_execute(cid)
@@ -278,9 +284,15 @@ def test_repeated_invalid_json_resumes_original_task_with_previous_reply(tmp_pat
     assert wb.changed_continuous_runs(now=wb.clock()+600)==[]
     assert len(env.codex.calls)==before+1
     assert json.dumps(bad,ensure_ascii=False) in env.codex.calls[-1].prompt
-    claim(wb,cid)
+    # Background recovery must stay stopped. A fresh explicit resume reuses the same writer once.
+    claim(wb,cid,auto=[])
     with pytest.raises(Halt):wb._continuous_execute(cid)
     assert len(env.codex.calls)==before+1
+    env.codex.script=[invalid]
+    claim(wb,cid)
+    with pytest.raises(Halt):wb._continuous_execute(cid)
+    assert len(env.codex.calls)==before+2
+    assert json.dumps(bad,ensure_ascii=False) in env.codex.calls[-1].prompt
     cursor=wb._continuous_record(cid)['cursor']
     with env.db() as db:
         attempts=db.execute('SELECT id,task_id,base_version_id FROM run WHERE task_id=?',(job['taskId'],)).fetchall()

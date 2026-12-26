@@ -5,7 +5,7 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from . import contracts, formatrepair, generationids, prompts, shotrefs, segmentintake, intake, roleassembly
+from . import contracts, corrections, formatrepair, generationids, prompts, shotrefs, segmentintake, intake, roleassembly, outputtemplates
 from .decisions import valid_notes
 from .db import connect, dumps, transaction
 from .errors import Conflict, Rejected
@@ -398,6 +398,14 @@ def _draft_structure(assembly, music="None", refs=None):
                             events=[dict(action="Action and camera only", changes=[
                                 dict(role="exact key from visibleRoles", text="Temporary change in English")])],
                             soundscape="English sound design", music=music))
+    if outputtemplates.inline(assembly.get("outputTemplate")):
+        shape["draft"]["events"] = [dict(action="Action, camera and any visible change in English")]
+        return ("Return only a JSON object. draft must be an object, starting with summary.\n"
+                + json.dumps(shape, ensure_ascii=False, separators=(",", ":"))
+                + f"\nWrite exactly {len(assembly['windows'])} events, one per window, and {len(uses)} uses in upload order. "
+                "Leave the indicated identity slots empty. Describe essential changes within the relevant action only. "
+                "Do not repeat unchanged states or fixed traits. Keep each action concise. Preserve dialogue and on-screen "
+                "text verbatim. No separate state list, image numbers, shot headers or timecodes.")
     return ("Return ONLY a JSON object of this shape. draft is an OBJECT, never a string. "
             "The first keys must be draft then summary.\n" + json.dumps(shape, ensure_ascii=False, separators=(",", ":"))
             + f"\nRequired array lengths: {len(assembly['windows'])} events, {len(uses)} uses. "
@@ -411,7 +419,16 @@ def _draft_structure(assembly, music="None", refs=None):
 
 
 def _event_instructions(assembly, profile, refs=None):
-    guide = roleassembly.GUIDE
+    guide = roleassembly.LEGACY_GUIDE
+    if outputtemplates.inline(assembly.get("outputTemplate")):
+        guide = roleassembly.GUIDE
+        if assembly.get("visualStyle"):
+            guide += "\n工作台将逐字加入项目画风，不要在摘要和镜头里抄写画风原文。"
+    elif assembly.get("outputTemplate"):
+        guide += ("\n同一外观状态沿用完全相同的短句，只写变化部位。不得把拿放道具、走动、台词或机位写进变化。"
+                  "同一状态有补充图时沿用同一张。系统会把相同状态的适用时段列在一起。")
+        if assembly.get("visualStyle"):
+            guide += "\n工作台将逐字加入项目画风，不要在摘要和镜头里抄写画风原文。"
     music = "None"
     if profile.get("nativeMusic") == "on" and profile.get("audio") is not False and profile.get("soundMode") != "off":
         music = "English musical style and arc"
@@ -439,9 +456,25 @@ def ordered_reply(entry, spec):
     return dict(entry, draft=dict(draft, uses=[by_id[aid] for aid in subjects]))
 
 
-def _draft_repair_source(previous, issue):
+def _draft_repair_source(previous, issue, assembly=None, *, spec=None):
     """Show a misplaced manuscript as source prose, not a JSON reply to imitate."""
     parsed = intake.legacy_value(segmentintake.unbox(previous)) if isinstance(previous, str) else previous
+    if outputtemplates.inline((assembly or {}).get("outputTemplate")):
+        # A paused run may still have the old generic diagnostic in its receipt.
+        # Recheck the retained draft against this segment's frozen inputs only.
+        if issue == roleassembly.APPEARANCE_ERROR and spec and isinstance(parsed, dict):
+            try:
+                roleassembly.render(ordered_reply(parsed, spec), spec)
+            except roleassembly.AppearanceError as exc:
+                return previous, str(exc)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        if isinstance(issue, str) and issue.startswith(roleassembly.APPEARANCE_ERROR):
+            return previous, issue
+        if (issue in (_DRAFT_ERROR, roleassembly.DRAFT_TYPE_ERROR, "须提供本段唯一的英文正文", "本段请分开提交变化和逐镜事件")
+                or "changes" in issue):
+            issue = "提交 draft 对象。英文逐镜事件写在 events，每个窗口一个 action，必要变化随对应动作写入，不单列状态。"
+        return previous, issue
     if isinstance(parsed, dict) and set(parsed) == {"draft"} and isinstance(parsed["draft"], str):
         if not isinstance(intake.legacy_value(parsed["draft"]), dict):
             return parsed["draft"], roleassembly.DRAFT_TYPE_ERROR
@@ -451,6 +484,28 @@ def _draft_repair_source(previous, issue):
     if issue in ("须提供本段唯一的英文正文", "本段请分开提交变化和逐镜事件"):
         issue = _DRAFT_ERROR
     return previous, issue
+
+
+def appearance_plan(previous, issue, spec, sid):
+    """Recompute targets from the retained manuscript, never from a writer-supplied range."""
+    if not (isinstance(issue, str) and issue.startswith(roleassembly.APPEARANCE_ERROR)
+            and outputtemplates.inline((spec.get("assembly") or {}).get("outputTemplate"))):
+        return None
+    from .appearance_edits import Plan
+    source = intake.legacy_value(segmentintake.unbox(previous)) if isinstance(previous, str) else previous
+    if isinstance(source,dict) and set(source)=={"result"}:
+        source = source["result"]
+    if isinstance(source,dict) and set(source)=={"fields"}:
+        source = source["fields"]
+    if isinstance(source,dict) and "segments" in source:
+        source = segment_map(source["segments"], sid)[sid]
+    if not isinstance(source,dict) or not isinstance(source.get("draft"),dict):
+        raise ValueError("缺少可定位的分段原稿，不能用整稿覆盖")
+    try:
+        roleassembly.render(ordered_reply(source, spec),spec)
+    except roleassembly.AppearanceError as exc:
+        return Plan(source,exc.targets,spec)
+    raise ValueError("保留稿已无法复现原问题，不派整段重写")
 
 
 def _event_project_rules(text):
@@ -502,6 +557,14 @@ def _assembly_material(entries, profile, *, notes_only=False, targets=()):
         if _layout_method(entry):
             continue
         entry = _method_context(entry)
+        if role == "prompt_scaffold" and profile.get("outputTemplate"):
+            # The renderer needs these frozen values. Do not invite the writer to fill placeholders.
+            specs = json.loads(entry["text"])
+            for spec in specs.values():
+                contract = (spec or {}).get("assembly", {})
+                contract.pop("outputTemplate", None)
+                contract.pop("visualStyle", None)
+            entry = dict(entry, text=dumps(specs))
         if role == "characterStandard":
             # Bound identities and pair proportions are already in the scoped assembly.
             continue
@@ -643,15 +706,22 @@ def decode_fields(run, task, result, *, document, notes_only=False):
     return fields
 
 
-def validate_entry(wb, db, eid, fields, scaffold, layout, shots, profile=None, *, previous=None, original=None):
+def validate_entry(wb, db, eid, fields, scaffold, layout, shots, profile=None, *, previous=None, original=None, checks=None):
     sid = layout["id"]
     scaffold = roleassembly.with_cast(scaffold, shots)
     entry = assemble_revision(fields["segments"][sid], scaffold, original=original, previous=previous)
     errors = [p["problem"] for p in check_segment_prompt(
-        sid, entry, layout["duration_ms"], layout["strategy"], layout["shots"], windows=shots, profile=profile)]
-    if has_unquoted_chinese(entry.get("txt", "")):
+        sid, entry, layout["duration_ms"], layout["strategy"], layout["shots"], windows=shots, profile=profile, checks=checks)]
+    text = entry.get("txt")
+    foreign = isinstance(text, str) and has_unquoted_chinese(text)
+    if foreign:
         errors.append("正文须为英文，仅原语言对白和画面文字可保留中文")
-    errors.extend(wb._prompt_reference_errors(db, eid, {sid:entry}, require_observations=False))
+    reference_errors = wb._prompt_reference_errors(db, eid, {sid:entry}, require_observations=False)
+    errors.extend(reference_errors)
+    if checks is not None:
+        checks.update(text=bool(isinstance(text, str) and text.strip()), references=not reference_errors)
+        if checks["text"]:
+            checks["language"] = not foreign
     if errors:
         if profile and profile.get("maxChars") and isinstance(entry.get("txt"),str):
             from .officialh3 import package_text
@@ -1132,10 +1202,10 @@ def write_segments(wb, run, task, manifest, entries):
         repair_error = None
         shortening = (work/"shortening.json").is_file()
         repair_format_only = False
-        last_attempt = 1 if manifest.get("_savedUnit") or repair.get("segment") == sid else 2
+        last_attempt = corrections.unit_limit(manifest, sid)
         recovering = direct or run['reason'] == '取回分段'
-        first_attempt = 2 if recovering and any((work/name).is_file() for name in ("intake-2.json","api-dispatch-2.json")) else 1
-        attempts = deque(range(first_attempt, max(first_attempt,last_attempt) + 1))
+        first_attempt = corrections.unit_start(work, run, manifest, sid, basis) if recovering else 1
+        attempts = deque(range(first_attempt, last_attempt + 1))
         while attempts:
             attempt = attempts.popleft()
             with connect(wb.db_path) as db:
@@ -1177,6 +1247,8 @@ def write_segments(wb, run, task, manifest, entries):
                 if targets and assembly:
                     trailer = ("只改当前允许的原句，交 edits 数组，逐项提供 before 和 after。用原句定位，不填编号，"
                                "保留原对白、画面文字和角色归属，只写动作事件，禁止修改固定定义或复述外观。")
+                    if outputtemplates.inline(assembly.get("outputTemplate")):
+                        trailer += "必要的状态变化随对应镜头动作简述，禁止另列状态块。"
             # A failed manuscript is evidence. Put the sole output example after it, also on resume.
             writing_draft = bool(assembly and not targets and not notes_only)
             repairing_draft = writing_draft and (repair_error is not None or repair.get("segment") == sid)
@@ -1190,7 +1262,7 @@ def write_segments(wb, run, task, manifest, entries):
             if repair.get("segment") == sid:
                 prior_reply, issue = repair.get("previousResponse"), repair["error"]
                 if writing_draft:
-                    prior_reply, issue = _draft_repair_source(prior_reply, issue)
+                    prior_reply, issue = _draft_repair_source(prior_reply, issue, assembly, spec=scaffold[sid])
                 if local_reply:
                     prompt = local_repair_prompt("" if cross_run_format_only else prompt, prior_reply, [issue], trailer)
                 elif attempt == 1 and cross_run_format_only:
@@ -1208,7 +1280,7 @@ def write_segments(wb, run, task, manifest, entries):
                 request.reply_format = "text-v2" if notes_only else "segment-v2"
             if repair_error is not None:
                 if writing_draft:
-                    previous, repair_error = _draft_repair_source(previous, repair_error)
+                    previous, repair_error = _draft_repair_source(previous, repair_error, assembly, spec=scaffold[sid])
                 if local_reply:
                     if repair_format_only:
                         request.images = []
@@ -1221,9 +1293,22 @@ def write_segments(wb, run, task, manifest, entries):
                     request.images = list(images)
                     request.prompt = wb._format_repair_prompt(prompt, previous, [repair_error])
             if repairing_draft:
+                event_rule = ("必要的变化只写在对应 action 里，" if outputtemplates.inline(assembly.get("outputTemplate"))
+                              else "临时外观单列在 changes，")
                 request.prompt += ("\n上次回包仅作待修原稿。保留原稿中未被指出有误的动作、机位、对白、画面文字和声音。"
-                                   "原稿无论中英文，都将描述转成英文，素材用途填入 uses，按窗口把动作放入 action，临时外观单列在 changes，"
+                                   "原稿无论中英文，都将描述转成英文，素材用途填入 uses，按窗口把动作放入 action，" + event_rule +
                                    "不照抄固定外观、栏目、编号和时间码。\n" + trailer)
+            patch = None
+            if repairing_draft:
+                retained, problem = ((previous, repair_error) if repair_error is not None
+                                     else (prior_reply, issue))
+                patch = appearance_plan(retained, problem, scaffold[sid], sid)
+                if patch:
+                    # No full draft, template sample, images or unrelated fields are sent.
+                    request.prompt = patch.prompt()
+                    request.images = []
+                    request.reply_format = "text-v2"
+                    cross_run_format_only = False
             request.attempt = attempt
             from .savedreply import take_unit
             replaying = "_savedUnit" in manifest
@@ -1263,15 +1348,21 @@ def write_segments(wb, run, task, manifest, entries):
             if not outcome.ok and outcome.error_class != "schema":
                 raise _SegmentFailure(sid, outcome.error_class, f"{sid}：{outcome.diagnostic}", outcome)
             failure_stage = "schema" if not outcome.ok else "envelope"
+            decoded, checks = False, {}
             try:
                 if not outcome.ok:
                     raise ValueError(outcome.diagnostic)
+                if patch:
+                    failure_stage = "content"
+                    fixed = patch.apply(outcome.text if outcome.text is not None else outcome.structured)
+                    outcome = replace(outcome, text=None, structured=fixed)
                 if targets:
                     failure_stage = "content"
                 fields = _reply_fields(run,task,outcome,sid,scaffold[sid],shots,original,
                                        window,notes_only=notes_only,
                                        legacy_notes=notes_only and legacy_notes,document=None if replaying else document)
                 failure_stage = "content"
+                decoded = True
                 if report and isinstance(fields.get("productionNoteResponses"), list):
                     fields["productionNoteResponses"] = [dict(item, reportVersionId=report) if isinstance(item, dict) else item
                                                          for item in fields["productionNoteResponses"]]
@@ -1281,16 +1372,23 @@ def write_segments(wb, run, task, manifest, entries):
                 _complete_entry(fields,sid,scaffold[sid],original,targets)
                 with connect(wb.db_path) as db:
                     validate_entry(wb, db, task["episode_id"], fields, scaffold[sid], layout, shots,
-                                   plan.get("videoProfile"), previous=previous_entry, original=original)
+                                   plan.get("videoProfile"), previous=previous_entry, original=original, checks=checks)
                 retain_segment_evidence(fields, sid, scaffold[sid], decisions, plan, previous=previous_entry, original=original)
                 break
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                previous = outcome.text if outcome.text is not None else outcome.structured
+                if patch:
+                    # A malformed patch is never a new manuscript. Preserve the original
+                    # scope on the next correction, including a manual resume.
+                    previous = retained
+                    if not isinstance(exc, roleassembly.AppearanceError):
+                        exc = ValueError(roleassembly.APPEARANCE_ERROR + "。定点补正未通过：" + str(exc))
+                else:
+                    previous = outcome.text if outcome.text is not None else outcome.structured
                 if previous is None:
                     raw = work.parent / f"raw-response-{attempt}.txt"
                     if raw.is_file():
                         previous = raw.read_text(encoding="utf-8")
-                format_ok = formatrepair.can_repair_format_only(
+                format_ok = not patch and formatrepair.can_repair_format_only(
                     previous,
                     failure_origin=failure_stage,
                     kind="draft",
@@ -1300,7 +1398,8 @@ def write_segments(wb, run, task, manifest, entries):
                     notes_only=notes_only,
                     writable=WRITABLE["prompts"],
                 )
-                if attempt >= last_attempt:
+                if not corrections.unit_failure(work, run, manifest, sid, basis, attempt, exc,
+                                                decoded=decoded, checks=checks, format_only=format_ok):
                     if (isinstance(exc,_OverLength) and shortening
                             and run["purpose"]=="create" and not base_id and not scope and not deferred
                             and not manifest.get("stageDialogue") and not manifest.get("_savedUnit")
@@ -1324,6 +1423,7 @@ def write_segments(wb, run, task, manifest, entries):
                         (tid, rid)).fetchone():
                     raise _Stopped()
             db.execute("INSERT INTO prompt_segment_result VALUES(?,?,?,?) ON CONFLICT(task_id,basis,segment) DO UPDATE SET fields=excluded.fields",(tid,basis,sid,dumps(dict(fields, _segmentInput=segment_key))))
+        corrections.unit_passed(work, run, manifest, sid, basis, attempt)
         return fields, outcome
 
     units = list(enumerate(layouts, 1))

@@ -882,6 +882,9 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
     from .videochannels import max_images
     profile = seg.get("videoProfile") or {}
     happywan = profile.get("format") == "happywan"
+    layout = profile.get("outputTemplate") or {}
+    frame_format = (dict(frameTemplate=layout["frame"], cueTemplate=layout["cue"])
+                    if "frame" in layout else {})
     image_limit = min(max_images(seg), profile.get("maxTotal", 70 if happywan else 12) - len(seg["refs"]) + original_count)
     frame_paths = {}
     bindings = []
@@ -957,6 +960,7 @@ def prepare(data, delivery, segment, dependencies, accepted, out, changes=()):
                 slot=slot,
                 **({"plannedSlot": dep["slot"]} if slot != dep["slot"] else {}),
                 **({"format": "happywan", "label": ref["label"]} if happywan else {}),
+                **frame_format,
                 replaced=old["name"],
                 sourceHash=frame["sourceHash"],
                 imageHash=aid,

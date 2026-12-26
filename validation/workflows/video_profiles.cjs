@@ -59,6 +59,11 @@ async function main(){
         const markers=h3?["Define each <Subject N>","State the visible goal","Start each shot on a new line","Describe ambience and action-synced effects"]:
           ["Start one line per actual input","Establish the goal","Write one line per frozen window","Explain continuous ambience"];
         const general=await field("总写作要求").inputValue();
+        const layout=await field("成稿结构").inputValue();
+        assert(layout.startsWith(h3?"subject_definitions:":"Reference media:"));
+        assert(layout.includes("{{visual_style}}") && !layout.includes("{{character_changes}}"));
+        assert.equal(await field("角色状态行").count(),0);
+        assert((await field("固定角色行").inputValue()).includes("{{character}}"));
         const parts=await values(sections);
         markers.forEach((m,i)=>{assert(parts[i].includes(m));assert(!general.includes(m));});
         assert.equal(await field("原生配乐").inputValue(),"off");
@@ -94,6 +99,8 @@ async function main(){
       await field("用途说明").fill("连续动作");
       await field("总写作要求").fill("Keep the approved poses and the eyeline.");
       await field("补充要求").fill("Match the lighting across cuts.");
+      await field("承接图引用行").fill("{{label}}: Match shots {{shots}}.");
+      await field("成稿结构").fill((await field("成稿结构").inputValue()).replace("{{story}}","Park. {{story}}"));
       await field("动作音效").selectOption("off");
       await click("素材用途");
       await click("开场与收尾");
@@ -106,11 +113,14 @@ async function main(){
       assert.deepEqual(await values(fields),before);
       await field("输出格式").selectOption("happywan");
       assert.deepEqual(await values(fields),before);
+      assert((await field("成稿结构").inputValue()).includes("Park. {{story}}"));
       await click("保存模板");
       await page.getByText("已保存「连贯动作 23」",{exact:true}).waitFor();
       await page.reload();
       await chooseTemplate("连贯动作 23");
       assert.deepEqual(await values(fields),before);
+      assert((await field("成稿结构").inputValue()).includes("Park. {{story}}"));
+      assert.equal(await field("承接图引用行").inputValue(),"{{label}}: Match shots {{shots}}.");
       await field("用途说明").fill("连续动作，雨天");
       await click("保存模板");
       await page.getByText("已保存「连贯动作 23」",{exact:true}).waitFor();

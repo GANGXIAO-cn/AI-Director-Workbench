@@ -60,17 +60,26 @@ def writing_problems(stage, content, script=None):
     segments = content.get('shootingSegments') if stage == 'script' else (script or {}).get('shootingSegments')
     if segments is None:
         return []
-    if not isinstance(segments, list) or not segments or any(not isinstance(s, dict) for s in segments):
+    if not isinstance(segments, list) or not segments:
         return ['shootingSegments 应为实际拍摄段落数组']
-    problems = []
-    ids = [s.get('id') for s in segments]
-    if any(not isinstance(s, str) or not s for s in ids) or len(set(ids)) != len(ids):
-        return ['拍摄段落须使用唯一段号']
-    for s in segments:
+    problems, ids, seen = [], [], {}
+    for n, s in enumerate(segments, 1):
+        if not isinstance(s, dict):
+            problems.append(f'第 {n} 项不是拍摄段记录，shootingSegments 应为实际拍摄段落数组')
+            continue
+        sid = s.get('id')
+        if not isinstance(sid, str) or not sid:
+            problems.append(f'第 {n} 项缺少段号，拍摄段落须使用唯一段号')
+        elif sid in seen:
+            problems.append(f'第 {n} 项与第 {seen[sid]} 项重号 {sid}，拍摄段落须使用唯一段号')
+        else:
+            seen[sid] = n
+            ids.append(sid)
         d = segment_duration_ms(s)
         if type(d) is not int or d % timeline.SEGMENT_STEP_MS or not timeline.MIN_SEGMENT_MS <= d <= timeline.MAX_SEGMENT_MS:
-            problems.append(f"{s['id']} 拍摄预算须为当前入口5–15秒整秒，调整自然段界，不填无效等待")
-    if stage == 'plan':
+            label = sid if isinstance(sid, str) and sid else '未编号'
+            problems.append(f"第 {n} 项 {label} 拍摄预算须为当前入口5–15秒整秒，调整自然段界，不填无效等待")
+    if stage == 'plan' and len(ids) == len(segments):
         lay = timeline.layout(content)
         if [s['id'] for s in lay['segments']] != ids:
             problems.append('分镜须沿用剧本拍摄段号及顺序，不另按场次重新分段')

@@ -110,6 +110,9 @@ type RemakeState = {
     createdAt: number;
   } | null;
   bgm?: {
+    channel?:string;
+    canRecover?:boolean;
+    terminal?:boolean;
     status: string;
     statusText?: string;
     prompt?: string;
@@ -307,6 +310,13 @@ export default function RemakeWorkspace({ id }: { id: string }) {
   }
 
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [bgmChannel,setBgmChannel]=useState("default");
+  const [musicDefault,setMusicDefault]=useState("");
+  useEffect(()=>{
+    const reload=()=>{void videoApi<{channel:string}>("GET","music-channel").then(r=>setMusicDefault(r.channel)).catch(()=>setMusicDefault(""));};
+    reload();window.addEventListener("music-channel-changed",reload);
+    return ()=>window.removeEventListener("music-channel-changed",reload);
+  },[]);
   const [bgmPromptDraft, setBgmPromptDraft] = useState("");
   const [showAssistant, setShowAssistant] = useState(false);
   const [showModels, setShowModels] = useState(false);
@@ -1588,7 +1598,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
               })}
             </div>
 
-            {/* Optional Standalone Suno BGM Panel (Director Decides — NEVER auto-generated) */}
+            {/* Optional Standalone BGM Panel (Director Decides — NEVER auto-generated) */}
             {(() => {
               const bgm = state.bgm;
               const bgmRunning = !!(bgm && ["queued", "submitting", "generating", "retrying"].includes(bgm.status));
@@ -1603,7 +1613,7 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     <div>
                       <strong>🎵 独立 BGM 生成（可选 · 所有分段视频统一无 BGM，是否单独出配乐完全由您决定）</strong>
                       <div style={{ fontSize: 11, color: "#9ea4b2", marginTop: 2 }}>
-                        默认不自动生成、不自动混入；如需后期加配乐，可填风格说明后点击生成（调用 RunningHub Suno）。
+                        默认不自动生成、不自动混入。{bgm?.channel && `本次配乐来自 ${bgm.channel==="sound"?"Codex · GPT Sound":"RunningHub · Suno"}。`}
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1613,25 +1623,32 @@ export default function RemakeWorkspace({ id }: { id: string }) {
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <select className="btn" aria-label="拉片独立配乐通道" disabled={bgmRunning||bgmError}
+                      value={(bgmRunning||bgmError)?bgm?.channel||"suno":bgmChannel} onChange={e=>setBgmChannel(e.target.value)}>
+                      <option value="default">随默认{musicDefault?(musicDefault==="sound"?"（GPT Sound）":"（Suno）"):""}</option>
+                      <option value="suno">RunningHub · Suno</option>
+                      <option value="sound">Codex · GPT Sound</option>
+                    </select>
                     <input
+                      disabled={bgmRunning||bgmError}
                       value={bgmPromptDraft}
                       onChange={e => setBgmPromptDraft(e.target.value)}
                       placeholder="选填英文 BGM 风格描述（留空则用轻快搞笑宠物纯音乐默认风格）"
                       style={{ flex: 1, minWidth: 260, background: "#0e1014", color: "#eef0f4", border: "1px solid #2f333d", borderRadius: 8, padding: "8px 10px", fontSize: 12 }}
                     />
-                    {bgmError ? (
+                    {bgmError && bgm?.terminal ? null : bgmError ? (
                       <button
                         className="btn primary"
                         disabled={!!busy}
                         onClick={() => runAction("恢复/重试独立 BGM", () => apiJson(`/api/remake/sessions/${state.id}/bgm/generate`, { method: "POST", body: JSON.stringify({ prompt: bgmPromptDraft, resume: true }) }))}
                       >
-                        {bgm?.taskId ? "↻ 恢复取回 BGM（不重提）" : "↻ 重试生成 BGM"}
+                        {bgm?.taskId || bgm?.canRecover ? "↻ 恢复取回 BGM（不重提）" : "↻ 重试生成 BGM"}
                       </button>
                     ) : (
                       <button
                         className="btn primary"
                         disabled={!!busy || bgmRunning}
-                        onClick={() => runAction("提交独立 BGM 生成（RunningHub Suno）", () => apiJson(`/api/remake/sessions/${state.id}/bgm/generate`, { method: "POST", body: JSON.stringify({ prompt: bgmPromptDraft, resume: false }) }))}
+                        onClick={() => runAction("提交独立 BGM 生成", () => apiJson(`/api/remake/sessions/${state.id}/bgm/generate`, { method: "POST", body: JSON.stringify({ prompt: bgmPromptDraft, channel:bgmChannel, resume: false }) }))}
                       >
                         {bgmRunning ? "⏳ 生成中…" : bgmDone ? "↻ 重新生成独立 BGM" : "🎵 生成独立 BGM（可选）"}
                       </button>

@@ -41,10 +41,10 @@ def validate(result) -> list[str]:
     if not isinstance(result, dict):
         return ["结果须为 JSON 对象"]
     kind = result.get("kind")
-    if kind in BRANCH:
+    if isinstance(kind, str) and kind in BRANCH:
         validator = Draft202012Validator(branch_schema(kind, strict_review=False))
         errors = sorted(validator.iter_errors(result), key=lambda e: list(e.absolute_path))
-        return [_format_error(e, result) for e in errors[:5]]
+        return [_format_error(e, result) for e in errors]
     if not isinstance(kind, str) or not kind.strip():
         return ["结果缺少有效的 kind 字段"]
     return [f"不支持的结果类型 kind={kind!r}"]

@@ -1,7 +1,7 @@
 """Revalidate a retained response without creating another model request."""
 import json
 
-from . import formatrepair, workflow
+from . import formatrepair, workflow, corrections, intake
 from .errors import Conflict, Rejected
 from .executors.base import ExecOutcome
 from .executors.chat_api import unresolved_dispatch
@@ -13,9 +13,9 @@ MARK = '本地复核留存回包：'
 UNITS = {'分段分镜校验失败', '分段提示词校验失败', '分段独审校验失败'}
 # A local fault never authorizes a second model request. The original run
 # remains the owner of both the retained response and the correction count.
-LOCAL = {'运行未完成','回包无法入库','输入清单指纹不符','已收到回包，恢复时无法核验',
+LOCAL = {intake.PAUSED_CORRECTION,'运行未完成','回包无法入库','输入清单指纹不符','已收到回包，恢复时无法核验',
          '已收到回包，入库完成前服务中断'}
-WHOLE = LOCAL | {'回包两次不符合契约','已收到回包，未通过入库校验','schema'}
+WHOLE = LOCAL | {corrections.EXHAUSTED, '回包两次不符合契约','已收到回包，未通过入库校验','schema'}
 
 
 def local_only(reason):
@@ -53,13 +53,33 @@ def current_inputs(db, task, run, manifest):
 
 def whole(wb, run, task, manifest):
     from .service import REVIEW_PASSES, review_pass_name
+    from .intake import whole_receipt
     directory = wb.store.run_dir(run['id'])
+    if "format_attempts" not in run.keys():
+        # Historic review receipts without a counter can only prove the original reply.
+        run = dict(run, format_attempts=0)
+    third = run['format_attempts'] == 2
+    if third and (corrections.limit(manifest) != 2 or not whole_receipt(directory, run)):
+        return None
     stage = task['stage']
     review = run['purpose'] in REVIEW_PASSES
+    if (stage == 'asset_design' and (manifest.get("assetChecklist") or
+            (run['purpose'] == 'create' and not run['base_version_id']
+             and (run['format_attempts'] or manifest.get("assetCorrection"))))):
+        from . import assetintake
+        try:
+            merged = assetintake.recovered(wb.store, run, task, manifest)
+            if merged is not None:
+                result, errors = merged
+                if not errors and not wb._precheck(run, task, 'draft', result):
+                    return dict(kind='draft', result=result)
+                return None  # Never treat either partial reply as an independent manuscript.
+        except (OSError, ValueError, TypeError, KeyError, IndexError, Rejected, Conflict):
+            return None
     if (stage == 'publish' and run['purpose'] == 'create' and not run['base_version_id']
             and not manifest.get('stageDialogue') and not manifest.get('allowClarify')
             and {'publish_settings', 'publish_basis'} <= {e['role'] for e in manifest['inputs']}
-            and any((directory / f'raw-response-{i}.txt').is_file() for i in (1, 2))):
+            and any((directory / f'raw-response-{i}.txt').is_file() for i in corrections.numbers(run))):
         # A normalized failed result may already have overwritten the correction.
         # Rebuild in request order, using the same guarded fields as live intake.
         from . import publishing, publishintake
@@ -71,10 +91,8 @@ def whole(wb, run, task, manifest):
             cfg = publishintake.draft_config(cfg, basis)
             schema = publishing.unified_draft_schema(cfg)
             previous, _ = formatrepair.extract_repair_source(wb.store.manifest_texts(manifest))
-            raw = publishintake.response(directory, run, 1)
-            if run['format_attempts']:
-                previous, raw = raw, publishintake.response(directory, run, 2)
-            kept = publishintake.prepare(previous, schema, cfg)[0] if previous else {}
+            raw = publishintake.response(directory, run, int(run['format_attempts']) + 1)
+            kept = publishintake.before_attempt(directory, run, schema, cfg, previous)
             fields = publishintake.draft_fields(raw, kept, schema, cfg)
             result = document_to_internal(run, task, dict(fields=fields))
             if not wb._precheck(run, task, 'draft', result):
@@ -82,7 +100,8 @@ def whole(wb, run, task, manifest):
         except (OSError, ValueError, TypeError, KeyError, IndexError, Rejected, Conflict):
             return None
         return None
-    for name in ('result.json','failed-result.json','raw-response-2.txt','raw-response-1.txt'):
+    replies = [f'raw-response-{i}.txt' for i in corrections.numbers(run)]
+    for name in (replies[:1] if third else ('result.json', 'failed-result.json', *replies)):
         path = directory/name
         if not path.is_file():
             continue
@@ -101,7 +120,7 @@ def whole(wb, run, task, manifest):
                 creative = spcreative.clean(raw.pop('creative', None))
                 if name == 'result.json' and not creative:
                     # The normalized manuscript deliberately excludes the private fields.
-                    for attempt in (2, 1):
+                    for attempt in corrections.numbers(run):
                         source = directory / f'raw-response-{attempt}.txt'
                         if source.is_file():
                             try:
@@ -149,6 +168,14 @@ def whole(wb, run, task, manifest):
                 if not text:
                     continue
                 bind_read(result, task['artifact_id'], text)
+            if manifest.get("retainedDraftRows") and not review:
+                source, _ = formatrepair.extract_repair_source(wb.store.manifest_texts(manifest))
+                if not source:
+                    return None
+                corrections.retain_rows(directory, run, task, result,
+                    dict(evidence=dict(retained=manifest["retainedDraftRows"])), source=source)
+            elif manifest.get("correctionLimit") == 2 and run["format_attempts"] and not review:
+                corrections.retain_rows(directory, run, task, result, corrections.read_record(directory, run["format_attempts"]))
             if result.get('kind') == kind and not wb._precheck(run,task,kind,result):
                 return dict(kind=kind,result=result,**({'creative':creative} if creative else {}))
         except (OSError,ValueError,TypeError,KeyError,IndexError,Rejected,Conflict):
